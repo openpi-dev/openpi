@@ -44,6 +44,11 @@ import {
   truncateHead,
 } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text } from "@earendil-works/pi-tui";
+import {
+  analyzeVerificationExecution,
+  type VerificationOutcome,
+} from "../model-info/verification-evidence.ts";
+import { isVerificationCommand } from "../model-info/verification-guard.ts";
 import { restorePlanModeState } from "../plan-mode/persisted-state.ts";
 import {
   createStatusWriter,
@@ -1154,7 +1159,20 @@ export default function (
     managerPromise?.then(updateStatus).catch(() => undefined);
   });
 
+  const verifiedTrialCommandByReceipt = new Map<string, string>();
+  const recordVerifiedTrialReceipt = (receipt: string, command: string) => {
+    if (!receipt || !command) return;
+    verifiedTrialCommandByReceipt.delete(receipt);
+    verifiedTrialCommandByReceipt.set(receipt, command);
+    while (verifiedTrialCommandByReceipt.size > 128) {
+      const oldest = verifiedTrialCommandByReceipt.keys().next().value;
+      if (!oldest) break;
+      verifiedTrialCommandByReceipt.delete(oldest);
+    }
+  };
+
   pi.on("session_shutdown", async () => {
+    verifiedTrialCommandByReceipt.clear();
     if (navigationLayerRegistered) {
       removeEditorLayer(pi, "subagents");
       navigationLayerRegistered = false;
@@ -1393,6 +1411,21 @@ export default function (
           }
         }
 
+        const worktreeProvenanceNote = worktree
+          ? worktree.mode === "snapshot" &&
+            worktree.baseSha &&
+            worktree.parentHeadSha &&
+            worktree.baseSha !== worktree.parentHeadSha
+            ? `Isolated snapshot checkout: parent uncommitted changes are pre-committed at HEAD (${worktree.baseSha.slice(0, 8)}; compare vs parent HEAD via \`git diff ${worktree.parentHeadSha.slice(0, 8)}\`, so \`git status\` starts clean). Edits are auto-sealed on completion; do not \`git reset\` baseline.`
+            : worktree.baseSha
+              ? `Isolated worktree checkout at HEAD (${worktree.baseSha.slice(0, 8)}). Edits are auto-sealed on completion.`
+              : undefined
+          : undefined;
+        const appendedSystemPrompts = [
+          ...(agentType?.body ? [agentType.body] : []),
+          ...(worktreeProvenanceNote ? [worktreeProvenanceNote] : []),
+        ];
+
         const spawn = manager.spawn(harness, {
           prompt: params.prompt,
           title,
@@ -1403,7 +1436,9 @@ export default function (
           ...(params.reasoning_effort !== undefined
             ? { explicitReasoningEffort: true }
             : {}),
-          ...(agentType?.body ? { appendSystemPrompt: [agentType.body] } : {}),
+          ...(appendedSystemPrompts.length > 0
+            ? { appendSystemPrompt: appendedSystemPrompts }
+            : {}),
           tools: childTools,
           toolSources,
           inheritedTools: agentType?.tools === undefined,
@@ -2016,18 +2051,34 @@ export default function (
           }
         }
 
-        const verificationStatus: "passed" | "failed" | "unknown" =
-          exitCode === 0 && !cmdIsError
+        const verifiedEvidence = isVerificationCommand(trimmedCmd)
+          ? analyzeVerificationExecution({
+              command: trimmedCmd,
+              scopeKey: `trial:${trimmedCmd}`,
+              isError: cmdIsError,
+              exitCode,
+              rawOutput: cmdOutputText,
+            })
+          : undefined;
+        const verificationStatus: VerificationOutcome = verifiedEvidence
+          ? verifiedEvidence.outcome
+          : exitCode === 0 && !cmdIsError
             ? "passed"
             : exitCode !== undefined || cmdIsError
               ? "failed"
               : "unknown";
+        if (verificationStatus === "passed") {
+          recordVerifiedTrialReceipt(prep.receipt, trimmedCmd);
+        }
         const boundedOut = truncateHead(cmdOutputText.trim(), {
           maxBytes: 8_192,
           maxLines: 120,
         });
         const outputSection = boundedOut.content
           ? `\n\nCommand output:\n${boundedOut.content}${boundedOut.truncated ? "\n[... trial output truncated ...]" : ""}`
+          : "";
+        const anomalyNote = verifiedEvidence?.anomalyNotice
+          ? `\n${verifiedEvidence.anomalyNotice}`
           : "";
         const sideNote =
           sideEffects.length > 0
@@ -2043,7 +2094,7 @@ export default function (
           content: [
             {
               type: "text",
-              text: `Counterfactual trial [${verificationStatus.toUpperCase()}] for ${params.id} (gen ${resolved.generation}) · exit=${exitCode ?? "unknown"} · ${durationMs}ms · ${prep.touchedPaths.length} file(s) (${prep.touchedPaths.join(", ")}), ${prep.selectedHunks.length} hunk(s).\nReceipt: ${prep.receipt}${sideNote}${warnNote}${applyHint}${outputSection}`,
+              text: `Counterfactual trial [${verificationStatus.toUpperCase()}] for ${params.id} (gen ${resolved.generation}) · exit=${exitCode ?? "unknown"} · ${durationMs}ms · ${prep.touchedPaths.length} file(s) (${prep.touchedPaths.join(", ")}), ${prep.selectedHunks.length} hunk(s).\nReceipt: ${prep.receipt}${anomalyNote}${sideNote}${warnNote}${applyHint}${outputSection}`,
             },
           ],
           details: {
@@ -2196,11 +2247,20 @@ export default function (
         const verb = applied.dryRun
           ? "Preflight 3-way check passed (dry_run=true, 0 files modified)"
           : "Applied 3-way fused changes";
+        const verifiedTrialCommand =
+          !applied.dryRun &&
+          params.expect !== undefined &&
+          (params.target === undefined || params.target === "parent")
+            ? verifiedTrialCommandByReceipt.get(params.expect.trim())
+            : undefined;
+        const casNote = verifiedTrialCommand
+          ? ` (CAS-verified in trial via \`${verifiedTrialCommand}\`)`
+          : "";
         return {
           content: [
             {
               type: "text",
-              text: `${verb} from ${params.id} (gen ${resolved.generation}) into ${targetLabel}: ${applied.touchedPaths.length} file(s) (${applied.touchedPaths.join(", ")}), ${applied.selectedHunks.length} hunk(s).`,
+              text: `${verb} from ${params.id} (gen ${resolved.generation}) into ${targetLabel}: ${applied.touchedPaths.length} file(s) (${applied.touchedPaths.join(", ")}), ${applied.selectedHunks.length} hunk(s)${casNote}.`,
             },
           ],
           details: {
@@ -2212,6 +2272,7 @@ export default function (
             dryRun: applied.dryRun,
             touchedPaths: applied.touchedPaths,
             selectedHunks: applied.selectedHunks,
+            ...(verifiedTrialCommand ? { verifiedTrialCommand } : {}),
           },
         };
       }

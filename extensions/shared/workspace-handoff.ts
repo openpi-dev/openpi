@@ -52,6 +52,7 @@ export interface WorkspaceHandoffSummary {
   readonly deletions: number;
   readonly totalHunks: number;
   readonly files: readonly string[];
+  readonly changedPaths?: readonly string[];
   readonly untrackedSkipped?: readonly string[];
   readonly patchBytes: number;
   readonly patchTruncated?: boolean;
@@ -842,9 +843,12 @@ export async function sealGenerationHandoff(options: {
 
   const statusLines = nameStatusRes.stdout.split("\n").filter(Boolean);
   const files: string[] = [];
+  const rawChangedPaths: string[] = [];
   for (const line of statusLines) {
     const parts = line.split("\t");
     const status = sanitizeTerminalText(parts[0] ?? "M");
+    const rawPath = (parts[parts.length - 1] ?? "").replace(/\\/g, "/").trim();
+    if (rawPath) rawChangedPaths.push(rawPath);
     const displayPath = sanitizeTerminalText(parts[parts.length - 1] ?? "");
     const delta = numstatByPath.get(displayPath);
     files.push(
@@ -916,6 +920,7 @@ export async function sealGenerationHandoff(options: {
     deletions,
     totalHunks: hunksIndex.length,
     files: files.slice(0, 12),
+    changedPaths: rawChangedPaths,
     ...(untrackedSkipped.length > 0 ? { untrackedSkipped } : {}),
     patchBytes: Buffer.byteLength(patchText, "utf8"),
     ...(patchTruncated ? { patchTruncated: true } : {}),
@@ -1399,82 +1404,84 @@ export async function applyWorkspaceHandoff(options: {
         GIT_INDEX_FILE: tmpSeedIdx,
         GIT_LITERAL_PATHSPECS: "1",
       };
-      if (filtered.touchedPaths.length > 0) {
-        const existingOnDisk: string[] = [];
-        const missingOnDisk: string[] = [];
-        for (const rel of filtered.touchedPaths) {
-          const abs = path.resolve(targetRoot, rel);
-          if (fs.lstatSync(abs, { throwIfNoEntry: false })) {
-            existingOnDisk.push(rel);
-          } else {
-            missingOnDisk.push(rel);
+      if (!options.expect) {
+        if (filtered.touchedPaths.length > 0) {
+          const existingOnDisk: string[] = [];
+          const missingOnDisk: string[] = [];
+          for (const rel of filtered.touchedPaths) {
+            const abs = path.resolve(targetRoot, rel);
+            if (fs.lstatSync(abs, { throwIfNoEntry: false })) {
+              existingOnDisk.push(rel);
+            } else {
+              missingOnDisk.push(rel);
+            }
+          }
+          if (existingOnDisk.length > 0) {
+            const seedAdd = await runGitWithEnv(
+              ["update-index", "--add", "--replace", "-z", "--stdin"],
+              targetRoot,
+              {
+                env: seedEnv,
+                input: `${existingOnDisk.join("\0")}\0`,
+              },
+            );
+            if (seedAdd.code !== 0) {
+              return {
+                ok: false,
+                reason:
+                  firstLine(seedAdd.stderr) ||
+                  "Could not seed ephemeral index for 3-way merge.",
+                touchedPaths: filtered.touchedPaths,
+              };
+            }
+          }
+          if (missingOnDisk.length > 0) {
+            const seedRm = await runGitWithEnv(
+              ["update-index", "--remove", "-z", "--stdin"],
+              targetRoot,
+              {
+                env: seedEnv,
+                input: `${missingOnDisk.join("\0")}\0`,
+              },
+            );
+            if (seedRm.code !== 0) {
+              return {
+                ok: false,
+                reason:
+                  firstLine(seedRm.stderr) ||
+                  "Could not update ephemeral index deletions for 3-way merge.",
+                touchedPaths: filtered.touchedPaths,
+              };
+            }
           }
         }
-        if (existingOnDisk.length > 0) {
-          const seedAdd = await runGitWithEnv(
-            ["update-index", "--add", "--replace", "-z", "--stdin"],
-            targetRoot,
-            {
-              env: seedEnv,
-              input: `${existingOnDisk.join("\0")}\0`,
-            },
-          );
-          if (seedAdd.code !== 0) {
-            return {
-              ok: false,
-              reason:
-                firstLine(seedAdd.stderr) ||
-                "Could not seed ephemeral index for 3-way merge.",
-              touchedPaths: filtered.touchedPaths,
-            };
-          }
-        }
-        if (missingOnDisk.length > 0) {
-          const seedRm = await runGitWithEnv(
-            ["update-index", "--remove", "-z", "--stdin"],
-            targetRoot,
-            {
-              env: seedEnv,
-              input: `${missingOnDisk.join("\0")}\0`,
-            },
-          );
-          if (seedRm.code !== 0) {
-            return {
-              ok: false,
-              reason:
-                firstLine(seedRm.stderr) ||
-                "Could not update ephemeral index deletions for 3-way merge.",
-              touchedPaths: filtered.touchedPaths,
-            };
-          }
-        }
-      }
 
-      if (fs.existsSync(tmpSeedIdx)) {
-        fs.copyFileSync(tmpSeedIdx, tmpDryIdx);
-      }
-      const dryEnv = {
-        ...process.env,
-        GIT_INDEX_FILE: tmpDryIdx,
-        GIT_LITERAL_PATHSPECS: "1",
-      };
-
-      // Phase 1: Pure index-only 3-way merge preflight (NEVER touches target working tree!)
-      const preflight = await runGitWithEnv(
-        ["apply", "-p1", "--cached", "--3way", tmpPatchPath],
-        targetRoot,
-        { env: dryEnv },
-      );
-      if (preflight.code !== 0) {
-        return {
-          ok: false,
-          reason:
-            "3-way patch preflight detected a merge conflict (0 files modified).",
-          conflicts: (preflight.stderr || preflight.stdout)
-            .trim()
-            .slice(0, 2048),
-          touchedPaths: filtered.touchedPaths,
+        if (fs.existsSync(tmpSeedIdx)) {
+          fs.copyFileSync(tmpSeedIdx, tmpDryIdx);
+        }
+        const dryEnv = {
+          ...process.env,
+          GIT_INDEX_FILE: tmpDryIdx,
+          GIT_LITERAL_PATHSPECS: "1",
         };
+
+        // Phase 1: Pure index-only 3-way merge preflight (NEVER touches target working tree!)
+        const preflight = await runGitWithEnv(
+          ["apply", "-p1", "--cached", "--3way", tmpPatchPath],
+          targetRoot,
+          { env: dryEnv },
+        );
+        if (preflight.code !== 0) {
+          return {
+            ok: false,
+            reason:
+              "3-way patch preflight detected a merge conflict (0 files modified).",
+            conflicts: (preflight.stderr || preflight.stdout)
+              .trim()
+              .slice(0, 2048),
+            touchedPaths: filtered.touchedPaths,
+          };
+        }
       }
 
       if (options.expect) {

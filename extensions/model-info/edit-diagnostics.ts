@@ -385,6 +385,7 @@ export interface Turn0SuccessfulMutationObservation {
   readonly turnEditCountOnFile: number;
   readonly runEditCountSinceFullRead: number;
   readonly cumulativeLineDeltaSinceRead: number;
+  readonly lastCallLineDelta?: number;
   readonly hunks: readonly UnifiedHunkSpan[];
 }
 
@@ -552,10 +553,17 @@ export function classifySourceSyntax(
       const code = (err as { code?: string }).code;
       if (code === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") {
         try {
-          callStripTypeScriptTypesQuiet(text, {
+          const transformed = callStripTypeScriptTypesQuiet(text, {
             mode: "transform",
             sourceUrl,
           });
+          const jsCheck = parseAcornJs(transformed, lower.endsWith(".cts"));
+          if (jsCheck.kind === "syntax_error") {
+            return {
+              kind: "syntax_error",
+              message: jsCheck.message,
+            };
+          }
           return { kind: "valid" };
         } catch (txErr) {
           const txCode = (txErr as { code?: string }).code;
@@ -702,9 +710,11 @@ export function diagnoseTurnEndPostEdit(
   }
 
   const fmtSigned = (n: number) => (n >= 0 ? `+${n}` : `${n}`);
+  const tailShiftDelta =
+    obs.turnEditCountOnFile > 1 ? (obs.lastCallLineDelta ?? 0) : turnNetDelta;
   const belowNote =
-    anchorNewLine > 0 && turnNetDelta !== 0
-      ? `; lines below L${anchorNewLine} shifted by ${fmtSigned(turnNetDelta)}`
+    anchorNewLine > 0 && tailShiftDelta !== 0
+      ? `; lines below L${anchorNewLine} shifted by ${fmtSigned(tailShiftDelta)}`
       : "";
   return `${EDIT_CHAIN_DRIFT_MARKER} ${relDisplay} now ${postLines.length} lines (net ${fmtSigned(obs.cumulativeLineDeltaSinceRead)} across ${obs.runEditCountSinceFullRead} edit(s) since last full read${belowNote} — re-anchor line numbers before offset reads)]`;
 }

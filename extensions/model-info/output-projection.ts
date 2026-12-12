@@ -222,15 +222,42 @@ export function rescueTruncatedShellHead(options: {
 
   if (clusters.length === 0) {
     if (!isError) return null;
-    // Fallback on failing command without standard error keywords: show first 8 non-empty startup lines.
+    // Fallback on failing command without standard error keywords: show first 8 non-empty startup lines,
+    // collapsing consecutive lines that share an identical structural template after 2 examples.
     const fallback: string[] = [];
+    let runTpl = "";
+    let runCount = 0;
+    let omittedInRun = 0;
+    const flushOmitted = () => {
+      if (omittedInRun > 0) {
+        fallback.push(
+          `  [... +${omittedInRun} repetitive startup line(s) omitted ...]`,
+        );
+        omittedInRun = 0;
+      }
+    };
     for (let i = 0; i < headLines.length && fallback.length < 8; i++) {
       const line = headLines[i]!.trimEnd();
       if (!line.trim()) continue;
-      fallback.push(
-        `L${i + 1}: ${line.length > 240 ? `${line.slice(0, 239)}…` : line}`,
-      );
+      const tpl = normalizeLineTemplate(line);
+      if (tpl.length > 0 && tpl === runTpl) {
+        runCount += 1;
+        if (runCount > 2) {
+          omittedInRun += 1;
+          continue;
+        }
+      } else {
+        flushOmitted();
+        runTpl = tpl;
+        runCount = 1;
+      }
+      if (fallback.length < 8) {
+        fallback.push(
+          `L${i + 1}: ${line.length > 240 ? `${line.slice(0, 239)}…` : line}`,
+        );
+      }
     }
+    flushOmitted();
     if (fallback.length === 0) return null;
     const pathHint = fullOutputPath ? `; full log: ${fullOutputPath}` : "";
     return `${RESCUED_HEAD_MARKER} 1-${omittedEndLine} before 50.0KB tail truncation${pathHint}:]\n${fallback.join("\n")}`;
@@ -505,16 +532,42 @@ export function projectTurn0ShellOutput(options: {
     return null;
   }
 
+  const templates = new Array<string>(totalLines);
+  const templateCounts = new Map<string, number>();
+  for (let i = 0; i < totalLines; i++) {
+    const tpl = normalizeLineTemplate(lines[i]!);
+    templates[i] = tpl;
+    if (tpl.length > 0) {
+      templateCounts.set(tpl, (templateCounts.get(tpl) ?? 0) + 1);
+    }
+  }
+
+  // Template-aware edge protection: preserve non-repetitive headers and footers
+  // (`templateCounts < MIN_TEMPLATE_TOTAL_OCCURRENCES`), while allowing repetitive
+  // template floods that start at line 0 or extend to EOF to collapse down to
+  // `RUN_KEEP_HEAD_EXAMPLES` (2) + anomalies + `RUN_KEEP_TAIL_EXAMPLES` (1).
   const protectedLine = new Uint8Array(totalLines);
   for (let i = 0; i < Math.min(HEAD_PROTECTED_LINES, totalLines); i++) {
-    protectedLine[i] = 1;
+    const tpl = templates[i]!;
+    if (
+      tpl.length === 0 ||
+      (templateCounts.get(tpl) ?? 0) < MIN_TEMPLATE_TOTAL_OCCURRENCES
+    ) {
+      protectedLine[i] = 1;
+    }
   }
   for (
     let i = Math.max(0, totalLines - TAIL_PROTECTED_LINES);
     i < totalLines;
     i++
   ) {
-    protectedLine[i] = 1;
+    const tpl = templates[i]!;
+    if (
+      tpl.length === 0 ||
+      (templateCounts.get(tpl) ?? 0) < MIN_TEMPLATE_TOTAL_OCCURRENCES
+    ) {
+      protectedLine[i] = 1;
+    }
   }
 
   for (let i = 0; i < totalLines; i++) {
@@ -523,16 +576,6 @@ export function projectTurn0ShellOutput(options: {
     const end = Math.min(totalLines - 1, i + DIAGNOSTIC_HALO_LINES);
     for (let j = start; j <= end; j++) {
       protectedLine[j] = 1;
-    }
-  }
-
-  const templates = new Array<string>(totalLines);
-  const templateCounts = new Map<string, number>();
-  for (let i = 0; i < totalLines; i++) {
-    const tpl = normalizeLineTemplate(lines[i]!);
-    templates[i] = tpl;
-    if (tpl.length > 0) {
-      templateCounts.set(tpl, (templateCounts.get(tpl) ?? 0) + 1);
     }
   }
 

@@ -656,6 +656,28 @@ function blankCommentsPreserveLines(src) {
   const chars = Array.from(src);
   let i = 0;
   const n = chars.length;
+  let prevNonWs = "";
+  let prevKeyword = "";
+  const REGEX_PRECEDING_KEYWORDS = new Set([
+    "return",
+    "case",
+    "throw",
+    "typeof",
+    "void",
+    "delete",
+    "in",
+    "of",
+    "instanceof",
+    "new",
+    "yield",
+    "await",
+    "else",
+  ]);
+  const canStartRegex = () =>
+    !prevNonWs ||
+    "([{:;,=!?&|+-%*^~<>".includes(prevNonWs) ||
+    REGEX_PRECEDING_KEYWORDS.has(prevKeyword);
+
   while (i < n) {
     const ch = chars[i];
     const next = chars[i + 1];
@@ -684,6 +706,36 @@ function blankCommentsPreserveLines(src) {
       }
       continue;
     }
+    if (ch === "/" && canStartRegex()) {
+      // Blank regex literal interiors (e.g. /"/g or /\/*/) so quotes inside regexes never invert string parity.
+      i++;
+      let inClass = false;
+      while (i < n && chars[i] !== "\n" && chars[i] !== "\r") {
+        const rc = chars[i];
+        if (rc === "\\") {
+          chars[i] = " ";
+          if (i + 1 < n && chars[i + 1] !== "\n" && chars[i + 1] !== "\r") {
+            chars[i + 1] = " ";
+            i += 2;
+            continue;
+          }
+          i++;
+          continue;
+        }
+        if (rc === "[") inClass = true;
+        else if (rc === "]") inClass = false;
+        else if (rc === "/" && !inClass) {
+          i++;
+          while (i < n && /[A-Za-z]/u.test(chars[i])) i++;
+          break;
+        }
+        chars[i] = " ";
+        i++;
+      }
+      prevNonWs = "/";
+      prevKeyword = "";
+      continue;
+    }
     if (ch === "'" || ch === '"' || ch === "`") {
       const q = ch;
       i++;
@@ -695,7 +747,24 @@ function blankCommentsPreserveLines(src) {
         i++;
       }
       i++;
+      prevNonWs = q;
+      prevKeyword = "";
       continue;
+    }
+    if (/[A-Za-z_$]/u.test(ch)) {
+      let word = ch;
+      i++;
+      while (i < n && /[\w$]/u.test(chars[i])) {
+        word += chars[i];
+        i++;
+      }
+      prevNonWs = word[word.length - 1];
+      prevKeyword = word;
+      continue;
+    }
+    if (!/\s/u.test(ch)) {
+      prevNonWs = ch;
+      prevKeyword = "";
     }
     i++;
   }
@@ -879,18 +948,35 @@ function analyzeModuleSource(rawText, relPath) {
       if (stmt.type === "ImportDeclaration" && typeof stmt.source?.value === "string") {
         const bindings = [];
         for (const sp of stmt.specifiers ?? []) {
+          const spLine = sp.loc?.start?.line ?? stmt.loc?.start?.line ?? 1;
           if (sp.type === "ImportSpecifier") {
             const imp = sp.imported?.name ?? sp.imported?.value;
-            bindings.push({ imported: imp, local: sp.local.name, kind: "value" });
+            bindings.push({
+              imported: imp,
+              local: sp.local.name,
+              kind: "value",
+              line: spLine,
+            });
           } else if (sp.type === "ImportDefaultSpecifier") {
-            bindings.push({ imported: "default", local: sp.local.name, kind: "value" });
+            bindings.push({
+              imported: "default",
+              local: sp.local.name,
+              kind: "value",
+              line: spLine,
+            });
           } else if (sp.type === "ImportNamespaceSpecifier") {
-            bindings.push({ imported: "*", local: sp.local.name, kind: "value" });
+            bindings.push({
+              imported: "*",
+              local: sp.local.name,
+              kind: "value",
+              line: spLine,
+            });
           }
         }
         imports.push({
           specifier: stmt.source.value,
           line: stmt.loc?.start?.line ?? 1,
+          endLine: stmt.loc?.end?.line ?? stmt.loc?.start?.line ?? 1,
           bindings,
         });
       } else if (stmt.type === "ExportAllDeclaration" && typeof stmt.source?.value === "string") {
@@ -957,6 +1043,25 @@ function analyzeModuleSource(rawText, relPath) {
     addExport(name, kind, loc.line, loc.column, !preserveLines);
   }
 
+  const localExportClauseRe =
+    /(?:^|\n)\s*export\s+(type\s+)?\{([^}]*)\}(?!\s*from\b)/gu;
+  for (const m of clean.matchAll(localExportClauseRe)) {
+    const isTopType = Boolean(m[1]);
+    const clause = m[2];
+    const hasInlineType = /\btype\s+[A-Za-z_$]/u.test(clause);
+    if (ast && !isTopType && !hasInlineType) continue;
+    const loc = offsetToLoc(lineStarts, m.index + m[0].indexOf("export"));
+    const bindings = parseNamedClauseBindings(
+      clause,
+      isTopType ? "type" : "value",
+    );
+    for (const b of bindings) {
+      if (!ast || isTopType || b.kind === "type") {
+        addExport(b.local, b.kind, loc.line, loc.column, !preserveLines);
+      }
+    }
+  }
+
   const reExportStmtRe =
     /(?:^|\n)\s*export\s+(type\s+)?(?:\*(?:\s+as\s+([A-Za-z_$][\w$]*))?|\{([^}]*)\})\s*from\s*["']([^"']+)["']/gu;
   for (const m of clean.matchAll(reExportStmtRe)) {
@@ -1005,6 +1110,7 @@ function analyzeModuleSource(rawText, relPath) {
     if (ast && !isTopType && !hasInlineType) continue;
     const specifier = m[3];
     const loc = offsetToLoc(lineStarts, m.index + m[0].indexOf("import"));
+    const endLoc = offsetToLoc(lineStarts, m.index + m[0].length);
     const defaultKind = isTopType ? "type" : "value";
     const bindings = [];
     const braceStart = clause.indexOf("{");
@@ -1030,15 +1136,31 @@ function analyzeModuleSource(rawText, relPath) {
       }
     }
     if (bindings.length > 0) {
-      imports.push({ specifier, line: loc.line, bindings });
+      imports.push({
+        specifier,
+        line: loc.line,
+        endLine: endLoc.line,
+        bindings,
+      });
     }
   }
 
-  const findIdentifierUsageLines = (localName, declarationLine, kind = "value") => {
+  const findIdentifierUsageLines = (
+    localName,
+    declStartLine,
+    kind = "value",
+    declEndLine = declStartLine,
+  ) => {
     if (!localName || localName === "*") return [];
-    if (kind !== "type" && ast && preserveLines && identifierLines.has(localName)) {
+    const inDeclSpan = (ln) => ln >= declStartLine && ln <= declEndLine;
+    if (
+      kind !== "type" &&
+      ast &&
+      preserveLines &&
+      identifierLines.has(localName)
+    ) {
       return [...identifierLines.get(localName)]
-        .filter((ln) => ln !== declarationLine)
+        .filter((ln) => !inDeclSpan(ln))
         .sort((a, b) => a - b)
         .slice(0, 20);
     }
@@ -1047,7 +1169,7 @@ function analyzeModuleSource(rawText, relPath) {
     const lines = new Set();
     for (const match of clean.matchAll(re)) {
       const ln = offsetToLoc(lineStarts, match.index).line;
-      if (ln !== declarationLine) lines.add(ln);
+      if (!inDeclSpan(ln)) lines.add(ln);
       if (lines.size >= 20) break;
     }
     return [...lines].sort((a, b) => a - b);
@@ -1317,19 +1439,25 @@ async function blastRadius(input) {
       const bucketBindings = edgesByVia.get(viaPath) ?? [];
       for (const b of relevantBindings) {
         const mappedImported = upstream.originMap.get(b.imported) ?? b.imported;
+        const bindingLine = b.line ?? imp.line;
         const dup = bucketBindings.some(
           (x) =>
             x.imported === mappedImported &&
             x.local === b.local &&
-            x.importLine === imp.line,
+            x.importLine === bindingLine,
         );
         if (!dup) {
           bucketBindings.push({
             imported: mappedImported,
             local: b.local,
             kind: b.kind,
-            importLine: imp.line,
-            usageLines: info.findIdentifierUsageLines(b.local, imp.line, b.kind),
+            importLine: bindingLine,
+            usageLines: info.findIdentifierUsageLines(
+              b.local,
+              imp.line,
+              b.kind,
+              imp.endLine ?? imp.line,
+            ),
           });
         }
       }

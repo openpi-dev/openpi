@@ -156,13 +156,25 @@ test("Warm Sidekick Workspace Delta tracks shared-cwd stale observations, isolat
       rawPath: "src/store.ts",
     });
 
-    // Zero changes -> 0 bytes emitted!
+    // Zero changes -> 0 bytes emitted in BOTH shared-cwd AND isolated checkout mode!
     const unchanged = await computeWarmWorkspaceDelta({
       prevParent: gen1Parent,
       parentCwd: repo,
       ledger,
     });
     assert.equal(unchanged.deltaBlock, null);
+
+    const isolatedUnchanged = await computeWarmWorkspaceDelta({
+      prevParent: gen1Parent,
+      parentCwd: repo,
+      ledger,
+      isolation: { mode: "snapshot", checkoutPath: repo },
+    });
+    assert.equal(
+      isolatedUnchanged.deltaBlock,
+      null,
+      "untouched parent must never hallucinate Parent changed / Overlap on clean observed files in isolation mode",
+    );
 
     // Parent edits src/store.ts, AGENTS.md, AND drops an untracked .env.local secret!
     await fs.writeFile(

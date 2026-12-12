@@ -128,6 +128,10 @@ function parseTestCountsAndCases(cleanText: string): {
   let mochaFail = 0;
   let mochaPending = 0;
 
+  let tapPassCount = 0;
+  let tapFailCount = 0;
+  let tapSkipCount = 0;
+
   const failingSet = new Set<string>();
   const passingSet = new Set<string>();
 
@@ -238,37 +242,53 @@ function parseTestCountsAndCases(cleanText: string): {
       continue;
     }
 
-    // 8. Go package lines
-    if (/^ok\s+\S+/u.test(line)) {
+    // 8. Go package summary lines (`ok  \texample.com/pkg\t0.012s`, `ok  \tpkg\t(cached)`, `FAIL\tpkg\t0.04s`)
+    // Exclude bare TAP numeric indices (`ok 1 - ...`) so TAP skipped/failing runs never mimic Go packages.
+    if (
+      /^ok\s+[^\d\s]\S*(?:\t|\s{2,}|\s+)(?:\d+(?:\.\d+)?s|\(cached\))/u.test(
+        line,
+      )
+    ) {
       goOkPackages += 1;
-    } else if (
-      /^FAIL\s+\S+/u.test(line) &&
+      continue;
+    }
+    if (
+      /^FAIL\s+[^\d\s]\S*(?:\t|\s{2,}|\s+)(?:\d+(?:\.\d+)?s|\[[^\]]+\])/u.test(
+        line,
+      ) &&
       !line.includes(".test.") &&
       !line.includes(".spec.")
     ) {
       goFailPackages += 1;
-    } else if (/^\?\s+\S+\s+\[no test files\]/u.test(line)) {
+      continue;
+    }
+    if (/^\?\s+[^\d\s]\S*\s+\[no test files\]/u.test(line)) {
       goNoTestPackages += 1;
+      continue;
     }
 
     // 9. Individual case extraction (TAP, Node/Vitest/Jest/Bun/Pytest/Cargo/Go)
     const tapFail = /^not ok\s+\d+\s*(?:-\s*)?(.+)$/u.exec(line);
     if (tapFail) {
-      const name = normalizeCaseName(
-        tapFail[1]!.replace(/\s+#\s*(?:SKIP|TODO).*$/iu, ""),
-      );
-      if (
-        !/#\s*(?:SKIP|TODO)\b/iu.test(tapFail[1]!) &&
-        name &&
-        failingSet.size < 512
-      ) {
-        failingSet.add(name);
+      if (/#\s*(?:SKIP|TODO)\b/iu.test(tapFail[1]!)) {
+        tapSkipCount += 1;
+      } else {
+        tapFailCount += 1;
+        const name = normalizeCaseName(
+          tapFail[1]!.replace(/\s+#\s*(?:SKIP|TODO).*$/iu, ""),
+        );
+        if (name && failingSet.size < 512) {
+          failingSet.add(name);
+        }
       }
       continue;
     }
     const tapPass = /^ok\s+\d+\s*(?:-\s*)?(.+)$/u.exec(line);
     if (tapPass) {
-      if (!/#\s*(?:SKIP|TODO)\b/iu.test(tapPass[1]!)) {
+      if (/#\s*(?:SKIP|TODO)\b/iu.test(tapPass[1]!)) {
+        tapSkipCount += 1;
+      } else {
+        tapPassCount += 1;
         const name = normalizeCaseName(tapPass[1]!);
         if (name && passingSet.size < 512) passingSet.add(name);
       }
@@ -352,6 +372,15 @@ function parseTestCountsAndCases(cleanText: string): {
     sawCounts = true;
     totalPassed += goOkPackages;
     totalFailed += goFailPackages;
+  }
+  if (
+    !sawCounts &&
+    (tapPassCount > 0 || tapFailCount > 0 || tapSkipCount > 0)
+  ) {
+    sawCounts = true;
+    totalPassed += tapPassCount;
+    totalFailed += tapFailCount;
+    totalSkipped += tapSkipCount;
   }
 
   const sawZeroBanner =

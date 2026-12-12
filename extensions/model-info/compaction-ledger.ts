@@ -202,7 +202,7 @@ export function buildCompactionLedger(options: {
   const endIdx = cutIndex >= 0 ? cutIndex : branch.length;
 
   const provenanceByTarget = new Map<string, Set<string>>();
-  for (let i = 0; i < endIdx; i++) {
+  for (let i = 0; i < branch.length; i++) {
     const entry = branch[i]!;
     if (
       entry.type === "custom" &&
@@ -229,7 +229,7 @@ export function buildCompactionLedger(options: {
   // tool arguments / milestone claims are never resurrected in the ledger.
   const omittedEntryIds = new Set<string>();
   const externallyRedactedIds = new Set<string>();
-  for (let i = 0; i < endIdx; i++) {
+  for (let i = 0; i < branch.length; i++) {
     const entry = branch[i]!;
     if (entry.type !== "context_edit") continue;
     if (entry.replacement === null) {
@@ -356,7 +356,11 @@ export function buildCompactionLedger(options: {
           } else {
             const details = (
               msg as unknown as {
-                details?: { applied?: unknown; touchedPaths?: unknown };
+                details?: {
+                  applied?: unknown;
+                  touchedPaths?: unknown;
+                  verifiedTrialCommand?: unknown;
+                };
               }
             ).details;
             if (details?.applied !== false) {
@@ -378,6 +382,18 @@ export function buildCompactionLedger(options: {
                 }
               } else {
                 recordMutatedPath("(handoff patch applied)", callTurn);
+              }
+              if (
+                !isSuppressed &&
+                typeof details?.verifiedTrialCommand === "string" &&
+                details.verifiedTrialCommand.trim().length > 0
+              ) {
+                lastVerification = {
+                  command: `${singleLine(sanitizeEchoedCommand(details.verifiedTrialCommand), 44)} (trial CAS)`,
+                  outcome: "passed",
+                  step: stepCounter,
+                  turn: callTurn,
+                };
               }
             }
           }
@@ -676,6 +692,60 @@ export function buildCompactionLedger(options: {
  * compaction entry, preferring a persisted `openpi-compaction-ledger` record and
  * falling back to deterministic recomputation from `branch`.
  */
+export function branchHasExternalRedaction(
+  entries: readonly SessionEntry[],
+): boolean {
+  let sawContextEdit = false;
+  for (const e of entries) {
+    if (e.type === "context_edit") {
+      if (e.replacement === null) return true;
+      sawContextEdit = true;
+    }
+  }
+  if (!sawContextEdit) return false;
+
+  const provenanceByTarget = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    if (
+      entry.type === "custom" &&
+      entry.customType === OPENPI_FOLD_PROVENANCE_ENTRY_TYPE &&
+      entry.data &&
+      typeof entry.data === "object"
+    ) {
+      const data = entry.data as Partial<OpenPiFoldProvenanceData>;
+      if (
+        typeof data.targetId === "string" &&
+        typeof data.sha256 === "string"
+      ) {
+        let set = provenanceByTarget.get(data.targetId);
+        if (!set) {
+          set = new Set();
+          provenanceByTarget.set(data.targetId, set);
+        }
+        set.add(data.sha256);
+      }
+    }
+  }
+
+  for (const entry of entries) {
+    if (entry.type !== "context_edit") continue;
+    if (entry.replacement === null) return true;
+    const repText = extractTextFromContent(
+      (entry.replacement as { content?: unknown }).content,
+    );
+    if (
+      !isVerifiedOpenPiFoldReplacement(
+        entry.targetId,
+        repText,
+        provenanceByTarget.get(entry.targetId),
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function resolveActiveCompactionLedgerXml(options: {
   readonly branch: readonly SessionEntry[];
   readonly cwd?: string;
@@ -690,20 +760,22 @@ export function resolveActiveCompactionLedgerXml(options: {
   }
   if (!latestCompactionId) return undefined;
 
-  for (let i = branch.length - 1; i >= 0; i--) {
-    const entry = branch[i]!;
-    if (
-      entry.type === "custom" &&
-      entry.customType === COMPACTION_LEDGER_ENTRY_TYPE &&
-      entry.data &&
-      typeof entry.data === "object"
-    ) {
-      const data = entry.data as Partial<PersistedCompactionLedger>;
+  if (!branchHasExternalRedaction(branch)) {
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const entry = branch[i]!;
       if (
-        data.compactionId === latestCompactionId &&
-        typeof data.xml === "string"
+        entry.type === "custom" &&
+        entry.customType === COMPACTION_LEDGER_ENTRY_TYPE &&
+        entry.data &&
+        typeof entry.data === "object"
       ) {
-        return { compactionId: latestCompactionId, xml: data.xml };
+        const data = entry.data as Partial<PersistedCompactionLedger>;
+        if (
+          data.compactionId === latestCompactionId &&
+          typeof data.xml === "string"
+        ) {
+          return { compactionId: latestCompactionId, xml: data.xml };
+        }
       }
     }
   }
@@ -1014,9 +1086,7 @@ export function resolveBranchLessonsXmlForSummary(options: {
   const { fromId, activeBranch, getBranchByLeaf, cwd } = options;
   if (!fromId) return "";
 
-  const hasExternalRedactionOnActive = activeBranch.some(
-    (entry) => entry.type === "context_edit" && entry.replacement === null,
-  );
+  const hasExternalRedactionOnActive = branchHasExternalRedaction(activeBranch);
   if (!hasExternalRedactionOnActive) {
     for (let i = activeBranch.length - 1; i >= 0; i--) {
       const entry = activeBranch[i]!;

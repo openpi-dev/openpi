@@ -157,6 +157,18 @@ export function createThrashSensorTracker() {
         const touched = Array.isArray(details.touchedPaths)
           ? details.touchedPaths.filter(isCodeOrConfigPath)
           : [];
+        const verifiedCmd = (details as { verifiedTrialCommand?: unknown })
+          .verifiedTrialCommand;
+        if (typeof verifiedCmd === "string" && verifiedCmd.trim().length > 0) {
+          consecutiveFailedVerifications = 0;
+          lastFailedVerificationCmd = undefined;
+          lastFailedScopeKey = undefined;
+          lastFailedCount = undefined;
+          lastFailureFingerprint = undefined;
+          madeProgressOnLatestFail = false;
+          mutationsSincePassByPath.clear();
+          return;
+        }
         for (const p of touched) {
           const clean = p.trim();
           if (!clean) continue;

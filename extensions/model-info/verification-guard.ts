@@ -295,6 +295,7 @@ export function createStaleVerificationTracker() {
             dryRun?: unknown;
             target?: unknown;
             touchedPaths?: unknown;
+            verifiedTrialCommand?: unknown;
           }
         | undefined;
       if (
@@ -320,6 +321,20 @@ export function createStaleVerificationTracker() {
           }
         } else {
           mutatedPaths.set("agent.apply", mutationSeq);
+        }
+        if (
+          typeof details.verifiedTrialCommand === "string" &&
+          details.verifiedTrialCommand.trim().length > 0
+        ) {
+          hasPassingVerification = true;
+          attemptedUpToMutationSeq = Math.max(
+            attemptedUpToMutationSeq,
+            mutationSeq,
+          );
+          verifiedUpToMutationSeq = Math.max(
+            verifiedUpToMutationSeq,
+            mutationSeq,
+          );
         }
       }
       return;

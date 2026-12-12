@@ -27,6 +27,7 @@ import {
   BRANCH_LESSONS_ENTRY_TYPE,
   BRANCH_LESSONS_OPEN_TAG,
   BRANCH_STATE_NOTICE,
+  branchHasExternalRedaction,
   buildBranchLessons,
   buildCompactionLedger,
   COMPACTION_LEDGER_ENTRY_TYPE,
@@ -501,8 +502,37 @@ export default function modelInfo(pi: ExtensionAPI) {
         turnEditCountOnFile: nextTurnCount,
         runEditCountSinceFullRead: nextDrift.editsSinceFullRead,
         cumulativeLineDeltaSinceRead: nextDrift.cumulativeLineDelta,
+        lastCallLineDelta: callLineDelta,
         hunks,
       });
+    } else if (
+      event.parentToolCallId === undefined &&
+      event.toolName === "agent" &&
+      !event.isError &&
+      ctx?.cwd
+    ) {
+      const details = event.details as
+        | {
+            op?: unknown;
+            applied?: unknown;
+            dryRun?: unknown;
+            target?: unknown;
+            touchedPaths?: unknown;
+          }
+        | undefined;
+      if (
+        details?.op === "apply" &&
+        details.applied === true &&
+        details.dryRun !== true &&
+        (details.target === undefined || details.target === "parent") &&
+        Array.isArray(details.touchedPaths)
+      ) {
+        for (const tp of details.touchedPaths) {
+          if (typeof tp === "string") {
+            fileDriftByAbsPath.delete(path.resolve(ctx.cwd, tp));
+          }
+        }
+      }
     }
 
     let verificationEvidence: VerificationEvidence | undefined;
@@ -572,14 +602,14 @@ export default function modelInfo(pi: ExtensionAPI) {
               fullOutputPath,
             }) ?? undefined;
         }
+        turn0ShellObservations.set(event.toolCallId, {
+          isError: Boolean(event.isError),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(rescuedHeadBlock ? { rescuedHeadBlock } : {}),
+          ...(fullOutputPath ? { fullOutputPath } : {}),
+          ...(verificationNotice ? { verificationNotice } : {}),
+        });
       }
-      turn0ShellObservations.set(event.toolCallId, {
-        isError: Boolean(event.isError),
-        ...(exitCode !== undefined ? { exitCode } : {}),
-        ...(rescuedHeadBlock ? { rescuedHeadBlock } : {}),
-        ...(fullOutputPath ? { fullOutputPath } : {}),
-        ...(verificationNotice ? { verificationNotice } : {}),
-      });
     } else if (
       event.parentToolCallId === undefined &&
       event.toolName === "edit" &&
@@ -995,6 +1025,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     const branch = ctx.sessionManager
       ? walkActiveBranchEntries(ctx.sessionManager)
       : [];
+    const hasBranchRedaction =
+      branch.length > 0 && branchHasExternalRedaction(branch);
     if (branch.length > 0) {
       const sessionId = ctx.sessionManager?.getSessionId?.() ?? "";
       let latestCompactionId: string | undefined;
@@ -1006,6 +1038,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       }
       if (latestCompactionId) {
         if (
+          !hasBranchRedaction &&
           cachedLedger &&
           cachedLedger.sessionId === sessionId &&
           cachedLedger.compactionId === latestCompactionId
@@ -1018,11 +1051,13 @@ export default function modelInfo(pi: ExtensionAPI) {
           });
           if (resolved) {
             ledgerXml = resolved.xml;
-            cachedLedger = {
-              sessionId,
-              compactionId: resolved.compactionId,
-              xml: resolved.xml,
-            };
+            if (!hasBranchRedaction) {
+              cachedLedger = {
+                sessionId,
+                compactionId: resolved.compactionId,
+                xml: resolved.xml,
+              };
+            }
           }
         }
       }
@@ -1053,10 +1088,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         if (typeof fromId === "string" && fromId.length > 0) {
           const sessionId = ctx.sessionManager?.getSessionId?.() ?? "";
           const cacheKey = `${sessionId}:${fromId}`;
-          const hasExternalOmission = branch.some(
-            (e) => e.type === "context_edit" && e.replacement === null,
-          );
-          if (!hasExternalOmission && cachedBranchLessons.has(cacheKey)) {
+          if (!hasBranchRedaction && cachedBranchLessons.has(cacheKey)) {
             lessonsXml = cachedBranchLessons.get(cacheKey)!;
           } else {
             lessonsXml = resolveBranchLessonsXmlForSummary({
@@ -1069,7 +1101,7 @@ export default function modelInfo(pi: ExtensionAPI) {
                   : undefined,
               cwd: ctx.cwd,
             });
-            if (!hasExternalOmission) {
+            if (!hasBranchRedaction) {
               cachedBranchLessons.set(cacheKey, lessonsXml);
             }
           }

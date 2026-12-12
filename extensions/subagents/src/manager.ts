@@ -476,6 +476,9 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
         entry.admissionLease?.release();
         entry.admissionLease = undefined;
       }
+      if (keepLease) {
+        entry.restarting = true;
+      }
       const frozenCopy: SubagentSnapshot = { ...s, meta: { ...s.meta } };
       let claimedByWaiter = false;
       for (const w of activeWaitSessions) {
@@ -1097,31 +1100,48 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
             }
             return yield* entry.session.send(text);
           }).pipe(
-            Effect.onError(() =>
-              Effect.sync(() => {
-                admissionAbandoned = true;
-                // A cancelled attempt can reject after another send has
-                // already reserved this entry. Only clear our own attempt.
-                if (
-                  !admissionAbort ||
-                  entry.admissionAbort === admissionAbort ||
-                  (entry.admissionAbort === undefined &&
-                    restartLease !== undefined &&
-                    entry.admissionLease === restartLease)
-                ) {
-                  entry.restarting = false;
-                  entry.admissionAbort = undefined;
-                }
-                admissionAbort?.abort();
-                if (entry.admissionLease === restartLease)
-                  entry.admissionLease = undefined;
-                restartLease?.release();
-                notify(entry.snapshot.id);
-              }),
+            Effect.onExit((exit) =>
+              Exit.isSuccess(exit)
+                ? Effect.void
+                : Effect.sync(() => {
+                    admissionAbandoned = true;
+                    // A cancelled attempt can reject or interrupt after another send has
+                    // already reserved this entry. Only clear our own attempt.
+                    if (
+                      !admissionAbort ||
+                      entry.admissionAbort === admissionAbort ||
+                      (entry.admissionAbort === undefined &&
+                        restartLease !== undefined &&
+                        entry.admissionLease === restartLease)
+                    ) {
+                      entry.restarting = false;
+                      entry.admissionAbort = undefined;
+                    }
+                    admissionAbort?.abort();
+                    if (entry.admissionLease === restartLease)
+                      entry.admissionLease = undefined;
+                    restartLease?.release();
+                    notify(entry.snapshot.id);
+                  }),
             ),
           );
         }
-        return entry.session.send(text);
+        return entry.session.send(text).pipe(
+          Effect.onExit((exit) =>
+            Exit.isSuccess(exit)
+              ? Effect.void
+              : Effect.sync(() => {
+                  if (entry.restarting && !entry.admissionAbort) {
+                    entry.restarting = false;
+                    if (entry.snapshot.status !== "running") {
+                      entry.admissionLease?.release();
+                      entry.admissionLease = undefined;
+                    }
+                    notify(entry.snapshot.id);
+                  }
+                }),
+          ),
+        );
       });
 
     const disposeAll = Effect.gen(function* () {

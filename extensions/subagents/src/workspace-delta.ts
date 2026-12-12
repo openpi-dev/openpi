@@ -168,23 +168,55 @@ export function recordChildToolFileObservation(options: {
   }
 }
 
+function hasGitMarkerInAncestors(startDir: string): boolean {
+  let cur = startDir;
+  for (let depth = 0; depth < 64; depth++) {
+    try {
+      if (fs.existsSync(path.join(cur, ".git"))) return true;
+    } catch {
+      return false;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
 export async function captureWorkspaceCheckpoint(options: {
   readonly cwd: string;
   readonly generation: number;
   readonly extraWatchedPaths?: Iterable<string>;
+  readonly includeCleanWatchedPaths?: boolean;
 }): Promise<WorkspaceCheckpoint> {
-  const { cwd, generation, extraWatchedPaths } = options;
-  let realCwd = cwd;
+  const { cwd, generation, extraWatchedPaths, includeCleanWatchedPaths } =
+    options;
+  let realCwd: string;
   try {
     realCwd = fs.realpathSync.native(cwd);
+    if (!fs.statSync(realCwd).isDirectory()) {
+      return {
+        generation,
+        isGitRepo: false,
+        repoRoot: cwd,
+        dirtyDigests: new Map(),
+        partial: true,
+      };
+    }
   } catch {
-    // Keep provided cwd
+    return {
+      generation,
+      isGitRepo: false,
+      repoRoot: cwd,
+      dirtyDigests: new Map(),
+      partial: true,
+    };
   }
-  const topRes = await runGitWithEnv(
-    ["rev-parse", "--show-toplevel"],
-    realCwd,
-    { timeoutMs: WORKSPACE_DELTA_GIT_TIMEOUT_MS },
-  );
+  const topRes = hasGitMarkerInAncestors(realCwd)
+    ? await runGitWithEnv(["rev-parse", "--show-toplevel"], realCwd, {
+        timeoutMs: WORKSPACE_DELTA_GIT_TIMEOUT_MS,
+      })
+    : { code: 128, stdout: "", stderr: "", exception: false };
   if (topRes.code !== 0 || !firstLine(topRes.stdout)) {
     const dirtyDigests = new Map<string, string>();
     const budget = { usedBytes: 0 };
@@ -268,7 +300,7 @@ export async function captureWorkspaceCheckpoint(options: {
     }
   }
 
-  if (extraWatchedPaths) {
+  if (includeCleanWatchedPaths && extraWatchedPaths) {
     for (const rel of extraWatchedPaths) {
       if (dirtyDigests.has(rel) || isSensitiveUntrackedPath(rel)) continue;
       const fp = fingerprintWorkspaceFile(repoRoot, rel, budget);
@@ -413,6 +445,7 @@ export async function computeWarmWorkspaceDelta(options: {
         ...(ledger.lastCheckoutDigests?.keys() ?? []),
         ...ledger.observedDigests.keys(),
       ],
+      includeCleanWatchedPaths: true,
     });
     nextCheckoutDigests = checkoutSnap.dirtyDigests;
     if (ledger.lastCheckoutDigests) {

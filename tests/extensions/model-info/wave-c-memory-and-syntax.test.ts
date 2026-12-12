@@ -14,6 +14,9 @@ import {
   BRANCH_LESSONS_ENTRY_TYPE,
   BRANCH_LESSONS_OPEN_TAG,
   buildBranchLessons,
+  buildCompactionLedger,
+  COMPACTION_LEDGER_ENTRY_TYPE,
+  resolveActiveCompactionLedgerXml,
 } from "../../../extensions/model-info/compaction-ledger.ts";
 import {
   classifySourceSyntax,
@@ -21,6 +24,13 @@ import {
   POST_EDIT_SYNTAX_MARKER,
 } from "../../../extensions/model-info/edit-diagnostics.ts";
 import modelInfo from "../../../extensions/model-info/index.ts";
+import {
+  projectTurn0ShellOutput,
+  rescueTruncatedShellHead,
+} from "../../../extensions/model-info/output-projection.ts";
+import { createThrashSensorTracker } from "../../../extensions/model-info/thrash-sensor.ts";
+import { analyzeVerificationExecution } from "../../../extensions/model-info/verification-evidence.ts";
+import { createStaleVerificationTracker } from "../../../extensions/model-info/verification-guard.ts";
 
 const TS = "2026-12-13T00:00:00.000Z";
 
@@ -791,4 +801,236 @@ test("post-edit turn-end sensor catches valid->broken syntax regressions quietly
     process.off("warning", onWarning);
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("Wave D: template-aware Turn-0 edge compression (-70%+), post-compaction redaction invalidation, TAP-vs-Go disambiguation, duplicate lexical check in TS enum files, and trial CAS verification handoff", () => {
+  // 1. D1: 384-line NDJSON flood starting at line 0 collapses to <2,800 chars while preserving interior anomalies.
+  const ndjsonLines = Array.from({ length: 384 }, (_, partition) => {
+    if (partition === 173) {
+      return JSON.stringify({
+        ts: "2026-12-13T00:00:00.000Z",
+        level: "info",
+        component: "partition-replay",
+        partition,
+        http_status: 200,
+        committed: 0,
+        dropped: 2,
+        lag_ms: 12,
+      });
+    }
+    if (partition === 289) {
+      return JSON.stringify({
+        ts: "2026-12-13T00:00:00.000Z",
+        level: "info",
+        component: "partition-replay",
+        partition,
+        http_status: 207,
+        committed: 1,
+        dropped: 1,
+        lag_ms: 18450,
+      });
+    }
+    return JSON.stringify({
+      ts: "2026-12-13T00:00:00.000Z",
+      level: "info",
+      component: "partition-replay",
+      partition,
+      http_status: 200,
+      committed: 2,
+      dropped: 0,
+      lag_ms: 12,
+    });
+  });
+  ndjsonLines.push("Production replay integrity check failed: anomalies=2");
+  const rawNdjson = ndjsonLines.join("\n");
+  const projected = projectTurn0ShellOutput({
+    rawText: rawNdjson,
+    toolName: "bash",
+    entryId: "e-wave-d",
+    observation: { isError: true, exitCode: 1 },
+  });
+  assert.ok(projected);
+  assert.ok(
+    projected.projectedText.length < 2_800,
+    `expected template-aware edge compression < 2800 chars, got ${projected.projectedText.length}`,
+  );
+  assert.match(projected.projectedText, /"partition":173.*"committed":0/);
+  assert.match(projected.projectedText, /"partition":289.*"http_status":207/);
+  assert.match(
+    projected.projectedText,
+    /Production replay integrity check failed/,
+  );
+
+  // Startup rescue fallback deduplicates repetitive startup lines while keeping leading git status lines.
+  const omittedHead = [
+    " M src/config/retention-policy.mjs",
+    "M  src/consumers/audit-exporter.mjs",
+    ...ndjsonLines.slice(0, 75),
+  ].join("\n");
+  const rescued = rescueTruncatedShellHead({
+    fullOutput: `${omittedHead}\n${ndjsonLines.slice(75).join("\n")}`,
+    fullTruncated: false,
+    totalLines: 387,
+    outputLines: 310,
+    isError: true,
+  });
+  assert.ok(rescued);
+  assert.match(rescued, /L1: {2}M src\/config\/retention-policy\.mjs/);
+  assert.match(rescued, /L2: M {2}src\/consumers\/audit-exporter\.mjs/);
+  assert.match(rescued, /\+73 repetitive startup line\(s\) omitted/);
+
+  // 2. A3: Post-compaction non-null external redaction invalidates persisted compaction ledger XML.
+  const secretEditCall = assistantCallEntry("sc1", null, "tc-sec", "edit", {
+    path: "src/secret-token.ts",
+  });
+  const secretEditRes = toolResultEntry(
+    "sr1",
+    "sc1",
+    "tc-sec",
+    "edit",
+    "Edited src/secret-token.ts",
+  );
+  const compEntry: SessionEntry = {
+    type: "compaction",
+    id: "comp-1",
+    parentId: "sr1",
+    timestamp: TS,
+    summary: "Compacted",
+    firstKeptEntryId: "comp-1",
+    tokensBefore: 10_000,
+  } as SessionEntry;
+  const initialLedger = buildCompactionLedger({
+    branch: [secretEditCall, secretEditRes, compEntry],
+    compactionEntryId: "comp-1",
+    cwd: "/repo",
+  });
+  assert.ok(initialLedger.xml.includes("src/secret-token.ts"));
+  const persistedCustom: SessionEntry = {
+    type: "custom",
+    id: "cust-ledger-1",
+    parentId: "comp-1",
+    timestamp: TS,
+    customType: COMPACTION_LEDGER_ENTRY_TYPE,
+    data: { compactionId: "comp-1", xml: initialLedger.xml },
+  } as SessionEntry;
+  const postCompactionRedaction: SessionEntry = {
+    type: "context_edit",
+    id: "ce-ext-redact",
+    parentId: "cust-ledger-1",
+    timestamp: TS,
+    targetId: "sr1",
+    replacement: {
+      role: "toolResult",
+      toolCallId: "tc-sec",
+      toolName: "edit",
+      content: [{ type: "text", text: "[REDACTED BY DLP]" }],
+      isError: false,
+      timestamp: 0,
+    },
+  } as SessionEntry;
+  const resolvedAfterRedact = resolveActiveCompactionLedgerXml({
+    branch: [
+      secretEditCall,
+      secretEditRes,
+      compEntry,
+      persistedCustom,
+      postCompactionRedaction,
+    ],
+    cwd: "/repo",
+  });
+  assert.ok(resolvedAfterRedact);
+  assert.ok(
+    !resolvedAfterRedact.xml.includes("src/secret-token.ts"),
+    "external redaction after compaction must never leak pre-compaction path from persisted ledger",
+  );
+  assert.match(resolvedAfterRedact.xml, /\[redacted\]/);
+
+  // 3. A4: Non-Node TAP `# SKIP` / `# TODO` output is all-skipped (never mistaken for Go `ok <pkg>`).
+  const tapSkipped = analyzeVerificationExecution({
+    command: "npx tape test/*.js",
+    scopeKey: "tap",
+    isError: false,
+    exitCode: 0,
+    rawOutput:
+      "TAP version 13\nok 1 - db suite # SKIP\nok 2 - cache # TODO\n1..2\n",
+  });
+  assert.equal(tapSkipped.outcome, "all-skipped");
+  const goPassed = analyzeVerificationExecution({
+    command: "go test ./...",
+    scopeKey: "go",
+    isError: false,
+    exitCode: 0,
+    rawOutput:
+      "ok  \texample.com/router\t0.014s\nok  \texample.com/auth\t(cached)\n",
+  });
+  assert.equal(goPassed.outcome, "passed");
+
+  // 4. A6.1: TS file with `enum` AND duplicate lexical `const` is caught as syntax_error via Acorn post-transform.
+  assert.equal(
+    classifySourceSyntax(
+      "src/dup.ts",
+      "export enum Kind { A = 1 }\nconst x = 1;\nconst x = 2;\n",
+    ).kind,
+    "syntax_error",
+  );
+
+  // 5. D2.2: CAS-verified `agent({ op: "apply", details: { verifiedTrialCommand } })` satisfies verification-guard and clears thrash-sensor.
+  const guard = createStaleVerificationTracker();
+  const thrash = createThrashSensorTracker();
+  guard.observeToolCall({
+    toolCallId: "b1",
+    toolName: "bash",
+    input: { command: "node --test" },
+  });
+  const failEv = analyzeVerificationExecution({
+    command: "node --test",
+    scopeKey: "node --test",
+    isError: true,
+    exitCode: 1,
+    rawOutput: "✖ suite (2ms)\nℹ fail 1\n",
+  });
+  guard.observeToolResult(
+    {
+      toolCallId: "b1",
+      toolName: "bash",
+      isError: true,
+      content: [{ type: "text", text: "fail" }],
+    },
+    failEv,
+  );
+  thrash.observeToolCall({
+    toolCallId: "b1",
+    toolName: "bash",
+    input: { command: "node --test" },
+  });
+  thrash.observeToolResult(
+    {
+      toolCallId: "b1",
+      toolName: "bash",
+      isError: true,
+      content: [{ type: "text", text: "fail" }],
+    },
+    failEv,
+  );
+
+  const casApplyResult = {
+    toolCallId: "ap1",
+    toolName: "agent",
+    isError: false,
+    details: {
+      op: "apply",
+      applied: true,
+      dryRun: false,
+      target: "parent",
+      touchedPaths: ["src/router.ts"],
+      verifiedTrialCommand: "node --test",
+    },
+  };
+  guard.observeToolResult(casApplyResult);
+  thrash.observeToolResult(casApplyResult);
+  assert.equal(
+    guard.checkBeforeSettle(),
+    null,
+    "CAS-verified apply must satisfy verification-guard without forcing a redundant parent test turn",
+  );
 });

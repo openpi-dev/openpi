@@ -178,11 +178,15 @@ test("blast_radius traces TS value/type exports across multi-hop barrels (.js->.
     writeFileSync(
       join(root, "src", "core", "pricing.ts"),
       [
+        'const QUOTE_RE = /"/g; // regex quote must never invert comment/string parity',
         "export interface PriceQuote {",
         "  readonly cents: number;",
         "}",
+        "type InternalMeta = { tag: string };",
+        "export type { InternalMeta };",
         "export enum Currency { USD = 'USD' }",
         "export function computeQuote(units: number): PriceQuote {",
+        "  void QUOTE_RE;",
         "  return { cents: units * 100 };",
         "}",
       ].join("\n"),
@@ -195,13 +199,16 @@ test("blast_radius traces TS value/type exports across multi-hop barrels (.js->.
     // Hop 2 barrel renaming computeQuote -> buildQuote
     writeFileSync(
       join(root, "src", "public.ts"),
-      'export { computeQuote as buildQuote, type PriceQuote } from "./core";\n',
+      'export { computeQuote as buildQuote, type PriceQuote, type InternalMeta } from "./core";\n',
     );
-    // Production TS consumer importing via Hop 2 barrel
+    // Production TS consumer importing via multi-line Hop 2 barrel import
     writeFileSync(
       join(root, "src", "checkout.ts"),
       [
-        'import { buildQuote, type PriceQuote } from "./public.js";',
+        "import {",
+        "  buildQuote,",
+        "  type PriceQuote,",
+        '} from "./public.js";',
         "export function checkoutTotal(n: number): PriceQuote {",
         "  return buildQuote(n);",
         "}",
@@ -247,7 +254,12 @@ test("blast_radius traces TS value/type exports across multi-hop barrels (.js->.
       report.exports.map(
         (e: { name: string; kind: string }) => `${e.name}:${e.kind}`,
       ),
-      ["PriceQuote:type", "Currency:value", "computeQuote:value"],
+      [
+        "PriceQuote:type",
+        "InternalMeta:type",
+        "Currency:value",
+        "computeQuote:value",
+      ],
     );
     assert.deepEqual(
       report.reExportedVia.map(
@@ -275,8 +287,8 @@ test("blast_radius traces TS value/type exports across multi-hop barrels (.js->.
         }),
       ),
       [
-        { imported: "computeQuote", local: "buildQuote", usageLines: [3] },
-        { imported: "PriceQuote", local: "PriceQuote", usageLines: [2] },
+        { imported: "computeQuote", local: "buildQuote", usageLines: [6] },
+        { imported: "PriceQuote", local: "PriceQuote", usageLines: [5] },
       ],
     );
     assert.deepEqual(

@@ -846,53 +846,21 @@ const makePiSession = (
         generation: activePrompt.generation,
         startEntryId: activePrompt.startEntryId,
       });
-      const runGen = activePrompt.generation;
-      const runPromptWithWarmDelta = async () => {
-        let promptText = text;
-        if (runGen === 1) {
-          lastParentCheckpointPromise = captureWorkspaceCheckpoint({
-            cwd: parentTrackingCwd,
-            generation: 1,
-          }).catch(() => ({
-            generation: 1,
-            isGitRepo: false,
-            repoRoot: parentTrackingCwd,
-            dirtyDigests: new Map(),
-            partial: true,
-          }));
-        } else if (lastParentCheckpointPromise) {
-          try {
-            const prevParent = await lastParentCheckpointPromise;
-            const computed = await computeWarmWorkspaceDelta({
-              prevParent,
-              parentCwd: parentTrackingCwd,
-              ledger: observationLedger,
-              ...(task.worktree
-                ? {
-                    isolation: {
-                      mode: task.worktree.mode ?? "worktree",
-                      checkoutPath: task.worktree.path,
-                      baseSha: task.worktree.baseSha,
-                    },
-                  }
-                : {}),
-            });
-            lastParentCheckpointPromise = Promise.resolve(computed.nextParent);
-            if (computed.nextCheckoutDigests) {
-              observationLedger.lastCheckoutDigests =
-                computed.nextCheckoutDigests;
-            }
-            if (computed.deltaBlock) {
-              promptText = `${text}\n\n${computed.deltaBlock}`;
-            }
-          } catch {
-            // Best-effort warm workspace delta sensor; never fail child prompt.
-          }
-        }
-        if (activePrompt.cancelled || state.closed) {
-          throw new Error("Subagent prompt was cancelled during preflight.");
-        }
-        await session.prompt(promptText, {
+      if (activePrompt.generation === 1) {
+        lastParentCheckpointPromise = captureWorkspaceCheckpoint({
+          cwd: parentTrackingCwd,
+          generation: 1,
+        }).catch(() => ({
+          generation: 1,
+          isGitRepo: false,
+          repoRoot: parentTrackingCwd,
+          dirtyDigests: new Map(),
+          partial: true,
+        }));
+      }
+      let prompt: Promise<void>;
+      try {
+        prompt = session.prompt(text, {
           preflightResult: (accepted) => {
             if (accepted && (activePrompt.cancelled || state.closed)) {
               // This callback runs immediately before Pi enters
@@ -905,10 +873,6 @@ const makePiSession = (
             }
           },
         });
-      };
-      let prompt: Promise<void>;
-      try {
-        prompt = runPromptWithWarmDelta();
       } catch (error) {
         prompt = Promise.reject(error);
       }
@@ -940,8 +904,8 @@ const makePiSession = (
                 artifactRootDir: getAgentDir(),
                 sessionScope: task.parent.sessionId,
               }).catch(() => undefined);
-              if (activePrompt.handoff?.files) {
-                for (const f of activePrompt.handoff.files) {
+              if (activePrompt.handoff?.changedPaths) {
+                for (const f of activePrompt.handoff.changedPaths) {
                   observationLedger.localChangedPaths.add(f);
                 }
               }
@@ -950,6 +914,7 @@ const makePiSession = (
               cwd: task.worktree.path,
               generation: activePrompt.generation,
               extraWatchedPaths: observationLedger.observedDigests.keys(),
+              includeCleanWatchedPaths: true,
             }).catch(() => undefined);
             if (checkoutEnd) {
               observationLedger.lastCheckoutDigests = checkoutEnd.dirtyDigests;
@@ -1024,52 +989,102 @@ const makePiSession = (
                 "Subagent prompt is still starting; wait for it to run or settle before sending.",
             });
           }
-          if (activePrompt) {
-            // Pi emits agent_settled before prompt() resolves. Preserve the
-            // same-session restart contract while closing that microtask gap
-            // without ever overlapping two native prompts.
-            const restart: PendingRestart = {
-              cancelled: false,
-              terminalEmitted: false,
-            };
-            state.pendingRestart = restart;
-            return Effect.tryPromise({
-              try: async (signal) => {
-                const cancelPendingRestart = () => {
-                  restart.cancelled = true;
-                  if (state.pendingRestart === restart) {
-                    state.pendingRestart = undefined;
-                  }
-                };
-                signal.addEventListener("abort", cancelPendingRestart, {
-                  once: true,
-                });
-                if (signal.aborted) cancelPendingRestart();
-                try {
-                  await activePrompt.promise;
-                  if (state.closed) {
-                    throw new Error("Subagent session is closed.");
-                  }
-                  if (restart.cancelled) {
-                    // interrupt emits the terminal event for this accepted
-                    // restart. Resolve the send without starting a prompt so
-                    // the manager keeps its restarting marker until that
-                    // terminal event is folded.
-                    return;
-                  }
+          const prepareRestartText = async (
+            rawText: string,
+          ): Promise<string> => {
+            if (!lastParentCheckpointPromise) return rawText;
+            try {
+              const prevParent = await lastParentCheckpointPromise;
+              if (
+                !prevParent.isGitRepo &&
+                prevParent.dirtyDigests.size === 0 &&
+                observationLedger.observedDigests.size === 0 &&
+                !task.worktree
+              ) {
+                return rawText;
+              }
+              const computed = await computeWarmWorkspaceDelta({
+                prevParent,
+                parentCwd: parentTrackingCwd,
+                ledger: observationLedger,
+                ...(task.worktree
+                  ? {
+                      isolation: {
+                        mode: task.worktree.mode ?? "worktree",
+                        checkoutPath: task.worktree.path,
+                        baseSha: task.worktree.baseSha,
+                      },
+                    }
+                  : {}),
+              });
+              lastParentCheckpointPromise = Promise.resolve(
+                computed.nextParent,
+              );
+              if (computed.nextCheckoutDigests) {
+                observationLedger.lastCheckoutDigests =
+                  computed.nextCheckoutDigests;
+              }
+              return computed.deltaBlock
+                ? `${rawText}\n\n${computed.deltaBlock}`
+                : rawText;
+            } catch {
+              return rawText;
+            }
+          };
+
+          // Pi emits agent_settled before prompt() resolves, and warm workspace
+          // delta sampling before a Generation 2+ restart is async. Guard both
+          // behind pendingRestart so two restarts never overlap and startRun()
+          // always invokes session.prompt() synchronously before send resolves.
+          const restart: PendingRestart = {
+            cancelled: false,
+            terminalEmitted: false,
+          };
+          state.pendingRestart = restart;
+          return Effect.tryPromise({
+            try: async (signal) => {
+              const cancelPendingRestart = () => {
+                restart.cancelled = true;
+                if (state.pendingRestart === restart) {
                   state.pendingRestart = undefined;
-                  startRun(text);
-                } finally {
-                  signal.removeEventListener("abort", cancelPendingRestart);
-                  if (state.pendingRestart === restart) {
-                    state.pendingRestart = undefined;
-                  }
                 }
-              },
-              catch: (error) => new SendError({ message: boundedError(error) }),
-            }).pipe(Effect.asVoid);
-          }
-          return Effect.sync(() => startRun(text));
+              };
+              signal.addEventListener("abort", cancelPendingRestart, {
+                once: true,
+              });
+              if (signal.aborted) cancelPendingRestart();
+              try {
+                if (activePrompt) {
+                  await activePrompt.promise;
+                }
+                if (state.closed) {
+                  throw new Error("Subagent session is closed.");
+                }
+                if (restart.cancelled) {
+                  // interrupt emits the terminal event for this accepted
+                  // restart. Resolve the send without starting a prompt so
+                  // the manager keeps its restarting marker until that
+                  // terminal event is folded.
+                  return;
+                }
+                const effectiveText = await prepareRestartText(text);
+                if (state.closed) {
+                  throw new Error("Subagent session is closed.");
+                }
+                if (restart.cancelled) {
+                  return;
+                }
+                state.pendingRestart = undefined;
+                startRun(effectiveText);
+              } finally {
+                signal.removeEventListener("abort", cancelPendingRestart);
+                if (state.pendingRestart === restart) {
+                  state.pendingRestart = undefined;
+                }
+              }
+            },
+            catch: (error) => new SendError({ message: boundedError(error) }),
+          }).pipe(Effect.asVoid);
         }),
       interrupt: Effect.promise(async () => {
         if (state.closed) return;
