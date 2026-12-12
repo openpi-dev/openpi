@@ -46,11 +46,9 @@ import {
   GIT_DIFF_PROMPT_GUIDELINES,
   GIT_DIFF_PROMPT_SNIPPET,
   GIT_DIFF_TOOL_DESCRIPTION,
-  GIT_LOG_PARAMETER_DESCRIPTIONS,
   GIT_LOG_PROMPT_GUIDELINES,
   GIT_LOG_PROMPT_SNIPPET,
   GIT_LOG_TOOL_DESCRIPTION,
-  GIT_SHOW_PARAMETER_DESCRIPTIONS,
   GIT_SHOW_PROMPT_GUIDELINES,
   GIT_SHOW_PROMPT_SNIPPET,
   GIT_SHOW_TOOL_DESCRIPTION,
@@ -105,53 +103,36 @@ function gitResult(
 
 function showParameters() {
   return Type.Object({
-    revision: Type.String({
-      description: GIT_SHOW_PARAMETER_DESCRIPTIONS.revision,
-    }),
-    path: Type.Optional(
-      Type.String({ description: GIT_SHOW_PARAMETER_DESCRIPTIONS.path }),
-    ),
+    revision: Type.String(),
+    path: Type.Optional(Type.String()),
   });
 }
 
 function diffParameters() {
   return Type.Object({
-    from: Type.Optional(
-      Type.String({ description: GIT_DIFF_PARAMETER_DESCRIPTIONS.from }),
-    ),
+    from: Type.Optional(Type.String()),
     to: Type.Optional(
       Type.String({ description: GIT_DIFF_PARAMETER_DESCRIPTIONS.to }),
     ),
     staged: Type.Optional(
       Type.Boolean({ description: GIT_DIFF_PARAMETER_DESCRIPTIONS.staged }),
     ),
-    stat: Type.Optional(
-      Type.Boolean({ description: GIT_DIFF_PARAMETER_DESCRIPTIONS.stat }),
-    ),
-    path: Type.Optional(
-      Type.String({ description: GIT_DIFF_PARAMETER_DESCRIPTIONS.path }),
-    ),
+    stat: Type.Optional(Type.Boolean()),
+    path: Type.Optional(Type.String()),
   });
 }
 
 function logParameters() {
   return Type.Object({
-    revision: Type.Optional(
-      Type.String({ description: GIT_LOG_PARAMETER_DESCRIPTIONS.revision }),
-    ),
-    file: Type.Optional(
-      Type.String({ description: GIT_LOG_PARAMETER_DESCRIPTIONS.file }),
-    ),
+    revision: Type.Optional(Type.String()),
+    file: Type.Optional(Type.String()),
     limit: Type.Optional(
       Type.Integer({
-        description: GIT_LOG_PARAMETER_DESCRIPTIONS.limit,
         minimum: 1,
         maximum: 1000,
       }),
     ),
-    oneline: Type.Optional(
-      Type.Boolean({ description: GIT_LOG_PARAMETER_DESCRIPTIONS.oneline }),
-    ),
+    oneline: Type.Optional(Type.Boolean()),
   });
 }
 

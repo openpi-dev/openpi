@@ -90,7 +90,6 @@ const QuestionSchema = Type.Object({
   id: Type.String({
     minLength: 1,
     maxLength: 80,
-    description: ASK_USER_PARAMETER_DESCRIPTIONS.id,
   }),
   header: Type.String({
     minLength: 1,
@@ -100,7 +99,6 @@ const QuestionSchema = Type.Object({
   question: Type.String({
     minLength: 1,
     maxLength: 2_000,
-    description: ASK_USER_PARAMETER_DESCRIPTIONS.question,
   }),
   options: Type.Array(OptionSchema, {
     minItems: MIN_OPTIONS,
@@ -113,7 +111,6 @@ const AskUserParams = Type.Object({
   questions: Type.Array(QuestionSchema, {
     minItems: MIN_QUESTIONS,
     maxItems: MAX_QUESTIONS,
-    description: ASK_USER_PARAMETER_DESCRIPTIONS.questions,
   }),
 });
 

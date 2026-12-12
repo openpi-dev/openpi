@@ -361,6 +361,39 @@ test("resident OpenPI tool budget stays inside the measured bound", {
       chars <= RESIDENT_BUDGET_CHARS,
       `resident OpenPI surface is ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools (${breakdown.join(", ")})`,
     );
+
+    const PLAN_BOUNDARY_TOOLS = [
+      "git_show",
+      "git_diff",
+      "git_log",
+      "plan_ready",
+      "ask_user",
+    ] as const;
+    let planChars = 0;
+    const planBreakdown: string[] = [];
+    for (const name of PLAN_BOUNDARY_TOOLS) {
+      const definition = session.getToolDefinition(name);
+      assert.ok(definition, `plan boundary tool ${name} must be registered`);
+      const wire = JSON.stringify({
+        name: definition.name,
+        description: definition.description,
+        parameters: definition.parameters,
+      }).length;
+      const toolChars =
+        wire +
+        (definition.promptSnippet?.length ?? 0) +
+        (definition.promptGuidelines ?? []).join("\n").length;
+      planChars += toolChars;
+      planBreakdown.push(`${name}:${toolChars}`);
+    }
+    t.diagnostic(
+      `plan-mode OpenPI boundary surface: ${planChars} chars across ${PLAN_BOUNDARY_TOOLS.length} tools (${planBreakdown.join(", ")})`,
+    );
+    const PLAN_BOUNDARY_BUDGET_CHARS = 2900;
+    assert.ok(
+      planChars <= PLAN_BOUNDARY_BUDGET_CHARS,
+      `plan-mode OpenPI boundary surface is ${planChars} chars across ${PLAN_BOUNDARY_TOOLS.length} tools (${planBreakdown.join(", ")})`,
+    );
   } finally {
     await fixture.cleanup();
   }

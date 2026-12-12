@@ -185,7 +185,7 @@ export const PLAN_SAFE_TOOLS = new Set([
 ]);
 
 export const BLOCK_REASON =
-  "Plan mode is active: no changes yet. Keep investigating with read-only tools (read, Pi's grep/find/ls tools when they are available, read-only rg/fd/ls shell commands, git_log/git_diff/git_show, web search, read-only bash like git log/status, and subagent_spawn for parallel exploration — planning children get read-only tools). Raw git diff/show and diff-generating git log forms are blocked; use the structured Git tools instead. When the plan is decision-complete, call plan_ready alone with the complete Markdown plan; the user then chooses the next action with `/plan`, or cancels with `/plan off`.";
+  "Plan mode is active (read-only): investigate with read, read-only bash/rg/fd/ls, git_show/git_diff/git_log (raw git diff/show blocked), web search, or read-only subagent_spawn. When decision-complete, call plan_ready alone with the full Markdown plan; do not implement.";
 
 const READY_PLAN_CONTEXT =
   "The plan is ready. All tools remain blocked until the user explicitly chooses a Plan action or exits planning. Do not start implementation.";
@@ -387,17 +387,12 @@ export default function planMode(pi: ExtensionAPI) {
     name: "plan_ready",
     label: "Plan Ready",
     description:
-      "Finish an active Plan Mode workflow with the complete implementation-ready Markdown plan. Call it alone as the final action only after research and material user decisions are complete.",
-    promptSnippet:
-      "Complete active Plan Mode with one explicit implementation-ready plan",
-    promptGuidelines: [
-      "When Plan Mode is active and the plan is decision-complete, call plan_ready alone as the final action with the complete Markdown plan; do not infer approval or begin implementation.",
-    ],
+      "When decisions are complete, call alone with the full Markdown plan (never infer approval or implement).",
+    promptSnippet: "Submit decision-complete Markdown plan",
     parameters: Type.Object({
       plan: Type.String({
         minLength: 1,
         maxLength: MAX_READY_PLAN_CHARS,
-        description: "The complete implementation-ready Markdown plan",
       }),
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
