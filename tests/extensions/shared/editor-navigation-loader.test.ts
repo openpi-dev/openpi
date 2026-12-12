@@ -209,9 +209,10 @@ test("native extension graphs cycle management strips through the composed edito
     down();
     assert.deepEqual(focused(), []);
     assert.equal(editor.getText(), "");
-    await tool("subagent_spawn").execute(
+    await tool("agent").execute(
       "subagent-fixture",
       {
+        op: "spawn",
         prompt: "No model request",
         name: "navigation fixture",
       },
@@ -226,9 +227,9 @@ test("native extension graphs cycle management strips through the composed edito
     ) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    const settlement = await tool("subagent_wait").execute(
+    const settlement = await tool("agent").execute(
       "fixture-result",
-      { ids: ["sa-1"], timeout_ms: 10 },
+      { op: "wait", ids: ["sa-1"] },
       undefined,
       undefined,
       toolExecutionContext(ctx),

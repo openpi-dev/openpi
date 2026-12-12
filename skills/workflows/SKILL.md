@@ -5,7 +5,7 @@ description: Orchestrates multi-agent work with OpenPI's inline JavaScript Workf
 
 # Workflows
 
-Use `workflow` for several dependent or dynamically generated subagent calls. Keep one small delegation in the parent session with `subagent_spawn`.
+Use `workflow` for several dependent or dynamically generated subagent calls. Keep one small delegation in the parent session with `agent`.
 
 ## Quick start
 

@@ -1,7 +1,7 @@
 # Agent types reference
 
 An agent type is a reusable child-agent definition shared by
-`subagent_spawn` and Workflow `agent()`: a named preset that can set a child's
+`agent` (`op: "spawn"`) and Workflow `agent()`: a named preset that can set a child's
 system prompt, model, and thinking level, and — the point of the feature —
 **which tools it may use at all**. Four provider-free built-in roles are always
 available: `explorer`, `implementer`, `reviewer`, and `advisor`.
@@ -19,7 +19,7 @@ Types are markdown files with YAML frontmatter, one per file:
 ---
 name: explore
 description: Read-only codebase exploration. Returns file:line references.
-tools: [read, grep, find, ls, git_show, git_diff, git_log]
+tools: [read, grep, find, ls]
 model: anthropic/claude-sonnet-5 # optional
 reasoning_effort: medium # optional
 ---
@@ -112,7 +112,7 @@ or Workflow `agent()` call without `/reload`.
 ## Usage
 
 ```
-subagent_spawn({ prompt: "...", name: "auth audit", agent_type: "explorer" })
+agent({ op: "spawn", prompt: "...", name: "auth audit", agent_type: "explorer" })
 ```
 
 Workflow scripts use the same role without hardcoding its configured model:
@@ -190,4 +190,4 @@ narrowing-only property.
 
 ## Evidence reads
 
-`subagent_check` with `evidence` reads a finished subagent's original transcript, final output, or structured result through Pi permissions. Native nested-call metadata may disclose read paths; receipts do not. Availability is bounded and is not a retention guarantee. A restarted subagent re-occupies a running slot, so `subagent_send` fails while the concurrency cap is full.
+`agent({ op: "check", id: "...", evidence: ... })` reads a finished subagent's original transcript, final output, or structured result through Pi permissions. Native nested-call metadata may disclose read paths; receipts do not. Availability is bounded and is not a retention guarantee. A restarted subagent re-occupies a running slot, so `agent({ op: "send", ... })` fails while the concurrency cap is full.

@@ -53,7 +53,8 @@ function idFromEntry(entry: SessionEntry) {
 
   if (entry.type !== "message") return undefined;
   const message = record(entry.message);
-  return message?.role === "toolResult" && message.toolName === "subagent_spawn"
+  return message?.role === "toolResult" &&
+    (message.toolName === "subagent_spawn" || message.toolName === "agent")
     ? idFrom(message.details)
     : undefined;
 }

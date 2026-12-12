@@ -98,7 +98,7 @@ function task(prompt: string, overrides: Partial<SpawnTask> = {}): SpawnTask {
     cwd: process.cwd(),
     model: `${FIXTURE_MODEL.provider}/${FIXTURE_MODEL.id}`,
     reasoningEffort: "high",
-    tools: ["read", "subagent_spawn"],
+    tools: ["read", "agent"],
     parent: {
       parentCwd: process.cwd(),
       projectTrusted: false,
@@ -227,7 +227,7 @@ test("the production Pi adapter bridges startup, first response, tools, usage, a
   assert.equal(creation.model, FIXTURE_MODEL);
   assert.equal(creation.thinkingLevel, "high");
   assert.deepEqual(creation.tools, ["read"]);
-  assert.ok(creation.excludeTools?.includes("subagent_spawn"));
+  assert.ok(creation.excludeTools?.includes("agent"));
   assert.ok(creation.resourceLoader);
   assert.ok(creation.settingsManager);
   assert.ok(creation.sessionManager);

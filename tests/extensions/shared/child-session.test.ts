@@ -63,6 +63,7 @@ test("effective child allowlists never advertise parent-only tools", () => {
   assert.deepEqual(
     effectiveChildToolAllowlist([
       "read",
+      "agent",
       "subagent_spawn",
       "workflow",
       "ask_user",
@@ -70,7 +71,7 @@ test("effective child allowlists never advertise parent-only tools", () => {
     ]),
     ["read"],
   );
-  assert.deepEqual(effectiveChildToolAllowlist(["subagent_spawn"]), []);
+  assert.deepEqual(effectiveChildToolAllowlist(["agent"]), []);
   // Retired OpenPI names (e.g. in a saved role allowlist) drop silently rather
   // than failing child preflight; valid tools survive alongside them.
   assert.deepEqual(
@@ -94,7 +95,7 @@ test("effective child allowlists never advertise parent-only tools", () => {
     ["read", "grep", "find"],
   );
   assert.equal(effectiveChildToolAllowlist(undefined), undefined);
-  assert.deepEqual(childToolPolicy(["read", "subagent_spawn"]), {
+  assert.deepEqual(childToolPolicy(["read", "agent", "subagent_spawn"]), {
     tools: ["read"],
     excludeTools: [...CHILD_EXCLUDED_TOOL_NAMES],
   });
@@ -2224,7 +2225,7 @@ test("orchestration skill exclusion: ENOENT degrades, other errors fail closed",
 });
 
 test("child delegation inherits active tools and custom restrictions only narrow", () => {
-  const parent = ["read", "bash", "web_search", "workflow", "subagent_spawn"];
+  const parent = ["read", "bash", "web_search", "workflow", "agent"];
   const options = {
     cwd: process.cwd(),
     availableTools: parent.map((name) => ({
@@ -2297,18 +2298,22 @@ test("role lists derive read-only search tools within the parent's read authorit
   );
   // Retired and excluded names are never derived.
   assert.deepEqual(
-    inheritedChildToolAllowlist(parent, [...role, "rg", "subagent_spawn"], {
-      cwd: process.cwd(),
-      availableTools: [
-        ...options.availableTools,
-        {
-          name: "subagent_spawn",
-          sourceInfo: createSyntheticSourceInfo("<sdk:subagent_spawn>", {
-            source: "sdk",
-          }),
-        },
-      ],
-    }).tools,
+    inheritedChildToolAllowlist(
+      parent,
+      [...role, "rg", "subagent_spawn", "agent"],
+      {
+        cwd: process.cwd(),
+        availableTools: [
+          ...options.availableTools,
+          {
+            name: "agent",
+            sourceInfo: createSyntheticSourceInfo("<sdk:agent>", {
+              source: "sdk",
+            }),
+          },
+        ],
+      },
+    ).tools,
     role,
   );
   // roleTools undefined keeps today's behavior: no derivation at all.
@@ -2318,14 +2323,25 @@ test("role lists derive read-only search tools within the parent's read authorit
   );
 });
 
-test("headless child sessions compact Pi internal SDK docs while preserving project context and user skills", async () => {
+test("headless child sessions compact Pi internal SDK docs and slim unmentioned global skills while preserving project and named skills", async () => {
   await withTempDir(async (directory) => {
     const cwd = path.join(directory, "project");
     const agentDir = path.join(directory, "agent");
     const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
-    const skillDir = path.join(agentDir, "skills", "custom-helper");
-    await mkdir(cwd, { recursive: true });
-    await mkdir(skillDir, { recursive: true });
+    const mentionedGlobalSkillDir = path.join(
+      agentDir,
+      "skills",
+      "custom-helper",
+    );
+    const unrelatedGlobalSkillDir = path.join(
+      agentDir,
+      "skills",
+      "unrelated-personal",
+    );
+    const projectSkillDir = path.join(cwd, ".pi", "skills", "project-domain");
+    await mkdir(projectSkillDir, { recursive: true });
+    await mkdir(mentionedGlobalSkillDir, { recursive: true });
+    await mkdir(unrelatedGlobalSkillDir, { recursive: true });
     await writeFile(
       path.join(agentDir, "settings.json"),
       JSON.stringify({ packages: [repoRoot] }),
@@ -2335,8 +2351,16 @@ test("headless child sessions compact Pi internal SDK docs while preserving proj
       "# Child Project Contract\nKeep edits minimal.\n",
     );
     await writeFile(
-      path.join(skillDir, "SKILL.md"),
+      path.join(mentionedGlobalSkillDir, "SKILL.md"),
       "---\nname: custom-helper\ndescription: Custom user helper skill.\n---\nHelper body\n",
+    );
+    await writeFile(
+      path.join(unrelatedGlobalSkillDir, "SKILL.md"),
+      "---\nname: unrelated-personal\ndescription: Personal chat workflow unrelated to repo worker.\n---\nUnrelated body\n",
+    );
+    await writeFile(
+      path.join(projectSkillDir, "SKILL.md"),
+      "---\nname: project-domain\ndescription: Repository-specific domain skill.\n---\nProject body\n",
     );
 
     const { loader, settingsManager } = await createChildResources({
@@ -2344,6 +2368,13 @@ test("headless child sessions compact Pi internal SDK docs while preserving proj
       agentDir,
       projectTrusted: true,
     });
+    // ResourceLoader discovery itself keeps every user global skill intact.
+    assert.ok(
+      loader
+        .getSkills()
+        .skills.some((skill) => skill.name === "unrelated-personal"),
+    );
+
     const provider = fauxProvider();
     let capturedMessagesJson = "";
     let liveSystemPrompt = "";
@@ -2373,7 +2404,7 @@ test("headless child sessions compact Pi internal SDK docs while preserving proj
     });
     try {
       await bindChildSessionExtensions(session, ["read"]);
-      await session.prompt("Inspect project");
+      await session.prompt("Inspect project with custom-helper");
       await session.waitForIdle();
 
       const docsMatch = liveSystemPrompt.match(/<docs>\n([\s\S]*?)\n<\/docs>/);
@@ -2387,7 +2418,13 @@ test("headless child sessions compact Pi internal SDK docs while preserving proj
       );
       assert.doesNotMatch(capturedMessagesJson, /docs\/prompt-templates\.md/);
       assert.match(capturedMessagesJson, /# Child Project Contract/);
+      assert.match(capturedMessagesJson, /<name>project-domain<\/name>/);
+      assert.match(capturedMessagesJson, /<name>semantic-navigation<\/name>/);
       assert.match(capturedMessagesJson, /<name>custom-helper<\/name>/);
+      assert.doesNotMatch(
+        capturedMessagesJson,
+        /<name>unrelated-personal<\/name>/,
+      );
     } finally {
       await shutdownAndDisposeChildSession(session);
     }

@@ -34,7 +34,7 @@ import {
 function spawnSurfaceBytes(agentTypes: readonly AgentType[]) {
   const surface = createSubagentSpawnToolSurface(agentTypes);
   return Buffer.byteLength(
-    JSON.stringify({ name: "subagent_spawn", ...surface }),
+    JSON.stringify({ name: "agent", ...surface }),
     "utf8",
   );
 }
@@ -59,7 +59,7 @@ test("the generated agent_type schema exposes a compact, enforced role index", (
   const parentOnlyType: AgentType = {
     name: "parent-only",
     description: "Attempts parent orchestration.",
-    tools: ["read", "subagent_spawn"],
+    tools: ["read", "agent"],
     source: "test",
   };
   const schema = createAgentTypeParameterSchema([
@@ -95,7 +95,7 @@ test("the generated agent_type schema exposes a compact, enforced role index", (
   assert.doesNotMatch(description, /default reasoning_effort/);
   assert.match(description, /parent-only.*read-only/);
   assert.doesNotMatch(description, /only: read/);
-  assert.doesNotMatch(description, /subagent_spawn/);
+  assert.doesNotMatch(description, /\bagent\b.*parent-only/);
   assert.doesNotMatch(description, /precedence/i);
 });
 
@@ -111,14 +111,7 @@ test("reasoning guidance prioritizes the user and task difficulty without fixing
 });
 
 test("investigator roles describe the same inherited capability that spawn reports", () => {
-  const parentTools = [
-    "read",
-    "bash",
-    "edit",
-    "write",
-    "grep",
-    "subagent_spawn",
-  ];
+  const parentTools = ["read", "bash", "edit", "write", "grep", "agent"];
   const expectedTools = ["read", "bash", "edit", "write", "grep"];
 
   for (const name of ["explorer", "reviewer", "advisor"]) {
@@ -156,7 +149,7 @@ test("investigator roles describe the same inherited capability that spawn repor
       tools: inherited.tools,
     });
     assert.match(result, /It can only use: read, bash, edit, write, grep\./);
-    assert.doesNotMatch(result, /subagent_spawn/);
+    assert.doesNotMatch(result, /only use:.*agent/);
   }
 
   const restricted = buildAgentTypeParameterDescription([
@@ -174,6 +167,7 @@ test("an explicit user-selected reasoning level remains available", () => {
   const schema =
     createSubagentSpawnToolSurface(BUILT_IN_AGENT_TYPES).parameters;
   const task = {
+    op: "spawn" as const,
     agent_type: "reviewer",
     prompt: "Review the change.",
     name: "review",
@@ -189,7 +183,7 @@ test("an explicit user-selected reasoning level remains available", () => {
 test("output_schema is optional and validates the schema container", () => {
   const schema =
     createSubagentSpawnToolSurface(BUILT_IN_AGENT_TYPES).parameters;
-  const task = { prompt: "Review", name: "review" };
+  const task = { op: "spawn" as const, prompt: "Review", name: "review" };
   assert.equal(Value.Check(schema, task), true);
   assert.equal(
     Value.Check(schema, {
@@ -305,10 +299,10 @@ test("a planning child reports its effective tools without an agent type", () =>
     harness: "pi",
     modelLabel: "m",
     cwd: "/repo",
-    tools: ["read", "subagent_spawn"],
+    tools: ["read", "agent", "subagent_spawn"],
   });
   assert.match(parentOnly, /It can only use: read/);
-  assert.doesNotMatch(parentOnly, /only use: read, subagent_spawn/);
+  assert.doesNotMatch(parentOnly, /only use: read, (?:agent|subagent_spawn)/);
 });
 
 test("a spawned isolated child reports the branch its work will land on", () => {
@@ -354,7 +348,7 @@ test("interactive spawn guidance releases the turn instead of waiting on depende
   assert.doesNotMatch(result, /next step truly cannot proceed/i);
 });
 
-test("non-interactive spawn guidance requires subagent_wait before the final answer", () => {
+test("non-interactive spawn guidance requires agent wait before the final answer", () => {
   const result = buildSubagentSpawnResult({
     id: "sa-7",
     title: "review",
@@ -364,7 +358,7 @@ test("non-interactive spawn guidance requires subagent_wait before the final ans
     exitsAfterTurn: true,
   });
   assert.match(result, /non-interactive run/);
-  assert.match(result, /subagent_wait\(ids: \["sa-7"\]\)/);
+  assert.match(result, /agent\(\{ op: "wait", ids: \["sa-7"\] \}\)/);
   assert.doesNotMatch(result, /automatically re-invoked/);
   assert.doesNotMatch(result, /keep working on independent work/);
 });
@@ -392,7 +386,10 @@ test("spawn schema omits the single-value harness field and non-interactive send
     exitsAfterTurn: true,
   });
   assert.match(nonInteractiveRestart, /non-interactive run/);
-  assert.match(nonInteractiveRestart, /subagent_wait\(ids: \["sa-3"\]\)/);
+  assert.match(
+    nonInteractiveRestart,
+    /agent\(\{ op: "wait", ids: \["sa-3"\] \}\)/,
+  );
 
   const interactiveRestart = buildSubagentSendResult({
     id: "sa-3",

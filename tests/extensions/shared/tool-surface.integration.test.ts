@@ -157,18 +157,24 @@ test("frozen surface: runtime events never change the request tools or system pr
     responses: [
       // Turn 1: baseline plain turn.
       () => fauxAssistantMessage("Baseline answer."),
-      // Turn 2: model calls subagent_check with an unknown id (a resident tool result).
+      // Turn 2: model calls agent check with an unknown id (a resident tool result).
       () =>
         fauxAssistantMessage(
-          [fauxToolCall("subagent_check", { id: "sa-none" }, { id: "sa-1" })],
+          [
+            fauxToolCall(
+              "agent",
+              { op: "check", id: "sa-none" },
+              { id: "sa-1" },
+            ),
+          ],
           { stopReason: "toolUse" },
         ),
       () => fauxAssistantMessage("No such subagent is running."),
-      // Turn 3: model calls subagent_check without an id (the list path); a
+      // Turn 3: model calls agent check without an id (the list path); a
       // tool result must not churn tools either.
       () =>
         fauxAssistantMessage(
-          [fauxToolCall("subagent_check", {}, { id: "check-1" })],
+          [fauxToolCall("agent", { op: "check" }, { id: "check-1" })],
           { stopReason: "toolUse" },
         ),
       () => fauxAssistantMessage("No subagents are running."),
@@ -335,8 +341,8 @@ test("resident OpenPI tool budget stays inside the measured bound", {
     t.diagnostic(
       `resident OpenPI surface: ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools, wire-only ${wireChars} chars (${breakdown.join(", ")})`,
     );
-    // Measured budget (~2,155 chars); ceiling keeps ~3% headroom for schema text drift.
-    const RESIDENT_BUDGET_CHARS = 2200;
+    // Unified single-primitive agent surface (~1,340 chars vs 6,626 on main).
+    const RESIDENT_BUDGET_CHARS = 1500;
     assert.ok(
       chars <= RESIDENT_BUDGET_CHARS,
       `resident OpenPI surface is ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools (${breakdown.join(", ")})`,

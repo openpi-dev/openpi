@@ -14,8 +14,9 @@ export const SUBAGENT_SCHEMA_BUDGETS = Object.freeze({
   maximumSpawnSurfaceBytes: 16 * 1024,
 });
 
-/** Describes subagent_spawn, including the fixed concurrency cap. */
-export const SUBAGENT_SPAWN_TOOL_DESCRIPTION = `Delegate standalone task (no parent chat/user). Max ${MAX_RUNNING} running at once.`;
+/** Describes the unified agent tool, including the fixed concurrency cap and synchronous wait boundary. */
+export const AGENT_TOOL_DESCRIPTION = `Delegate/manage subagents (Max ${MAX_RUNNING} running at once). wait blocks only if user explicitly asks to keep this response open or non-interactive.`;
+export const SUBAGENT_SPAWN_TOOL_DESCRIPTION = AGENT_TOOL_DESCRIPTION;
 
 /** UTF-8 bounded, whitespace-normalized text for the parent-facing roster. */
 function boundedPurpose(description: string) {
@@ -162,25 +163,32 @@ export const SUBAGENT_SPAWN_PROMPT_GUIDELINES = [
   "End your turn after spawning if idle; never poll or wait because a later step depends on it.",
 ];
 
-/** Model-facing schema descriptions for subagent_spawn task and execution options. */
+/** Model-facing schema descriptions for agent task and execution options. */
 export const SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS = {
-  isolation: "git worktree for concurrent writers (have child commit).",
-  model: "provider/model-id (never guess).",
+  isolation: "git worktree for concurrent writers (commit).",
+  model: "provider/model-id.",
   reasoningEffort:
     "Role default or the parent level; honor any level the user requested.",
   outputSchema: "Final JSON Schema.",
 };
 
+export const AGENT_OPERATIONS = [
+  "spawn",
+  "send",
+  "check",
+  "cancel",
+  "wait",
+] as const;
+
 /** The exact name/description/wire-schema source used by registration/tests. */
-export function createSubagentSpawnToolSurface(
-  agentTypes: readonly AgentType[],
-) {
+export function createAgentToolSurface(agentTypes: readonly AgentType[]) {
   return {
-    description: SUBAGENT_SPAWN_TOOL_DESCRIPTION,
+    description: AGENT_TOOL_DESCRIPTION,
     parameters: Type.Object({
+      op: Type.Enum(AGENT_OPERATIONS, { type: "string" }),
       agent_type: createAgentTypeParameterSchema(agentTypes),
-      prompt: Type.String(),
-      name: Type.String(),
+      prompt: Type.Optional(Type.String()),
+      name: Type.Optional(Type.String()),
       working_dir: Type.Optional(Type.String()),
       isolation: Type.Optional(
         Type.Enum(["worktree"] as const, {
@@ -188,11 +196,7 @@ export function createSubagentSpawnToolSurface(
           description: SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS.isolation,
         }),
       ),
-      model: Type.Optional(
-        Type.String({
-          description: SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS.model,
-        }),
-      ),
+      model: Type.Optional(Type.String()),
       reasoning_effort: Type.Optional(
         Type.Enum(REASONING_EFFORTS, {
           type: "string",
@@ -200,17 +204,23 @@ export function createSubagentSpawnToolSurface(
         }),
       ),
       output_schema: Type.Optional(
-        Type.Object(
-          {},
-          {
-            additionalProperties: true,
-            description: SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS.outputSchema,
-          },
-        ),
+        Type.Object({}, { additionalProperties: true }),
       ),
+      id: Type.Optional(Type.String()),
+      text: Type.Optional(Type.String()),
+      ids: Type.Optional(Type.Array(Type.String(), { maxItems: 64 })),
+      generation: Type.Optional(Type.Integer({ minimum: 1 })),
+      evidence: Type.Optional(
+        Type.Enum(["transcript", "final", "structured"] as const, {
+          type: "string",
+        }),
+      ),
+      offset: Type.Optional(Type.Integer({ minimum: 0 })),
     }),
   };
 }
+
+export const createSubagentSpawnToolSurface = createAgentToolSurface;
 
 /** Builds the subagent_spawn result that tells the parent model how to continue or inspect the child. */
 export function buildSubagentSpawnResult(options: {
@@ -247,7 +257,7 @@ export function buildSubagentSpawnResult(options: {
     ? " Must finish with validated structured_output."
     : "";
   const continuation = options.exitsAfterTurn
-    ? `This non-interactive run exits after this turn: call subagent_wait(ids: ["${options.id}"]) before your final answer.`
+    ? `This non-interactive run exits after this turn: call agent({ op: "wait", ids: ["${options.id}"] }) before your final answer.`
     : "End your turn if idle; you are automatically re-invoked on completion.";
   return (
     `Spawned subagent ${options.id} "${options.title}" (${options.harness}: ${options.modelLabel}, ${options.cwd}).${typeNote}${toolNote}${worktreeNote}${structuredNote}\n` +
@@ -256,8 +266,7 @@ export function buildSubagentSpawnResult(options: {
 }
 
 /** Describes explicit blocking collection of one or more subagent results. */
-export const SUBAGENT_WAIT_TOOL_DESCRIPTION =
-  "Block only if user explicitly asks to keep this response open or non-interactive.";
+export const SUBAGENT_WAIT_TOOL_DESCRIPTION = AGENT_TOOL_DESCRIPTION;
 
 /** Describes aborting running subagents while retaining their partial transcripts. */
 export const SUBAGENT_CANCEL_TOOL_DESCRIPTION =
@@ -276,11 +285,11 @@ export function buildSubagentSendResult(options: {
 }) {
   if (options.wasRunning) {
     return options.exitsAfterTurn
-      ? `Steered ${options.id} "${options.title}". This non-interactive run exits when your turn ends: call subagent_wait(ids: ["${options.id}"]) before your final answer.`
+      ? `Steered ${options.id} "${options.title}". This non-interactive run exits when your turn ends: call agent({ op: "wait", ids: ["${options.id}"] }) before your final answer.`
       : `Steered ${options.id} "${options.title}". It is queued into the active run; the result is delivered when it settles.`;
   }
   return options.exitsAfterTurn
-    ? `Restarted ${options.id} "${options.title}" for another turn on its existing transcript. This non-interactive run exits when your turn ends: call subagent_wait(ids: ["${options.id}"]) before your final answer.`
+    ? `Restarted ${options.id} "${options.title}" for another turn on its existing transcript. This non-interactive run exits when your turn ends: call agent({ op: "wait", ids: ["${options.id}"] }) before your final answer.`
     : `Restarted ${options.id} "${options.title}" for another turn on its existing transcript. The result is delivered automatically when it settles.`;
 }
 

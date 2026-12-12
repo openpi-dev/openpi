@@ -43,7 +43,6 @@ import {
   truncateHead,
 } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
 import {
   createStatusWriter,
   formatActivityStatus,
@@ -133,14 +132,10 @@ import {
   buildSubagentResultDisplayMessage,
   buildSubagentSendResult,
   buildSubagentSpawnResult,
-  createSubagentSpawnToolSurface,
-  SUBAGENT_CANCEL_TOOL_DESCRIPTION,
-  SUBAGENT_CHECK_TOOL_DESCRIPTION,
+  createAgentToolSurface,
   SUBAGENT_RESULT_TRANSPORT_INSTRUCTION,
-  SUBAGENT_SEND_TOOL_DESCRIPTION,
   SUBAGENT_SPAWN_PROMPT_GUIDELINES,
   SUBAGENT_SPAWN_PROMPT_SNIPPET,
-  SUBAGENT_WAIT_TOOL_DESCRIPTION,
   stripSubagentResultTransportInstruction,
 } from "./src/prompt.ts";
 import {
@@ -1023,543 +1018,439 @@ export default function (
     agentTypes = loaded.agentTypes;
     agentTypeDiagnostics = loaded.diagnostics;
     agentTypeList = [...agentTypes.values()];
-    const surface = createSubagentSpawnToolSurface(agentTypeList);
-    subagentSpawnTool.description = surface.description;
-    subagentSpawnTool.parameters = surface.parameters;
-    registerSubagentSpawnTool();
+    const surface = createAgentToolSurface(agentTypeList);
+    agentTool.description = surface.description;
+    agentTool.parameters = surface.parameters;
+    registerAgentTool();
   };
 
   // --- Tools -------------------------------------------------------------
 
-  const initialSpawnSurface = createSubagentSpawnToolSurface(agentTypeList);
+  const initialAgentSurface = createAgentToolSurface(agentTypeList);
 
-  const subagentSpawnTool = defineTool({
-    name: "subagent_spawn",
-    label: "Spawn Subagent",
-    ...initialSpawnSurface,
+  const agentTool = defineTool({
+    name: "agent",
+    label: "Subagent",
+    ...initialAgentSurface,
     promptSnippet: SUBAGENT_SPAWN_PROMPT_SNIPPET,
     promptGuidelines: SUBAGENT_SPAWN_PROMPT_GUIDELINES,
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      const harness = BACKEND_NAMES[0];
-
-      const cwd = path.resolve(ctx.cwd, params.working_dir ?? ".");
-      if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
-        throw new Error(`working_dir is not a directory: ${cwd}`);
-      }
-
-      // The enum always includes built-in roles and any loaded overrides.
-      const requestedType = (params as { agent_type?: string }).agent_type;
-      const agentType = requestedType
-        ? agentTypes.get(requestedType)
-        : undefined;
-
-      const title = normalizeSubagentTitle(params.name);
-      const declaredChildTools = effectiveChildToolAllowlist(agentType?.tools);
-
-      /**
-       * Isolation is requested, not best-effort: a caller asks for a worktree
-       * precisely because a shared checkout would let this child collide with
-       * its siblings, so quietly falling back to `cwd` would deliver the
-       * hazard they were avoiding. Fail loudly with git's own reason instead.
-       */
-      let worktree: Worktree | undefined;
-      if (params.isolation === "worktree") {
-        const created = await createWorktree({
-          cwd,
-          label: title,
-          id: String(++worktreeCounter),
-        });
-        if (!created.ok) {
-          throw new Error(
-            `isolation: "worktree" requested but could not be created (${created.reason}). Omit isolation to run in ${cwd}.`,
-          );
-        }
-        worktree = created.worktree;
-      }
-      const childCwd = worktree?.path ?? cwd;
-
-      /**
-       * Trust follows the directory the worktree was branched from, not the
-       * worktree path. It is the same project at the same commit, so a live
-       * "trusted" decision that was never persisted must not be downgraded
-       * just because the checkout moved into `.git/`.
-       */
-      const projectTrusted = resolveStandaloneChildProjectTrust({
-        parentCwd: ctx.cwd,
-        childCwd: cwd,
-        parentTrusted: ctx.isProjectTrusted(),
-      });
-
-      const { tools: childTools, toolSources } = inheritedChildToolAllowlist(
-        pi.getActiveTools(),
-        declaredChildTools,
-        {
-          availableTools: pi.getAllTools(),
-          cwd: ctx.cwd,
-        },
-      );
-      // Read at spawn time so `/openpi-setup` changes affect the next child
-      // without reloading this extension. Undefined preserves parent-model
-      // inheritance in the backend.
-      const model = selectSubagentModel(
-        params.model,
-        agentType,
-        roleModelForAgentType(
-          agentType,
-          loadSetupConfig().subagents.roleModels,
-        ),
-      );
-
-      const manager = await getManager();
-      const spawn = manager.spawn(harness, {
-        prompt: params.prompt,
-        title,
-        cwd: childCwd,
-        // Explicit spawn > role file > package role assignment > parent.
-        model,
-        reasoningEffort: params.reasoning_effort ?? agentType?.reasoningEffort,
-        ...(agentType?.body ? { appendSystemPrompt: [agentType.body] } : {}),
-        tools: childTools,
-        toolSources,
-        inheritedTools: agentType?.tools === undefined,
-        ...(agentType ? { agentTypeName: agentType.name } : {}),
-        ...(params.output_schema !== undefined
-          ? { outputSchema: params.output_schema }
-          : {}),
-        ...(worktree ? { worktree: { ...worktree, repoCwd: cwd } } : {}),
-        parent: {
-          parentCwd: ctx.cwd,
-          sessionId: ctx.sessionManager?.getSessionId?.(),
-          originEntryId: ctx.sessionManager?.getLeafId?.(),
-          projectTrusted,
-          inheritedModel: ctx.model
-            ? { provider: ctx.model.provider, id: ctx.model.id }
-            : undefined,
-          inheritedThinkingLevel: pi.getThinkingLevel(),
-          modelRegistry: ctx.modelRegistry,
-        },
-      });
-
-      let snap;
-      try {
-        snap = await runTool(getRuntime(), spawn, {
-          signal,
-          interruptMessage: "Subagent spawn aborted.",
-        });
-      } catch (error) {
-        // Known startup failures can reclaim their empty checkout. Interrupted
-        // startup must preserve it while asynchronous acquisition may continue.
-        if (worktree) {
-          const spawnError =
-            error instanceof Error ? error.message : String(error);
-          // Cancelling Effect acquisition does not prove an asynchronous
-          // factory or extension hook has quiesced. It may still use this cwd.
-          if (
-            signal?.aborted ||
-            error instanceof SubagentToolInterruptedError
-          ) {
-            throw new Error(
-              `${spawnError}; startup quiescence is unknown; checkout preserved at ${worktree.path} (branch ${worktree.branch})`,
-              { cause: error },
-            );
-          }
-          let cleanupWarning: string | undefined;
-          let cleanupError: unknown;
-          try {
-            const cleanup = await reclaimWorktree(cwd, worktree);
-            cleanupWarning = formatWorktreeCleanupWarning(
-              cleanup,
-              worktree.path,
-            );
-          } catch (failure) {
-            cleanupError = failure;
-          }
-          if (cleanupError) {
-            const reason =
-              cleanupError instanceof Error
-                ? cleanupError.message
-                : String(cleanupError);
-            throw new Error(
-              `${spawnError}; worktree cleanup failed: ${reason}; checkout preserved at ${worktree.path}`,
-              { cause: error },
-            );
-          }
-          if (cleanupWarning) {
-            throw new Error(
-              `${spawnError}; worktree cleanup warning: ${cleanupWarning}`,
-              { cause: error },
-            );
-          }
-        }
-        throw error;
-      }
-      persistId(snap.id);
-
-      return {
-        content: [
-          {
-            type: "text",
-            text: buildSubagentSpawnResult({
-              id: snap.id,
-              title: snap.title,
-              harness,
-              modelLabel: snap.meta.modelLabel ?? "?",
-              cwd: childCwd,
-              ...(worktree ? { worktreeBranch: worktree.branch } : {}),
-              ...(agentType ? { agentTypeName: agentType.name } : {}),
-              ...(childTools ? { tools: childTools } : {}),
-              ...(params.output_schema !== undefined
-                ? { structured: true }
-                : {}),
-              exitsAfterTurn: ctx.mode === "print" || ctx.mode === "json",
-            }),
-          },
-        ],
-        details: {
-          id: snap.id,
-          title: snap.title,
-          cwd: childCwd,
-          harness,
-          model: snap.meta.modelLabel,
-          ...(agentType ? { agentType: agentType.name } : {}),
-          ...(params.output_schema !== undefined ? { structured: true } : {}),
-        },
-      };
-    },
-    renderCall() {
-      // The result line already names the agent; a bare tool header adds nothing.
-      return new Text("");
-    },
-    renderResult(result, _options, theme) {
-      const details = result.details as SpawnResultDetails | undefined;
-      if (!details?.id) {
-        const first = result.content[0];
-        return new Text(
-          first?.type === "text" ? first.text : "(no output)",
-          0,
-          0,
-        );
-      }
-      const meta = [details.harness, details.model]
-        .filter(Boolean)
-        .join(" \u00b7 ");
-      // A spawn is an event, not a state, so it speaks in the activity rows'
-      // verb language ("Wrote" / "Ran" / "Spawned") rather than a glyph; the
-      // strip's spinner carries the running state from here on.
-      return new Text(
-        `${theme.fg("toolTitle", "Spawned")}  ${theme.bold(details.title ?? details.id)} ${theme.fg("dim", meta)}`,
-        0,
-        0,
-      );
-    },
-  });
-
-  const registerSubagentSpawnTool = () => pi.registerTool(subagentSpawnTool);
-  registerSubagentSpawnTool();
-
-  pi.registerTool({
-    name: "subagent_wait",
-    label: "Wait for Subagents",
-    description: SUBAGENT_WAIT_TOOL_DESCRIPTION,
-    parameters: Type.Object({
-      ids: Type.Array(Type.String(), {
-        maxItems: 64,
-      }),
-    }),
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      const manager = await getManager();
-      const ids = [...new Set(params.ids)];
-      if (ids.length === 0)
-        throw new Error("Provide at least one subagent id.");
-      const known = manager.view
-        .list()
-        .filter(isModelVisible)
-        .map((snap) => snap.id);
-      const unknown = ids.filter((id) => {
-        const snap = manager.view.get(id);
-        return !snap || !isModelVisible(snap);
-      });
-      if (unknown.length > 0) {
-        throw new Error(
-          `Unknown subagent id(s): ${unknown.join(", ")}. Known: ${known.join(", ") || "none"}.`,
-        );
-      }
+      if (params.op === "spawn") {
+        if (!params.prompt || !params.prompt.trim()) {
+          throw new Error("agent spawn requires a non-empty prompt.");
+        }
+        if (!params.name || !params.name.trim()) {
+          throw new Error("agent spawn requires a non-empty name.");
+        }
+        const harness = BACKEND_NAMES[0];
 
-      await runTool(
-        getRuntime(),
-        manager.waitFor(ids, (pending) => {
-          onUpdate?.({
-            content: [
-              { type: "text", text: `Waiting for ${pending.join(", ")}...` },
-            ],
-            details: { pending },
+        const cwd = path.resolve(ctx.cwd, params.working_dir ?? ".");
+        if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+          throw new Error(`working_dir is not a directory: ${cwd}`);
+        }
+
+        const requestedType = (params as { agent_type?: string }).agent_type;
+        const agentType = requestedType
+          ? agentTypes.get(requestedType)
+          : undefined;
+
+        const title = normalizeSubagentTitle(params.name);
+        const declaredChildTools = effectiveChildToolAllowlist(
+          agentType?.tools,
+        );
+
+        let worktree: Worktree | undefined;
+        if (params.isolation === "worktree") {
+          const created = await createWorktree({
+            cwd,
+            label: title,
+            id: String(++worktreeCounter),
           });
-        }),
-        { signal, interruptMessage: "Wait aborted. Subagents keep running." },
-      );
-
-      // Settlement may have happened before this wait began. Remove any
-      // deferred automatic delivery now that the tool is returning the result.
-      resultDelivery.consume(ids);
-
-      const entries: Array<
-        | { readonly id: string; readonly section: string }
-        | {
-            readonly id: string;
-            readonly snap: SubagentSnapshot;
-            readonly header: string;
+          if (!created.ok) {
+            throw new Error(
+              `isolation: "worktree" requested but could not be created (${created.reason}). Omit isolation to run in ${cwd}.`,
+            );
           }
-      > = ids.map((id) => {
-        const snap = manager.view.get(id);
-        if (!snap) return { id, section: `## ${id}\n\n(no longer tracked)` };
-        const verb = snap.status === "error" ? "failed" : "finished";
-        let header = `## ${snap.id} "${snap.title}" ${verb}`;
-        if (snap.errorText) header += `\nError: ${snap.errorText}`;
-        header += `\n\n${delegationCompletionText(subagentCompletion(snap))}`;
-        return { id, snap, header };
-      });
-      const separatorsBytes = Math.max(0, entries.length - 1) * 7;
-      const fixedBytes =
-        separatorsBytes +
-        entries.reduce(
-          (sum, entry) =>
-            sum +
-            Buffer.byteLength(
-              "section" in entry ? entry.section : `${entry.header}\n\n`,
-              "utf8",
-            ),
-          0,
-        );
-      const resultEntries = entries.filter(
-        (
-          entry,
-        ): entry is {
-          readonly id: string;
-          readonly snap: SubagentSnapshot;
-          readonly header: string;
-        } => "snap" in entry,
-      );
-      const projectionBatchBytes = Math.max(
-        WAIT_MIN_RESULT_BYTES * resultEntries.length,
-        WAIT_OUTPUT_MAX_BYTES - fixedBytes,
-      );
-      const allocation = allocateResultBudgets(
-        resultEntries.map(({ snap }) =>
-          Buffer.byteLength(subagentResultContent(snap), "utf8"),
-        ),
-        ctx.getContextUsage(),
-        {
-          maxBatchBytes: projectionBatchBytes,
-          maxResultBytes: WAIT_PER_AGENT_MAX_BYTES,
-          minResultBytes: WAIT_MIN_RESULT_BYTES,
-          headroomShare: RESULT_HEADROOM_SHARE,
-          estimatedBytesPerToken: ESTIMATED_BYTES_PER_TOKEN,
-          fixedBytes,
-        },
-      );
-      let resultIndex = 0;
-      const artifactSaveFailures = new Set<string>();
-      const fullResultsSaved = new Set<string>();
-      const sections = entries.map((entry) => {
-        if ("section" in entry) return entry.section;
-        const outputBudget = allocation.budgets[resultIndex++]!;
-        const projection = projectSubagentOutput(entry.snap, outputBudget);
-        if (projection.artifactSaveFailed) artifactSaveFailures.add(entry.id);
-        if (projection.artifactPath) fullResultsSaved.add(entry.id);
-        return `${entry.header}\n\n${projection.text}`;
-      });
+          worktree = created.worktree;
+        }
+        const childCwd = worktree?.path ?? cwd;
 
-      const combined = sections.join("\n\n---\n\n");
-      const bounded = truncateHead(combined, {
-        maxBytes: WAIT_OUTPUT_MAX_BYTES - 128,
-        maxLines: DEFAULT_MAX_LINES,
-      });
-      const text = bounded.truncated
-        ? `${bounded.content}\n\n[wait output truncated at the total output limit]`
-        : bounded.content;
-      return {
-        content: [{ type: "text", text }],
-        details: {
-          results: ids.map((id) => {
-            const snap = manager.view.get(id);
-            return {
-              id,
-              ...(snap ? { completion: subagentCompletion(snap) } : {}),
-              title: snap?.title,
-              status: snap?.status,
-              ...(snap?.outcome ? { outcome: snap.outcome } : {}),
-              ...(snap?.worktreeBranch
-                ? { worktreeBranch: snap.worktreeBranch }
-                : {}),
-              ...(snap ? { elapsed: formatElapsed(snap) } : {}),
-              ...(snap?.spend ? { spend: snap.spend } : {}),
-              ...(fullResultsSaved.has(id) ? { fullResultSaved: true } : {}),
-              ...(artifactSaveFailures.has(id)
-                ? { artifactSaveFailed: true }
-                : {}),
-              ...(snap?.structuredResult
-                ? {
-                    structured: snap.structuredResult.value,
-                    structuredArtifactPath: snap.structuredResult.artifactPath,
-                  }
-                : {}),
-            };
-          }),
-        },
-      };
-    },
-    renderResult(result, { expanded, isPartial }, theme) {
-      const first = result.content[0];
-      const content = first?.type === "text" ? first.text : "(no output)";
-      if (isPartial) {
-        const pending = (result.details as { pending?: string[] } | undefined)
-          ?.pending?.length;
-        return new Text(
-          theme.fg(
-            "warning",
-            pending
-              ? `\u273b Waiting for ${pending} subagent${pending === 1 ? "" : "s"} to finish`
-              : content,
+        const projectTrusted = resolveStandaloneChildProjectTrust({
+          parentCwd: ctx.cwd,
+          childCwd: cwd,
+          parentTrusted: ctx.isProjectTrusted(),
+        });
+
+        const { tools: childTools, toolSources } = inheritedChildToolAllowlist(
+          pi.getActiveTools(),
+          declaredChildTools,
+          {
+            availableTools: pi.getAllTools(),
+            cwd: ctx.cwd,
+          },
+        );
+        const model = selectSubagentModel(
+          params.model,
+          agentType,
+          roleModelForAgentType(
+            agentType,
+            loadSetupConfig().subagents.roleModels,
           ),
-          0,
-          0,
         );
+
+        const manager = await getManager();
+        const spawn = manager.spawn(harness, {
+          prompt: params.prompt,
+          title,
+          cwd: childCwd,
+          model,
+          reasoningEffort:
+            params.reasoning_effort ?? agentType?.reasoningEffort,
+          ...(agentType?.body ? { appendSystemPrompt: [agentType.body] } : {}),
+          tools: childTools,
+          toolSources,
+          inheritedTools: agentType?.tools === undefined,
+          ...(agentType ? { agentTypeName: agentType.name } : {}),
+          ...(params.output_schema !== undefined
+            ? { outputSchema: params.output_schema }
+            : {}),
+          ...(worktree ? { worktree: { ...worktree, repoCwd: cwd } } : {}),
+          parent: {
+            parentCwd: ctx.cwd,
+            sessionId: ctx.sessionManager?.getSessionId?.(),
+            originEntryId: ctx.sessionManager?.getLeafId?.(),
+            projectTrusted,
+            inheritedModel: ctx.model
+              ? { provider: ctx.model.provider, id: ctx.model.id }
+              : undefined,
+            inheritedThinkingLevel: pi.getThinkingLevel(),
+            modelRegistry: ctx.modelRegistry,
+          },
+        });
+
+        let snap;
+        try {
+          snap = await runTool(getRuntime(), spawn, {
+            signal,
+            interruptMessage: "Subagent spawn aborted.",
+          });
+        } catch (error) {
+          if (worktree) {
+            const spawnError =
+              error instanceof Error ? error.message : String(error);
+            if (
+              signal?.aborted ||
+              error instanceof SubagentToolInterruptedError
+            ) {
+              throw new Error(
+                `${spawnError}; startup quiescence is unknown; checkout preserved at ${worktree.path} (branch ${worktree.branch})`,
+                { cause: error },
+              );
+            }
+            let cleanupWarning: string | undefined;
+            let cleanupError: unknown;
+            try {
+              const cleanup = await reclaimWorktree(cwd, worktree);
+              cleanupWarning = formatWorktreeCleanupWarning(
+                cleanup,
+                worktree.path,
+              );
+            } catch (failure) {
+              cleanupError = failure;
+            }
+            if (cleanupError) {
+              const reason =
+                cleanupError instanceof Error
+                  ? cleanupError.message
+                  : String(cleanupError);
+              throw new Error(
+                `${spawnError}; worktree cleanup failed: ${reason}; checkout preserved at ${worktree.path}`,
+                { cause: error },
+              );
+            }
+            if (cleanupWarning) {
+              throw new Error(
+                `${spawnError}; worktree cleanup warning: ${cleanupWarning}`,
+                { cause: error },
+              );
+            }
+          }
+          throw error;
+        }
+        persistId(snap.id);
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: buildSubagentSpawnResult({
+                id: snap.id,
+                title: snap.title,
+                harness,
+                modelLabel: snap.meta.modelLabel ?? "?",
+                cwd: childCwd,
+                ...(worktree ? { worktreeBranch: worktree.branch } : {}),
+                ...(agentType ? { agentTypeName: agentType.name } : {}),
+                ...(childTools ? { tools: childTools } : {}),
+                ...(params.output_schema !== undefined
+                  ? { structured: true }
+                  : {}),
+                exitsAfterTurn: ctx.mode === "print" || ctx.mode === "json",
+              }),
+            },
+          ],
+          details: {
+            op: "spawn" as const,
+            id: snap.id,
+            title: snap.title,
+            cwd: childCwd,
+            harness,
+            model: snap.meta.modelLabel,
+            ...(agentType ? { agentType: agentType.name } : {}),
+            ...(params.output_schema !== undefined ? { structured: true } : {}),
+          },
+        };
       }
-      return renderWaitResult(
-        content,
-        result.details as WaitResultDetails | undefined,
-        expanded || getResultDisplay() === "full",
-        theme,
-      );
-    },
-  });
 
-  pi.registerTool({
-    name: "subagent_cancel",
-    label: "Cancel Subagents",
-    description: SUBAGENT_CANCEL_TOOL_DESCRIPTION,
-    parameters: Type.Object({
-      ids: Type.Array(Type.String()),
-    }),
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      const manager = await getManager();
-      const ids = [...new Set(params.ids)];
-      if (ids.length === 0)
-        throw new Error("Provide at least one subagent id.");
-
-      const known = manager.view
-        .list()
-        .filter(isModelVisible)
-        .map((snap) => snap.id);
-      const unknown = ids.filter((id) => {
-        const snap = manager.view.get(id);
-        return !snap || !isModelVisible(snap);
-      });
-      if (unknown.length > 0) {
-        throw new Error(
-          `Unknown subagent id(s): ${unknown.join(", ")}. Known: ${known.join(", ") || "none"}.`,
-        );
-      }
-
-      const report = await runTool(getRuntime(), manager.cancel(ids), {
-        signal,
-        interruptMessage: "Subagent cancellation aborted.",
-      });
-
-      const lines = report.map((entry) =>
-        entry.cancelled
-          ? entry.terminationUncertain
-            ? `Cancellation requested for ${entry.id} "${entry.title}"; termination is not yet confirmed.`
-            : `Cancelled ${entry.id} "${entry.title}".`
-          : `${entry.id} "${entry.title}" was already ${entry.status}.`,
-      );
-
-      return {
-        content: [{ type: "text", text: lines.join("\n") }],
-        details: {
-          results: report.map((entry) => ({
-            id: entry.id,
-            title: entry.title,
-            status: entry.status,
-            ...(entry.terminationUncertain
-              ? { terminationUncertain: true }
-              : {}),
-          })),
-        },
-      };
-    },
-  });
-
-  pi.registerTool({
-    name: "subagent_send",
-    label: "Send to Subagent",
-    description: SUBAGENT_SEND_TOOL_DESCRIPTION,
-    parameters: Type.Object({
-      id: Type.String(),
-      text: Type.String(),
-    }),
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      const manager = await getManager();
-      const snap = manager.view.get(params.id);
-      if (!snap || !isModelVisible(snap)) {
+      if (params.op === "wait") {
+        const manager = await getManager();
+        const rawIds = params.ids ?? (params.id ? [params.id] : []);
+        const ids = [...new Set(rawIds)];
+        if (ids.length === 0)
+          throw new Error("Provide at least one subagent id.");
         const known = manager.view
           .list()
           .filter(isModelVisible)
-          .map((s) => s.id);
-        throw new Error(
-          `Unknown subagent id "${params.id}". Known: ${known.join(", ") || "none"}.`,
+          .map((snap) => snap.id);
+        const unknown = ids.filter((id) => {
+          const snap = manager.view.get(id);
+          return !snap || !isModelVisible(snap);
+        });
+        if (unknown.length > 0) {
+          throw new Error(
+            `Unknown subagent id(s): ${unknown.join(", ")}. Known: ${known.join(", ") || "none"}.`,
+          );
+        }
+
+        await runTool(
+          getRuntime(),
+          manager.waitFor(ids, (pending) => {
+            onUpdate?.({
+              content: [
+                { type: "text", text: `Waiting for ${pending.join(", ")}...` },
+              ],
+              details: { op: "wait" as const, pending },
+            });
+          }),
+          { signal, interruptMessage: "Wait aborted. Subagents keep running." },
         );
-      }
-      const text = params.text.trim();
-      if (!text) throw new Error("Provide a non-empty message.");
 
-      // Captured before the send: a settled subagent restarts, a running one
-      // is steered, and the result message must say which happened.
-      const wasRunning = snap.status === "running";
-      await runTool(getRuntime(), manager.send(params.id, text), {
-        signal,
-        interruptMessage: "Subagent send aborted.",
-      });
-      // A settled subagent may already have an undelivered result buffered;
-      // the restart supersedes it, so drop it and let the new run deliver.
-      resultDelivery.consume([params.id]);
+        resultDelivery.consume(ids);
 
-      return {
-        content: [
+        const entries: Array<
+          | { readonly id: string; readonly section: string }
+          | {
+              readonly id: string;
+              readonly snap: SubagentSnapshot;
+              readonly header: string;
+            }
+        > = ids.map((id) => {
+          const snap = manager.view.get(id);
+          if (!snap) return { id, section: `## ${id}\n\n(no longer tracked)` };
+          const verb = snap.status === "error" ? "failed" : "finished";
+          let header = `## ${snap.id} "${snap.title}" ${verb}`;
+          if (snap.errorText) header += `\nError: ${snap.errorText}`;
+          header += `\n\n${delegationCompletionText(subagentCompletion(snap))}`;
+          return { id, snap, header };
+        });
+        const separatorsBytes = Math.max(0, entries.length - 1) * 7;
+        const fixedBytes =
+          separatorsBytes +
+          entries.reduce(
+            (sum, entry) =>
+              sum +
+              Buffer.byteLength(
+                "section" in entry ? entry.section : `${entry.header}\n\n`,
+                "utf8",
+              ),
+            0,
+          );
+        const resultEntries = entries.filter(
+          (
+            entry,
+          ): entry is {
+            readonly id: string;
+            readonly snap: SubagentSnapshot;
+            readonly header: string;
+          } => "snap" in entry,
+        );
+        const projectionBatchBytes = Math.max(
+          WAIT_MIN_RESULT_BYTES * resultEntries.length,
+          WAIT_OUTPUT_MAX_BYTES - fixedBytes,
+        );
+        const allocation = allocateResultBudgets(
+          resultEntries.map(({ snap }) =>
+            Buffer.byteLength(subagentResultContent(snap), "utf8"),
+          ),
+          ctx.getContextUsage(),
           {
-            type: "text",
-            text: buildSubagentSendResult({
-              id: snap.id,
-              title: snap.title,
-              wasRunning,
-              exitsAfterTurn: ctx.mode === "print" || ctx.mode === "json",
+            maxBatchBytes: projectionBatchBytes,
+            maxResultBytes: WAIT_PER_AGENT_MAX_BYTES,
+            minResultBytes: WAIT_MIN_RESULT_BYTES,
+            headroomShare: RESULT_HEADROOM_SHARE,
+            estimatedBytesPerToken: ESTIMATED_BYTES_PER_TOKEN,
+            fixedBytes,
+          },
+        );
+        let resultIndex = 0;
+        const artifactSaveFailures = new Set<string>();
+        const fullResultsSaved = new Set<string>();
+        const sections = entries.map((entry) => {
+          if ("section" in entry) return entry.section;
+          const outputBudget = allocation.budgets[resultIndex++]!;
+          const projection = projectSubagentOutput(entry.snap, outputBudget);
+          if (projection.artifactSaveFailed) artifactSaveFailures.add(entry.id);
+          if (projection.artifactPath) fullResultsSaved.add(entry.id);
+          return `${entry.header}\n\n${projection.text}`;
+        });
+
+        const combined = sections.join("\n\n---\n\n");
+        const bounded = truncateHead(combined, {
+          maxBytes: WAIT_OUTPUT_MAX_BYTES - 128,
+          maxLines: DEFAULT_MAX_LINES,
+        });
+        const text = bounded.truncated
+          ? `${bounded.content}\n\n[wait output truncated at the total output limit]`
+          : bounded.content;
+        return {
+          content: [{ type: "text", text }],
+          details: {
+            op: "wait" as const,
+            results: ids.map((id) => {
+              const snap = manager.view.get(id);
+              return {
+                id,
+                ...(snap ? { completion: subagentCompletion(snap) } : {}),
+                title: snap?.title,
+                status: snap?.status,
+                ...(snap?.outcome ? { outcome: snap.outcome } : {}),
+                ...(snap?.worktreeBranch
+                  ? { worktreeBranch: snap.worktreeBranch }
+                  : {}),
+                ...(snap ? { elapsed: formatElapsed(snap) } : {}),
+                ...(snap?.spend ? { spend: snap.spend } : {}),
+                ...(fullResultsSaved.has(id) ? { fullResultSaved: true } : {}),
+                ...(artifactSaveFailures.has(id)
+                  ? { artifactSaveFailed: true }
+                  : {}),
+                ...(snap?.structuredResult
+                  ? {
+                      structured: snap.structuredResult.value,
+                      structuredArtifactPath:
+                        snap.structuredResult.artifactPath,
+                    }
+                  : {}),
+              };
             }),
           },
-        ],
-        details: {
-          id: snap.id,
-          title: snap.title,
-          status: manager.view.get(params.id)?.status ?? snap.status,
-        },
-      };
-    },
-  });
+        };
+      }
 
-  pi.registerTool({
-    name: "subagent_check",
-    label: "Check Subagent",
-    description: SUBAGENT_CHECK_TOOL_DESCRIPTION,
-    parameters: Type.Object({
-      id: Type.Optional(Type.String()),
-      generation: Type.Optional(Type.Integer({ minimum: 1 })),
-      evidence: Type.Optional(
-        Type.Enum(["transcript", "final", "structured"] as const, {
-          type: "string",
-        }),
-      ),
-      offset: Type.Optional(Type.Integer({ minimum: 0 })),
-    }),
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      if (params.op === "cancel") {
+        const manager = await getManager();
+        const rawIds = params.ids ?? (params.id ? [params.id] : []);
+        const ids = [...new Set(rawIds)];
+        if (ids.length === 0)
+          throw new Error("Provide at least one subagent id.");
+
+        const known = manager.view
+          .list()
+          .filter(isModelVisible)
+          .map((snap) => snap.id);
+        const unknown = ids.filter((id) => {
+          const snap = manager.view.get(id);
+          return !snap || !isModelVisible(snap);
+        });
+        if (unknown.length > 0) {
+          throw new Error(
+            `Unknown subagent id(s): ${unknown.join(", ")}. Known: ${known.join(", ") || "none"}.`,
+          );
+        }
+
+        const report = await runTool(getRuntime(), manager.cancel(ids), {
+          signal,
+          interruptMessage: "Subagent cancellation aborted.",
+        });
+
+        const lines = report.map((entry) =>
+          entry.cancelled
+            ? entry.terminationUncertain
+              ? `Cancellation requested for ${entry.id} "${entry.title}"; termination is not yet confirmed.`
+              : `Cancelled ${entry.id} "${entry.title}".`
+            : `${entry.id} "${entry.title}" was already ${entry.status}.`,
+        );
+
+        return {
+          content: [{ type: "text", text: lines.join("\n") }],
+          details: {
+            op: "cancel" as const,
+            results: report.map((entry) => ({
+              id: entry.id,
+              title: entry.title,
+              status: entry.status,
+              ...(entry.terminationUncertain
+                ? { terminationUncertain: true }
+                : {}),
+            })),
+          },
+        };
+      }
+
+      if (params.op === "send") {
+        if (!params.id) throw new Error("Provide a subagent id.");
+        const manager = await getManager();
+        const snap = manager.view.get(params.id);
+        if (!snap || !isModelVisible(snap)) {
+          const known = manager.view
+            .list()
+            .filter(isModelVisible)
+            .map((s) => s.id);
+          throw new Error(
+            `Unknown subagent id "${params.id}". Known: ${known.join(", ") || "none"}.`,
+          );
+        }
+        const text = (params.text ?? params.prompt ?? "").trim();
+        if (!text) throw new Error("Provide a non-empty message.");
+
+        const wasRunning = snap.status === "running";
+        await runTool(getRuntime(), manager.send(params.id, text), {
+          signal,
+          interruptMessage: "Subagent send aborted.",
+        });
+        resultDelivery.consume([params.id]);
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: buildSubagentSendResult({
+                id: snap.id,
+                title: snap.title,
+                wasRunning,
+                exitsAfterTurn: ctx.mode === "print" || ctx.mode === "json",
+              }),
+            },
+          ],
+          details: {
+            op: "send" as const,
+            id: snap.id,
+            title: snap.title,
+            status: manager.view.get(params.id)?.status ?? snap.status,
+          },
+        };
+      }
+
+      // op === "check"
       if (params.id === undefined) {
         if (
           params.generation !== undefined ||
@@ -1567,7 +1458,7 @@ export default function (
           params.offset !== undefined
         ) {
           throw new Error(
-            "Evidence reads require a subagent id; call subagent_check without parameters to list subagent ids.",
+            'Evidence reads require a subagent id; call agent({ op: "check" }) without an id to list subagent ids.',
           );
         }
         const manager = await getManager();
@@ -1579,6 +1470,7 @@ export default function (
         return {
           content: [{ type: "text", text }],
           details: {
+            op: "check" as const,
             subagents: subs.map((snap) => ({
               id: snap.id,
               title: snap.title,
@@ -1636,6 +1528,7 @@ export default function (
           },
         ],
         details: {
+          op: "check" as const,
           id: snap.id,
           status: snap.status,
           turns: snap.turns,
@@ -1643,7 +1536,59 @@ export default function (
         },
       };
     },
+    renderCall(args, theme) {
+      if (!args || args.op === "spawn") {
+        return new Text("");
+      }
+      return new Text(theme.fg("toolTitle", `agent ${args.op}`), 0, 0);
+    },
+    renderResult(result, { expanded, isPartial }, theme) {
+      const first = result.content[0];
+      const content = first?.type === "text" ? first.text : "(no output)";
+      const details = result.details as
+        | (SpawnResultDetails &
+            WaitResultDetails & {
+              op?: string;
+              pending?: string[];
+            })
+        | undefined;
+      if (isPartial) {
+        const pending = details?.pending?.length;
+        return new Text(
+          theme.fg(
+            "warning",
+            pending
+              ? `\u273b Waiting for ${pending} subagent${pending === 1 ? "" : "s"} to finish`
+              : content,
+          ),
+          0,
+          0,
+        );
+      }
+      if (details?.op === "wait") {
+        return renderWaitResult(
+          content,
+          details,
+          expanded || getResultDisplay() === "full",
+          theme,
+        );
+      }
+      if (details?.op === "spawn" && details.id) {
+        const meta = [details.harness, details.model]
+          .filter(Boolean)
+          .join(" \u00b7 ");
+        return new Text(
+          `${theme.fg("toolTitle", "Spawned")}  ${theme.bold(details.title ?? details.id)} ${theme.fg("dim", meta)}`,
+          0,
+          0,
+        );
+      }
+      return new Text(content, 0, 0);
+    },
   });
+
+  const registerAgentTool = () => pi.registerTool(agentTool);
+  registerAgentTool();
 
   // --- Result message rendering ------------------------------------------
 
@@ -1792,7 +1737,7 @@ export default function (
         !manager.view.childExecutionAdmission?.()?.enabled
       ) {
         ctx.ui.notify(
-          "No subagents yet. The agent spawns them with subagent_spawn.",
+          "No subagents yet. The agent spawns them with agent.",
           "info",
         );
         return;

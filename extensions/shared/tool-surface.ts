@@ -12,13 +12,7 @@ import { fileURLToPath } from "node:url";
  */
 export const OPENPI_TOOL_SURFACE = {
   subagents: {
-    resident: [
-      "subagent_spawn",
-      "subagent_wait",
-      "subagent_cancel",
-      "subagent_send",
-      "subagent_check",
-    ],
+    resident: ["agent"],
     boundary: [],
   },
   workflows: {

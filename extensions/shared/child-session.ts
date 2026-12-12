@@ -65,6 +65,11 @@ export const RETIRED_OPENPI_TOOL_NAMES = new Set<string>([
   "git_diff",
   "git_log",
   "plan_ready",
+  "subagent_spawn",
+  "subagent_wait",
+  "subagent_cancel",
+  "subagent_send",
+  "subagent_check",
   "runtime_snapshot",
   "tasks_add",
   "tasks_update",
@@ -602,11 +607,7 @@ export const CHILD_EXCLUDED_TOOL_NAMES = [
   // embedded browser — authority belongs to the initiating parent Web tab
   "openpi_browser",
   // subagents — children cannot spawn/observe more agents
-  "subagent_spawn",
-  "subagent_wait",
-  "subagent_cancel",
-  "subagent_send",
-  "subagent_check",
+  "agent",
   // workflows — children cannot recursively orchestrate or manage runs
   "workflow",
   "workflow_stop",
@@ -1168,4 +1169,54 @@ export function shutdownAndDisposeChildSession(
 
   childShutdowns.set(session, shutdown);
   return shutdown;
+}
+
+const CHILD_BUNDLED_SAFE_SKILL_NAMES = new Set(["semantic-navigation"]);
+
+function pathIsWithinRoot(candidate: string, root: string) {
+  const resolvedCandidate = path.resolve(candidate);
+  const resolvedRoot = path.resolve(root);
+  return (
+    resolvedCandidate === resolvedRoot ||
+    resolvedCandidate.startsWith(
+      resolvedRoot.endsWith(path.sep)
+        ? resolvedRoot
+        : `${resolvedRoot}${path.sep}`,
+    )
+  );
+}
+
+/**
+ * Slims `<available_skills>` inside headless child system prompts without
+ * altering `ResourceLoader.getSkills()` discovery: keeps project-local skills,
+ * temporary skills, OpenPI's bundled child-safe `semantic-navigation`, and any
+ * user global skill explicitly named in the child's task prompt.
+ */
+export function filterHeadlessChildPromptSkills<
+  T extends {
+    readonly name: string;
+    readonly filePath?: string;
+    readonly baseDir?: string;
+    readonly sourceInfo?: { readonly scope?: string };
+  },
+>(skills: readonly T[], options: { cwd: string; prompt?: string }): T[] {
+  const promptLower = options.prompt?.toLowerCase() ?? "";
+  return skills.filter((skill) => {
+    const scope = skill.sourceInfo?.scope;
+    if (scope === "project" || scope === "temporary") return true;
+    if (CHILD_BUNDLED_SAFE_SKILL_NAMES.has(skill.name)) return true;
+    if (skill.baseDir && pathIsWithinRoot(skill.baseDir, options.cwd)) {
+      return true;
+    }
+    if (skill.filePath && pathIsWithinRoot(skill.filePath, options.cwd)) {
+      return true;
+    }
+    if (
+      skill.name.length > 0 &&
+      promptLower.includes(skill.name.toLowerCase())
+    ) {
+      return true;
+    }
+    return false;
+  });
 }

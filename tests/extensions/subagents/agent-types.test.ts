@@ -530,7 +530,7 @@ test("an agent-type allowlist narrows and cannot re-enable an excluded tool", ()
   // Pi admits a tool when (!allowed || allowed.has(n)) && !excluded.has(n), so
   // an allowlist naming an excluded tool still cannot obtain it. Assert the
   // composition at our boundary rather than trusting that silently.
-  const policy = childToolPolicy(["read", "grep", "subagent_spawn"]);
+  const policy = childToolPolicy(["read", "grep", "agent"]);
 
   assert.deepEqual(policy.tools, ["read", "grep"]);
   assert.deepEqual(policy.excludeTools, [...CHILD_EXCLUDED_TOOL_NAMES]);
@@ -544,7 +544,7 @@ test("an agent-type allowlist narrows and cannot re-enable an excluded tool", ()
   assert.equal(admits("read"), true);
   assert.equal(admits("grep"), true);
   assert.equal(admits("write"), false, "not in the allowlist");
-  assert.equal(admits("subagent_spawn"), false, "denylist still wins");
+  assert.equal(admits("agent"), false, "denylist still wins");
 });
 
 test("misspelled frontmatter restriction keys reject the type", () => {
@@ -662,15 +662,12 @@ test("every key the parser reads is accepted without a warning", () => {
   assert.deepEqual(parsed.diagnostics, []);
 });
 
-test("naming a parent-only tool says so instead of calling it a typo", () => {
-  // subagent_spawn is real and correctly spelled; it is denied. Reporting it
-  // as "unrecognized … a typo here silently removes a capability" said the
-  // opposite of what happened.
+test("naming a parent-only or retired tool says so instead of calling it a typo", () => {
   const parsed = parseAgentType(
     `---
 name: helper
 description: Tries to delegate.
-tools: [read, subagent_spawn, gerp]
+tools: [read, agent, subagent_spawn, gerp]
 ---
 
 Body.
@@ -679,7 +676,11 @@ Body.
     "helper.md",
   );
   const messages = parsed.diagnostics.map((d) => d.message).join("\n");
-  assert.match(messages, /"subagent_spawn" in helper is a parent-only tool/);
+  assert.match(messages, /"agent" in helper is a parent-only tool/);
+  assert.match(
+    messages,
+    /"subagent_spawn" in helper is no longer provided by OpenPI/,
+  );
   assert.match(messages, /unrecognized tool "gerp"/);
 });
 

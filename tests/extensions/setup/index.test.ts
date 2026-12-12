@@ -1559,7 +1559,7 @@ test("builds a model-guided first-run setup prompt with impacts", () => {
   assert.match(message, /Agent role models/);
   assert.doesNotMatch(message, /intercom/i);
   assert.match(message, /explorer, implementer, reviewer, and advisor/);
-  assert.match(message, /subagent_spawn and workflow agent_type/);
+  assert.match(message, /agent and workflow agent_type/);
   assert.match(message, /subagent_role_models=\{explorer/);
   assert.match(message, /maximum 500 characters/);
   assert.match(message, /successful Write\/Edit operations/);

@@ -4,6 +4,7 @@ import {
   getPackageDir,
 } from "@earendil-works/pi-coding-agent";
 import {
+  filterHeadlessChildPromptSkills,
   isBoundChildSessionManager,
   releaseBoundChildSessionManager,
 } from "../shared/child-session.ts";
@@ -136,13 +137,27 @@ export default function modelInfo(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     if (
       isBoundChildSessionManager(ctx.sessionManager) &&
-      event.systemPromptOptions?.sections &&
+      event.systemPromptOptions &&
       !event.systemPromptOptions.customPrompt &&
-      event.systemPromptOptions.forceSystemPrompt === undefined &&
-      event.systemPromptOptions.sections.docs === undefined
+      event.systemPromptOptions.forceSystemPrompt === undefined
     ) {
-      const pkgDir = getPackageDir();
-      event.systemPromptOptions.sections.docs = `For Pi/SDK tasks, read ${pkgDir}/README.md and linked docs under ${pkgDir}/docs.`;
+      if (
+        event.systemPromptOptions.sections &&
+        event.systemPromptOptions.sections.docs === undefined
+      ) {
+        const pkgDir = getPackageDir();
+        event.systemPromptOptions.sections.docs = `For Pi/SDK tasks, read ${pkgDir}/README.md and linked docs under ${pkgDir}/docs.`;
+      }
+      if (Array.isArray(event.systemPromptOptions.skills)) {
+        const triggerPrompt =
+          "prompt" in event && typeof event.prompt === "string"
+            ? event.prompt
+            : undefined;
+        event.systemPromptOptions.skills = filterHeadlessChildPromptSkills(
+          event.systemPromptOptions.skills,
+          { cwd: ctx.cwd, prompt: triggerPrompt },
+        );
+      }
     }
     const selectedTools = event.systemPromptOptions.selectedTools ?? [];
     cacheIdentity = {

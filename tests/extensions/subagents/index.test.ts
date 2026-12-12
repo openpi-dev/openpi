@@ -832,16 +832,7 @@ test("session start preserves the complete registered subagent family", () => {
     sessionManager: emptySessionManager,
   } as unknown as ExtensionContext);
 
-  assert.deepEqual(
-    [...new Set(registered)],
-    [
-      "subagent_spawn",
-      "subagent_wait",
-      "subagent_cancel",
-      "subagent_send",
-      "subagent_check",
-    ],
-  );
+  assert.deepEqual([...new Set(registered)], ["agent"]);
   assert.deepEqual(
     new Set(active),
     new Set(["read", "third_party_tool", ...registered]),
@@ -888,11 +879,11 @@ test("the complete subagent family fails closed before the first spawn", async (
   subagents(pi);
   await handlers.get("session_start")?.({}, ctx);
 
-  const invoke = (name: string, params: unknown) =>
+  const invoke = (params: unknown) =>
     tools
-      .get(name)!
+      .get("agent")!
       .execute(
-        `call-${name}`,
+        "call-agent",
         params,
         new AbortController().signal,
         undefined,
@@ -900,30 +891,30 @@ test("the complete subagent family fails closed before the first spawn", async (
       );
 
   try {
-    const listed = await invoke("subagent_check", {});
+    const listed = await invoke({ op: "check" });
     assert.equal(listed.content[0]?.text, "No subagents.");
     await assert.rejects(
-      invoke("subagent_check", { evidence: "final" }),
+      invoke({ op: "check", evidence: "final" }),
       (error: unknown) => {
         assert.ok(error instanceof Error);
         assert.equal(
           error.message,
-          "Evidence reads require a subagent id; call subagent_check without parameters to list subagent ids.",
+          'Evidence reads require a subagent id; call agent({ op: "check" }) without an id to list subagent ids.',
         );
         return true;
       },
     );
     await assert.rejects(
-      invoke("subagent_check", { id: "sa-missing" }),
+      invoke({ op: "check", id: "sa-missing" }),
       /Unknown subagent id "sa-missing"\. Known: none\./,
     );
     await assert.rejects(
-      invoke("subagent_send", { id: "sa-missing", text: "hello" }),
+      invoke({ op: "send", id: "sa-missing", text: "hello" }),
       /Unknown subagent id "sa-missing"\. Known: none\./,
     );
-    for (const name of ["subagent_wait", "subagent_cancel"]) {
+    for (const op of ["wait", "cancel"] as const) {
       await assert.rejects(
-        invoke(name, { ids: ["sa-missing"] }),
+        invoke({ op, ids: ["sa-missing"] }),
         /Unknown subagent id\(s\): sa-missing\. Known: none\./,
       );
     }
@@ -985,7 +976,7 @@ test("session_start re-registers agent types for its cwd and live trust decision
           execute?: (...args: unknown[]) => Promise<unknown>;
         };
         if (
-          candidate.name === "subagent_spawn" &&
+          candidate.name === "agent" &&
           candidate.parameters?.properties?.agent_type
         ) {
           spawnTools.push({
@@ -1183,9 +1174,10 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
       parent.setActiveToolsByName(["read", "intercom"]);
       subagents(pi);
       for (const agent_type of [undefined, "advisor"]) {
-        const spawned = (await tools.get("subagent_spawn")!.execute(
+        const spawned = (await tools.get("agent")!.execute(
           "spawn",
           {
+            op: "spawn",
             prompt: "inspect",
             name: agent_type ?? "ordinary",
             ...(agent_type ? { agent_type } : {}),
@@ -1195,22 +1187,22 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
           ctx,
         )) as { content: [{ text: string }]; details: { id: string } };
         // A print-mode parent exits when the turn ends, so the spawn result
-        // must require subagent_wait instead of relying on delivery.
+        // must require agent wait instead of relying on delivery.
         assert.match(spawned.content[0]!.text, /non-interactive run/);
-        assert.match(spawned.content[0]!.text, /subagent_wait\(ids:/);
+        assert.match(spawned.content[0]!.text, /agent\(\{ op: "wait", ids:/);
         const waited = await tools
-          .get("subagent_wait")!
+          .get("agent")!
           .execute(
             "wait",
-            { ids: [spawned.details.id] },
+            { op: "wait", ids: [spawned.details.id] },
             undefined,
             undefined,
             ctx,
           );
         assert.match(JSON.stringify(waited), /intercom boundary verified/);
         const queried = await tools
-          .get("subagent_check")!
-          .execute("check", { id: spawned.details.id });
+          .get("agent")!
+          .execute("check", { op: "check", id: spawned.details.id });
         const waitedProjection = waited as {
           details: { results: Array<{ completion: unknown }> };
         };
@@ -1229,10 +1221,10 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
       // An rpc host stays alive across turns, so it keeps the interactive
       // auto-delivery guidance instead of the non-interactive wait rule.
       const rpcSpawn = (await tools
-        .get("subagent_spawn")!
+        .get("agent")!
         .execute(
           "spawn-rpc",
-          { prompt: "inspect", name: "rpc-check" },
+          { op: "spawn", prompt: "inspect", name: "rpc-check" },
           undefined,
           undefined,
           { ...ctx, mode: "rpc" },
@@ -1240,10 +1232,10 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
       assert.doesNotMatch(rpcSpawn.content[0]!.text, /non-interactive run/);
       assert.match(rpcSpawn.content[0]!.text, /automatically.*re-invoked/i);
       await tools
-        .get("subagent_wait")!
+        .get("agent")!
         .execute(
           "wait",
-          { ids: [rpcSpawn.details.id] },
+          { op: "wait", ids: [rpcSpawn.details.id] },
           undefined,
           undefined,
           ctx,
@@ -1347,24 +1339,29 @@ test("Direct spawn tolerates inherited misses but rejects a missing explicit rol
     try {
       subagents(pi);
       await hooks.get("session_start")?.({}, ctx);
-      const spawn = tools.get("subagent_spawn")!;
-      const inherited = await spawn.execute(
+      const agentTool = tools.get("agent")!;
+      const inherited = await agentTool.execute(
         "inherited",
-        { prompt: "inspect", name: "inherited" },
+        { op: "spawn", prompt: "inspect", name: "inherited" },
         undefined,
         undefined,
         toolCtx,
       );
       const id = (inherited.details as { id: string }).id;
-      const waited = await tools
-        .get("subagent_wait")!
-        .execute("wait", { ids: [id] }, undefined, undefined, toolCtx);
+      const waited = await agentTool.execute(
+        "wait",
+        { op: "wait", ids: [id] },
+        undefined,
+        undefined,
+        toolCtx,
+      );
       assert.match(JSON.stringify(waited), /inherited surface narrowed/);
       assert.equal(prompts, 1);
       await assert.rejects(
-        spawn.execute(
+        agentTool.execute(
           "explicit",
           {
+            op: "spawn",
             prompt: "inspect",
             name: "explicit",
             agent_type: "explicit-fixture",
@@ -1470,19 +1467,22 @@ test("subagent_check reports the child's cumulative spend", async () => {
     try {
       subagents(pi);
       await hooks.get("session_start")?.({}, ctx);
-      const spawned = (await tools
-        .get("subagent_spawn")!
-        .execute(
-          "spawn",
-          { prompt: "inspect", name: "spend-check" },
-          undefined,
-          undefined,
-          toolCtx,
-        )) as { details: { id: string } };
+      const agentTool = tools.get("agent")!;
+      const spawned = (await agentTool.execute(
+        "spawn",
+        { op: "spawn", prompt: "inspect", name: "spend-check" },
+        undefined,
+        undefined,
+        toolCtx,
+      )) as { details: { id: string } };
       const id = spawned.details.id;
-      const waited = await tools
-        .get("subagent_wait")!
-        .execute("wait", { ids: [id] }, undefined, undefined, toolCtx);
+      const waited = await agentTool.execute(
+        "wait",
+        { op: "wait", ids: [id] },
+        undefined,
+        undefined,
+        toolCtx,
+      );
       // Stats expose cost, but spend details must never carry or show it.
       const serializedDetails = JSON.stringify(
         (waited as { details: { results: Array<{ spend?: unknown }> } })
@@ -1490,9 +1490,13 @@ test("subagent_check reports the child's cumulative spend", async () => {
       );
       assert.match(serializedDetails, /"cacheWrite":40/);
       assert.equal(serializedDetails.includes('"cost"'), false);
-      const checked = (await tools
-        .get("subagent_check")!
-        .execute("check", { id }, undefined, undefined, toolCtx)) as {
+      const checked = (await agentTool.execute(
+        "check",
+        { op: "check", id },
+        undefined,
+        undefined,
+        toolCtx,
+      )) as {
         content: Array<{ type: string; text: string }>;
       };
       // in = 1000 + 600 + 40 = 1640 -> "1.6k", cached = 600, out = 250.
