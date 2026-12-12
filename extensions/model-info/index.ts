@@ -9,6 +9,11 @@ import {
 } from "../shared/dashboard-state.ts";
 import { createSessionMetricsTracker } from "./session-metrics.ts";
 import {
+  createResourceMeterTracker,
+  estimateToolResultsTokens,
+  RESOURCE_METER_CUSTOM_TYPE,
+} from "./resource-meter.ts";
+import {
   CACHE_DIAGNOSTICS_CHANNEL,
   createCacheDiagnosticsTracker,
   fingerprintCacheSurface,
@@ -36,6 +41,8 @@ export default function modelInfo(pi: ExtensionAPI) {
   let currentContext: ExtensionContext | undefined;
   const sessionMetrics = createSessionMetricsTracker();
   const cacheDiagnostics = createCacheDiagnosticsTracker();
+  const resourceMeter = createResourceMeterTracker();
+  let runStartedAt: number | null = null;
   let cacheIdentity: CacheTurnIdentity | undefined;
 
   const publish = () => pi.events.emit(MODEL_INFO_CHANNEL, { ...state });
@@ -83,6 +90,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     state = { ...state, tokensPerSecond: null, generating: false };
     sessionMetrics.reset();
     cacheDiagnostics.reset();
+    resourceMeter.reset();
+    runStartedAt = null;
     cacheIdentity = undefined;
     syncSessionMetrics(ctx);
     refresh(ctx);
@@ -108,6 +117,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("agent_start", (_event, ctx) => {
+    runStartedAt ??= Date.now();
     runContentTokens = 0;
     runContentStreamMs = 0;
     resetMessageTracking();
@@ -234,6 +244,37 @@ export default function modelInfo(pi: ExtensionAPI) {
         }),
       );
     }
+
+    if (
+      event.outcome === "completed" &&
+      Array.isArray(event.toolResults) &&
+      event.toolResults.length > 0 &&
+      Array.isArray(event.entries)
+    ) {
+      const meterLine = resourceMeter.observe({
+        contextTokens: state.contextTokens,
+        toolResultsTokens: estimateToolResultsTokens(event.toolResults),
+        contextWindow: state.contextWindow,
+        turnIndex: event.turnIndex,
+        cachePercent: state.cachePercent,
+        cost: state.cost,
+        elapsedMs: runStartedAt === null ? null : Date.now() - runStartedAt,
+      });
+      if (meterLine) {
+        return {
+          entries: [
+            ...event.entries,
+            {
+              type: "custom_message" as const,
+              customType: RESOURCE_METER_CUSTOM_TYPE,
+              content: meterLine,
+              display: false,
+            },
+          ],
+        };
+      }
+    }
+    return undefined;
   });
 
   // Compaction and branch moves rewrite history, so the cached percentage is
@@ -241,17 +282,20 @@ export default function modelInfo(pi: ExtensionAPI) {
   // assistant reply, which is the honest state to show.
   pi.on("session_compact", (_event, ctx) => {
     cacheDiagnostics.mark("compaction");
+    resourceMeter.reset();
     syncSessionMetrics(ctx);
     refresh(ctx);
   });
 
   pi.on("session_tree", (_event, ctx) => {
     cacheDiagnostics.mark("branch-change");
+    resourceMeter.reset();
     syncSessionMetrics(ctx);
     refresh(ctx);
   });
 
   pi.on("agent_settled", (_event, ctx) => {
+    runStartedAt = null;
     state = { ...state, generating: false };
     refresh(ctx);
   });
@@ -261,6 +305,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     currentContext = undefined;
     sessionMetrics.reset();
     cacheDiagnostics.reset();
+    resourceMeter.reset();
+    runStartedAt = null;
     cacheIdentity = undefined;
   });
 }
