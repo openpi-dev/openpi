@@ -1,6 +1,6 @@
 ---
 name: subagents
-description: Invoke this skill when the user asks to use subagents or when a substantial, self-contained task can run independently in the background.
+description: Reference for custom subagent role files (agents/*.md), multi-writer worktree merge rules, and output_schema contracts; ordinary delegation uses subagent_spawn directly.
 ---
 
 # Subagents

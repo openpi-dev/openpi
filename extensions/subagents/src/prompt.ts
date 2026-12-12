@@ -15,9 +15,7 @@ export const SUBAGENT_SCHEMA_BUDGETS = Object.freeze({
 });
 
 /** Describes subagent_spawn, including the fixed concurrency cap. */
-export const SUBAGENT_SPAWN_TOOL_DESCRIPTION =
-  "Start a background Pi subagent with isolated context (no parent chat or user access). Auto-delivers when done. " +
-  `Max ${MAX_RUNNING} running at once.`;
+export const SUBAGENT_SPAWN_TOOL_DESCRIPTION = `Delegate standalone task (no parent chat/user). Max ${MAX_RUNNING} running at once.`;
 
 /** UTF-8 bounded, whitespace-normalized text for the parent-facing roster. */
 function boundedPurpose(description: string) {
@@ -74,6 +72,22 @@ function capabilityClass(agentType: AgentType) {
   return "restricted";
 }
 
+const BUILT_IN_COMPACT_LABELS: Readonly<Record<string, string>> = {
+  explorer: "explorer: trace (moderate reasoning)",
+  implementer: "implementer: patch (medium-high reasoning)",
+  reviewer: "reviewer: risks (high reasoning)",
+  advisor: "advisor: tradeoffs (high reasoning)",
+};
+
+function isCanonicalBuiltIn(agentType: AgentType) {
+  return (
+    agentType.source === `built-in:${agentType.name}` &&
+    BUILT_IN_COMPACT_LABELS[agentType.name] !== undefined &&
+    agentType.tools === undefined &&
+    agentType.reasoningEffort === undefined
+  );
+}
+
 function agentTypeSummary(agentType: AgentType) {
   const effort = agentType.reasoningEffort
     ? ` [default reasoning_effort: ${agentType.reasoningEffort}]`
@@ -86,17 +100,28 @@ export function buildAgentTypeParameterDescription(
   agentTypes: readonly AgentType[],
 ) {
   const ordered = orderedAgentTypes(agentTypes);
-  const intro = "Role preset: ";
-  const outro = "";
-  const entries: string[] = [];
+  const intro = "Role: ";
+  const builtIns: string[] = [];
+  const customAgents: AgentType[] = [];
   for (const agentType of ordered) {
+    if (isCanonicalBuiltIn(agentType)) {
+      builtIns.push(BUILT_IN_COMPACT_LABELS[agentType.name]!);
+    } else {
+      customAgents.push(agentType);
+    }
+  }
+  const initialEntries =
+    builtIns.length > 0 ? [`${builtIns.join(", ")} [inherited-tools]`] : [];
+  const entries = [...initialEntries];
+  let includedAgents = builtIns.length;
+  for (const agentType of customAgents) {
     const summary = agentTypeSummary(agentType);
     const next = [...entries, summary];
-    const omitted = ordered.length - next.length;
+    const omitted = ordered.length - (includedAgents + 1);
     const omission = omitted
       ? `; ${omitted} presets omitted from this summary; their exact enum names remain valid.`
       : ".";
-    const candidate = `${intro}${next.join("; ")}${omission}${outro}`;
+    const candidate = `${intro}${next.join("; ")}${omission}`;
     if (
       Buffer.byteLength(candidate, "utf8") >
       SUBAGENT_SCHEMA_BUDGETS.roleDirectoryBytes
@@ -104,12 +129,13 @@ export function buildAgentTypeParameterDescription(
       break;
     }
     entries.push(summary);
+    includedAgents += 1;
   }
-  const omitted = ordered.length - entries.length;
+  const omitted = ordered.length - includedAgents;
   const omission = omitted
     ? `; ${omitted} presets omitted from this summary; their exact enum names remain valid.`
     : ".";
-  return `${intro}${entries.join("; ")}${omission}${outro}`;
+  return `${intro}${entries.join("; ")}${omission}`;
 }
 
 /** Generated schema for the dynamic agent-type roster. */
@@ -129,25 +155,20 @@ export function createAgentTypeParameterSchema(
 }
 
 /** Adds background subagent delegation to the parent model's available-tools prompt. */
-export const SUBAGENT_SPAWN_PROMPT_SNIPPET =
-  "Delegate a self-contained task to a background subagent";
+export const SUBAGENT_SPAWN_PROMPT_SNIPPET = "Delegate standalone work";
 
 /** Guides the parent model to delegate standalone tasks and avoid unnecessary blocking waits. */
 export const SUBAGENT_SPAWN_PROMPT_GUIDELINES = [
-  "Delegate standalone work; keep working or end your turn and never poll or wait just because a later step depends on results.",
+  "End your turn after spawning if idle; never poll or wait because a later step depends on it.",
 ];
 
 /** Model-facing schema descriptions for subagent_spawn task and execution options. */
 export const SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS = {
-  prompt: "Standalone task, file paths, and expected report.",
-  name: "Short label.",
-  workingDir: "Child cwd.",
-  isolation:
-    '"worktree" creates a git worktree for concurrent writers (tell child to commit).',
-  model: '"provider/model-id" override (never guess).',
+  isolation: "git worktree for concurrent writers (have child commit).",
+  model: "provider/model-id (never guess).",
   reasoningEffort:
-    "Uses role default or the parent level; honor any level the user requested.",
-  outputSchema: "JSON Schema for final result.",
+    "Role default or the parent level; honor any level the user requested.",
+  outputSchema: "Final JSON Schema.",
 };
 
 /** The exact name/description/wire-schema source used by registration/tests. */
@@ -158,17 +179,9 @@ export function createSubagentSpawnToolSurface(
     description: SUBAGENT_SPAWN_TOOL_DESCRIPTION,
     parameters: Type.Object({
       agent_type: createAgentTypeParameterSchema(agentTypes),
-      prompt: Type.String({
-        description: SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS.prompt,
-      }),
-      name: Type.String({
-        description: SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS.name,
-      }),
-      working_dir: Type.Optional(
-        Type.String({
-          description: SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS.workingDir,
-        }),
-      ),
+      prompt: Type.String(),
+      name: Type.String(),
+      working_dir: Type.Optional(Type.String()),
       isolation: Type.Optional(
         Type.Enum(["worktree"] as const, {
           type: "string",
@@ -228,15 +241,14 @@ export function buildSubagentSpawnResult(options: {
   // Direct child sessions can be steered after settling, so their checkout is
   // retained until the session retires; fail-closed cleanup preserves work.
   const worktreeNote = options.worktreeBranch
-    ? ` Isolated in its own worktree on branch "${options.worktreeBranch}" — its edits are invisible here until you merge that branch. The checkout stays available for later send/review and is reclaimed on Session retirement only when bounded inspection proves it empty.`
+    ? ` Isolated on branch "${options.worktreeBranch}" (invisible here until you merge; stays available for later send/review and reclaims on retirement only when bounded inspection proves it empty).`
     : "";
   const structuredNote = options.structured
-    ? " This run must finish with the requested validated structured result."
+    ? " Must finish with validated structured_output."
     : "";
   const continuation = options.exitsAfterTurn
-    ? `It runs in the background. This is a non-interactive run: the process exits when your turn ends, which stops any running subagent and discards its result. Before your final answer, call subagent_wait(ids: ["${options.id}"]) for every result you need; subagent_cancel stops it, subagent_check peeks at a running one or lists all.`
-    : `It runs in the background — keep working on independent work. If none remains in an interactive session, briefly tell the user it is still running and end your turn; its result is delivered automatically and you are automatically re-invoked when it finishes. Do not poll or call subagent_wait merely because a later step depends on it. ` +
-      `Use subagent_wait(ids: ["${options.id}"]) only if the user explicitly asked you to keep the current response open for this result, or a non-interactive automation must return it in the same invocation; subagent_cancel stops it, subagent_check peeks at a running one or lists all.`;
+    ? `This non-interactive run exits after this turn: call subagent_wait(ids: ["${options.id}"]) before your final answer.`
+    : "End your turn if idle; you are automatically re-invoked on completion.";
   return (
     `Spawned subagent ${options.id} "${options.title}" (${options.harness}: ${options.modelLabel}, ${options.cwd}).${typeNote}${toolNote}${worktreeNote}${structuredNote}\n` +
     continuation
@@ -245,31 +257,15 @@ export function buildSubagentSpawnResult(options: {
 
 /** Describes explicit blocking collection of one or more subagent results. */
 export const SUBAGENT_WAIT_TOOL_DESCRIPTION =
-  "Block for results only when the user explicitly asks to keep this response open or in non-interactive runs; otherwise end your turn for auto-delivery.";
-
-/** Model-facing schema description for the subagent ids to await. */
-export const SUBAGENT_WAIT_PARAMETER_DESCRIPTIONS = {
-  ids: "Subagent ids.",
-};
+  "Block only if user explicitly asks to keep this response open or non-interactive.";
 
 /** Describes aborting running subagents while retaining their partial transcripts. */
 export const SUBAGENT_CANCEL_TOOL_DESCRIPTION =
-  "Stop running subagents; partial transcripts are kept.";
-
-/** Model-facing schema description for the subagent ids to cancel. */
-export const SUBAGENT_CANCEL_PARAMETER_DESCRIPTIONS = {
-  ids: "Subagent ids.",
-};
+  "Stop running subagents; keeps partial transcripts.";
 
 /** Describes sending a follow-up to one subagent: steer a running one or restart a settled one. */
 export const SUBAGENT_SEND_TOOL_DESCRIPTION =
-  "Steer a running subagent or continue a finished one on its transcript; auto-delivers.";
-
-/** Model-facing schema descriptions for the subagent id and follow-up message. */
-export const SUBAGENT_SEND_PARAMETER_DESCRIPTIONS = {
-  id: "Subagent id.",
-  text: "Standalone message.",
-};
+  "Steer running or resume settled subagent; auto-delivers.";
 
 /** Builds the subagent_send result, distinguishing a live steer from a restart. */
 export function buildSubagentSendResult(options: {
@@ -290,15 +286,27 @@ export function buildSubagentSendResult(options: {
 
 /** Describes nonblocking inspection of a subagent without consuming its result. */
 export const SUBAGENT_CHECK_TOOL_DESCRIPTION =
-  "Peek status/output without blocking (omit id to list), or page finished evidence.";
+  "Peek or list (omit id); page evidence with id/nextOffset.";
 
-/** Model-facing schema description for the subagent id to inspect. */
-export const SUBAGENT_CHECK_PARAMETER_DESCRIPTIONS = {
-  id: "Subagent id; omit to list.",
-};
-
-const SUBAGENT_RESULT_TRANSPORT_INSTRUCTION =
+export const SUBAGENT_RESULT_TRANSPORT_INSTRUCTION =
   "(This result is already shown to the user. Act on it and relay only the decisions or next steps — do not repeat it verbatim.)";
+
+/** Builds the batched model-visible delivery message with one shared transport instruction. */
+export function buildSubagentResultBatchMessage(
+  items: readonly {
+    id: string;
+    title: string;
+    status: "running" | "done" | "error";
+    errorText?: string;
+    output: string;
+  }[],
+) {
+  if (items.length === 0) return "";
+  const body = items
+    .map((item) => buildSubagentResultDisplayMessage(item))
+    .join("\n\n");
+  return `${body}\n\n${SUBAGENT_RESULT_TRANSPORT_INSTRUCTION}`;
+}
 
 /** Builds the user-visible child completion/failure projection. */
 export function buildSubagentResultDisplayMessage(options: {

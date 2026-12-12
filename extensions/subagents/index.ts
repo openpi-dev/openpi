@@ -135,20 +135,17 @@ import {
 } from "./src/id-sequence.ts";
 import { SubagentManager, type SubagentManagerShape } from "./src/manager.ts";
 import {
+  buildSubagentResultBatchMessage,
   buildSubagentResultDisplayMessage,
-  buildSubagentResultMessage,
   buildSubagentSendResult,
   buildSubagentSpawnResult,
   createSubagentSpawnToolSurface,
-  SUBAGENT_CANCEL_PARAMETER_DESCRIPTIONS,
   SUBAGENT_CANCEL_TOOL_DESCRIPTION,
-  SUBAGENT_CHECK_PARAMETER_DESCRIPTIONS,
   SUBAGENT_CHECK_TOOL_DESCRIPTION,
-  SUBAGENT_SEND_PARAMETER_DESCRIPTIONS,
+  SUBAGENT_RESULT_TRANSPORT_INSTRUCTION,
   SUBAGENT_SEND_TOOL_DESCRIPTION,
   SUBAGENT_SPAWN_PROMPT_GUIDELINES,
   SUBAGENT_SPAWN_PROMPT_SNIPPET,
-  SUBAGENT_WAIT_PARAMETER_DESCRIPTIONS,
   SUBAGENT_WAIT_TOOL_DESCRIPTION,
   stripSubagentResultTransportInstruction,
 } from "./src/prompt.ts";
@@ -329,7 +326,7 @@ export function createSubagentResultDispatcher(
   return (snaps: readonly SubagentSnapshot[]) => {
     if (snaps.length === 0) return;
     const emptyMessages = snaps.map((snap) =>
-      buildSubagentResultMessage({
+      buildSubagentResultDisplayMessage({
         id: snap.id,
         title: snap.title,
         status: snap.status,
@@ -342,7 +339,9 @@ export function createSubagentResultDispatcher(
         (sum, message) => sum + Buffer.byteLength(message, "utf8"),
         0,
       ) +
-      Math.max(0, snaps.length - 1) * 2;
+      Math.max(0, snaps.length - 1) * 2 +
+      2 +
+      Buffer.byteLength(SUBAGENT_RESULT_TRANSPORT_INSTRUCTION, "utf8");
     const projectionBatchBytes = Math.max(
       0,
       AUTOMATIC_OUTPUT_MAX_BYTES - wrapperBytes,
@@ -382,17 +381,15 @@ export function createSubagentResultDispatcher(
         .join("\n\n"),
     );
     const content = boundAutomaticResultBatch(
-      snaps
-        .map((snap, index) =>
-          buildSubagentResultMessage({
-            id: snap.id,
-            title: snap.title,
-            status: snap.status,
-            errorText: snap.errorText,
-            output: outputs[index]!,
-          }),
-        )
-        .join("\n\n"),
+      buildSubagentResultBatchMessage(
+        snaps.map((snap, index) => ({
+          id: snap.id,
+          title: snap.title,
+          status: snap.status,
+          errorText: snap.errorText,
+          output: outputs[index]!,
+        })),
+      ),
     );
     const details: SubagentResultDetails =
       snaps.length === 1
@@ -1310,7 +1307,6 @@ export default function (
     parameters: Type.Object({
       ids: Type.Array(Type.String(), {
         maxItems: 64,
-        description: SUBAGENT_WAIT_PARAMETER_DESCRIPTIONS.ids,
       }),
     }),
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -1486,9 +1482,7 @@ export default function (
     label: "Cancel Subagents",
     description: SUBAGENT_CANCEL_TOOL_DESCRIPTION,
     parameters: Type.Object({
-      ids: Type.Array(Type.String(), {
-        description: SUBAGENT_CANCEL_PARAMETER_DESCRIPTIONS.ids,
-      }),
+      ids: Type.Array(Type.String()),
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const manager = await getManager();
@@ -1544,12 +1538,8 @@ export default function (
     label: "Send to Subagent",
     description: SUBAGENT_SEND_TOOL_DESCRIPTION,
     parameters: Type.Object({
-      id: Type.String({
-        description: SUBAGENT_SEND_PARAMETER_DESCRIPTIONS.id,
-      }),
-      text: Type.String({
-        description: SUBAGENT_SEND_PARAMETER_DESCRIPTIONS.text,
-      }),
+      id: Type.String(),
+      text: Type.String(),
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const manager = await getManager();
@@ -1603,35 +1593,14 @@ export default function (
     label: "Check Subagent",
     description: SUBAGENT_CHECK_TOOL_DESCRIPTION,
     parameters: Type.Object({
-      id: Type.Optional(
-        Type.String({
-          description: SUBAGENT_CHECK_PARAMETER_DESCRIPTIONS.id,
-        }),
-      ),
-      generation: Type.Optional(
-        Type.Integer({
-          minimum: 1,
-          description: "Finished run generation (default latest).",
-        }),
-      ),
+      id: Type.Optional(Type.String()),
+      generation: Type.Optional(Type.Integer({ minimum: 1 })),
       evidence: Type.Optional(
-        Type.Union(
-          [
-            Type.Literal("transcript"),
-            Type.Literal("final"),
-            Type.Literal("structured"),
-          ],
-          {
-            description: "Finished run evidence kind.",
-          },
-        ),
-      ),
-      offset: Type.Optional(
-        Type.Integer({
-          minimum: 0,
-          description: "Page offset (pass previous nextOffset).",
+        Type.Enum(["transcript", "final", "structured"] as const, {
+          type: "string",
         }),
       ),
+      offset: Type.Optional(Type.Integer({ minimum: 0 })),
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       if (params.id === undefined) {

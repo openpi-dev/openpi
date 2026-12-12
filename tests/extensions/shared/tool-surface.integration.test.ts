@@ -355,8 +355,8 @@ test("resident OpenPI tool budget stays inside the measured bound", {
     t.diagnostic(
       `resident OpenPI surface: ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools, wire-only ${wireChars} chars (${breakdown.join(", ")})`,
     );
-    // Measured budget; ceiling keeps ~10% headroom for schema text drift.
-    const RESIDENT_BUDGET_CHARS = 3200;
+    // Measured budget (~2,155 chars); ceiling keeps ~3% headroom for schema text drift.
+    const RESIDENT_BUDGET_CHARS = 2200;
     assert.ok(
       chars <= RESIDENT_BUDGET_CHARS,
       `resident OpenPI surface is ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools (${breakdown.join(", ")})`,

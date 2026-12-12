@@ -8,10 +8,12 @@ import { Value } from "typebox/value";
 import { MAX_RUNNING } from "../../../extensions/subagents/src/manager.ts";
 import {
   buildAgentTypeParameterDescription,
+  buildSubagentResultBatchMessage,
   buildSubagentSendResult,
   buildSubagentSpawnResult,
   createSubagentSpawnToolSurface,
   createAgentTypeParameterSchema,
+  SUBAGENT_RESULT_TRANSPORT_INSTRUCTION,
   SUBAGENT_SCHEMA_BUDGETS,
   SUBAGENT_SPAWN_PROMPT_GUIDELINES,
   SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS,
@@ -398,4 +400,44 @@ test("spawn schema omits the single-value harness field and non-interactive send
     wasRunning: false,
   });
   assert.match(interactiveRestart, /delivered automatically/);
+});
+
+test("overridden built-in role recomputes capability class and compact spawn/batch receipts avoid repetition", () => {
+  const overriddenExplorer: AgentType = {
+    name: "explorer",
+    description: "Read-only project explorer override.",
+    tools: READ_ONLY_AGENT_TOOLS,
+    source: "/repo/.pi/agents/explorer.md",
+  };
+  const description = buildAgentTypeParameterDescription([
+    overriddenExplorer,
+    ...BUILT_IN_AGENT_TYPES.filter((role) => role.name !== "explorer"),
+  ]);
+  assert.match(description, /"explorer"[^\n]*\[read-only\]/);
+  assert.match(description, /implementer.*\[inherited-tools\]/);
+
+  const spawnReceipt = buildSubagentSpawnResult({
+    id: "sa-1",
+    title: "audit",
+    harness: "pi",
+    modelLabel: "fixture",
+    cwd: "/repo",
+    agentTypeName: "explorer",
+    tools: ["read", "bash", "edit", "write"],
+  });
+  assert.ok(
+    spawnReceipt.length <= 280,
+    `expected compact spawn receipt <= 280 chars, got ${spawnReceipt.length}`,
+  );
+
+  const batch = buildSubagentResultBatchMessage([
+    { id: "sa-1", title: "a", status: "done", output: "out-a" },
+    { id: "sa-2", title: "b", status: "done", output: "out-b" },
+    { id: "sa-3", title: "c", status: "done", output: "out-c" },
+  ]);
+  assert.equal(
+    batch.split(SUBAGENT_RESULT_TRANSPORT_INSTRUCTION).length - 1,
+    1,
+    "batched automatic delivery should append transport instruction once",
+  );
 });
