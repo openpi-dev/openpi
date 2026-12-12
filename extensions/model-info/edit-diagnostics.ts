@@ -122,6 +122,18 @@ export function diagnoseFailedEdit(options: {
   }
 
   const resolvedPath = path.resolve(cwd, target.filePath);
+  try {
+    const realCwd = fs.realpathSync.native(cwd);
+    const realTarget = fs.realpathSync.native(resolvedPath);
+    if (
+      realTarget !== realCwd &&
+      !realTarget.startsWith(`${realCwd}${path.sep}`)
+    ) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
   let stat: fs.Stats;
   try {
     stat = fs.statSync(resolvedPath);
@@ -160,6 +172,29 @@ export function diagnoseFailedEdit(options: {
         }
       }
       if (match) hitStarts.push(i);
+    }
+
+    // Fallback to exact substring offset-to-line lookup when `oldText` matched inline substrings!
+    if (hitStarts.length < 2) {
+      const needle = target.oldText.replace(/\r\n/gu, "\n");
+      if (needle.length > 0) {
+        hitStarts.length = 0;
+        let searchFrom = 0;
+        let lineCursor = 0;
+        let charCursor = 0;
+        while (searchFrom <= normalizedContent.length - needle.length) {
+          const idx = normalizedContent.indexOf(needle, searchFrom);
+          if (idx < 0) break;
+          while (charCursor < idx) {
+            if (normalizedContent[charCursor] === "\n") lineCursor += 1;
+            charCursor += 1;
+          }
+          if (hitStarts.at(-1) !== lineCursor) {
+            hitStarts.push(lineCursor);
+          }
+          searchFrom = idx + Math.max(1, needle.length);
+        }
+      }
     }
     if (hitStarts.length === 0) return null;
 

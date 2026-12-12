@@ -16,34 +16,11 @@ import {
   REFRESH_CHANNEL,
 } from "../shared/dashboard-state.ts";
 import { loadSetupConfig } from "../shared/setup-config.ts";
-import { createSessionMetricsTracker } from "./session-metrics.ts";
-import {
-  createResourceMeterTracker,
-  RESOURCE_METER_CUSTOM_TYPE,
-} from "./resource-meter.ts";
-import {
-  DEFAULT_COMPACTION_RESERVE_TOKENS,
-  planTurnEndContextFolding,
-  type Turn0EditFailureObservation,
-} from "./context-folding.ts";
-import {
-  rescueTruncatedShellHead,
-  type Turn0ShellObservation,
-} from "./output-projection.ts";
-import {
-  createStaleVerificationTracker,
-  extractShellExitCode,
-  STALE_VERIFICATION_CUSTOM_TYPE,
-} from "./verification-guard.ts";
-import {
-  createThrashSensorTracker,
-  THRASH_SENSOR_CUSTOM_TYPE,
-} from "./thrash-sensor.ts";
 import {
   CACHE_DIAGNOSTICS_CHANNEL,
+  type CacheTurnIdentity,
   createCacheDiagnosticsTracker,
   fingerprintCacheSurface,
-  type CacheTurnIdentity,
 } from "./cache-diagnostics.ts";
 import {
   BRANCH_STATE_NOTICE,
@@ -53,6 +30,37 @@ import {
   resolveActiveCompactionLedgerXml,
   walkActiveBranchEntries,
 } from "./compaction-ledger.ts";
+import {
+  DEFAULT_COMPACTION_RESERVE_TOKENS,
+  normalizeCommandKey,
+  planTurnEndContextFolding,
+  type Turn0EditFailureObservation,
+} from "./context-folding.ts";
+import {
+  rescueTruncatedShellHead,
+  type Turn0ShellObservation,
+} from "./output-projection.ts";
+import {
+  createResourceMeterTracker,
+  RESOURCE_METER_CUSTOM_TYPE,
+} from "./resource-meter.ts";
+import { createSessionMetricsTracker } from "./session-metrics.ts";
+import {
+  createThrashSensorTracker,
+  THRASH_SENSOR_CUSTOM_TYPE,
+} from "./thrash-sensor.ts";
+import {
+  analyzeVerificationExecution,
+  createVerificationDeltaTracker,
+  type VerificationEvidence,
+} from "./verification-evidence.ts";
+import {
+  createStaleVerificationTracker,
+  extractShellExitCode,
+  extractToolOutputText,
+  isVerificationCommand,
+  STALE_VERIFICATION_CUSTOM_TYPE,
+} from "./verification-guard.ts";
 
 const CHARS_PER_ESTIMATED_TOKEN = 4;
 const LIVE_UPDATE_INTERVAL_MS = 200;
@@ -78,6 +86,8 @@ export default function modelInfo(pi: ExtensionAPI) {
   const resourceMeter = createResourceMeterTracker();
   const staleVerification = createStaleVerificationTracker();
   const thrashSensor = createThrashSensorTracker();
+  const verificationDelta = createVerificationDeltaTracker();
+  const pendingShellCommands = new Map<string, string>();
   const turn0ShellObservations = new Map<string, Turn0ShellObservation>();
   const turn0FailedEdits = new Map<string, Turn0EditFailureObservation>();
   let runStartedAt: number | null = null;
@@ -138,6 +148,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     resourceMeter.reset();
     staleVerification.reset();
     thrashSensor.reset();
+    verificationDelta.reset();
+    pendingShellCommands.clear();
     turn0ShellObservations.clear();
     turn0FailedEdits.clear();
     runStartedAt = null;
@@ -321,12 +333,46 @@ export default function modelInfo(pi: ExtensionAPI) {
   pi.on("tool_call", (event, ctx) => {
     staleVerification.observeToolCall(event);
     thrashSensor.observeToolCall(event, ctx?.cwd);
+    if (
+      (event.toolName === "bash" || event.toolName === "powershell") &&
+      event.input &&
+      typeof event.input === "object" &&
+      typeof (event.input as { command?: unknown }).command === "string"
+    ) {
+      pendingShellCommands.set(
+        event.toolCallId,
+        (event.input as { command: string }).command,
+      );
+    }
     return undefined;
   });
 
   pi.on("tool_result", (event, ctx) => {
-    staleVerification.observeToolResult(event);
-    thrashSensor.observeToolResult(event);
+    const shellCmd = pendingShellCommands.get(event.toolCallId);
+    pendingShellCommands.delete(event.toolCallId);
+
+    let verificationEvidence: VerificationEvidence | undefined;
+    let verificationNotice: string | undefined;
+    if (
+      (event.toolName === "bash" || event.toolName === "powershell") &&
+      shellCmd &&
+      isVerificationCommand(shellCmd)
+    ) {
+      const scopeKey = `${ctx.cwd ?? ""}::${normalizeCommandKey(shellCmd, event.toolName) ?? shellCmd.trim()}`;
+      verificationEvidence = analyzeVerificationExecution({
+        command: shellCmd,
+        scopeKey,
+        isError: Boolean(event.isError),
+        exitCode: extractShellExitCode(event),
+        rawOutput: extractToolOutputText(event),
+      });
+      if (event.parentToolCallId === undefined) {
+        verificationNotice = verificationDelta.observe(verificationEvidence);
+      }
+    }
+
+    staleVerification.observeToolResult(event, verificationEvidence);
+    thrashSensor.observeToolResult(event, verificationEvidence);
     // Observe shell/codemode and failed-edit metadata read-only; never mutate tool_result directly
     // so structuredContent (e.g. codemode), TUI renderers/edit.js deduplication, and raw JSONL remain intact.
     if (
@@ -378,6 +424,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         ...(exitCode !== undefined ? { exitCode } : {}),
         ...(rescuedHeadBlock ? { rescuedHeadBlock } : {}),
         ...(fullOutputPath ? { fullOutputPath } : {}),
+        ...(verificationNotice ? { verificationNotice } : {}),
       });
     } else if (
       event.parentToolCallId === undefined &&
@@ -401,25 +448,51 @@ export default function modelInfo(pi: ExtensionAPI) {
       }
     } else if (
       event.parentToolCallId === undefined &&
-      event.toolName === "write" &&
+      (event.toolName === "write" ||
+        event.toolName === "edit" ||
+        event.toolName === "agent") &&
       !event.isError &&
       turn0FailedEdits.size > 0
     ) {
-      const writtenPath =
-        typeof (event.input as { path?: unknown } | undefined)?.path ===
-        "string"
-          ? path.resolve(
-              ctx.cwd,
-              (event.input as { path: string }).path.replace(/^@+/u, ""),
-            )
-          : undefined;
-      if (writtenPath) {
+      const overwrittenAbsPaths = new Set<string>();
+      if (event.toolName === "write" || event.toolName === "edit") {
+        const rawPath = (event.input as { path?: unknown } | undefined)?.path;
+        if (typeof rawPath === "string") {
+          overwrittenAbsPaths.add(
+            path.resolve(ctx.cwd, rawPath.replace(/^@+/u, "")),
+          );
+        }
+      } else if (event.toolName === "agent") {
+        const details = event.details as
+          | {
+              op?: unknown;
+              applied?: unknown;
+              dryRun?: unknown;
+              target?: unknown;
+              touchedPaths?: unknown;
+            }
+          | undefined;
+        if (
+          details?.op === "apply" &&
+          details.applied === true &&
+          details.dryRun !== true &&
+          (details.target === undefined || details.target === "parent") &&
+          Array.isArray(details.touchedPaths)
+        ) {
+          for (const tp of details.touchedPaths) {
+            if (typeof tp === "string") {
+              overwrittenAbsPaths.add(path.resolve(ctx.cwd, tp));
+            }
+          }
+        }
+      }
+      if (overwrittenAbsPaths.size > 0) {
         for (const [callId, failed] of turn0FailedEdits) {
           const targetPath =
             typeof failed.input.path === "string"
               ? path.resolve(ctx.cwd, failed.input.path.replace(/^@+/u, ""))
               : undefined;
-          if (targetPath === writtenPath) {
+          if (targetPath && overwrittenAbsPaths.has(targetPath)) {
             turn0FailedEdits.set(callId, {
               ...failed,
               overwrittenInSameTurn: true,
@@ -519,6 +592,21 @@ export default function modelInfo(pi: ExtensionAPI) {
         !isBoundChildSessionManager(ctx.sessionManager) &&
         activeTools.includes("agent");
 
+      const modelCost = (
+        ctx.model as
+          | { cost?: { input?: number; cacheRead?: number } }
+          | undefined
+      )?.cost;
+      const cacheReadCostRatio =
+        modelCost &&
+        typeof modelCost.input === "number" &&
+        modelCost.input > 0 &&
+        typeof modelCost.cacheRead === "number" &&
+        modelCost.cacheRead > 0 &&
+        modelCost.cacheRead < modelCost.input
+          ? modelCost.cacheRead / modelCost.input
+          : undefined;
+
       const folding =
         Array.isArray(event.context?.contextEntries) &&
         Array.isArray(event.toolResultEntryIds)
@@ -536,6 +624,9 @@ export default function modelInfo(pi: ExtensionAPI) {
               contextWindow: state.contextWindow,
               reserveTokens: effectiveReserveTokens,
               compactionEnabled: effectiveCompactionEnabled,
+              ...(cacheReadCostRatio !== undefined
+                ? { cacheReadCostRatio }
+                : {}),
             })
           : {
               edits: [],
@@ -564,8 +655,8 @@ export default function modelInfo(pi: ExtensionAPI) {
         turnIndex: event.turnIndex,
         canUseAgentTool,
         currentModelKey: modelKey,
-        roleModels: canUseAgentTool
-          ? loadSetupConfig().subagents.roleModels
+        getRoleModels: canUseAgentTool
+          ? () => loadSetupConfig().subagents.roleModels
           : undefined,
       });
 
@@ -643,6 +734,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     resourceMeter.reset();
     staleVerification.reset();
     thrashSensor.reset();
+    verificationDelta.reset();
+    pendingShellCommands.clear();
     cachedLedger = undefined;
     syncSessionMetrics(ctx);
     refresh(ctx);
@@ -769,6 +862,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     resourceMeter.reset();
     staleVerification.reset();
     thrashSensor.reset();
+    verificationDelta.reset();
+    pendingShellCommands.clear();
     turn0ShellObservations.clear();
     turn0FailedEdits.clear();
     runStartedAt = null;

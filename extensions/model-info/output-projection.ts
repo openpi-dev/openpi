@@ -82,18 +82,20 @@ const MIN_RUN_LINES_TO_GROUP = 8;
 const RUN_KEEP_HEAD_EXAMPLES = 2;
 const RUN_KEEP_TAIL_EXAMPLES = 1;
 
+const ANSI_CSI_RE = /\x1b\[[0-9;]*[A-Za-z]/gu;
+
 const HIGH_SIGNAL_LINE_RE =
-  /\b(?:error|err!|fail|failed|failure|fatal|panic|exception|assert|assertionerror|typeerror|referenceerror|syntaxerror|rangeerror|uncaught|segfault|enoent|eacces|eperm|econnrefused|timed?\s*out|expected|actual|caused\s+by|mismatch)\b|\b(?:exit|rc|exit_code|returncode)\s*[:=]\s*[1-9]\d*\b|\b(?:status|status_code|http|http_status|code)\s*[:=]\s*(?![23]\d{2}\b)[1-9]\d*\b|HTTP\/\d(?:\.\d)?\s+[45]\d{2}\b|^(?:npm\s+ERR!|error\[E\d+\]|FAIL\s|✖\s|✗\s|<{7}\s|={7}$|>{7}\s|@@\s)/iu;
+  /\b(?:error|err!|fail|failed|failure|fatal|panic|exception|assert|assertionerror|typeerror|referenceerror|syntaxerror|rangeerror|uncaught|segfault|enoent|eacces|eperm|econnrefused|timed?\s*out|expected|actual|caused\s+by|mismatch)\b|\b(?:no tests? found|no test files? found|no test suite found|ran 0 tests|collected 0 items|no tests ran)\b|(?:^|[\s{,])["']?(?:exit|rc|exit_code|returncode)["']?\s*[:=]\s*["']?[1-9]\d*\b|(?:^|[\s{,])["']?(?:status|status_code|http|http_status|code)["']?\s*[:=]\s*["']?(?![23]\d{2}\b)[1-9]\d*\b|(?:^|[\s{,])["']?(?:ok|success)["']?\s*:\s*false\b|HTTP\/\d(?:\.\d)?\s+[45]\d{2}\b|^(?:npm\s+ERR!|error\[E\d+\]|FAIL\s|not\s+ok\b|Bail\s+out!|1\.\.0\b|✖\s|✗\s|✕\s|<{7}\s|={7}$|>{7}\s|@@\s)/iu;
 
 const SEMANTIC_STATUS_VALUE_RE =
-  /(\b(?:status|status_code|http|http_status|code|exit|rc|exit_code|returncode)\s*[:=]\s*|HTTP\/\d(?:\.\d)?\s+)(\d+)/giu;
+  /((?:^|[\s{,])["']?(?:status|status_code|http|http_status|code|exit|rc|exit_code|returncode)["']?\s*[:=]\s*["']?|HTTP\/\d(?:\.\d)?\s+)(\d+)/giu;
 
 function formatKiB(chars: number) {
   return `${(chars / 1024).toFixed(1)} KiB`;
 }
 
 export function normalizeLineTemplate(line: string): string {
-  const trimmed = line.trim();
+  const trimmed = line.replace(ANSI_CSI_RE, "").trim();
   if (!trimmed) return "";
   // Protect semantic status/exit code values before masking generic numeric counters/IDs.
   const statusTokens: string[] = [];
@@ -123,7 +125,7 @@ export function normalizeLineTemplate(line: string): string {
 }
 
 export function isHighSignalDiagnosticLine(line: string): boolean {
-  return HIGH_SIGNAL_LINE_RE.test(line.trim());
+  return HIGH_SIGNAL_LINE_RE.test(line.replace(ANSI_CSI_RE, "").trim());
 }
 
 export interface Turn0ShellObservation {
@@ -131,6 +133,7 @@ export interface Turn0ShellObservation {
   readonly exitCode?: number;
   readonly rescuedHeadBlock?: string;
   readonly fullOutputPath?: string;
+  readonly verificationNotice?: string;
 }
 
 const MAX_RESCUED_LINES = 24;
@@ -269,13 +272,15 @@ export function rescueTruncatedShellHead(options: {
   return `${RESCUED_HEAD_MARKER} 1-${omittedEndLine} before 50.0KB tail truncation${moreHint}${pathHint}:]\n${rendered.join("\n")}`;
 }
 
-const KV_PAIR_RE = /\b([A-Za-z_][A-Za-z0-9_.-]{0,31})=([^\s,;\]]+)/gu;
+const KV_OR_JSON_PAIR_RE =
+  /\b([A-Za-z_][A-Za-z0-9_.-]{0,31})=([^\s,;\]]+)|"([A-Za-z_][A-Za-z0-9_.-]{0,31})"\s*:\s*("[^"\n]{0,48}"|-?\d+(?:\.\d+)?|true|false|null)\b/gu;
 
 /**
  * Selects up to 2 interior lines in `[interiorStart, interiorEnd)` that expose a
- * low-cardinality rare value (e.g. `rows=0` amidst 999 `rows=1`) or a non-monotonic
- * numerical spike (`>= 5x` median, e.g. `p99_ms=9100` amidst `p99_ms=18`), while
- * ignoring high-cardinality counters/timestamps.
+ * low-cardinality rare value (e.g. `rows=0` or `"rows":0` amidst 999 `rows=1`),
+ * a sudden drop-to-zero amidst positive values, or a non-monotonic numerical spike
+ * (`>= 5x` median, e.g. `p99_ms=9100` amidst `p99_ms=18`), while ignoring
+ * high-cardinality counters/timestamps.
  */
 function selectRunAnomalyIndices(
   lines: readonly string[],
@@ -301,24 +306,34 @@ function selectRunAnomalyIndices(
     maxInteriorVal: number;
     maxInteriorIdx: number;
     maxEdgeVal: number;
+    minInteriorVal: number;
+    minInteriorIdx: number;
+    minEdgeVal: number;
   }
 
   const keyStats = new Map<string, KeySlotStats>();
   for (let idx = runStart; idx < runEnd; idx++) {
-    const line = lines[idx]!;
-    if (!line || line.length > 1024) continue;
+    const rawLine = lines[idx]!;
+    if (!rawLine || rawLine.length > 1024) continue;
+    const line = rawLine.includes("\x1b[")
+      ? rawLine.replace(ANSI_CSI_RE, "")
+      : rawLine;
     const isEdge = idx < interiorStart || idx >= interiorEnd;
-    KV_PAIR_RE.lastIndex = 0;
+    KV_OR_JSON_PAIR_RE.lastIndex = 0;
     let pairsSeen = 0;
-    let m = KV_PAIR_RE.exec(line);
+    let m = KV_OR_JSON_PAIR_RE.exec(line);
     while (m !== null && pairsSeen < 16) {
       pairsSeen += 1;
-      const key = m[1]!;
-      const val = m[2]!;
+      const key = (m[1] ?? m[3])!;
+      const rawVal = (m[2] ?? m[4])!;
+      const val =
+        rawVal.length >= 2 && rawVal.startsWith('"') && rawVal.endsWith('"')
+          ? rawVal.slice(1, -1)
+          : rawVal;
       let st = keyStats.get(key);
       if (!st) {
         if (keyStats.size >= 24) {
-          m = KV_PAIR_RE.exec(line);
+          m = KV_OR_JSON_PAIR_RE.exec(line);
           continue;
         }
         st = {
@@ -330,6 +345,9 @@ function selectRunAnomalyIndices(
           maxInteriorVal: Number.NEGATIVE_INFINITY,
           maxInteriorIdx: -1,
           maxEdgeVal: Number.NEGATIVE_INFINITY,
+          minInteriorVal: Number.POSITIVE_INFINITY,
+          minInteriorIdx: -1,
+          minEdgeVal: Number.POSITIVE_INFINITY,
         };
         keyStats.set(key, st);
       }
@@ -351,7 +369,7 @@ function selectRunAnomalyIndices(
       }
 
       const num = Number(val);
-      if (Number.isFinite(num) && val.length <= 20) {
+      if (val.length > 0 && Number.isFinite(num) && val.length <= 20) {
         if (st.prevNumeric !== null && num < st.prevNumeric) {
           st.monotonicIncreasing = false;
         }
@@ -361,13 +379,20 @@ function selectRunAnomalyIndices(
         }
         if (isEdge) {
           if (num > st.maxEdgeVal) st.maxEdgeVal = num;
-        } else if (num > st.maxInteriorVal) {
-          st.maxInteriorVal = num;
-          st.maxInteriorIdx = idx;
+          if (num < st.minEdgeVal) st.minEdgeVal = num;
+        } else {
+          if (num > st.maxInteriorVal) {
+            st.maxInteriorVal = num;
+            st.maxInteriorIdx = idx;
+          }
+          if (num < st.minInteriorVal) {
+            st.minInteriorVal = num;
+            st.minInteriorIdx = idx;
+          }
         }
       }
 
-      m = KV_PAIR_RE.exec(line);
+      m = KV_OR_JSON_PAIR_RE.exec(line);
     }
   }
 
@@ -394,15 +419,12 @@ function selectRunAnomalyIndices(
       }
     }
 
-    // 2. Non-monotonic numerical spike outlier (`>= 5x` median)
-    if (
-      !st.monotonicIncreasing &&
-      st.numericValues.length >= 8 &&
-      st.maxInteriorIdx >= interiorStart
-    ) {
+    // 2. Non-monotonic numerical spike outlier (`>= 5x` median) or sudden drop-to-zero
+    if (!st.monotonicIncreasing && st.numericValues.length >= 8) {
       const sorted = [...st.numericValues].sort((a, b) => a - b);
       const median = sorted[Math.floor(sorted.length / 2)]!;
       if (
+        st.maxInteriorIdx >= interiorStart &&
         median >= 0 &&
         st.maxInteriorVal - median > 10 &&
         st.maxInteriorVal >= Math.max(1, median) * 5 &&
@@ -411,6 +433,17 @@ function selectRunAnomalyIndices(
         candidates.push({
           idx: st.maxInteriorIdx,
           score: 500 + Math.min(400, st.maxInteriorVal / Math.max(1, median)),
+        });
+      }
+      if (
+        st.minInteriorIdx >= interiorStart &&
+        st.minInteriorVal === 0 &&
+        st.minEdgeVal > 0 &&
+        median >= 1
+      ) {
+        candidates.push({
+          idx: st.minInteriorIdx,
+          score: 850,
         });
       }
     }

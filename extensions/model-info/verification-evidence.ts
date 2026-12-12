@@ -1,0 +1,782 @@
+export type VerificationKind = "test" | "typecheck" | "lint" | "check";
+
+export type VerificationOutcome =
+  | "passed"
+  | "failed"
+  | "zero-tests"
+  | "all-skipped"
+  | "collection-only"
+  | "cancelled"
+  | "unknown";
+
+export interface VerificationCounts {
+  readonly passed: number;
+  readonly failed: number;
+  readonly skipped: number;
+}
+
+export interface VerificationEvidence {
+  readonly command: string;
+  readonly scopeKey: string;
+  readonly kind: VerificationKind;
+  readonly exitCode?: number;
+  readonly isError: boolean;
+  readonly outcome: VerificationOutcome;
+  readonly counts?: VerificationCounts;
+  readonly failingCases: readonly string[];
+  readonly passingCases: readonly string[];
+  readonly failureFingerprint?: string;
+  readonly anomalyNotice?: string;
+}
+
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/gu;
+
+const COLLECTION_ONLY_FLAG_RE =
+  /(?:^|\s)(?:--collect-only|--co|--listTests|--list-tests|--no-run|--version|-V|--help|-h)(?=\s|$)/u;
+
+const EXPLICIT_ZERO_TESTS_RE =
+  /(?:\bNo test files found\b|\bNo tests found\b|\bNo test suite found\b|\bRan 0 tests\b|\bcollected 0 items\b|\bno tests ran in\b|^1\.\.0\s*(?:#.*)?$)/imu;
+
+const LINT_OR_TYPECHECK_NO_FILES_RE =
+  /(?:\bNo files matched\b|\bNo files found\b|\bNothing to check\b)/iu;
+
+const DURATION_SUFFIX_RE = /\s*\(\s*\d+(?:\.\d+)?\s*(?:ms|s|m|sec)\s*\)\s*$/iu;
+
+const NODE_EMPTY_TAP_PLAN_RE = /^TAP version \d+\s*\n1\.\.0\s*$/imu;
+
+const TEST_FILE_ONLY_CASE_RE =
+  /\.(?:test|spec)\.(?:m?js|cjs|m?ts|cts|jsx|tsx)$/iu;
+
+function hasOnlyFileWrapperPasses(passingCases: readonly string[]): boolean {
+  return (
+    passingCases.length === 0 ||
+    passingCases.every((name) => TEST_FILE_ONLY_CASE_RE.test(name))
+  );
+}
+
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI_ESCAPE_RE, "");
+}
+
+export function classifyVerificationKind(command: string): VerificationKind {
+  const clean = command.trim();
+  if (
+    /\b(?:tsc|mypy|pyright|typecheck)\b|\bcargo\s+check\b|\bgo\s+vet\b/iu.test(
+      clean,
+    )
+  ) {
+    return "typecheck";
+  }
+  if (/\b(?:biome|eslint|ruff)\b|\brun\s+lint\b/iu.test(clean)) {
+    return "lint";
+  }
+  if (
+    /\b(?:bun|npm|pnpm|yarn|make)\s+(?:run\s+)?check(?::\S+)?(?=\s|$)/iu.test(
+      clean,
+    )
+  ) {
+    return "check";
+  }
+  return "test";
+}
+
+export function hasNonExecutingVerificationFlag(
+  command: string,
+  kind: VerificationKind,
+): boolean {
+  if (kind !== "test" && kind !== "check") {
+    return /(?:^|\s)(?:--version|-V|--help|-h)(?=\s|$)/u.test(command);
+  }
+  return COLLECTION_ONLY_FLAG_RE.test(command);
+}
+
+function normalizeCaseName(raw: string): string {
+  return raw
+    .replace(DURATION_SUFFIX_RE, "")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .slice(0, 140);
+}
+
+function parseTestCountsAndCases(cleanText: string): {
+  counts?: VerificationCounts;
+  failingCases: string[];
+  passingCases: string[];
+  sawZeroBanner: boolean;
+} {
+  const lines = cleanText.split("\n");
+  let sawCounts = false;
+  let totalPassed = 0;
+  let totalFailed = 0;
+  let totalSkipped = 0;
+
+  let nodeTests: number | undefined;
+  let nodePass: number | undefined;
+  let nodeFail: number | undefined;
+  let nodeSkip = 0;
+
+  let bunPass: number | undefined;
+  let bunFail: number | undefined;
+  let bunSkip = 0;
+  let sawBunRanBanner = false;
+
+  let goOkPackages = 0;
+  let goFailPackages = 0;
+  let goNoTestPackages = 0;
+
+  let mochaPass: number | undefined;
+  let mochaFail = 0;
+  let mochaPending = 0;
+
+  const failingSet = new Set<string>();
+  const passingSet = new Set<string>();
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    // 1. Compiler / typecheck diagnostics (`path:line:col - error TS1234: msg` or `path(line,col): error TS1234: msg`)
+    const tsMatch =
+      /^([^\s:(]+)[(:](\d+)[,:]\d+\)?\s*(?:-\s*)?error\s+(TS\d+):\s*(.+)$/u.exec(
+        line,
+      );
+    if (tsMatch) {
+      const id = normalizeCaseName(
+        `${tsMatch[1]}:${tsMatch[2]} ${tsMatch[3]} ${tsMatch[4]}`,
+      );
+      if (failingSet.size < 512) failingSet.add(id);
+      continue;
+    }
+
+    // 2. Node `node --test` TAP / spec summary lines
+    const nodeSummary =
+      /^(?:#|ℹ)\s+(tests|pass|fail|skipped|todo)\s+(\d+)$/u.exec(line);
+    if (nodeSummary) {
+      const key = nodeSummary[1]!;
+      const val = Number(nodeSummary[2]);
+      if (key === "tests") nodeTests = val;
+      else if (key === "pass") nodePass = val;
+      else if (key === "fail") nodeFail = val;
+      else if (key === "skipped" || key === "todo") nodeSkip += val;
+      continue;
+    }
+
+    // 3. Cargo test summary (`test result: ok. 14 passed; 0 failed; 0 ignored; ...`)
+    const cargoSummary =
+      /^test result:\s*(?:ok|FAILED)\.\s*(\d+)\s+passed;\s*(\d+)\s+failed;\s*(\d+)\s+ignored\b/u.exec(
+        line,
+      );
+    if (cargoSummary) {
+      sawCounts = true;
+      totalPassed += Number(cargoSummary[1]);
+      totalFailed += Number(cargoSummary[2]);
+      totalSkipped += Number(cargoSummary[3]);
+      continue;
+    }
+
+    // 4. Vitest / Jest `Tests:` or `Tests ` summary line
+    if (
+      /^Tests:?\s+/u.test(line) &&
+      /\b(?:passed|failed|skipped|todo)\b/iu.test(line)
+    ) {
+      const p = /(\d+)\s+passed\b/iu.exec(line);
+      const f = /(\d+)\s+failed\b/iu.exec(line);
+      const s = /(\d+)\s+skipped\b/iu.exec(line);
+      const t = /(\d+)\s+todo\b/iu.exec(line);
+      if (p || f || s || t) {
+        sawCounts = true;
+        totalPassed += p ? Number(p[1]) : 0;
+        totalFailed += f ? Number(f[1]) : 0;
+        totalSkipped += (s ? Number(s[1]) : 0) + (t ? Number(t[1]) : 0);
+        continue;
+      }
+    }
+
+    // 5. Pytest summary banner (`=== 2 failed, 10 passed, 1 skipped in 0.42s ===`)
+    if (/^=+.+\bin\s+\d+(?:\.\d+)?s\b.*=+$/u.test(line)) {
+      const p = /(\d+)\s+passed\b/iu.exec(line);
+      const f = /(\d+)\s+(?:failed|error|errors)\b/iu.exec(line);
+      const s = /(\d+)\s+skipped\b/iu.exec(line);
+      if (p || f || s) {
+        sawCounts = true;
+        totalPassed += p ? Number(p[1]) : 0;
+        totalFailed += f ? Number(f[1]) : 0;
+        totalSkipped += s ? Number(s[1]) : 0;
+        continue;
+      }
+    }
+
+    // 6. Bun test summary (`12 pass`, `1 fail`, `Ran 13 tests across 2 files.`)
+    if (/^Ran\s+\d+\s+tests?\s+across\s+\d+\s+files?/u.test(line)) {
+      sawBunRanBanner = true;
+      continue;
+    }
+    const bunLine = /^(\d+)\s+(pass|fail|skip|todo)$/u.exec(line);
+    if (bunLine) {
+      const val = Number(bunLine[1]);
+      const kind = bunLine[2]!;
+      if (kind === "pass") bunPass = (bunPass ?? 0) + val;
+      else if (kind === "fail") bunFail = (bunFail ?? 0) + val;
+      else bunSkip += val;
+      continue;
+    }
+
+    // 7. Mocha summary (`12 passing (34ms)`, `2 pending`, `1 failing`)
+    const mochaPassMatch = /^(\d+)\s+passing\b/u.exec(line);
+    if (mochaPassMatch) {
+      mochaPass = (mochaPass ?? 0) + Number(mochaPassMatch[1]);
+      continue;
+    }
+    const mochaPendingMatch = /^(\d+)\s+pending\b/u.exec(line);
+    if (mochaPendingMatch) {
+      mochaPending += Number(mochaPendingMatch[1]);
+      continue;
+    }
+    const mochaFailMatch = /^(\d+)\s+failing\b/u.exec(line);
+    if (mochaFailMatch) {
+      mochaFail += Number(mochaFailMatch[1]);
+      continue;
+    }
+
+    // 8. Go package lines
+    if (/^ok\s+\S+/u.test(line)) {
+      goOkPackages += 1;
+    } else if (
+      /^FAIL\s+\S+/u.test(line) &&
+      !line.includes(".test.") &&
+      !line.includes(".spec.")
+    ) {
+      goFailPackages += 1;
+    } else if (/^\?\s+\S+\s+\[no test files\]/u.test(line)) {
+      goNoTestPackages += 1;
+    }
+
+    // 9. Individual case extraction (TAP, Node/Vitest/Jest/Bun/Pytest/Cargo/Go)
+    const tapFail = /^not ok\s+\d+\s*(?:-\s*)?(.+)$/u.exec(line);
+    if (tapFail) {
+      const name = normalizeCaseName(
+        tapFail[1]!.replace(/\s+#\s*(?:SKIP|TODO).*$/iu, ""),
+      );
+      if (
+        !/#\s*(?:SKIP|TODO)\b/iu.test(tapFail[1]!) &&
+        name &&
+        failingSet.size < 512
+      ) {
+        failingSet.add(name);
+      }
+      continue;
+    }
+    const tapPass = /^ok\s+\d+\s*(?:-\s*)?(.+)$/u.exec(line);
+    if (tapPass) {
+      if (!/#\s*(?:SKIP|TODO)\b/iu.test(tapPass[1]!)) {
+        const name = normalizeCaseName(tapPass[1]!);
+        if (name && passingSet.size < 512) passingSet.add(name);
+      }
+      continue;
+    }
+
+    const bulletFail = /^(?:✖|✗|✕|×|\(fail\))\s+(.+)$/u.exec(line);
+    if (bulletFail) {
+      const name = normalizeCaseName(bulletFail[1]!);
+      if (name && !name.startsWith("failing tests:") && failingSet.size < 512) {
+        failingSet.add(name);
+      }
+      continue;
+    }
+    const bulletPass = /^(?:✔|✓|\(pass\))\s+(.+)$/u.exec(line);
+    if (bulletPass) {
+      const name = normalizeCaseName(bulletPass[1]!);
+      if (name && passingSet.size < 512) passingSet.add(name);
+      continue;
+    }
+
+    const pytestCase = /^(FAILED|PASSED)\s+(\S+::\S+)/u.exec(line);
+    if (pytestCase) {
+      const name = normalizeCaseName(pytestCase[2]!);
+      if (pytestCase[1] === "FAILED") {
+        if (failingSet.size < 512) failingSet.add(name);
+      } else if (passingSet.size < 512) {
+        passingSet.add(name);
+      }
+      continue;
+    }
+
+    const cargoCase = /^test\s+(\S+)\s+\.\.\.\s+(ok|FAILED)$/u.exec(line);
+    if (cargoCase) {
+      const name = normalizeCaseName(cargoCase[1]!);
+      if (cargoCase[2] === "FAILED") {
+        if (failingSet.size < 512) failingSet.add(name);
+      } else if (passingSet.size < 512) {
+        passingSet.add(name);
+      }
+      continue;
+    }
+
+    const goCase = /^---\s+(FAIL|PASS):\s+(\S+)/u.exec(line);
+    if (goCase) {
+      const name = normalizeCaseName(goCase[2]!);
+      if (goCase[1] === "FAIL") {
+        if (failingSet.size < 512) failingSet.add(name);
+      } else if (passingSet.size < 512) {
+        passingSet.add(name);
+      }
+    }
+  }
+
+  if (
+    nodePass !== undefined ||
+    nodeFail !== undefined ||
+    nodeTests !== undefined
+  ) {
+    sawCounts = true;
+    totalPassed += nodePass ?? 0;
+    totalFailed += nodeFail ?? 0;
+    totalSkipped += nodeSkip;
+  }
+  if (sawBunRanBanner || (bunPass !== undefined && bunFail !== undefined)) {
+    sawCounts = true;
+    totalPassed += bunPass ?? 0;
+    totalFailed += bunFail ?? 0;
+    totalSkipped += bunSkip;
+  }
+  if (mochaPass !== undefined) {
+    sawCounts = true;
+    totalPassed += mochaPass;
+    totalFailed += mochaFail;
+    totalSkipped += mochaPending;
+  }
+  if (
+    !sawCounts &&
+    (goOkPackages > 0 || goFailPackages > 0 || goNoTestPackages > 0)
+  ) {
+    sawCounts = true;
+    totalPassed += goOkPackages;
+    totalFailed += goFailPackages;
+  }
+
+  const sawZeroBanner =
+    EXPLICIT_ZERO_TESTS_RE.test(cleanText) ||
+    (goNoTestPackages > 0 && goOkPackages === 0 && goFailPackages === 0) ||
+    (nodeTests === 0 && (nodePass ?? 0) === 0 && (nodeFail ?? 0) === 0);
+
+  return {
+    ...(sawCounts
+      ? {
+          counts: {
+            passed: totalPassed,
+            failed: totalFailed,
+            skipped: totalSkipped,
+          },
+        }
+      : {}),
+    failingCases: [...failingSet],
+    passingCases: [...passingSet],
+    sawZeroBanner,
+  };
+}
+
+function buildFailureFingerprint(
+  failingCases: readonly string[],
+  cleanText: string,
+): string | undefined {
+  if (failingCases.length > 0) {
+    return [...failingCases].sort().slice(0, 16).join(" | ");
+  }
+  const lines = cleanText.split("\n");
+  const keyDiag: string[] = [];
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (
+      /\b(?:error|fail|failed|assertionerror|typeerror|referenceerror|syntaxerror|panic)\b/iu.test(
+        trimmed,
+      )
+    ) {
+      // Normalize timestamps/temp dirs/durations only; preserve HTTP/status/expected numbers!
+      const stable = trimmed
+        .replace(DURATION_SUFFIX_RE, "")
+        .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b/gu, "<ts>")
+        .replace(/\s+/gu, " ")
+        .slice(0, 160);
+      keyDiag.push(stable);
+      if (keyDiag.length >= 3) break;
+    }
+  }
+  return keyDiag.length > 0 ? keyDiag.join(" || ") : undefined;
+}
+
+/**
+ * Computes canonical `VerificationEvidence` from a shell verification command
+ * and its raw tool execution output.
+ *
+ * When `rawOutput` is `undefined` (e.g. lightweight unit test stubs that do not
+ * supply tool output text), preserves exit-code semantics unless the command
+ * itself carries non-executing flags (`--collect-only`, `--listTests`, etc.).
+ */
+export function analyzeVerificationExecution(options: {
+  readonly command: string;
+  readonly scopeKey: string;
+  readonly isError: boolean;
+  readonly exitCode?: number;
+  readonly rawOutput?: string;
+  readonly aborted?: boolean;
+}): VerificationEvidence {
+  const { command, scopeKey, isError, exitCode, rawOutput, aborted } = options;
+  const kind = classifyVerificationKind(command);
+
+  if (aborted) {
+    return {
+      command,
+      scopeKey,
+      kind,
+      exitCode,
+      isError,
+      outcome: "cancelled",
+      failingCases: [],
+      passingCases: [],
+    };
+  }
+
+  if (hasNonExecutingVerificationFlag(command, kind)) {
+    return {
+      command,
+      scopeKey,
+      kind,
+      exitCode,
+      isError,
+      outcome: "collection-only",
+      failingCases: [],
+      passingCases: [],
+      anomalyNotice:
+        "[verification] command listed/collected without executing assertions; modified files remain unverified.",
+    };
+  }
+
+  const cleanText = rawOutput !== undefined ? stripAnsi(rawOutput) : undefined;
+  const parsed =
+    cleanText !== undefined
+      ? parseTestCountsAndCases(cleanText)
+      : { failingCases: [], passingCases: [], sawZeroBanner: false };
+
+  // Pytest exit code 5 specifically means "No tests were collected".
+  if (
+    exitCode === 5 &&
+    (parsed.sawZeroBanner || /\bpytest\b|\bpy\.test\b/iu.test(command))
+  ) {
+    return {
+      command,
+      scopeKey,
+      kind,
+      exitCode,
+      isError,
+      outcome: "zero-tests",
+      ...(parsed.counts ? { counts: parsed.counts } : {}),
+      failingCases: [],
+      passingCases: [],
+      anomalyNotice:
+        "[verification] exit 5 · 0 tests collected/executed; modified files remain unverified.",
+    };
+  }
+
+  const exitZero = !isError && (exitCode === undefined || exitCode === 0);
+  if (!exitZero) {
+    const fingerprint =
+      cleanText !== undefined
+        ? buildFailureFingerprint(parsed.failingCases, cleanText)
+        : undefined;
+    return {
+      command,
+      scopeKey,
+      kind,
+      exitCode,
+      isError,
+      outcome: "failed",
+      ...(parsed.counts ? { counts: parsed.counts } : {}),
+      failingCases: parsed.failingCases,
+      passingCases: parsed.passingCases,
+      ...(fingerprint ? { failureFingerprint: fingerprint } : {}),
+    };
+  }
+
+  // Exit 0 path: verify assertions actually ran when output text was observed!
+  if (cleanText !== undefined) {
+    if (
+      (kind === "typecheck" || kind === "lint") &&
+      LINT_OR_TYPECHECK_NO_FILES_RE.test(cleanText)
+    ) {
+      return {
+        command,
+        scopeKey,
+        kind,
+        exitCode,
+        isError,
+        outcome: "zero-tests",
+        failingCases: [],
+        passingCases: [],
+        anomalyNotice:
+          "[verification] exit 0 · 0 files matched check target; modified files remain unverified.",
+      };
+    }
+
+    if (kind === "test" || kind === "check") {
+      // Node v22 `node --test --test-name-pattern=NONEXISTENT file.test.mjs` prints
+      // `TAP version 13\n1..0` for the empty inner subtest plan while wrapping the file
+      // itself as `ok 1 - .../file.test.mjs` (`# tests 1 / # pass 1`)!
+      if (
+        NODE_EMPTY_TAP_PLAN_RE.test(cleanText) &&
+        hasOnlyFileWrapperPasses(parsed.passingCases)
+      ) {
+        return {
+          command,
+          scopeKey,
+          kind,
+          exitCode,
+          isError,
+          outcome: "zero-tests",
+          ...(parsed.counts ? { counts: parsed.counts } : {}),
+          failingCases: [],
+          passingCases: [],
+          anomalyNotice:
+            "[verification] exit 0 · 0 tests executed (test-name filter matched 0 subtests; modified files remain unverified).",
+        };
+      }
+      if (parsed.counts) {
+        if (parsed.counts.failed > 0) {
+          const fingerprint = buildFailureFingerprint(
+            parsed.failingCases,
+            cleanText,
+          );
+          return {
+            command,
+            scopeKey,
+            kind,
+            exitCode,
+            isError,
+            outcome: "failed",
+            counts: parsed.counts,
+            failingCases: parsed.failingCases,
+            passingCases: parsed.passingCases,
+            ...(fingerprint ? { failureFingerprint: fingerprint } : {}),
+            anomalyNotice: `[verification] exit 0 despite ${parsed.counts.failed} reported test failure(s); check runner exit-code handling.`,
+          };
+        }
+        if (parsed.counts.passed === 0 && parsed.counts.skipped > 0) {
+          return {
+            command,
+            scopeKey,
+            kind,
+            exitCode,
+            isError,
+            outcome: "all-skipped",
+            counts: parsed.counts,
+            failingCases: [],
+            passingCases: [],
+            anomalyNotice: `[verification] exit 0 · 0 passing assertions (${parsed.counts.skipped} skipped/todo); modified files remain unverified.`,
+          };
+        }
+        if (parsed.counts.passed === 0 && parsed.counts.skipped === 0) {
+          return {
+            command,
+            scopeKey,
+            kind,
+            exitCode,
+            isError,
+            outcome: "zero-tests",
+            counts: parsed.counts,
+            failingCases: [],
+            passingCases: [],
+            anomalyNotice:
+              "[verification] exit 0 · 0 tests executed (filter/target matched no cases); modified files remain unverified.",
+          };
+        }
+      } else if (parsed.sawZeroBanner && parsed.passingCases.length === 0) {
+        return {
+          command,
+          scopeKey,
+          kind,
+          exitCode,
+          isError,
+          outcome: "zero-tests",
+          failingCases: [],
+          passingCases: [],
+          anomalyNotice:
+            "[verification] exit 0 · 0 tests executed (filter/target matched no cases); modified files remain unverified.",
+        };
+      }
+    }
+  }
+
+  return {
+    command,
+    scopeKey,
+    kind,
+    exitCode,
+    isError,
+    outcome: "passed",
+    ...(parsed.counts ? { counts: parsed.counts } : {}),
+    failingCases: [],
+    passingCases: parsed.passingCases,
+  };
+}
+
+const MAX_TRACKED_SCOPES = 8;
+
+/**
+ * Bounded O(n) cross-run `[test Δ]` tracker across sequential runs of the same
+ * verification `scopeKey` within the active session branch.
+ *
+ * Emits 0 chars when a clean baseline stays green. Surfaces concise regressions,
+ * confirmed fixes, unchanged failures, and scope-shrinkage warnings at Turn-0.
+ */
+export function createVerificationDeltaTracker() {
+  const historyByScope = new Map<string, VerificationEvidence>();
+
+  const reset = () => {
+    historyByScope.clear();
+  };
+
+  const observe = (current: VerificationEvidence): string | undefined => {
+    if (current.outcome === "cancelled" || current.outcome === "unknown") {
+      return current.anomalyNotice;
+    }
+
+    const previous = historyByScope.get(current.scopeKey);
+
+    if (
+      current.outcome === "zero-tests" ||
+      current.outcome === "all-skipped" ||
+      current.outcome === "collection-only"
+    ) {
+      if (
+        previous &&
+        previous.outcome === "failed" &&
+        (previous.failingCases.length > 0 || (previous.counts?.failed ?? 0) > 0)
+      ) {
+        const prevFailCount =
+          previous.counts?.failed ?? previous.failingCases.length;
+        return `${current.anomalyNotice ?? "[verification] 0 assertions executed."} Prior run of this scope had ${prevFailCount} failure(s) — NOT verified fixed.`;
+      }
+      return current.anomalyNotice;
+    }
+
+    // Refresh LRU position for valid passed/failed run
+    historyByScope.delete(current.scopeKey);
+    historyByScope.set(current.scopeKey, current);
+    if (historyByScope.size > MAX_TRACKED_SCOPES) {
+      const oldest = historyByScope.keys().next().value;
+      if (oldest !== undefined) historyByScope.delete(oldest);
+    }
+
+    if (!previous) {
+      return current.anomalyNotice;
+    }
+
+    // Scope-shrinkage check: previous run failed on e.g. 50 tests, current run of same command executed 1 test and "passed"
+    const prevExecuted = previous.counts
+      ? previous.counts.passed + previous.counts.failed
+      : 0;
+    const currExecuted = current.counts
+      ? current.counts.passed + current.counts.failed
+      : 0;
+    if (
+      previous.outcome === "failed" &&
+      current.outcome === "passed" &&
+      prevExecuted >= 4 &&
+      currExecuted > 0 &&
+      currExecuted <= Math.floor(prevExecuted * 0.25)
+    ) {
+      const prevPassLookup = new Set(current.passingCases);
+      const unobservedPriorFails = previous.failingCases.filter(
+        (c) => !prevPassLookup.has(c),
+      );
+      if (
+        previous.failingCases.length === 0 ||
+        unobservedPriorFails.length > 0
+      ) {
+        return `[verification] scope shrank ${prevExecuted} -> ${currExecuted} executed case(s); ${unobservedPriorFails.length || (previous.counts?.failed ?? 1)} prior failure(s) were not observed passing.`;
+      }
+    }
+
+    // Both passed cleanly -> 0 extra tokens!
+    if (previous.outcome === "passed" && current.outcome === "passed") {
+      return current.anomalyNotice;
+    }
+
+    const prevFails = new Set(previous.failingCases);
+    const currFails = new Set(current.failingCases);
+    const currPasses = new Set(current.passingCases);
+    const prevPasses = new Set(previous.passingCases);
+
+    const regressed: string[] = [];
+    const newlyReported: string[] = [];
+    for (const c of currFails) {
+      if (!prevFails.has(c)) {
+        if (prevPasses.has(c) || previous.outcome === "passed") {
+          regressed.push(c);
+        } else {
+          newlyReported.push(c);
+        }
+      }
+    }
+
+    const confirmedFixed: string[] = [];
+    const noLongerReported: string[] = [];
+    for (const c of prevFails) {
+      if (!currFails.has(c)) {
+        if (currPasses.has(c) || current.outcome === "passed") {
+          confirmedFixed.push(c);
+        } else {
+          noLongerReported.push(c);
+        }
+      }
+    }
+
+    const unchanged = previous.failingCases.filter((c) => currFails.has(c));
+
+    const prevFailTotal =
+      previous.counts?.failed ?? previous.failingCases.length;
+    const currFailTotal = current.counts?.failed ?? current.failingCases.length;
+
+    // When transitioning failed -> passed with clean full run, 0 extra chatter needed unless user wants confirmation (keep 0 tokens!).
+    if (current.outcome === "passed" && regressed.length === 0) {
+      return current.anomalyNotice;
+    }
+
+    const parts: string[] = [];
+    if (prevFailTotal > 0 || currFailTotal > 0) {
+      parts.push(`failures ${prevFailTotal} -> ${currFailTotal}`);
+    }
+    if (regressed.length > 0) {
+      parts.push(
+        `+regressed(${regressed.length}): ${regressed.slice(0, 2).join("; ")}`,
+      );
+    } else if (newlyReported.length > 0) {
+      parts.push(
+        `+new(${newlyReported.length}): ${newlyReported.slice(0, 2).join("; ")}`,
+      );
+    }
+    if (confirmedFixed.length > 0) {
+      parts.push(
+        `-fixed(${confirmedFixed.length}): ${confirmedFixed.slice(0, 2).join("; ")}`,
+      );
+    } else if (noLongerReported.length > 0) {
+      parts.push(`-resolved(${noLongerReported.length})`);
+    }
+    if (unchanged.length > 0) {
+      parts.push(
+        `=unchanged(${unchanged.length}): ${unchanged.slice(0, 2).join("; ")}`,
+      );
+    }
+
+    if (parts.length === 0) return current.anomalyNotice;
+    const deltaLine = `[test Δ] ${parts.join(" · ")}`;
+    return current.anomalyNotice
+      ? `${current.anomalyNotice}\n${deltaLine}`
+      : deltaLine;
+  };
+
+  return {
+    reset,
+    observe,
+  };
+}

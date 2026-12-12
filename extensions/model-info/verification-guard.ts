@@ -1,3 +1,8 @@
+import {
+  analyzeVerificationExecution,
+  type VerificationEvidence,
+} from "./verification-evidence.ts";
+
 export const STALE_VERIFICATION_CUSTOM_TYPE = "openpi-stale-verification";
 const MAX_REMINDERS_PER_PROMPT = 2;
 
@@ -7,12 +12,13 @@ const DOC_ONLY_PATH_RE =
 const ENV_ASSIGNMENT_PREFIX_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/u;
 
 const ANCHORED_VERIFICATION_SEGMENT_RE =
-  /^(?:(?:bun|npm|pnpm|yarn)\s+(?:(?:test|check|typecheck|lint|verify)(?=\s|$)|run\s+(?:test|check|typecheck|lint|verify)(?::\S+)?(?=\s|$))|npx\s+(?:vitest|jest|tsc|biome|eslint|playwright|mocha)(?=\s|$)|(?:vitest|jest|pytest|py\.test|eslint|mypy)(?=\s|$)|cargo\s+(?:test|check|clippy)(?=\s|$)|go\s+(?:test|vet)(?=\s|$)|node\s+(?:[^\n]*\s)?--test(?=\s|$)|tsc(?:\s+[^\n]*)?\s+(?:--noEmit|-p|--build)(?=\s|$)|biome\s+(?:check|lint|ci)(?=\s|$)|ruff\s+check(?=\s|$)|make\s+(?:test|check)(?=\s|$))/u;
+  /^(?:(?:bun|npm|pnpm|yarn)\s+(?:(?:test|check|typecheck|lint|verify)(?=\s|$)|run\s+(?:test|check|typecheck|lint|verify)(?::\S+)?(?=\s|$))|(?:npx|bunx|pnpm\s+exec|yarn(?:\s+exec)?)\s+(?:vitest|jest|tsc|biome|eslint|playwright|mocha)(?=\s|$)|python(?:3)?\s+-m\s+(?:pytest|mypy|unittest)(?=\s|$)|(?:uv|poetry)\s+run\s+(?:pytest|mypy|ruff)(?=\s|$)|(?:vitest|jest|pytest|py\.test|eslint|mypy|pyright)(?=\s|$)|cargo\s+(?:test|check|clippy)(?=\s|$)|go\s+(?:test|vet)(?=\s|$)|node\s+(?:[^\n]*\s)?--test(?=\s|$)|tsc(?:\s+[^\n]*)?\s+(?:--noEmit|-p|--build)(?=\s|$)|biome\s+(?:check|lint|ci)(?=\s|$)|ruff\s+check(?=\s|$)|make\s+(?:test|check)(?=\s|$))/u;
 
 /**
  * Splits a shell command into top-level `;` / `\n` clauses and returns the
  * `&&`-connected segments of the FINAL exit-determining clause, or `null` if
- * unquoted `|` / `||` is present (which can swallow non-zero exit codes).
+ * unquoted `|` / `||` or background `&` is present (which can swallow or detach
+ * non-zero exit codes). Strips unquoted POSIX `#` comments.
  *
  * Why only the final `;` / `\n` clause: in POSIX sh/bash without `set -e`,
  * `bun test; true` or `pytest; echo done` exits 0 even when the earlier test
@@ -37,6 +43,13 @@ function splitExitDeterminingAndSegments(command: string): string[] | null {
     if (ch === "'" || ch === '"') {
       quote = ch;
       current += ch;
+      continue;
+    }
+    // Unquoted POSIX `#` at token boundary begins a comment to end of line.
+    if (ch === "#" && (i === 0 || /\s|;|&/u.test(command[i - 1]!))) {
+      const nl = command.indexOf("\n", i);
+      if (nl < 0) break;
+      i = nl - 1;
       continue;
     }
     if (ch === "|") {
@@ -80,15 +93,27 @@ function splitExitDeterminingAndSegments(command: string): string[] | null {
       i += 1;
       continue;
     }
+    if (ch === "&") {
+      // Allow fd redirection like `2>&1` or `>&2`, reject backgrounding `cmd & echo ok`.
+      const prev = i > 0 ? finalClause[i - 1] : "";
+      if (prev !== ">" && prev !== "<") {
+        return null;
+      }
+    }
     seg += ch;
   }
   if (seg.trim()) andSegments.push(seg.trim());
   return andSegments;
 }
 
+const LOG_CAPTURE_WRAPPER_RE =
+  /^([^\n;|&]+?)\s*(?:>\s*\S+(?:\s+2>&1)?|2>&1\s*>\s*\S+)\s*;\s*(status|rc|code)=\$\?\s*;\s*(?:(?:tail|head|cat)\b[^;&|\n$=]*;\s*)?exit\s+["']?\$\2["']?\s*$/u;
+
 export function isVerificationCommand(command: unknown): command is string {
   if (typeof command !== "string" || !command.trim()) return false;
-  const segments = splitExitDeterminingAndSegments(command);
+  const captured = command.trim().match(LOG_CAPTURE_WRAPPER_RE);
+  const unwrapped = captured?.[1] ? captured[1].trim() : command;
+  const segments = splitExitDeterminingAndSegments(unwrapped);
   if (!segments || segments.length === 0) return false;
   return segments.some((segment) => {
     const stripped = segment.replace(ENV_ASSIGNMENT_PREFIX_RE, "").trim();
@@ -117,6 +142,36 @@ export function extractShellExitCode(event: {
   )?.exit_code;
   if (typeof structuredCode === "number" && Number.isFinite(structuredCode)) {
     return structuredCode;
+  }
+  return undefined;
+}
+
+export function extractToolOutputText(event: {
+  readonly content?: unknown;
+  readonly structuredContent?: unknown;
+}): string | undefined {
+  const structuredOut = (
+    event.structuredContent as { output?: unknown } | undefined
+  )?.output;
+  if (typeof structuredOut === "string") {
+    return structuredOut;
+  }
+  if (typeof event.content === "string") {
+    return event.content;
+  }
+  if (Array.isArray(event.content)) {
+    const parts: string[] = [];
+    for (const part of event.content) {
+      if (
+        part &&
+        typeof part === "object" &&
+        (part as { type?: unknown }).type === "text" &&
+        typeof (part as { text?: unknown }).text === "string"
+      ) {
+        parts.push((part as { text: string }).text);
+      }
+    }
+    if (parts.length > 0) return parts.join("\n");
   }
   return undefined;
 }
@@ -202,13 +257,17 @@ export function createStaleVerificationTracker() {
     }
   };
 
-  const observeToolResult = (event: {
-    readonly toolCallId: string;
-    readonly toolName: string;
-    readonly isError: boolean;
-    readonly details?: unknown;
-    readonly structuredContent?: unknown;
-  }) => {
+  const observeToolResult = (
+    event: {
+      readonly toolCallId: string;
+      readonly toolName: string;
+      readonly isError: boolean;
+      readonly content?: unknown;
+      readonly details?: unknown;
+      readonly structuredContent?: unknown;
+    },
+    precomputedEvidence?: VerificationEvidence,
+  ) => {
     const pending = pendingCalls.get(event.toolCallId);
     pendingCalls.delete(event.toolCallId);
 
@@ -272,9 +331,16 @@ export function createStaleVerificationTracker() {
       const coveredSeq = pending?.mutationSeqAtStart ?? mutationSeq;
       attemptedUpToMutationSeq = Math.max(attemptedUpToMutationSeq, coveredSeq);
       const exitCode = extractShellExitCode(event);
-      const exitZero =
-        !event.isError && (exitCode === undefined || exitCode === 0);
-      if (exitZero) {
+      const evidence =
+        precomputedEvidence ??
+        analyzeVerificationExecution({
+          command,
+          scopeKey: `${event.toolName}:${command.trim()}`,
+          isError: event.isError,
+          exitCode,
+          rawOutput: extractToolOutputText(event),
+        });
+      if (evidence.outcome === "passed") {
         hasPassingVerification = true;
         verifiedUpToMutationSeq = Math.max(verifiedUpToMutationSeq, coveredSeq);
         lastVerificationCommand = summarizeCommand(command);

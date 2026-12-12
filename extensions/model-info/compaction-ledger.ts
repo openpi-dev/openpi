@@ -5,7 +5,15 @@ import {
   OPENPI_FOLD_PROVENANCE_ENTRY_TYPE,
   type OpenPiFoldProvenanceData,
 } from "./context-folding.ts";
-import { isVerificationCommand } from "./verification-guard.ts";
+import {
+  analyzeVerificationExecution,
+  type VerificationOutcome,
+} from "./verification-evidence.ts";
+import {
+  extractShellExitCode,
+  isCodeOrConfigPath,
+  isVerificationCommand,
+} from "./verification-guard.ts";
 
 export const COMPACTION_LEDGER_ENTRY_TYPE = "openpi-compaction-ledger";
 export const MAX_EXECUTION_LEDGER_BYTES = 1_800;
@@ -235,19 +243,26 @@ export function buildCompactionLedger(options: {
   let stepCounter = 0;
   let lastMutationStep = -1;
   let lastMutationTurn = -1;
+  let lastMutationWasNested = false;
   let lastVerification:
     | {
         readonly command: string;
-        readonly ok: boolean;
+        readonly outcome: VerificationOutcome;
         readonly step: number;
         readonly turn: number;
+        readonly fromNested?: boolean;
+        readonly nestedIncomplete?: boolean;
       }
     | undefined;
 
   const subagentRecords = new Map<string, SubagentHandoffRecord>();
   const claimedMilestones: string[] = [];
 
-  const recordMutatedPath = (filePath: string, turn: number) => {
+  const recordMutatedPath = (
+    filePath: string,
+    turn: number,
+    fromNested = false,
+  ) => {
     if (!filePath) return;
     if (mutatedSeen.has(filePath)) {
       const existingIdx = mutatedFiles.indexOf(filePath);
@@ -258,6 +273,7 @@ export function buildCompactionLedger(options: {
     mutatedFiles.push(filePath);
     lastMutationStep = stepCounter;
     lastMutationTurn = turn;
+    lastMutationWasNested = fromNested;
   };
 
   for (let i = 0; i < endIdx; i++) {
@@ -297,11 +313,17 @@ export function buildCompactionLedger(options: {
         entryById.set(entry.id, { toolName, label });
 
         if (!msg.isError && (toolName === "edit" || toolName === "write")) {
-          const filePath =
-            typeof args.path === "string"
-              ? normalizeRelPath(args.path, cwd)
-              : "";
-          recordMutatedPath(filePath, callTurn);
+          if (isSuppressed) {
+            recordMutatedPath("[redacted]", callTurn);
+          } else {
+            const filePath =
+              typeof args.path === "string"
+                ? normalizeRelPath(args.path, cwd)
+                : "";
+            if (!filePath || isCodeOrConfigPath(filePath)) {
+              recordMutatedPath(filePath || toolName, callTurn);
+            }
+          }
         } else if (
           !msg.isError &&
           toolName === "agent" &&
@@ -309,38 +331,63 @@ export function buildCompactionLedger(options: {
           args.dry_run !== true &&
           (args.target === undefined || args.target === "parent")
         ) {
-          const details = (
-            msg as unknown as {
-              details?: { applied?: unknown; touchedPaths?: unknown };
-            }
-          ).details;
-          if (details?.applied !== false) {
-            const touched = Array.isArray(details?.touchedPaths)
-              ? details.touchedPaths.filter(
-                  (p): p is string => typeof p === "string" && p.length > 0,
-                )
-              : Array.isArray(args.paths)
-                ? args.paths.filter(
+          if (isSuppressed) {
+            recordMutatedPath("[redacted]", callTurn);
+          } else {
+            const details = (
+              msg as unknown as {
+                details?: { applied?: unknown; touchedPaths?: unknown };
+              }
+            ).details;
+            if (details?.applied !== false) {
+              const touched = Array.isArray(details?.touchedPaths)
+                ? details.touchedPaths.filter(
                     (p): p is string => typeof p === "string" && p.length > 0,
                   )
-                : [];
-            if (touched.length > 0) {
-              for (const p of touched) {
-                recordMutatedPath(normalizeRelPath(p, cwd), callTurn);
+                : Array.isArray(args.paths)
+                  ? args.paths.filter(
+                      (p): p is string => typeof p === "string" && p.length > 0,
+                    )
+                  : [];
+              if (touched.length > 0) {
+                for (const p of touched) {
+                  const norm = normalizeRelPath(p, cwd);
+                  if (isCodeOrConfigPath(norm)) {
+                    recordMutatedPath(norm, callTurn);
+                  }
+                }
+              } else {
+                recordMutatedPath("(handoff patch applied)", callTurn);
               }
-            } else {
-              recordMutatedPath("(handoff patch applied)", callTurn);
             }
           }
         } else if (
           (toolName === "bash" || toolName === "powershell") &&
           isVerificationCommand(args.command)
         ) {
+          const rawOutput = isSuppressed
+            ? undefined
+            : extractTextFromContent(
+                (msg as unknown as { content?: unknown }).content,
+              ) || undefined;
+          const exitCode = extractShellExitCode(
+            msg as unknown as {
+              details?: unknown;
+              structuredContent?: unknown;
+            },
+          );
+          const evidence = analyzeVerificationExecution({
+            command: args.command,
+            scopeKey: `${toolName}:${args.command.trim()}`,
+            isError: Boolean(msg.isError),
+            exitCode,
+            rawOutput,
+          });
           lastVerification = {
             command: isSuppressed
               ? "verification command"
               : singleLine(sanitizeEchoedCommand(args.command), 56),
-            ok: !msg.isError,
+            outcome: evidence.outcome,
             step: stepCounter,
             turn: callTurn,
           };
@@ -352,6 +399,67 @@ export function buildCompactionLedger(options: {
           args.summary.trim().length > 0
         ) {
           claimedMilestones.push(singleLine(args.summary, 160));
+        }
+
+        // Traverse nested tool executions (e.g. `codemode` `tools.edit` / `tools.write` / `tools.bash`)
+        const nestedCalls = (
+          msg as unknown as {
+            nestedCalls?: {
+              calls?: Array<{
+                name?: unknown;
+                status?: unknown;
+                arguments?: Record<string, unknown>;
+              }>;
+              complete?: unknown;
+            };
+          }
+        ).nestedCalls;
+        if (nestedCalls && Array.isArray(nestedCalls.calls)) {
+          const isComplete = nestedCalls.complete !== false;
+          for (const nested of nestedCalls.calls) {
+            if (!nested || typeof nested.name !== "string") continue;
+            stepCounter += 1;
+            const nArgs =
+              nested.arguments && typeof nested.arguments === "object"
+                ? nested.arguments
+                : {};
+            if (
+              nested.status === "ok" &&
+              (nested.name === "edit" || nested.name === "write")
+            ) {
+              if (isSuppressed) {
+                recordMutatedPath("[redacted]", callTurn, true);
+              } else if (typeof nArgs.path === "string") {
+                const norm = normalizeRelPath(nArgs.path, cwd);
+                if (isCodeOrConfigPath(norm)) {
+                  recordMutatedPath(norm, callTurn, true);
+                }
+              } else {
+                recordMutatedPath(`(codemode ${nested.name})`, callTurn, true);
+              }
+            } else if (
+              (nested.name === "bash" || nested.name === "powershell") &&
+              isVerificationCommand(nArgs.command)
+            ) {
+              const evidence = analyzeVerificationExecution({
+                command: nArgs.command,
+                scopeKey: `${nested.name}:${nArgs.command.trim()}`,
+                isError: nested.status !== "ok",
+                exitCode: nested.status === "ok" ? 0 : 1,
+                aborted: nested.status === "unfinished",
+              });
+              lastVerification = {
+                command: isSuppressed
+                  ? "verification command"
+                  : singleLine(sanitizeEchoedCommand(nArgs.command), 56),
+                outcome: evidence.outcome,
+                step: stepCounter,
+                turn: callTurn,
+                fromNested: true,
+                ...(!isComplete ? { nestedIncomplete: true } : {}),
+              };
+            }
+          }
         }
       }
     } else if (entry.type === "context_edit") {
@@ -438,16 +546,38 @@ export function buildCompactionLedger(options: {
 
   if (lastVerification) {
     const stale = lastMutationStep > lastVerification.step;
+    const sequentialWithinSameCodemode =
+      Boolean(lastVerification.fromNested) && lastMutationWasNested;
     const parallelOverlap =
       !stale &&
+      !sequentialWithinSameCodemode &&
       lastMutationTurn > 0 &&
       lastMutationTurn === lastVerification.turn;
-    const statusLabel = lastVerification.ok ? "PASS" : "FAIL";
-    const freshness = stale
-      ? "STALE (files edited after this check; re-verify)"
-      : parallelOverlap
-        ? "UNCERTAIN (ran in same parallel batch as file edits; re-verify)"
-        : "fresh";
+    const statusLabel =
+      lastVerification.outcome === "passed"
+        ? "PASS"
+        : lastVerification.outcome === "failed"
+          ? "FAIL"
+          : lastVerification.outcome === "zero-tests"
+            ? "ZERO-TESTS"
+            : lastVerification.outcome === "all-skipped"
+              ? "ALL-SKIPPED"
+              : lastVerification.outcome === "collection-only"
+                ? "COLLECT-ONLY"
+                : "UNCERTAIN";
+    const nonExecuting =
+      lastVerification.outcome === "zero-tests" ||
+      lastVerification.outcome === "all-skipped" ||
+      lastVerification.outcome === "collection-only";
+    const freshness = nonExecuting
+      ? "0 passing assertions executed; re-verify"
+      : stale
+        ? "STALE (files edited after this check; re-verify)"
+        : lastVerification.nestedIncomplete
+          ? "UNCERTAIN (incomplete nested call log; re-verify)"
+          : parallelOverlap
+            ? "UNCERTAIN (ran in same parallel batch as file edits; re-verify)"
+            : "fresh";
     observedLines.push(
       `- last_verification: \`${lastVerification.command}\` -> ${statusLabel} [${freshness}]`,
     );

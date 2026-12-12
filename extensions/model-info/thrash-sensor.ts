@@ -1,7 +1,12 @@
 import * as path from "node:path";
 import type { SubagentRoleModels } from "../shared/subagent-roles.ts";
 import {
+  analyzeVerificationExecution,
+  type VerificationEvidence,
+} from "./verification-evidence.ts";
+import {
   extractShellExitCode,
+  extractToolOutputText,
   isCodeOrConfigPath,
   isVerificationCommand,
 } from "./verification-guard.ts";
@@ -42,6 +47,10 @@ export function createThrashSensorTracker() {
   const pendingCalls = new Map<string, PendingObservedCall>();
   let consecutiveFailedVerifications = 0;
   let lastFailedVerificationCmd: string | undefined;
+  let lastFailedScopeKey: string | undefined;
+  let lastFailedCount: number | undefined;
+  let lastFailureFingerprint: string | undefined;
+  let madeProgressOnLatestFail = false;
   const mutationsSincePassByPath = new Map<string, number>();
   const failedEditsByPath = new Map<string, number>();
   let nudgesEmitted = 0;
@@ -51,6 +60,10 @@ export function createThrashSensorTracker() {
     pendingCalls.clear();
     consecutiveFailedVerifications = 0;
     lastFailedVerificationCmd = undefined;
+    lastFailedScopeKey = undefined;
+    lastFailedCount = undefined;
+    lastFailureFingerprint = undefined;
+    madeProgressOnLatestFail = false;
     mutationsSincePassByPath.clear();
     failedEditsByPath.clear();
     nudgesEmitted = 0;
@@ -87,17 +100,25 @@ export function createThrashSensorTracker() {
         toolName: event.toolName,
         ...(targetPath ? { targetPath } : {}),
       });
+    } else if (event.toolName === "agent" && input?.op === "apply") {
+      pendingCalls.set(event.toolCallId, {
+        toolName: "agent",
+      });
     }
   };
 
-  const observeToolResult = (event: {
-    readonly toolCallId: string;
-    readonly toolName: string;
-    readonly parentToolCallId?: string;
-    readonly isError: boolean;
-    readonly details?: unknown;
-    readonly structuredContent?: unknown;
-  }) => {
+  const observeToolResult = (
+    event: {
+      readonly toolCallId: string;
+      readonly toolName: string;
+      readonly parentToolCallId?: string;
+      readonly isError: boolean;
+      readonly content?: unknown;
+      readonly details?: unknown;
+      readonly structuredContent?: unknown;
+    },
+    precomputedEvidence?: VerificationEvidence,
+  ) => {
     if (event.parentToolCallId !== undefined) return;
     const pending = pendingCalls.get(event.toolCallId);
     pendingCalls.delete(event.toolCallId);
@@ -117,20 +138,78 @@ export function createThrashSensorTracker() {
       return;
     }
 
+    if (event.toolName === "agent" && !event.isError) {
+      const details = event.details as
+        | {
+            op?: unknown;
+            applied?: unknown;
+            dryRun?: unknown;
+            target?: unknown;
+            touchedPaths?: unknown;
+          }
+        | undefined;
+      if (
+        details?.op === "apply" &&
+        details.applied === true &&
+        details.dryRun !== true &&
+        (details.target === undefined || details.target === "parent")
+      ) {
+        const touched = Array.isArray(details.touchedPaths)
+          ? details.touchedPaths.filter(isCodeOrConfigPath)
+          : [];
+        for (const p of touched) {
+          const clean = p.trim();
+          if (!clean) continue;
+          mutationsSincePassByPath.set(
+            clean,
+            (mutationsSincePassByPath.get(clean) ?? 0) + 1,
+          );
+        }
+      }
+      return;
+    }
+
     if (event.toolName === "bash" || event.toolName === "powershell") {
       const cmd = pending?.command;
       if (!isVerificationCommand(cmd)) return;
       const exitCode = extractShellExitCode(event);
-      const passed =
-        !event.isError && (exitCode === undefined || exitCode === 0);
-      if (passed) {
+      const evidence =
+        precomputedEvidence ??
+        analyzeVerificationExecution({
+          command: cmd,
+          scopeKey: `${event.toolName}:${cmd.trim()}`,
+          isError: event.isError,
+          exitCode,
+          rawOutput: extractToolOutputText(event),
+        });
+      if (evidence.outcome === "passed") {
         consecutiveFailedVerifications = 0;
         lastFailedVerificationCmd = undefined;
+        lastFailedScopeKey = undefined;
+        lastFailedCount = undefined;
+        lastFailureFingerprint = undefined;
+        madeProgressOnLatestFail = false;
         mutationsSincePassByPath.clear();
-      } else {
+      } else if (evidence.outcome === "failed") {
+        const currFailCount =
+          evidence.counts?.failed ??
+          (evidence.failingCases.length > 0
+            ? evidence.failingCases.length
+            : undefined);
+        // Suppress false thrash alarm when failure count strictly decreased on the same scope!
+        madeProgressOnLatestFail =
+          lastFailedScopeKey === evidence.scopeKey &&
+          lastFailedCount !== undefined &&
+          currFailCount !== undefined &&
+          currFailCount > 0 &&
+          currFailCount < lastFailedCount;
         consecutiveFailedVerifications += 1;
         lastFailedVerificationCmd = shortCommand(cmd);
+        lastFailedScopeKey = evidence.scopeKey;
+        lastFailedCount = currFailCount;
+        lastFailureFingerprint = evidence.failureFingerprint;
       }
+      // Note: `zero-tests` / `all-skipped` / `collection-only` neither clear failure state nor establish progress!
     }
   };
 
@@ -139,6 +218,7 @@ export function createThrashSensorTracker() {
     readonly canUseAgentTool: boolean;
     readonly currentModelKey?: string;
     readonly roleModels?: SubagentRoleModels;
+    readonly getRoleModels?: () => SubagentRoleModels | undefined;
   }): string | null => {
     if (
       !options.canUseAgentTool ||
@@ -155,32 +235,63 @@ export function createThrashSensorTracker() {
       }
     }
 
-    const triggeredByRepeatedTestFail = consecutiveFailedVerifications >= 2;
-    const triggeredByFileChurn =
-      consecutiveFailedVerifications >= 1 && churnHotspot !== undefined;
+    let failedEditHotspot: { path: string; count: number } | undefined;
+    for (const [p, count] of failedEditsByPath) {
+      if (
+        count >= 3 &&
+        (!failedEditHotspot || count > failedEditHotspot.count)
+      ) {
+        failedEditHotspot = { path: p, count };
+      }
+    }
 
-    if (!triggeredByRepeatedTestFail && !triggeredByFileChurn) {
+    const triggeredByRepeatedTestFail =
+      consecutiveFailedVerifications >= 2 && !madeProgressOnLatestFail;
+    const triggeredByFileChurn =
+      consecutiveFailedVerifications >= 1 &&
+      !madeProgressOnLatestFail &&
+      churnHotspot !== undefined;
+    const triggeredByFailedEdits = failedEditHotspot !== undefined;
+
+    if (
+      !triggeredByRepeatedTestFail &&
+      !triggeredByFileChurn &&
+      !triggeredByFailedEdits
+    ) {
       return null;
     }
 
     nudgesEmitted += 1;
     lastNudgeTurnIndex = options.turnIndex;
 
+    if (
+      triggeredByFailedEdits &&
+      failedEditHotspot &&
+      !triggeredByRepeatedTestFail &&
+      !triggeredByFileChurn
+    ) {
+      return `[thrash-sensor] Observed ${failedEditHotspot.count} consecutive failed edits on \`${failedEditHotspot.path}\`; run \`read\` with offset/limit around the target lines before retrying.`;
+    }
+
+    const resolvedRoleModels = options.roleModels ?? options.getRoleModels?.();
     const criticModel =
-      options.roleModels?.reviewer ?? options.roleModels?.advisor;
+      resolvedRoleModels?.reviewer ?? resolvedRoleModels?.advisor;
     const criticKey = criticModel
       ? `${criticModel.provider}/${criticModel.model}`
       : undefined;
-    const criticRole = options.roleModels?.reviewer ? "reviewer" : "advisor";
+    const criticRole = resolvedRoleModels?.reviewer ? "reviewer" : "advisor";
     const heteroCriticHint =
       criticKey && criticKey !== options.currentModelKey
         ? ` or spawn a blind cross-model ${criticRole} (${criticKey})`
         : " or spawn a blind reviewer/advisor";
 
+    const unchangedNote = lastFailureFingerprint
+      ? ` [unchanged: ${lastFailureFingerprint.slice(0, 96)}]`
+      : "";
     const symptom =
       triggeredByFileChurn && churnHotspot
-        ? `${churnHotspot.count} unverified edits on \`${churnHotspot.path}\` with ${consecutiveFailedVerifications} failing check(s)`
-        : `${consecutiveFailedVerifications} consecutive verification failures${lastFailedVerificationCmd ? ` (\`${lastFailedVerificationCmd}\`)` : ""}`;
+        ? `${churnHotspot.count} unverified edits on \`${churnHotspot.path}\` with ${consecutiveFailedVerifications} failing check(s)${unchangedNote}`
+        : `${consecutiveFailedVerifications} consecutive verification failures without error reduction${lastFailedVerificationCmd ? ` (\`${lastFailedVerificationCmd}\`)` : ""}${unchangedNote}`;
 
     return `[thrash-sensor] Observed ${symptom}. If stuck in a local hypothesis, step back and inspect root invariants, test an alternate fix in agent({ op: "spawn", isolation: "snapshot" }),${heteroCriticHint}.`;
   };
