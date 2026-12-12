@@ -4,10 +4,15 @@ import {
   defineTool,
   type ExtensionAPI,
   type ProjectedSessionEntry,
+  type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { FOLDED_OUTPUT_MARKER } from "../model-info/context-folding.ts";
+import {
+  PROJECTED_OUTPUT_MARKER,
+  RESCUED_HEAD_MARKER,
+} from "../model-info/output-projection.ts";
 import {
   OPENPI_TOOL_SURFACE,
   patchOwnedTools,
@@ -15,6 +20,10 @@ import {
 
 export const MIN_EXPLICIT_CALL_FOLD_CHARS = 512;
 export const MIN_SWEEP_CALL_FOLD_CHARS = 2_048;
+export const RECALL_MAX_BYTES = 8 * 1024;
+const DEFAULT_RECALL_LINE_LIMIT = 80;
+const MAX_RECALL_LINE_LIMIT = 200;
+const QUERY_HALO_LINES = 2;
 const MIN_NET_SAVED_CHARS = 256;
 const MILESTONE_TAIL_LINES = 3;
 const MILESTONE_TAIL_MAX_CHARS = 240;
@@ -68,14 +77,6 @@ export interface MilestoneFoldPlan {
 /**
  * Computes safe `context_edit` drafts for earlier `toolResult` entries on the
  * active branch.
- *
- * Safety invariants:
- * - Never touches `user`, `system`, `assistant` (toolCall), or governance entries.
- * - Never folds tool results belonging to the current in-flight assistant turn.
- * - Explicit empty `callIds: []` or `entryIds: []` is a strict no-op (never widens
- *   into a historical sweep).
- * - Reused `toolCallId`s matching more than one historical `toolResult` are skipped
- *   as ambiguous rather than blindly folding multiple entries.
  */
 export function planMilestoneContextFold(options: {
   readonly contextEntries: readonly ProjectedSessionEntry[];
@@ -209,17 +210,305 @@ export function planMilestoneContextFold(options: {
   };
 }
 
+function extractRescuedHeadBlock(repText: string): string | undefined {
+  if (!repText.startsWith(RESCUED_HEAD_MARKER)) return undefined;
+  const projIdx = repText.indexOf(`\n\n${PROJECTED_OUTPUT_MARKER}`);
+  if (projIdx > 0) return repText.slice(0, projIdx);
+  const foldIdx = repText.indexOf(`\n\n${FOLDED_OUTPUT_MARKER}`);
+  if (foldIdx > 0) return repText.slice(0, foldIdx);
+  return undefined;
+}
+
+export interface RecallBranchEntryResult {
+  readonly text: string;
+  readonly entryId: string;
+  readonly totalLines: number;
+  readonly returnedLines: number;
+  readonly nextOffset?: number;
+  readonly nextCharOffset?: number;
+}
+
+/**
+ * Recalls raw or security-redacted text of a folded `toolResult` or
+ * `subagent-result` entry on the active `branch` without mutating historical
+ * `context_edit`s (preserving 100% prompt KV-cache).
+ *
+ * Enforces:
+ * - Active-branch ancestry (cross-branch `/tree` entries are rejected).
+ * - Entry-kind whitelist (`toolResult` and `subagent-result` only).
+ * - Ordered `context_edit` redaction chain (`replacement: null` omissions fail
+ *   closed; third-party security redactions supersede raw content; OpenPI's own
+ *   fold/projection stubs are peeled back while keeping Turn-0 rescued heads).
+ * - Bounded `<= 8 KiB` output with zero-ReDoS literal `query` or line/char paging.
+ */
+export function recallBranchEntry(options: {
+  readonly branch: readonly SessionEntry[];
+  readonly recallEntryId: string;
+  readonly query?: string;
+  readonly offset?: number;
+  readonly limit?: number;
+  readonly charOffset?: number;
+}): RecallBranchEntryResult {
+  const { branch, recallEntryId } = options;
+  const target = branch.find((entry) => entry.id === recallEntryId);
+  if (!target) {
+    throw new Error(
+      `Entry "${recallEntryId}" is not on the active session branch.`,
+    );
+  }
+
+  let baseText: string | null = null;
+  let sourceKindLabel = "toolResult";
+  if (target.type === "message" && target.message.role === "toolResult") {
+    baseText = extractPureText(
+      (target.message as unknown as { content?: unknown }).content,
+    );
+    sourceKindLabel = target.message.toolName ?? "toolResult";
+  } else if (
+    target.type === "custom_message" &&
+    target.customType === "subagent-result"
+  ) {
+    baseText = extractPureText(target.content);
+    sourceKindLabel = "subagent-result";
+  } else {
+    throw new Error(
+      `Entry "${recallEntryId}" is not a recallable toolResult or subagent-result entry.`,
+    );
+  }
+
+  if (baseText === null) {
+    throw new Error(
+      `Entry "${recallEntryId}" contains non-text/binary content and cannot be recalled as text.`,
+    );
+  }
+
+  let effectiveText = baseText;
+  let rescuedHead: string | undefined;
+
+  for (const entry of branch) {
+    if (entry.type !== "context_edit" || entry.targetId !== recallEntryId) {
+      continue;
+    }
+    if (entry.replacement === null) {
+      throw new Error(
+        `Entry "${recallEntryId}" was omitted from context and cannot be recalled.`,
+      );
+    }
+    const repText = extractPureText(
+      (entry.replacement as { content?: unknown }).content,
+    );
+    if (repText === null) {
+      throw new Error(
+        `Entry "${recallEntryId}" was replaced with non-text content and cannot be recalled.`,
+      );
+    }
+    const head = extractRescuedHeadBlock(repText);
+    if (head) {
+      rescuedHead = head;
+    }
+    const isOpenPiFoldOrProjection =
+      repText.includes(FOLDED_OUTPUT_MARKER) ||
+      repText.includes(PROJECTED_OUTPUT_MARKER) ||
+      Boolean(head);
+    if (!isOpenPiFoldOrProjection) {
+      // External redaction/rewrite takes precedence over raw disk text!
+      effectiveText = repText;
+      rescuedHead = undefined;
+    }
+  }
+
+  if (rescuedHead && !effectiveText.startsWith(RESCUED_HEAD_MARKER)) {
+    effectiveText = `${rescuedHead}\n\n${effectiveText}`;
+  }
+
+  const allLines = effectiveText.split("\n");
+  const totalLines = allLines.length;
+  const needle = options.query?.trim();
+
+  if (needle) {
+    const needleLower = needle.toLowerCase();
+    const startSearchIdx = Math.max(0, (options.offset ?? 1) - 1);
+    const matchIndices: number[] = [];
+    for (let i = startSearchIdx; i < totalLines; i++) {
+      if (allLines[i]!.toLowerCase().includes(needleLower)) {
+        matchIndices.push(i);
+      }
+    }
+    if (matchIndices.length === 0) {
+      const header = `[Recalled ${sourceKindLabel} entry ${recallEntryId} · ${totalLines} lines] 0 literal matches for ${JSON.stringify(needle)}${startSearchIdx > 0 ? ` from line ${startSearchIdx + 1}` : ""}.`;
+      return {
+        text: header,
+        entryId: recallEntryId,
+        totalLines,
+        returnedLines: 0,
+      };
+    }
+
+    const includedLines = new Set<number>();
+    for (const mIdx of matchIndices) {
+      const lo = Math.max(startSearchIdx, mIdx - QUERY_HALO_LINES);
+      const hi = Math.min(totalLines - 1, mIdx + QUERY_HALO_LINES);
+      for (let k = lo; k <= hi; k++) includedLines.add(k);
+    }
+    const sorted = [...includedLines].sort((a, b) => a - b);
+
+    const outBody: string[] = [];
+    let usedBytes = 256; // Reserve header/footer headroom
+    let lastIncluded = -1;
+    let nextOffset: number | undefined;
+    let returnedLines = 0;
+
+    for (const idx of sorted) {
+      const gap = lastIncluded >= 0 && idx > lastIncluded + 1 ? "  ..." : null;
+      const rawLine = allLines[idx]!;
+      const formatted = `L${idx + 1}: ${rawLine.length > 2000 ? `${rawLine.slice(0, 2000)}…` : rawLine}`;
+      const chunk = gap ? `${gap}\n${formatted}` : formatted;
+      const chunkBytes = Buffer.byteLength(chunk, "utf8") + 1;
+      if (usedBytes + chunkBytes > RECALL_MAX_BYTES && returnedLines > 0) {
+        nextOffset = idx + 1;
+        break;
+      }
+      if (gap) outBody.push(gap);
+      outBody.push(formatted);
+      usedBytes += chunkBytes;
+      lastIncluded = idx;
+      returnedLines += 1;
+    }
+
+    const header = `[Recalled ${sourceKindLabel} entry ${recallEntryId} · ${matchIndices.length} match(es) for ${JSON.stringify(needle)} across ${totalLines} lines]`;
+    const footer =
+      nextOffset !== undefined
+        ? `\n[Truncated at 8 KiB cap; continue with context_fold({ recall_entry_id: "${recallEntryId}", query: ${JSON.stringify(needle)}, offset: ${nextOffset} })]`
+        : "";
+    return {
+      text: `${header}\n${outBody.join("\n")}${footer}`,
+      entryId: recallEntryId,
+      totalLines,
+      returnedLines,
+      ...(nextOffset !== undefined ? { nextOffset } : {}),
+    };
+  }
+
+  // Line + code-point slice recall
+  const startLine = options.offset ?? 1;
+  if (
+    !Number.isSafeInteger(startLine) ||
+    startLine < 1 ||
+    startLine > totalLines
+  ) {
+    throw new Error(
+      `Recall offset ${startLine} is out of bounds (entry "${recallEntryId}" has ${totalLines} line(s)).`,
+    );
+  }
+  const lineLimit = Math.min(
+    MAX_RECALL_LINE_LIMIT,
+    Math.max(1, options.limit ?? DEFAULT_RECALL_LINE_LIMIT),
+  );
+  const charOffset = options.charOffset ?? 0;
+  if (!Number.isSafeInteger(charOffset) || charOffset < 0) {
+    throw new Error(`Invalid char_offset ${charOffset}.`);
+  }
+
+  // Single-line / long-line char_offset mode when charOffset > 0 or startLine itself exceeds budget
+  const firstPoints = Array.from(allLines[startLine - 1]!);
+  if (
+    charOffset > 0 ||
+    Buffer.byteLength(allLines[startLine - 1]!, "utf8") > RECALL_MAX_BYTES - 512
+  ) {
+    if (charOffset > firstPoints.length) {
+      throw new Error(
+        `char_offset ${charOffset} exceeds line ${startLine} length (${firstPoints.length} chars).`,
+      );
+    }
+    const maxBudgetBytes = RECALL_MAX_BYTES - 320;
+    let endPoint = Math.min(firstPoints.length, charOffset + maxBudgetBytes);
+    let slice = firstPoints.slice(charOffset, endPoint).join("");
+    while (
+      Buffer.byteLength(slice, "utf8") > maxBudgetBytes &&
+      endPoint > charOffset + 1
+    ) {
+      endPoint = Math.max(
+        charOffset + 1,
+        charOffset + Math.floor((endPoint - charOffset) * 0.8),
+      );
+      slice = firstPoints.slice(charOffset, endPoint).join("");
+    }
+    const nextCharOffset = endPoint < firstPoints.length ? endPoint : undefined;
+    const nextOffset =
+      nextCharOffset === undefined && startLine < totalLines
+        ? startLine + 1
+        : undefined;
+    const header = `[Recalled ${sourceKindLabel} entry ${recallEntryId} · line ${startLine}/${totalLines}, chars ${charOffset}..${endPoint} of ${firstPoints.length}]`;
+    const footer =
+      nextCharOffset !== undefined
+        ? `\n[Continue long line with context_fold({ recall_entry_id: "${recallEntryId}", offset: ${startLine}, char_offset: ${nextCharOffset} })]`
+        : nextOffset !== undefined
+          ? `\n[Continue next line with context_fold({ recall_entry_id: "${recallEntryId}", offset: ${nextOffset} })]`
+          : "";
+    return {
+      text: `${header}\nL${startLine}: ${slice}${footer}`,
+      entryId: recallEntryId,
+      totalLines,
+      returnedLines: 1,
+      ...(nextOffset !== undefined ? { nextOffset } : {}),
+      ...(nextCharOffset !== undefined ? { nextCharOffset } : {}),
+    };
+  }
+
+  const endLineLimit = Math.min(totalLines, startLine - 1 + lineLimit);
+  const outLines: string[] = [];
+  let usedBytes = 256;
+  let nextOffset: number | undefined;
+  let lastLineShown = startLine - 1;
+
+  for (let idx = startLine - 1; idx < endLineLimit; idx++) {
+    const formatted = `L${idx + 1}: ${allLines[idx]!}`;
+    const lineBytes = Buffer.byteLength(formatted, "utf8") + 1;
+    if (usedBytes + lineBytes > RECALL_MAX_BYTES && outLines.length > 0) {
+      nextOffset = idx + 1;
+      break;
+    }
+    outLines.push(formatted);
+    usedBytes += lineBytes;
+    lastLineShown = idx + 1;
+  }
+  if (nextOffset === undefined && lastLineShown < totalLines) {
+    nextOffset = lastLineShown + 1;
+  }
+
+  const header = `[Recalled ${sourceKindLabel} entry ${recallEntryId} · lines ${startLine}-${lastLineShown} of ${totalLines}]`;
+  const footer =
+    nextOffset !== undefined
+      ? `\n[More lines available: context_fold({ recall_entry_id: "${recallEntryId}", offset: ${nextOffset} })]`
+      : "";
+
+  return {
+    text: `${header}\n${outLines.join("\n")}${footer}`,
+    entryId: recallEntryId,
+    totalLines,
+    returnedLines: outLines.length,
+    ...(nextOffset !== undefined ? { nextOffset } : {}),
+  };
+}
+
 export const CONTEXT_FOLD_TOOL_DESCRIPTION =
-  "Fold obsolete heavy tool outputs from earlier turns into a milestone summary (raw history preserved).";
+  "Fold obsolete earlier tool outputs (summary), or recall a folded entry (recall_entry_id).";
 
 export const CONTEXT_FOLD_PROMPT_SNIPPET =
-  "Fold obsolete tool outputs at milestones";
+  "Fold or recall earlier tool outputs";
 
 const ContextFoldParams = Type.Object({
-  summary: Type.String(),
+  summary: Type.Optional(Type.String()),
   call_ids: Type.Optional(Type.Array(Type.String(), { maxItems: 64 })),
   entry_ids: Type.Optional(Type.Array(Type.String(), { maxItems: 64 })),
   keep_recent_turns: Type.Optional(Type.Integer({ minimum: 0, maximum: 20 })),
+  recall_entry_id: Type.Optional(Type.String()),
+  query: Type.Optional(Type.String()),
+  offset: Type.Optional(Type.Integer({ minimum: 1 })),
+  limit: Type.Optional(
+    Type.Integer({ minimum: 1, maximum: MAX_RECALL_LINE_LIMIT }),
+  ),
+  char_offset: Type.Optional(Type.Integer({ minimum: 0 })),
 });
 
 export default function contextFold(pi: ExtensionAPI) {
@@ -284,7 +573,60 @@ export default function contextFold(pi: ExtensionAPI) {
       promptSnippet: CONTEXT_FOLD_PROMPT_SNIPPET,
       parameters: ContextFoldParams,
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-        const trimmedSummary = params.summary.trim();
+        if (params.recall_entry_id !== undefined) {
+          if (
+            params.summary !== undefined ||
+            params.call_ids !== undefined ||
+            params.entry_ids !== undefined ||
+            params.keep_recent_turns !== undefined
+          ) {
+            throw new Error(
+              "context_fold recall mode (recall_entry_id) cannot be combined with fold parameters (summary, call_ids, entry_ids, keep_recent_turns).",
+            );
+          }
+          const recallId = params.recall_entry_id.trim();
+          if (!recallId) {
+            throw new Error(
+              "context_fold recall requires a non-empty recall_entry_id.",
+            );
+          }
+          const branch = ctx.sessionManager.getBranch();
+          const recalled = recallBranchEntry({
+            branch,
+            recallEntryId: recallId,
+            query: params.query,
+            offset: params.offset,
+            limit: params.limit,
+            charOffset: params.char_offset,
+          });
+          return {
+            content: [{ type: "text", text: recalled.text }],
+            details: {
+              recalledEntryId: recalled.entryId,
+              totalLines: recalled.totalLines,
+              returnedLines: recalled.returnedLines,
+              ...(recalled.nextOffset !== undefined
+                ? { nextOffset: recalled.nextOffset }
+                : {}),
+              ...(recalled.nextCharOffset !== undefined
+                ? { nextCharOffset: recalled.nextCharOffset }
+                : {}),
+            },
+          };
+        }
+
+        if (
+          params.query !== undefined ||
+          params.offset !== undefined ||
+          params.limit !== undefined ||
+          params.char_offset !== undefined
+        ) {
+          throw new Error(
+            "query, offset, limit, and char_offset require recall_entry_id.",
+          );
+        }
+
+        const trimmedSummary = (params.summary ?? "").trim();
         if (!trimmedSummary) {
           throw new Error(
             "context_fold requires a non-empty milestone summary.",
@@ -344,26 +686,15 @@ export default function contextFold(pi: ExtensionAPI) {
           },
         };
       },
-      renderCall(_args, theme) {
-        return new Text(theme.fg("toolTitle", "context_fold"), 0, 0);
+      renderCall(args, theme) {
+        const suffix = args?.recall_entry_id ? " recall" : "";
+        return new Text(theme.fg("toolTitle", `context_fold${suffix}`), 0, 0);
       },
       renderResult(result, _options, theme) {
-        const details = result.details as
-          | { foldedCount?: number; savedChars?: number }
-          | undefined;
-        if (details && typeof details.foldedCount === "number") {
-          return new Text(
-            `${theme.fg("toolTitle", "Folded")}  ${theme.fg("dim", `${details.foldedCount} tool output(s) · ~${formatKiB(details.savedChars ?? 0)} estimated`)}`,
-            0,
-            0,
-          );
-        }
         const first = result.content[0];
-        return new Text(
-          first?.type === "text" ? first.text : "(no output)",
-          0,
-          0,
-        );
+        const text = first?.type === "text" ? first.text : "";
+        const firstLine = text.split("\n")[0] ?? "Milestone recorded";
+        return new Text(theme.fg("dim", firstLine), 0, 0);
       },
     }),
   );

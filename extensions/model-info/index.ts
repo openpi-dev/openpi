@@ -39,6 +39,14 @@ import {
   fingerprintCacheSurface,
   type CacheTurnIdentity,
 } from "./cache-diagnostics.ts";
+import {
+  BRANCH_STATE_NOTICE,
+  buildCompactionLedger,
+  COMPACTION_LEDGER_ENTRY_TYPE,
+  EXECUTION_LEDGER_OPEN_TAG,
+  resolveActiveCompactionLedgerXml,
+  walkActiveBranchEntries,
+} from "./compaction-ledger.ts";
 
 const CHARS_PER_ESTIMATED_TOKEN = 4;
 const LIVE_UPDATE_INTERVAL_MS = 200;
@@ -67,6 +75,13 @@ export default function modelInfo(pi: ExtensionAPI) {
   const turn0FailedEdits = new Map<string, Turn0EditFailureObservation>();
   let runStartedAt: number | null = null;
   let cacheIdentity: CacheTurnIdentity | undefined;
+  let cachedLedger:
+    | {
+        readonly sessionId: string;
+        readonly compactionId: string;
+        readonly xml: string;
+      }
+    | undefined;
 
   const publish = () => pi.events.emit(MODEL_INFO_CHANNEL, { ...state });
 
@@ -119,6 +134,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0FailedEdits.clear();
     runStartedAt = null;
     cacheIdentity = undefined;
+    cachedLedger = undefined;
     syncSessionMetrics(ctx);
     refresh(ctx);
   });
@@ -535,9 +551,35 @@ export default function modelInfo(pi: ExtensionAPI) {
   // Compaction and branch moves rewrite history, so the cached percentage is
   // stale the moment they land. Pi reports unknown occupancy until the next
   // assistant reply, which is the honest state to show.
-  pi.on("session_compact", (_event, ctx) => {
+  pi.on("session_compact", (event, ctx) => {
     cacheDiagnostics.mark("compaction");
     resourceMeter.reset();
+    cachedLedger = undefined;
+    try {
+      const compactionId = event?.compactionEntry?.id;
+      if (
+        compactionId &&
+        ctx.sessionManager &&
+        typeof pi.appendEntry === "function"
+      ) {
+        const branch = walkActiveBranchEntries(ctx.sessionManager);
+        if (branch.length > 0) {
+          const ledger = buildCompactionLedger({
+            branch,
+            compactionEntryId: compactionId,
+            cwd: ctx.cwd,
+          });
+          pi.appendEntry(COMPACTION_LEDGER_ENTRY_TYPE, {
+            compactionId,
+            xml: ledger.xml,
+          });
+          const sessionId = ctx.sessionManager.getSessionId?.() ?? "";
+          cachedLedger = { sessionId, compactionId, xml: ledger.xml };
+        }
+      }
+    } catch {
+      // Never fail compaction handling if optional session metadata is stubbed.
+    }
     syncSessionMetrics(ctx);
     refresh(ctx);
   });
@@ -546,8 +588,89 @@ export default function modelInfo(pi: ExtensionAPI) {
     cacheDiagnostics.mark("branch-change");
     resourceMeter.reset();
     staleVerification.reset();
+    cachedLedger = undefined;
     syncSessionMetrics(ctx);
     refresh(ctx);
+  });
+
+  pi.on("context_with_system", (event, ctx) => {
+    const messages = event.messages;
+    if (!Array.isArray(messages) || messages.length === 0) return undefined;
+    let hasSummaryMsg = false;
+    for (const msg of messages) {
+      if (msg.role === "compactionSummary" || msg.role === "branchSummary") {
+        hasSummaryMsg = true;
+        break;
+      }
+    }
+    if (!hasSummaryMsg) return undefined;
+
+    let ledgerXml = "";
+    const branch = ctx.sessionManager
+      ? walkActiveBranchEntries(ctx.sessionManager)
+      : [];
+    if (branch.length > 0) {
+      const sessionId = ctx.sessionManager?.getSessionId?.() ?? "";
+      let latestCompactionId: string | undefined;
+      for (let i = branch.length - 1; i >= 0; i--) {
+        if (branch[i]!.type === "compaction") {
+          latestCompactionId = branch[i]!.id;
+          break;
+        }
+      }
+      if (latestCompactionId) {
+        if (
+          cachedLedger &&
+          cachedLedger.sessionId === sessionId &&
+          cachedLedger.compactionId === latestCompactionId
+        ) {
+          ledgerXml = cachedLedger.xml;
+        } else {
+          const resolved = resolveActiveCompactionLedgerXml({
+            branch,
+            cwd: ctx.cwd,
+          });
+          if (resolved) {
+            ledgerXml = resolved.xml;
+            cachedLedger = {
+              sessionId,
+              compactionId: resolved.compactionId,
+              xml: resolved.xml,
+            };
+          }
+        }
+      }
+    }
+
+    let changed = false;
+    const nextMessages = messages.map((msg) => {
+      if (
+        msg.role === "compactionSummary" &&
+        ledgerXml.length > 0 &&
+        typeof msg.summary === "string" &&
+        !msg.summary.includes(EXECUTION_LEDGER_OPEN_TAG)
+      ) {
+        changed = true;
+        return {
+          ...msg,
+          summary: `${msg.summary}\n\n${ledgerXml}`,
+        };
+      }
+      if (
+        msg.role === "branchSummary" &&
+        typeof msg.summary === "string" &&
+        !msg.summary.includes("[branch-state-notice]")
+      ) {
+        changed = true;
+        return {
+          ...msg,
+          summary: `${msg.summary}${BRANCH_STATE_NOTICE}`,
+        };
+      }
+      return msg;
+    });
+
+    return changed ? { messages: nextMessages } : undefined;
   });
 
   pi.on("agent_before_settle", (event) => {
@@ -593,5 +716,6 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0FailedEdits.clear();
     runStartedAt = null;
     cacheIdentity = undefined;
+    cachedLedger = undefined;
   });
 }

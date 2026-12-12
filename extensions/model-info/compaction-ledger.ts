@@ -1,0 +1,415 @@
+import * as path from "node:path";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { FOLDED_OUTPUT_MARKER } from "./context-folding.ts";
+import { PROJECTED_OUTPUT_MARKER } from "./output-projection.ts";
+import { isVerificationCommand } from "./verification-guard.ts";
+
+export const COMPACTION_LEDGER_ENTRY_TYPE = "openpi-compaction-ledger";
+export const MAX_EXECUTION_LEDGER_BYTES = 1_800;
+export const EXECUTION_LEDGER_OPEN_TAG = "<execution-ledger>";
+export const BRANCH_STATE_NOTICE =
+  "\n\n[branch-state-notice] Tree navigation rewound conversation history only; check working-tree files (`git status` / `read`) before assuming abandoned-branch disk edits were reverted.";
+
+export interface PersistedCompactionLedger {
+  readonly compactionId: string;
+  readonly xml: string;
+}
+
+export function walkActiveBranchEntries(manager: {
+  readonly getLeafId?: () => string | null;
+  readonly getEntry?: (id: string) => SessionEntry | undefined;
+  readonly getBranch?: () => SessionEntry[];
+}): SessionEntry[] {
+  if (
+    typeof manager.getLeafId === "function" &&
+    typeof manager.getEntry === "function"
+  ) {
+    const out: SessionEntry[] = [];
+    const seen = new Set<string>();
+    let cursor = manager.getLeafId();
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      const entry = manager.getEntry(cursor);
+      if (!entry) break;
+      out.push(entry);
+      cursor = entry.parentId;
+    }
+    out.reverse();
+    return out;
+  }
+  return manager.getBranch?.() ?? [];
+}
+
+interface RecordedToolCall {
+  readonly name: string;
+  readonly args: Record<string, unknown>;
+}
+
+interface RecallableFoldedItem {
+  readonly entryId: string;
+  readonly toolName: string;
+  readonly label: string;
+}
+
+interface SubagentHandoffRecord {
+  readonly id: string;
+  readonly generation?: number;
+  readonly status: string;
+  readonly mode?: string;
+  readonly changedFiles?: number;
+  readonly shortCommit?: string;
+}
+
+function normalizeRelPath(rawPath: string, cwd?: string) {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return "";
+  if (!cwd) return trimmed;
+  const abs = path.resolve(cwd, trimmed);
+  const rel = path.relative(cwd, abs);
+  if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
+    return rel || ".";
+  }
+  return trimmed;
+}
+
+function singleLine(text: string, maxChars: number) {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+function extractTextFromContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const item of content) {
+    if (
+      item &&
+      typeof item === "object" &&
+      (item as { type?: unknown }).type === "text" &&
+      typeof (item as { text?: unknown }).text === "string"
+    ) {
+      parts.push((item as { text: string }).text);
+    }
+  }
+  return parts.join("\n");
+}
+
+function summarizeToolArg(
+  name: string,
+  args: Record<string, unknown>,
+  cwd?: string,
+) {
+  if (typeof args.path === "string") {
+    return normalizeRelPath(args.path, cwd);
+  }
+  if (typeof args.command === "string") {
+    return singleLine(args.command, 48);
+  }
+  if (typeof args.pattern === "string") {
+    return singleLine(args.pattern, 36);
+  }
+  return name;
+}
+
+/**
+ * Computes a deterministic, drift-free `<execution-ledger>` strictly from raw
+ * session entries preceding `compactionEntryId` on `branch`.
+ *
+ * Never reads prior LLM `CompactionEntry.summary` text, guaranteeing zero
+ * multi-compaction telephone-game drift across 1..N compactions.
+ */
+export function buildCompactionLedger(options: {
+  readonly branch: readonly SessionEntry[];
+  readonly compactionEntryId?: string;
+  readonly cwd?: string;
+}): { readonly xml: string } {
+  const { branch, compactionEntryId, cwd } = options;
+  const cutIndex =
+    compactionEntryId !== undefined
+      ? branch.findIndex((entry) => entry.id === compactionEntryId)
+      : -1;
+  const endIdx = cutIndex >= 0 ? cutIndex : branch.length;
+
+  const toolCalls = new Map<string, RecordedToolCall>();
+  const entryById = new Map<
+    string,
+    { readonly toolName: string; readonly label: string }
+  >();
+  const omittedEntryIds = new Set<string>();
+  const foldedMap = new Map<string, RecallableFoldedItem>();
+
+  const mutatedFiles: string[] = [];
+  const mutatedSeen = new Set<string>();
+  let stepCounter = 0;
+  let lastMutationStep = -1;
+  let lastVerification:
+    | {
+        readonly command: string;
+        readonly ok: boolean;
+        readonly step: number;
+      }
+    | undefined;
+
+  const subagentRecords = new Map<string, SubagentHandoffRecord>();
+  const claimedMilestones: string[] = [];
+
+  for (let i = 0; i < endIdx; i++) {
+    const entry = branch[i]!;
+    if (entry.type === "message") {
+      const msg = entry.message;
+      if (msg.role === "assistant" && Array.isArray(msg.content)) {
+        for (const part of msg.content) {
+          if (
+            part &&
+            typeof part === "object" &&
+            part.type === "toolCall" &&
+            typeof part.id === "string" &&
+            typeof part.name === "string" &&
+            part.arguments &&
+            typeof part.arguments === "object"
+          ) {
+            toolCalls.set(part.id, {
+              name: part.name,
+              args: part.arguments as Record<string, unknown>,
+            });
+          }
+        }
+      } else if (msg.role === "toolResult") {
+        stepCounter += 1;
+        const call = toolCalls.get(msg.toolCallId);
+        const toolName = msg.toolName ?? call?.name ?? "tool";
+        const args = call?.args ?? {};
+        const label = summarizeToolArg(toolName, args, cwd);
+        entryById.set(entry.id, { toolName, label });
+
+        if (!msg.isError && (toolName === "edit" || toolName === "write")) {
+          const filePath =
+            typeof args.path === "string"
+              ? normalizeRelPath(args.path, cwd)
+              : "";
+          if (filePath) {
+            if (mutatedSeen.has(filePath)) {
+              const existingIdx = mutatedFiles.indexOf(filePath);
+              if (existingIdx >= 0) mutatedFiles.splice(existingIdx, 1);
+            } else {
+              mutatedSeen.add(filePath);
+            }
+            mutatedFiles.push(filePath);
+            lastMutationStep = stepCounter;
+          }
+        } else if (
+          (toolName === "bash" || toolName === "powershell") &&
+          isVerificationCommand(args.command)
+        ) {
+          lastVerification = {
+            command: singleLine(args.command, 56),
+            ok: !msg.isError,
+            step: stepCounter,
+          };
+        } else if (
+          !msg.isError &&
+          toolName === "context_fold" &&
+          typeof args.summary === "string" &&
+          args.summary.trim().length > 0
+        ) {
+          claimedMilestones.push(singleLine(args.summary, 160));
+        }
+      }
+    } else if (entry.type === "context_edit") {
+      if (entry.replacement === null) {
+        omittedEntryIds.add(entry.targetId);
+        foldedMap.delete(entry.targetId);
+      } else {
+        const repText = extractTextFromContent(
+          (entry.replacement as { content?: unknown }).content,
+        );
+        if (
+          (repText.includes(FOLDED_OUTPUT_MARKER) ||
+            repText.includes(PROJECTED_OUTPUT_MARKER)) &&
+          !omittedEntryIds.has(entry.targetId)
+        ) {
+          const meta = entryById.get(entry.targetId);
+          if (meta) {
+            foldedMap.set(entry.targetId, {
+              entryId: entry.targetId,
+              toolName: meta.toolName,
+              label: meta.label,
+            });
+          }
+        } else {
+          // Overwritten by a non-fold edit (e.g. external security redaction)
+          foldedMap.delete(entry.targetId);
+        }
+      }
+    } else if (
+      entry.type === "custom" &&
+      entry.customType === "subagent-finished" &&
+      entry.data &&
+      typeof entry.data === "object"
+    ) {
+      const data = entry.data as {
+        id?: unknown;
+        status?: unknown;
+        evidence?: {
+          generation?: unknown;
+          handoff?: {
+            mode?: unknown;
+            changedFiles?: unknown;
+            commitSha?: unknown;
+          };
+        };
+      };
+      if (typeof data.id === "string") {
+        const handoff = data.evidence?.handoff;
+        subagentRecords.set(data.id, {
+          id: data.id,
+          ...(typeof data.evidence?.generation === "number"
+            ? { generation: data.evidence.generation }
+            : {}),
+          status: typeof data.status === "string" ? data.status : "done",
+          ...(typeof handoff?.mode === "string" ? { mode: handoff.mode } : {}),
+          ...(typeof handoff?.changedFiles === "number"
+            ? { changedFiles: handoff.changedFiles }
+            : {}),
+          ...(typeof handoff?.commitSha === "string"
+            ? { shortCommit: handoff.commitSha.slice(0, 8) }
+            : {}),
+        });
+      }
+    }
+  }
+
+  const observedLines: string[] = [];
+  if (mutatedFiles.length > 0) {
+    const recentFiles = mutatedFiles.slice(-14);
+    const extra =
+      mutatedFiles.length > recentFiles.length
+        ? ` (+${mutatedFiles.length - recentFiles.length} earlier)`
+        : "";
+    observedLines.push(`- mutated_files: ${recentFiles.join(", ")}${extra}`);
+  }
+
+  if (lastVerification) {
+    const stale = lastMutationStep > lastVerification.step;
+    const statusLabel = lastVerification.ok ? "PASS" : "FAIL";
+    const freshness = stale
+      ? "STALE (files edited after this check; re-verify)"
+      : "fresh";
+    observedLines.push(
+      `- last_verification: \`${lastVerification.command}\` -> ${statusLabel} [${freshness}]`,
+    );
+  } else if (mutatedFiles.length > 0) {
+    observedLines.push(
+      "- last_verification: none observed prior to compaction (run verification before settling)",
+    );
+  }
+
+  if (subagentRecords.size > 0) {
+    const items = [...subagentRecords.values()].slice(-6).map((rec) => {
+      const gen = rec.generation !== undefined ? `:g${rec.generation}` : "";
+      const handoff =
+        rec.changedFiles !== undefined
+          ? ` (${rec.mode ?? "worktree"} ${rec.changedFiles}f${rec.shortCommit ? ` @${rec.shortCommit}` : ""})`
+          : "";
+      return `${rec.id}${gen}[${rec.status}]${handoff}`;
+    });
+    observedLines.push(
+      `- subagents: ${items.join(", ")} (inspect/fuse via \`agent\` check/apply)`,
+    );
+  }
+
+  const recallable = [...foldedMap.values()].slice(-8);
+  if (recallable.length > 0) {
+    const refs = recallable.map(
+      (item) => `${item.entryId}(${item.toolName}:${item.label})`,
+    );
+    observedLines.push(
+      `- recallable_entries: ${refs.join(", ")} (use \`context_fold({ recall_entry_id })\`)`,
+    );
+  }
+
+  const recentMilestones = claimedMilestones.slice(-5);
+
+  if (observedLines.length === 0 && recentMilestones.length === 0) {
+    return { xml: "" };
+  }
+
+  const buildXml = (obs: readonly string[], claims: readonly string[]) => {
+    const sections: string[] = [EXECUTION_LEDGER_OPEN_TAG];
+    if (obs.length > 0) {
+      sections.push("[observed]");
+      sections.push(...obs);
+    }
+    if (claims.length > 0) {
+      sections.push("[claimed milestones]");
+      for (const m of claims) {
+        sections.push(`- ${m}`);
+      }
+    }
+    sections.push("</execution-ledger>");
+    return sections.join("\n");
+  };
+
+  const trimmedClaims = [...recentMilestones];
+  let xml = buildXml(observedLines, trimmedClaims);
+  while (
+    Buffer.byteLength(xml, "utf8") > MAX_EXECUTION_LEDGER_BYTES &&
+    trimmedClaims.length > 1
+  ) {
+    trimmedClaims.shift();
+    xml = buildXml(observedLines, trimmedClaims);
+  }
+  if (Buffer.byteLength(xml, "utf8") > MAX_EXECUTION_LEDGER_BYTES) {
+    const hardCapped = xml.slice(0, MAX_EXECUTION_LEDGER_BYTES - 24);
+    const lastNewline = hardCapped.lastIndexOf("\n");
+    xml = `${(lastNewline > 0 ? hardCapped.slice(0, lastNewline) : hardCapped).trimEnd()}\n</execution-ledger>`;
+  }
+
+  return { xml };
+}
+
+/**
+ * Resolves the frozen `<execution-ledger>` XML for the active branch's latest
+ * compaction entry, preferring a persisted `openpi-compaction-ledger` record and
+ * falling back to deterministic recomputation from `branch`.
+ */
+export function resolveActiveCompactionLedgerXml(options: {
+  readonly branch: readonly SessionEntry[];
+  readonly cwd?: string;
+}): { readonly compactionId: string; readonly xml: string } | undefined {
+  const { branch, cwd } = options;
+  let latestCompactionId: string | undefined;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    if (branch[i]!.type === "compaction") {
+      latestCompactionId = branch[i]!.id;
+      break;
+    }
+  }
+  if (!latestCompactionId) return undefined;
+
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i]!;
+    if (
+      entry.type === "custom" &&
+      entry.customType === COMPACTION_LEDGER_ENTRY_TYPE &&
+      entry.data &&
+      typeof entry.data === "object"
+    ) {
+      const data = entry.data as Partial<PersistedCompactionLedger>;
+      if (
+        data.compactionId === latestCompactionId &&
+        typeof data.xml === "string"
+      ) {
+        return { compactionId: latestCompactionId, xml: data.xml };
+      }
+    }
+  }
+
+  const computed = buildCompactionLedger({
+    branch,
+    compactionEntryId: latestCompactionId,
+    cwd,
+  });
+  return { compactionId: latestCompactionId, xml: computed.xml };
+}

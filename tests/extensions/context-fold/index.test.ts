@@ -379,3 +379,210 @@ test("explicit empty call_ids is a strict no-op, ambiguous reused call_ids are s
   assert.equal(duplicateCall.details.foldedCount, 0);
   assert.equal(duplicateCall.details.savedChars, 0);
 });
+
+test("recall_entry_id recalls folded outputs across compaction, pages >8KiB single-line payloads via char_offset, and enforces branch & redaction boundaries", async () => {
+  const manager = SessionManager.inMemory("/repo");
+  const rootUserId = manager.appendMessage({
+    role: "user",
+    content: "Start long investigation",
+    timestamp: 1,
+  });
+
+  const multiLineId = manager.appendMessage({
+    role: "toolResult",
+    toolCallId: "c-multi",
+    toolName: "read",
+    content: [
+      {
+        type: "text",
+        text: Array.from({ length: 120 }, (_, i) =>
+          i === 54
+            ? "CRITICAL_INVARIANT: epoch >= committedEpoch"
+            : `normal_line_${i + 1}`,
+        ).join("\n"),
+      },
+    ],
+    isError: false,
+    timestamp: 2,
+  });
+
+  // Fold multiLineId via OpenPI milestone stub
+  manager.appendContextEdit(multiLineId, {
+    content: [
+      {
+        type: "text",
+        text: `${FOLDED_OUTPUT_MARKER}read output (2.1 KiB) at milestone; raw output preserved in session entry ${multiLineId} ...]`,
+      },
+    ],
+  });
+
+  // Single-line minified JSON (>12 KiB)
+  const hugeJson = JSON.stringify({
+    items: Array.from({ length: 800 }, (_, i) => `item_${i}_value`),
+    tailSentinel: "FINAL_JSON_FIELD",
+  });
+  const singleLineId = manager.appendMessage({
+    role: "toolResult",
+    toolCallId: "c-json",
+    toolName: "bash",
+    content: [{ type: "text", text: hugeJson }],
+    isError: false,
+    timestamp: 3,
+  });
+
+  // Security-redacted entry (non-OpenPI context_edit MUST NOT be bypassed!)
+  const redactedId = manager.appendMessage({
+    role: "toolResult",
+    toolCallId: "c-secret",
+    toolName: "read",
+    content: [{ type: "text", text: "RAW_API_KEY=sk-live-secret" }],
+    isError: false,
+    timestamp: 4,
+  });
+  manager.appendContextEdit(redactedId, {
+    content: [{ type: "text", text: "[SECURITY REDACTED]" }],
+  });
+
+  // Omitted entry (`replacement: null` MUST fail closed!)
+  const omittedId = manager.appendMessage({
+    role: "toolResult",
+    toolCallId: "c-omitted",
+    toolName: "read",
+    content: [{ type: "text", text: "OMITTED_PAYLOAD" }],
+    isError: false,
+    timestamp: 5,
+  });
+  manager.appendContextEdit(omittedId, null);
+
+  // Append a compaction entry AFTER those entries — recall_entry_id must STILL work across compaction!
+  const keptMsgId = manager.appendMessage({
+    role: "user",
+    content: "Post-compaction follow-up",
+    timestamp: 6,
+  });
+  manager.appendCompaction("Compacted earlier investigation", keptMsgId, 8_000);
+
+  // Also create an abandoned side branch entry via /tree branching
+  const activeLeaf = manager.getLeafId()!;
+  manager.branch(rootUserId);
+  const crossBranchEntryId = manager.appendMessage({
+    role: "toolResult",
+    toolCallId: "c-other-branch",
+    toolName: "read",
+    content: [{ type: "text", text: "OTHER_BRANCH_SECRET" }],
+    isError: false,
+    timestamp: 7,
+  });
+  manager.branch(activeLeaf);
+
+  let tool:
+    | {
+        execute: (...args: unknown[]) => Promise<{
+          content: Array<{ type: string; text: string }>;
+          details: Record<string, unknown>;
+        }>;
+      }
+    | undefined;
+  contextFold({
+    on() {},
+    registerTool(t: typeof tool) {
+      tool = t;
+    },
+    getActiveTools: () => ["context_fold"],
+    setActiveTools() {},
+  } as unknown as ExtensionAPI);
+  const ctx = { sessionManager: manager } as unknown as ExtensionToolContext;
+
+  // 1. Literal query recall across compaction recovers exact line + ±2 halo
+  const queried = await tool!.execute(
+    "r-query",
+    { recall_entry_id: multiLineId, query: "epoch >= committed" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.match(
+    queried.content[0]!.text,
+    /L55: CRITICAL_INVARIANT: epoch >= committedEpoch/,
+  );
+  assert.match(queried.content[0]!.text, /L53: normal_line_53/);
+
+  // 2. Line-range slice recall
+  const sliced = await tool!.execute(
+    "r-slice",
+    { recall_entry_id: multiLineId, offset: 54, limit: 3 },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.match(sliced.content[0]!.text, /lines 54-56 of 120/);
+  assert.equal(sliced.details.nextOffset, 57);
+
+  // 3. Single-line >12 KiB JSON paged via char_offset stays <= 8 KiB per page and recovers end
+  const page1 = await tool!.execute(
+    "r-char-1",
+    { recall_entry_id: singleLineId },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.ok(Buffer.byteLength(page1.content[0]!.text, "utf8") <= 8 * 1024);
+  assert.equal(typeof page1.details.nextCharOffset, "number");
+  const page2 = await tool!.execute(
+    "r-char-2",
+    {
+      recall_entry_id: singleLineId,
+      offset: 1,
+      char_offset: page1.details.nextCharOffset as number,
+    },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.match(page2.content[0]!.text, /FINAL_JSON_FIELD/);
+
+  // 4. Security redaction honored, omission rejected, user entry rejected, cross-branch rejected!
+  const redactedRecall = await tool!.execute(
+    "r-redacted",
+    { recall_entry_id: redactedId },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.match(redactedRecall.content[0]!.text, /\[SECURITY REDACTED\]/);
+  assert.doesNotMatch(redactedRecall.content[0]!.text, /sk-live-secret/);
+
+  await assert.rejects(
+    () =>
+      tool!.execute(
+        "r-omitted",
+        { recall_entry_id: omittedId },
+        undefined,
+        undefined,
+        ctx,
+      ),
+    /was omitted from context/,
+  );
+  await assert.rejects(
+    () =>
+      tool!.execute(
+        "r-user",
+        { recall_entry_id: rootUserId },
+        undefined,
+        undefined,
+        ctx,
+      ),
+    /not a recallable toolResult/,
+  );
+  await assert.rejects(
+    () =>
+      tool!.execute(
+        "r-cross",
+        { recall_entry_id: crossBranchEntryId },
+        undefined,
+        undefined,
+        ctx,
+      ),
+    /not on the active session branch/,
+  );
+});
