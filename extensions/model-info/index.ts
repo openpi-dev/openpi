@@ -21,6 +21,10 @@ import {
 import { planTurnEndContextFolding } from "./context-folding.ts";
 import type { Turn0ShellObservation } from "./output-projection.ts";
 import {
+  createStaleVerificationTracker,
+  STALE_VERIFICATION_CUSTOM_TYPE,
+} from "./verification-guard.ts";
+import {
   CACHE_DIAGNOSTICS_CHANNEL,
   createCacheDiagnosticsTracker,
   fingerprintCacheSurface,
@@ -49,6 +53,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   const sessionMetrics = createSessionMetricsTracker();
   const cacheDiagnostics = createCacheDiagnosticsTracker();
   const resourceMeter = createResourceMeterTracker();
+  const staleVerification = createStaleVerificationTracker();
   const turn0ShellObservations = new Map<string, Turn0ShellObservation>();
   let runStartedAt: number | null = null;
   let cacheIdentity: CacheTurnIdentity | undefined;
@@ -99,6 +104,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     sessionMetrics.reset();
     cacheDiagnostics.reset();
     resourceMeter.reset();
+    staleVerification.reset();
     turn0ShellObservations.clear();
     runStartedAt = null;
     cacheIdentity = undefined;
@@ -130,6 +136,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     runContentTokens = 0;
     runContentStreamMs = 0;
     resetMessageTracking();
+    staleVerification.reset();
     state = { ...state, tokensPerSecond: null, generating: true };
     refresh(ctx);
   });
@@ -274,7 +281,13 @@ export default function modelInfo(pi: ExtensionAPI) {
     refresh(ctx);
   });
 
+  pi.on("tool_call", (event) => {
+    staleVerification.observeToolCall(event);
+    return undefined;
+  });
+
   pi.on("tool_result", (event) => {
+    staleVerification.observeToolResult(event);
     // Observe shell execution metadata read-only; never mutate tool_result directly
     // so structuredContent (e.g. codemode) and raw JSONL transcripts remain intact.
     if (event.toolName === "bash" || event.toolName === "powershell") {
@@ -381,8 +394,33 @@ export default function modelInfo(pi: ExtensionAPI) {
   pi.on("session_tree", (_event, ctx) => {
     cacheDiagnostics.mark("branch-change");
     resourceMeter.reset();
+    staleVerification.reset();
     syncSessionMetrics(ctx);
     refresh(ctx);
+  });
+
+  pi.on("agent_before_settle", (event) => {
+    if (
+      event.outcome !== "completed" ||
+      event.continue ||
+      event.context.pendingMessages.length > 0
+    ) {
+      return undefined;
+    }
+    const notice = staleVerification.checkBeforeSettle();
+    if (!notice) return undefined;
+    return {
+      entries: [
+        ...event.entries,
+        {
+          type: "custom_message" as const,
+          customType: STALE_VERIFICATION_CUSTOM_TYPE,
+          content: notice,
+          display: false,
+        },
+      ],
+      continue: true,
+    };
   });
 
   pi.on("agent_settled", (_event, ctx) => {
@@ -398,6 +436,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     sessionMetrics.reset();
     cacheDiagnostics.reset();
     resourceMeter.reset();
+    staleVerification.reset();
     turn0ShellObservations.clear();
     runStartedAt = null;
     cacheIdentity = undefined;

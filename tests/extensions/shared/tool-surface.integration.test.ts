@@ -50,6 +50,7 @@ const extensionPath = (name: string) =>
 const OPENPI_EXTENSION_PATHS = [
   "ask-user",
   "browser",
+  "context-fold",
   "setup",
   "subagents",
   "workflows",
@@ -341,8 +342,8 @@ test("resident OpenPI tool budget stays inside the measured bound", {
     t.diagnostic(
       `resident OpenPI surface: ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools, wire-only ${wireChars} chars (${breakdown.join(", ")})`,
     );
-    // Unified single-primitive agent surface (~1,340 chars vs 6,626 on main).
-    const RESIDENT_BUDGET_CHARS = 1500;
+    // Unified agent (~1,452 chars) + context_fold (~411 chars) = ~1,863 chars (vs 6,626 on main).
+    const RESIDENT_BUDGET_CHARS = 1950;
     assert.ok(
       chars <= RESIDENT_BUDGET_CHARS,
       `resident OpenPI surface is ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools (${breakdown.join(", ")})`,

@@ -1,0 +1,227 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import modelInfo from "../../../extensions/model-info/index.ts";
+import {
+  createStaleVerificationTracker,
+  isCodeOrConfigPath,
+  isVerificationCommand,
+  STALE_VERIFICATION_CUSTOM_TYPE,
+} from "../../../extensions/model-info/verification-guard.ts";
+
+test("classifies verification commands and code/config paths without flagging pure docs", () => {
+  for (const cmd of [
+    "bun test",
+    "bun run check",
+    "npm run test:unit",
+    "pnpm typecheck",
+    "pytest -q tests/auth",
+    "cargo test --workspace",
+    "go test ./...",
+    "node --experimental-strip-types --test tests/foo.test.ts",
+    "tsc --noEmit",
+  ]) {
+    assert.equal(isVerificationCommand(cmd), true, cmd);
+  }
+  for (const nonVerify of [
+    "ls -la",
+    "git status",
+    "cat package.json",
+    "rg test src/",
+  ]) {
+    assert.equal(isVerificationCommand(nonVerify), false, nonVerify);
+  }
+
+  assert.equal(isCodeOrConfigPath("src/auth.ts"), true);
+  assert.equal(isCodeOrConfigPath("package.json"), true);
+  assert.equal(isCodeOrConfigPath("README.md"), false);
+  assert.equal(isCodeOrConfigPath("docs/guide.mdx"), false);
+  assert.equal(isCodeOrConfigPath("CHANGELOG.md"), false);
+  assert.equal(isCodeOrConfigPath("LICENSE"), false);
+});
+
+test("reminds at most once per post-verification code edit generation and ignores doc edits or already-run failing checks", () => {
+  const tracker = createStaleVerificationTracker();
+
+  // Pure edits without any prior verification run never nag.
+  tracker.observeToolCall({
+    toolCallId: "c1",
+    toolName: "edit",
+    input: { path: "src/app.ts" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "c1",
+    toolName: "edit",
+    isError: false,
+  });
+  assert.equal(tracker.checkBeforeSettle(), null);
+
+  // Passing verification establishes a verified baseline.
+  tracker.observeToolCall({
+    toolCallId: "c2",
+    toolName: "bash",
+    input: { command: "bun test" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "c2",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+  });
+  assert.equal(tracker.checkBeforeSettle(), null);
+
+  // Trailing README update does not invalidate code verification.
+  tracker.observeToolCall({
+    toolCallId: "c3",
+    toolName: "edit",
+    input: { path: "README.md" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "c3",
+    toolName: "edit",
+    isError: false,
+  });
+  assert.equal(tracker.checkBeforeSettle(), null);
+
+  // Code edit after passing verification triggers exactly ONE reminder, never looping.
+  tracker.observeToolCall({
+    toolCallId: "c4",
+    toolName: "edit",
+    input: { path: "src/app.ts" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "c4",
+    toolName: "edit",
+    isError: false,
+  });
+  const firstNotice = tracker.checkBeforeSettle();
+  assert.match(firstNotice ?? "", /src\/app\.ts.*bun test/);
+  assert.equal(
+    tracker.checkBeforeSettle(),
+    null,
+    "must not repeat for the same mutation generation",
+  );
+
+  // Another edit followed by an attempted (even failing) test run means verification WAS attempted — no stale nag.
+  tracker.observeToolCall({
+    toolCallId: "c5",
+    toolName: "write",
+    input: { path: "src/helper.ts" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "c5",
+    toolName: "write",
+    isError: false,
+  });
+  tracker.observeToolCall({
+    toolCallId: "c6",
+    toolName: "bash",
+    input: { command: "bun test" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "c6",
+    toolName: "bash",
+    isError: true,
+    details: { exitCode: 1 },
+  });
+  assert.equal(tracker.checkBeforeSettle(), null);
+});
+
+test("model-info wires stale-verification notice into agent_before_settle boundary continuation", () => {
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const pi = {
+    on(event: string, handler: (...args: unknown[]) => unknown) {
+      handlers.set(event, handler);
+    },
+    events: {
+      on() {
+        return () => {};
+      },
+      emit() {},
+    },
+    getThinkingLevel: () => "high",
+  } as unknown as ExtensionAPI;
+  const ctx = {
+    model: { provider: "openai-codex", id: "gpt-6.1-terra", reasoning: true },
+    getContextUsage: () => ({
+      tokens: 4_000,
+      contextWindow: 128_000,
+      percent: 3,
+    }),
+    sessionManager: {
+      getSessionId: () => "verify-session",
+      getBranch: () => [],
+      getLeafId: () => null,
+    },
+  } as unknown as ExtensionContext;
+
+  modelInfo(pi);
+  handlers.get("session_start")?.({}, ctx);
+  handlers.get("agent_start")?.({}, ctx);
+
+  handlers.get("tool_call")?.(
+    { toolCallId: "t1", toolName: "bash", input: { command: "bun run check" } },
+    ctx,
+  );
+  handlers.get("tool_result")?.(
+    {
+      toolCallId: "t1",
+      toolName: "bash",
+      isError: false,
+      details: { exitCode: 0 },
+    },
+    ctx,
+  );
+  handlers.get("tool_call")?.(
+    { toolCallId: "t2", toolName: "edit", input: { path: "src/index.ts" } },
+    ctx,
+  );
+  handlers.get("tool_result")?.(
+    { toolCallId: "t2", toolName: "edit", isError: false },
+    ctx,
+  );
+
+  const settleResult = handlers.get("agent_before_settle")?.(
+    {
+      type: "agent_before_settle",
+      outcome: "completed",
+      continue: false,
+      entries: [],
+      context: { pendingMessages: [] },
+    },
+    ctx,
+  ) as
+    | {
+        continue?: boolean;
+        entries?: Array<{
+          type: string;
+          customType?: string;
+          content?: string;
+        }>;
+      }
+    | undefined;
+
+  assert.equal(settleResult?.continue, true);
+  assert.equal(settleResult?.entries?.length, 1);
+  assert.equal(
+    settleResult?.entries?.[0]?.customType,
+    STALE_VERIFICATION_CUSTOM_TYPE,
+  );
+  assert.match(settleResult?.entries?.[0]?.content ?? "", /src\/index\.ts/);
+
+  // Settling again without further edits must allow immediate settlement (no infinite loop).
+  const secondSettle = handlers.get("agent_before_settle")?.(
+    {
+      type: "agent_before_settle",
+      outcome: "completed",
+      continue: false,
+      entries: [],
+      context: { pendingMessages: [] },
+    },
+    ctx,
+  );
+  assert.equal(secondSettle, undefined);
+});
