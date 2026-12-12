@@ -1,0 +1,307 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import test from "node:test";
+import {
+  cleanupSessionSnapshotRefs,
+  createSnapshotWorktree,
+  reclaimWorktree,
+} from "../../../extensions/shared/worktree.ts";
+import {
+  applyWorkspaceHandoff,
+  formatWorkspaceHandoffHeader,
+  sealGenerationHandoff,
+  type WorkspaceHandoffArtifact,
+} from "../../../extensions/shared/workspace-handoff.ts";
+
+function git(cwd: string, args: readonly string[]) {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function sha256File(filePath: string) {
+  return createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+test("createSnapshotWorktree captures MM + untracked state with zero parent index mutation, deduplicates S, and blocks untracked secrets", async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-snap-fusion-"));
+  const artifactRoot = fs.mkdtempSync(
+    path.join(os.tmpdir(), "openpi-handoff-artifacts-"),
+  );
+  try {
+    git(repo, ["init", "-q"]);
+    git(repo, ["config", "user.email", "test@openpi.local"]);
+    git(repo, ["config", "user.name", "OpenPI Test"]);
+
+    const initialLines = Array.from({ length: 20 }, (_, i) => `line-${i + 1}`);
+    fs.writeFileSync(
+      path.join(repo, "store.mjs"),
+      `${initialLines.join("\n")}\n`,
+      "utf8",
+    );
+    git(repo, ["add", "store.mjs"]);
+    git(repo, ["commit", "-qm", "initial"]);
+    const headBefore = git(repo, ["rev-parse", "HEAD"]).trim();
+
+    // Create staged + unstaged (MM) on store.mjs, plus safe untracked codec.mjs and .env.example
+    const stagedLines = [...initialLines];
+    stagedLines[0] = "STAGED-HEADER";
+    fs.writeFileSync(
+      path.join(repo, "store.mjs"),
+      `${stagedLines.join("\n")}\n`,
+      "utf8",
+    );
+    git(repo, ["add", "store.mjs"]);
+
+    const unstagedLines = [...stagedLines];
+    unstagedLines[1] = "UNSTAGED-SECOND";
+    fs.writeFileSync(
+      path.join(repo, "store.mjs"),
+      `${unstagedLines.join("\n")}\n`,
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(repo, "codec.mjs"),
+      "export const VERSION = 1;\n",
+      "utf8",
+    );
+    fs.writeFileSync(path.join(repo, ".env.example"), "PORT=3000\n", "utf8");
+
+    // 1. Secret admission gate: untracked .env MUST fail closed before writing objects!
+    fs.writeFileSync(
+      path.join(repo, ".env"),
+      "OPENAI_API_KEY=sk-super-secret-value-do-not-leak\n",
+      "utf8",
+    );
+    const blocked = await createSnapshotWorktree({
+      cwd: repo,
+      label: "blocked",
+      id: "0",
+      sessionScope: "sess-1",
+    });
+    assert.equal(blocked.ok, false);
+    if (!blocked.ok) {
+      assert.match(blocked.reason, /secret\/credential file \(\.env\)/);
+    }
+    // Verify the secret never entered .git/objects!
+    const allObjects = git(repo, [
+      "cat-file",
+      "--batch-check",
+      "--batch-all-objects",
+    ]);
+    for (const row of allObjects.split("\n").filter(Boolean)) {
+      const [oid, kind] = row.split(" ");
+      if (kind === "blob" && oid) {
+        const content = git(repo, ["cat-file", "-p", oid]);
+        assert.doesNotMatch(content, /sk-super-secret-value-do-not-leak/);
+      }
+    }
+    fs.rmSync(path.join(repo, ".env"));
+
+    // 2. Capture parent index SHA-256 & git status before spawning 2 parallel snapshots
+    const indexPath = path.join(repo, ".git", "index");
+    const indexShaBefore = sha256File(indexPath);
+    const statusBefore = git(repo, ["status", "--porcelain=v1"]);
+    assert.match(statusBefore, /^MM store\.mjs$/m);
+
+    const snap1 = await createSnapshotWorktree({
+      cwd: repo,
+      label: "candidate-a",
+      id: "1",
+      sessionScope: "sess-1",
+    });
+    const snap2 = await createSnapshotWorktree({
+      cwd: repo,
+      label: "candidate-b",
+      id: "2",
+      sessionScope: "sess-1",
+    });
+    const snapEmpty = await createSnapshotWorktree({
+      cwd: repo,
+      label: "empty-observer",
+      id: "3",
+      sessionScope: "sess-1",
+    });
+
+    assert.equal(snap1.ok, true);
+    assert.equal(snap2.ok, true);
+    assert.equal(snapEmpty.ok, true);
+    if (!snap1.ok || !snap2.ok || !snapEmpty.ok) return;
+
+    // Parent .git/index, HEAD, and git status MUST be 100% untouched!
+    assert.equal(sha256File(indexPath), indexShaBefore);
+    assert.equal(git(repo, ["rev-parse", "HEAD"]).trim(), headBefore);
+    assert.equal(git(repo, ["status", "--porcelain=v1"]), statusBefore);
+
+    // Parallel snapshots share the exact same deduplicated baseline S != HEAD!
+    assert.ok(snap1.worktree.baseSha);
+    assert.notEqual(snap1.worktree.baseSha, headBefore);
+    assert.equal(snap1.worktree.baseSha, snap2.worktree.baseSha);
+
+    // Both isolated checkouts see the parent's dirty MM + untracked files
+    assert.match(
+      fs.readFileSync(path.join(snap1.worktree.path, "store.mjs"), "utf8"),
+      /STAGED-HEADER\nUNSTAGED-SECOND/,
+    );
+    assert.equal(
+      fs.readFileSync(path.join(snap1.worktree.path, "codec.mjs"), "utf8"),
+      "export const VERSION = 1;\n",
+    );
+
+    // 3. Candidate A edits Hunk 1 (line 5) + adds helper.mjs (uncommitted!)
+    const c1Lines = [...unstagedLines];
+    c1Lines[4] = "CANDIDATE-A-LINE-5";
+    fs.writeFileSync(
+      path.join(snap1.worktree.path, "store.mjs"),
+      `${c1Lines.join("\n")}\n`,
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(snap1.worktree.path, "helper.mjs"),
+      "export const HELPER = true;\n",
+      "utf8",
+    );
+
+    // Candidate B edits Hunk 1 differently (line 5) AND fixes Hunk 2 (line 19) + adds adversarial test!
+    const c2Lines = [...unstagedLines];
+    c2Lines[4] = "CANDIDATE-B-LINE-5-ALT";
+    c2Lines[18] = "CANDIDATE-B-LINE-19-FIX";
+    fs.writeFileSync(
+      path.join(snap2.worktree.path, "store.mjs"),
+      `${c2Lines.join("\n")}\n`,
+      "utf8",
+    );
+    fs.mkdirSync(path.join(snap2.worktree.path, "test"), { recursive: true });
+    fs.writeFileSync(
+      path.join(snap2.worktree.path, "test", "adversarial.test.mjs"),
+      "export const ADV_TEST = 42;\n",
+      "utf8",
+    );
+
+    const handoff1 = await sealGenerationHandoff({
+      worktree: { ...snap1.worktree, repoCwd: repo },
+      subagentId: "sa-1",
+      generation: 1,
+      artifactRootDir: artifactRoot,
+      sessionScope: "sess-1",
+    });
+    const handoff2 = await sealGenerationHandoff({
+      worktree: { ...snap2.worktree, repoCwd: repo },
+      subagentId: "sa-2",
+      generation: 1,
+      artifactRootDir: artifactRoot,
+      sessionScope: "sess-1",
+    });
+    assert.ok(handoff1?.artifactPath);
+    assert.ok(handoff2?.artifactPath);
+    assert.equal(handoff1.changedFiles, 2);
+    assert.equal(handoff2.changedFiles, 2);
+
+    const headerText = formatWorkspaceHandoffHeader("sa-1", 1, handoff1);
+    assert.match(headerText, /\[Workspace Handoff · snapshot/);
+    assert.match(headerText, /Changed: 2 files/);
+
+    const artifact1 = JSON.parse(
+      fs.readFileSync(handoff1.artifactPath!, "utf8"),
+    ) as WorkspaceHandoffArtifact;
+    const artifact2 = JSON.parse(
+      fs.readFileSync(handoff2.artifactPath!, "utf8"),
+    ) as WorkspaceHandoffArtifact;
+
+    // 4. Cross-child counterfactual test injection: inject Candidate B's adversarial test into Candidate A's worktree!
+    const crossInject = await applyWorkspaceHandoff({
+      patchText: artifact2.patch,
+      targetCwd: snap1.worktree.path,
+      paths: ["test/adversarial.test.mjs"],
+    });
+    assert.equal(crossInject.ok, true);
+    assert.equal(
+      fs.readFileSync(
+        path.join(snap1.worktree.path, "test", "adversarial.test.mjs"),
+        "utf8",
+      ),
+      "export const ADV_TEST = 42;\n",
+    );
+
+    // 5. Parent also makes a concurrent edit at line 11, then fuses Candidate A (all) + Candidate B (Hunk 2 on store.mjs)!
+    const parentLive = [...unstagedLines];
+    parentLive[10] = "PARENT-LIVE-LINE-11";
+    fs.writeFileSync(
+      path.join(repo, "store.mjs"),
+      `${parentLive.join("\n")}\n`,
+      "utf8",
+    );
+
+    const fuseA = await applyWorkspaceHandoff({
+      patchText: artifact1.patch,
+      targetCwd: repo,
+    });
+    assert.equal(fuseA.ok, true);
+
+    // Find the hunk index in artifact2 corresponding to line 19 of store.mjs
+    const hunkForLine19 = artifact2.hunksIndex.find(
+      (h) => h.path === "store.mjs" && h.header.includes("-16,"),
+    );
+    assert.ok(hunkForLine19, "expected second hunk in store.mjs");
+
+    const fuseBHunk2 = await applyWorkspaceHandoff({
+      patchText: artifact2.patch,
+      targetCwd: repo,
+      paths: ["store.mjs"],
+      hunks: [hunkForLine19.hunk],
+    });
+    assert.equal(fuseBHunk2.ok, true);
+
+    // Parent .git/index MUST STILL BE 100% UNCHANGED byte-for-byte!
+    assert.equal(sha256File(indexPath), indexShaBefore);
+
+    const fusedStore = fs
+      .readFileSync(path.join(repo, "store.mjs"), "utf8")
+      .trim()
+      .split("\n");
+    assert.equal(fusedStore[0], "STAGED-HEADER");
+    assert.equal(fusedStore[1], "UNSTAGED-SECOND");
+    assert.equal(fusedStore[4], "CANDIDATE-A-LINE-5");
+    assert.equal(fusedStore[10], "PARENT-LIVE-LINE-11");
+    assert.equal(fusedStore[18], "CANDIDATE-B-LINE-19-FIX");
+    assert.equal(
+      fs.readFileSync(path.join(repo, "helper.mjs"), "utf8"),
+      "export const HELPER = true;\n",
+    );
+
+    // 6. Conflict atomicity: applying Candidate B's conflicting Hunk 1 MUST fail cleanly with 0 working-tree or index corruption!
+    const beforeConflictText = fs.readFileSync(
+      path.join(repo, "store.mjs"),
+      "utf8",
+    );
+    const conflictAttempt = await applyWorkspaceHandoff({
+      patchText: artifact2.patch,
+      targetCwd: repo,
+      paths: ["store.mjs"],
+      hunks: [1],
+    });
+    assert.equal(conflictAttempt.ok, false);
+    assert.equal(
+      fs.readFileSync(path.join(repo, "store.mjs"), "utf8"),
+      beforeConflictText,
+    );
+    assert.doesNotMatch(beforeConflictText, /<<<<<<</);
+    assert.equal(sha256File(indexPath), indexShaBefore);
+
+    // 7. Empty snapshot worktree reclaims cleanly without --force!
+    const emptyCleanup = await reclaimWorktree(repo, snapEmpty.worktree);
+    assert.equal(emptyCleanup.removed, true);
+    assert.equal(emptyCleanup.branchDeleted, true);
+
+    await cleanupSessionSnapshotRefs(repo, "sess-1");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(artifactRoot, { recursive: true, force: true });
+  }
+});

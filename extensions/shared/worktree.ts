@@ -1,10 +1,10 @@
 /**
- * Git worktree isolation for child agents.
+ * Git worktree & dirty-workspace snapshot isolation for child agents.
  *
  * Parallel children that share one working copy share a git index and a file
  * tree: two agents editing the same file, or staging at the same time, silently
  * clobber each other. A worktree gives each child its own checkout on its own
- * branch, so their edits are separable and the parent decides what to merge.
+ * branch, so their edits are separable and the parent decides what to merge or fuse.
  *
  * Design decisions, each forced by measured git behavior:
  *
@@ -21,21 +21,17 @@
  *   strip those, which is why an out-of-repo location is not an option.
  *
  * - **`node_modules` is linked from the PARENT of the checkout, not into it.**
- *   A fresh checkout has no dependencies, so an isolated child cannot build or
- *   test its own work (verified: `ERR_MODULE_NOT_FOUND: Cannot find package
- *   'effect'`). Node resolves `node_modules` by walking ancestor directories,
- *   so a link at `.git/pi-worktrees/node_modules` serves every worktree under
- *   it while git never sees the entry at all.
+ *   Node resolves `node_modules` by walking ancestor directories, so a link at
+ *   `.git/pi-worktrees/node_modules` serves every worktree under it while git
+ *   never sees the entry at all.
  *
- *   Putting it INSIDE the checkout was the original design and was wrong in a
- *   way worth recording. A `.gitignore` line of `node_modules/` — with the
- *   trailing slash almost every project uses — matches a directory only, not a
- *   symlink. So the link showed as `?? node_modules` for the child's whole
- *   life, `git add -A` committed it as a `120000` blob, teardown was then
- *   permanently blocked ("contains modified or untracked files"), and merging
- *   the child's branch REPLACED the parent's real `node_modules` directory
- *   with a self-referential symlink — destroying the dependencies of the very
- *   repo the session was working in.
+ * - **`isolation: "snapshot"` captures dirty parent edits (`H -> S`) with zero
+ *   side effects.** It runs a fail-closed secret/size/conflict gate in memory
+ *   before writing any Git object, copies the parent `.git/index` to a private
+ *   ephemeral `GIT_INDEX_FILE` (preserving stat-cache without mutating the
+ *   parent index or `HEAD`), deduplicates `(repoToplevel, HEAD, tree_S)` so
+ *   parallel snapshot children share the exact baseline `S`, and checks out a
+ *   fresh branch at `S`.
  *
  * - **Teardown never uses `--force`.** Before asking Git to remove a checkout,
  *   inspect ignored files and index flags too: Git's ordinary dirty check can
@@ -57,19 +53,26 @@ export const WORKTREE_DIR_SEGMENTS = ["pi-worktrees"] as const;
 /** Branch/directory prefix, so these are recognizable in `git worktree list`. */
 export const WORKTREE_NAME_PREFIX = "pi/";
 
+export const SNAPSHOT_MAX_UNTRACKED_FILE_BYTES = 2 * 1024 * 1024;
+export const SNAPSHOT_MAX_TRACKED_FILE_BYTES = 8 * 1024 * 1024;
+export const SNAPSHOT_MAX_TOTAL_DIRTY_BYTES = 32 * 1024 * 1024;
+
 export interface Worktree {
-  /** Absolute path to the isolated checkout; use as the child's cwd. */
+  /** Absolute path to the isolated checkout root. */
   readonly path: string;
-  /** Branch created for this worktree. Survives teardown. */
+  /** Branch created for this worktree. Survives teardown when productive. */
   readonly branch: string;
   /**
-   * Commit the worktree was created at. "Did the child produce anything" is
-   * measured against THIS, never against the parent's HEAD: the parent moves
-   * (it can commit, or merge the child's own branch) while the child works, and
-   * a moving baseline makes a productive child look empty and get its branch
-   * deleted.
+   * Commit the worktree was created at (`HEAD` for `"worktree"`, synthetic `S`
+   * for `"snapshot"`). Diffs and teardown measure child changes against THIS.
    */
   readonly baseSha?: string;
+  /** Isolation mode used to create the worktree. */
+  readonly mode?: "worktree" | "snapshot";
+  /** Parent `HEAD` SHA when `mode === "snapshot"` created a synthetic `S`. */
+  readonly parentHeadSha?: string;
+  /** Relative subdirectory within the checkout when `cwd` was inside a subdir. */
+  readonly subdir?: string;
 }
 
 export interface WorktreeFailure {
@@ -80,7 +83,7 @@ export type WorktreeResult =
   | { readonly ok: true; readonly worktree: Worktree }
   | { readonly ok: false; readonly reason: string };
 
-interface GitResult {
+export interface GitResult {
   readonly code: number;
   readonly stdout: string;
   readonly stderr: string;
@@ -88,11 +91,16 @@ interface GitResult {
   readonly exception: boolean;
 }
 
-function runGit(
+export function runGitWithEnv(
   args: readonly string[],
   cwd: string,
-  timeoutMs = WORKTREE_GIT_TIMEOUT_MS,
+  options: {
+    readonly timeoutMs?: number;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly maxBuffer?: number;
+  } = {},
 ): Promise<GitResult> {
+  const timeoutMs = options.timeoutMs ?? WORKTREE_GIT_TIMEOUT_MS;
   if (timeoutMs <= 0) {
     return Promise.resolve({
       code: 1,
@@ -108,8 +116,9 @@ function runGit(
       {
         cwd,
         encoding: "utf8",
-        maxBuffer: 1024 * 1024,
+        maxBuffer: options.maxBuffer ?? 2 * 1024 * 1024,
         timeout: Math.min(timeoutMs, WORKTREE_GIT_TIMEOUT_MS),
+        ...(options.env ? { env: options.env } : {}),
       },
       (error, stdout, stderr) => {
         const code =
@@ -130,30 +139,25 @@ function runGit(
   });
 }
 
+function runGit(
+  args: readonly string[],
+  cwd: string,
+  timeoutMs = WORKTREE_GIT_TIMEOUT_MS,
+): Promise<GitResult> {
+  return runGitWithEnv(args, cwd, { timeoutMs });
+}
+
 function firstLine(text: string) {
   return text.trim().split("\n")[0]?.trim() ?? "";
 }
 
 /**
  * Sanitize a caller-supplied label into one path/ref segment.
- *
- * The label reaches us from a model-authored tool argument, so it is untrusted
- * input on a path and a ref: `..`, a slash, or a leading dash would let it
- * escape `.git/pi-worktrees/` or be read by git as an option. Only a
- * conservative character set survives, and the result is never empty.
- *
- * The result is NOT unique and must never be the only thing distinguishing two
- * worktrees. It cannot be: a non-Latin label ("中文标签", "🚀") has no surviving
- * characters and collapses to the fallback, and two labels sharing a long
- * prefix collide once `maxLength` cuts them. Uniqueness comes from the random
- * suffix in `createWorktree`.
  */
 export function worktreeSlug(label: string, fallback: string, maxLength = 32) {
   const slug = label
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, "-")
-    // `a..b` sanitizes fine as a path but is not a legal ref: git rejects any
-    // name containing `..`, which would fail the spawn rather than escape it.
     .replace(/\.{2,}/g, ".")
     .replace(/^[-.]+|[-.]+$/g, "")
     .slice(0, maxLength)
@@ -163,11 +167,6 @@ export function worktreeSlug(label: string, fallback: string, maxLength = 32) {
 
 /**
  * Common git dir for `cwd`, or undefined when it is not a repository.
- *
- * `--git-common-dir` rather than `--git-dir`: inside an existing worktree the
- * latter points at `.git/worktrees/<name>`, and nesting new worktrees there
- * would bury them. The common dir is the same `.git` for the main checkout and
- * every worktree of it, so isolation composes.
  */
 export async function resolveGitCommonDir(cwd: string) {
   const result = await runGit(["rev-parse", "--git-common-dir"], cwd);
@@ -177,12 +176,252 @@ export async function resolveGitCommonDir(cwd: string) {
   return path.resolve(cwd, value);
 }
 
+async function resolveRelativeSubdir(cwd: string): Promise<string | undefined> {
+  const top = await runGit(["rev-parse", "--show-toplevel"], cwd);
+  if (top.code !== 0) return undefined;
+  const topRaw = firstLine(top.stdout);
+  if (!topRaw) return undefined;
+  try {
+    const realTop = fs.realpathSync.native(topRaw);
+    const realCwd = fs.realpathSync.native(cwd);
+    const rel = path.relative(realTop, realCwd);
+    if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
+      return undefined;
+    }
+    return rel;
+  } catch {
+    return undefined;
+  }
+}
+
+const SAFE_DOTENV_EXAMPLES =
+  /^\.env\.(?:example|sample|template|schema|defaults)$/i;
+const SENSITIVE_BASENAME_PATTERN =
+  /^(?:\.env(?:\..+)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\..+)?|credentials\.json|service[-_]account.*\.json|\.npmrc|\.pypirc|\.netrc)$/i;
+const SENSITIVE_EXTENSION_PATTERN = /\.(?:pem|key|p12|pfx|jks|keystore)$/i;
+
+export function isSensitiveUntrackedPath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, "/");
+  const segments = normalized.split("/").filter(Boolean);
+  const base = segments[segments.length - 1] ?? "";
+  if (!base) return false;
+  if (SAFE_DOTENV_EXAMPLES.test(base)) return false;
+  if (SENSITIVE_BASENAME_PATTERN.test(base)) return true;
+  if (SENSITIVE_EXTENSION_PATTERN.test(base)) return true;
+  return segments.includes(".aws") || segments.includes(".ssh");
+}
+
+function validatePathInsideRoot(
+  repoRoot: string,
+  relPath: string,
+  maxBytes: number,
+):
+  | { readonly ok: true; readonly size: number }
+  | { readonly ok: false; readonly reason: string } {
+  const absPath = path.resolve(repoRoot, relPath);
+  if (absPath !== repoRoot && !absPath.startsWith(`${repoRoot}${path.sep}`)) {
+    return { ok: false, reason: `path escapes repository root (${relPath})` };
+  }
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(absPath);
+  } catch {
+    // Deleted tracked path in working tree is valid (`size = 0`).
+    return { ok: true, size: 0 };
+  }
+  if (
+    st.isFIFO() ||
+    st.isSocket() ||
+    st.isBlockDevice() ||
+    st.isCharacterDevice()
+  ) {
+    return {
+      ok: false,
+      reason: `special device/FIFO file cannot be snapshotted (${relPath})`,
+    };
+  }
+  if (st.isSymbolicLink()) {
+    try {
+      const target = fs.readlinkSync(absPath);
+      const resolvedTarget = path.resolve(path.dirname(absPath), target);
+      if (
+        resolvedTarget !== repoRoot &&
+        !resolvedTarget.startsWith(`${repoRoot}${path.sep}`)
+      ) {
+        return {
+          ok: false,
+          reason: `symlink escapes repository root (${relPath})`,
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        reason: `unreadable symlink in workspace (${relPath})`,
+      };
+    }
+    return { ok: true, size: 0 };
+  }
+  if (st.isDirectory()) {
+    // Embedded git repository or submodule directory
+    return {
+      ok: false,
+      reason: `nested git repository or directory entry cannot be snapshotted (${relPath})`,
+    };
+  }
+  if (!st.isFile()) {
+    return {
+      ok: false,
+      reason: `unsupported filesystem entry (${relPath})`,
+    };
+  }
+  if (st.size > maxBytes) {
+    return {
+      ok: false,
+      reason: `dirty file "${relPath}" (${Math.round(st.size / 1024)} KiB) exceeds snapshot safety cap (${Math.round(maxBytes / 1024)} KiB)`,
+    };
+  }
+  return { ok: true, size: st.size };
+}
+
+/**
+ * Inspects a repository working tree BEFORE writing any Git objects for a
+ * snapshot. Fails closed on conflicts, hidden index flags, dirty submodules,
+ * escaping symlinks, FIFOs, oversized dirty files, or untracked credentials.
+ */
+async function checkSnapshotAdmission(repoRoot: string): Promise<{
+  readonly ok: boolean;
+  readonly reason?: string;
+}> {
+  const [indexRes, statusRes] = await Promise.all([
+    runGit(["ls-files", "-v", "-z"], repoRoot),
+    runGit(
+      [
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--untracked-files=all",
+      ],
+      repoRoot,
+    ),
+  ]);
+
+  if (indexRes.code !== 0) {
+    return {
+      ok: false,
+      reason: firstLine(indexRes.stderr) || "could not inspect git index flags",
+    };
+  }
+  if (indexRes.stdout && !indexRes.stdout.endsWith("\0")) {
+    return { ok: false, reason: "git index inventory is incomplete" };
+  }
+  for (const entry of indexRes.stdout.split("\0").slice(0, -1)) {
+    const flag = entry[0];
+    if (flag !== "H") {
+      return {
+        ok: false,
+        reason:
+          "workspace index contains assume-unchanged, skip-worktree, or unmerged flags",
+      };
+    }
+  }
+
+  if (statusRes.code !== 0) {
+    return {
+      ok: false,
+      reason: firstLine(statusRes.stderr) || "could not inspect git status",
+    };
+  }
+  if (statusRes.stdout && !statusRes.stdout.endsWith("\0")) {
+    return { ok: false, reason: "git status inventory is incomplete" };
+  }
+
+  const tokens = statusRes.stdout.split("\0");
+  let totalDirtyBytes = 0;
+  let i = 0;
+  while (i < tokens.length - 1) {
+    const record = tokens[i++]!;
+    if (!record) continue;
+    const tag = record[0];
+    if (tag === "u") {
+      return { ok: false, reason: "workspace has unmerged merge conflicts" };
+    }
+    if (tag === "1" || tag === "2") {
+      // Porcelain v2:
+      // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+      // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>
+      const fields = record.split(" ");
+      const sub = fields[2] ?? "N...";
+      if (sub.startsWith("S") && sub !== "S...") {
+        return {
+          ok: false,
+          reason: "workspace has dirty submodule state",
+        };
+      }
+      const spaceLimit = tag === "2" ? 9 : 8;
+      let cursor = 0;
+      for (let s = 0; s < spaceLimit; s++) {
+        const next = record.indexOf(" ", cursor);
+        if (next < 0) break;
+        cursor = next + 1;
+      }
+      const relPath = record.slice(cursor);
+      if (tag === "2") {
+        // Consume `<origPath>` token
+        i += 1;
+      }
+      const checked = validatePathInsideRoot(
+        repoRoot,
+        relPath,
+        SNAPSHOT_MAX_TRACKED_FILE_BYTES,
+      );
+      if (!checked.ok) return checked;
+      totalDirtyBytes += checked.size;
+    } else if (tag === "?") {
+      const relPath = record.slice(2);
+      if (relPath.endsWith("/")) {
+        return {
+          ok: false,
+          reason: `untracked nested git repository cannot be snapshotted (${relPath})`,
+        };
+      }
+      if (isSensitiveUntrackedPath(relPath)) {
+        return {
+          ok: false,
+          reason: `refusing to snapshot untracked secret/credential file (${relPath}) into git object store`,
+        };
+      }
+      const checked = validatePathInsideRoot(
+        repoRoot,
+        relPath,
+        SNAPSHOT_MAX_UNTRACKED_FILE_BYTES,
+      );
+      if (!checked.ok) return checked;
+      totalDirtyBytes += checked.size;
+    }
+    if (totalDirtyBytes > SNAPSHOT_MAX_TOTAL_DIRTY_BYTES) {
+      return {
+        ok: false,
+        reason: `total dirty workspace payload exceeds ${Math.round(SNAPSHOT_MAX_TOTAL_DIRTY_BYTES / (1024 * 1024))} MiB snapshot cap`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+const SNAPSHOT_DEDUPE_CACHE_MAX = 64;
+const snapshotDedupeCache = new Map<string, string>();
+
+function rememberSnapshotSha(key: string, sha: string) {
+  if (snapshotDedupeCache.size >= SNAPSHOT_DEDUPE_CACHE_MAX) {
+    const oldest = snapshotDedupeCache.keys().next().value;
+    if (oldest !== undefined) snapshotDedupeCache.delete(oldest);
+  }
+  snapshotDedupeCache.set(key, sha);
+}
+
 /**
  * Create an isolated worktree for `cwd`'s repository, branched from HEAD.
- *
- * Never throws and never falls back silently: a non-repository, a git failure,
- * or a name collision comes back as `{ ok: false, reason }` so the caller can
- * decide between reporting it and continuing in the shared directory.
  */
 export async function createWorktree(options: {
   cwd: string;
@@ -201,16 +440,6 @@ export async function createWorktree(options: {
     return { ok: false, reason: `not a git repository: ${options.cwd}` };
   }
 
-  /*
-   * The random suffix is what makes the name unique, and it is not optional.
-   * A committed branch deliberately OUTLIVES its worktree, so any name derived
-   * only from label+id is already taken the next time the same agent title
-   * runs — `git worktree add` then fails with "a branch named … already
-   * exists" and isolation, which is requested rather than best-effort, turns
-   * into a hard spawn failure that tells the model to go run unisolated.
-   * Deriving it from a label cannot work: every non-Latin title slugs to the
-   * same fallback.
-   */
   const name = [
     worktreeSlug(options.label, "agent"),
     worktreeSlug(options.id, "0", 24),
@@ -219,8 +448,10 @@ export async function createWorktree(options: {
   const worktreePath = path.join(gitDir, ...WORKTREE_DIR_SEGMENTS, name);
   const branch = `${WORKTREE_NAME_PREFIX}${name}`;
 
-  // Read before creating: this is the baseline teardown measures against.
-  const base = await runGit(["rev-parse", "HEAD"], options.cwd);
+  const [base, subdir] = await Promise.all([
+    runGit(["rev-parse", "HEAD"], options.cwd),
+    resolveRelativeSubdir(options.cwd),
+  ]);
   const baseSha = base.code === 0 ? firstLine(base.stdout) : undefined;
 
   const added = await runGit(
@@ -234,29 +465,234 @@ export async function createWorktree(options: {
     };
   }
 
-  if (options.linkNodeModules !== false)
-    linkNodeModules(options.cwd, worktreePath);
+  if (options.linkNodeModules !== false) {
+    const topRes = await runGit(["rev-parse", "--show-toplevel"], options.cwd);
+    const repoRoot =
+      topRes.code === 0 && firstLine(topRes.stdout)
+        ? firstLine(topRes.stdout)
+        : options.cwd;
+    linkNodeModules(repoRoot, worktreePath);
+  }
 
   return {
     ok: true,
-    worktree: { path: worktreePath, branch, ...(baseSha ? { baseSha } : {}) },
+    worktree: {
+      path: worktreePath,
+      branch,
+      mode: "worktree",
+      ...(baseSha ? { baseSha } : {}),
+      ...(subdir ? { subdir } : {}),
+    },
   };
 }
 
 /**
- * Link the repository's node_modules NEXT TO the worktrees, best effort.
- *
- * The link lives at `.git/pi-worktrees/node_modules`, one level above every
- * checkout, because Node resolves bare imports by walking ancestor
- * directories: a child at `.git/pi-worktrees/impl-1` finds it, and git never
- * sees an entry inside the tree it reports on. See the header for what putting
- * it inside the checkout actually did.
- *
- * The target is absolute so it resolves regardless of depth, and one link
- * serves every worktree, so this is idempotent across concurrent creates. A
- * failure here is not fatal — the child just cannot run builds — so it is
- * swallowed rather than turned into a spawn failure.
+ * Create an isolated snapshot worktree capturing the parent's exact dirty
+ * working tree (staged + unstaged + safe untracked files) into synthetic commit
+ * `S` with zero mutation of the parent `.git/index`, `HEAD`, or `git status`.
  */
+export async function createSnapshotWorktree(options: {
+  cwd: string;
+  label: string;
+  id: string;
+  sessionScope?: string;
+  linkNodeModules?: boolean;
+}): Promise<WorktreeResult> {
+  const resolvedGitDir = await resolveGitCommonDir(options.cwd);
+  const gitDir = resolvedGitDir
+    ? path.resolve(options.cwd, resolvedGitDir)
+    : undefined;
+  if (!gitDir) {
+    return { ok: false, reason: `not a git repository: ${options.cwd}` };
+  }
+
+  const [topRes, idxRes, headRes, headTreeRes, subdir] = await Promise.all([
+    runGit(["rev-parse", "--show-toplevel"], options.cwd),
+    runGit(["rev-parse", "--git-path", "index"], options.cwd),
+    runGit(["rev-parse", "--verify", "HEAD"], options.cwd),
+    runGit(["rev-parse", "--verify", "HEAD^{tree}"], options.cwd),
+    resolveRelativeSubdir(options.cwd),
+  ]);
+
+  if (topRes.code !== 0 || !firstLine(topRes.stdout)) {
+    return { ok: false, reason: "could not resolve git repository root" };
+  }
+  if (headRes.code !== 0 || !firstLine(headRes.stdout)) {
+    return {
+      ok: false,
+      reason: firstLine(headRes.stderr) || "repository has no valid HEAD",
+    };
+  }
+  const repoRoot = fs.realpathSync.native(firstLine(topRes.stdout));
+  const headSha = firstLine(headRes.stdout);
+  const headTreeSha =
+    headTreeRes.code === 0 ? firstLine(headTreeRes.stdout) : "";
+  const parentIndexPath =
+    idxRes.code === 0 && firstLine(idxRes.stdout)
+      ? path.resolve(options.cwd, firstLine(idxRes.stdout))
+      : path.join(gitDir, "index");
+
+  // Phase 1: Fail-closed admission gate BEFORE writing any git objects.
+  const admission = await checkSnapshotAdmission(repoRoot);
+  if (!admission.ok) {
+    return {
+      ok: false,
+      reason: admission.reason ?? "snapshot safety gate failed",
+    };
+  }
+
+  // Phase 2: Private ephemeral GIT_INDEX_FILE seeded from parent index.
+  const worktreesDir = path.join(gitDir, ...WORKTREE_DIR_SEGMENTS);
+  fs.mkdirSync(worktreesDir, { recursive: true });
+  const tmpIndexPath = path.join(
+    worktreesDir,
+    `.tmp-snap-${randomBytes(6).toString("hex")}.idx`,
+  );
+
+  let treeSha = "";
+  try {
+    if (fs.existsSync(parentIndexPath)) {
+      fs.copyFileSync(parentIndexPath, tmpIndexPath);
+    }
+    const snapEnv = { ...process.env, GIT_INDEX_FILE: tmpIndexPath };
+    const staged = await runGitWithEnv(["add", "-A", "--", "."], repoRoot, {
+      env: snapEnv,
+    });
+    if (staged.code !== 0) {
+      return {
+        ok: false,
+        reason:
+          firstLine(staged.stderr) || "git add failed in ephemeral snapshot",
+      };
+    }
+    const written = await runGitWithEnv(["write-tree"], repoRoot, {
+      env: snapEnv,
+    });
+    if (written.code !== 0 || !firstLine(written.stdout)) {
+      return {
+        ok: false,
+        reason: firstLine(written.stderr) || "git write-tree failed",
+      };
+    }
+    treeSha = firstLine(written.stdout);
+  } finally {
+    try {
+      fs.rmSync(tmpIndexPath, { force: true });
+    } catch {
+      // Best-effort temp index removal.
+    }
+  }
+
+  // Phase 3: Deduplicate or synthesize `S = commit-tree <treeSha> -p <headSha>`.
+  let snapshotSha = headSha;
+  if (treeSha !== headTreeSha) {
+    const dedupeKey = `${repoRoot}:${headSha}:${treeSha}`;
+    const cachedSha = snapshotDedupeCache.get(dedupeKey);
+    let reusable = false;
+    if (cachedSha) {
+      const verify = await runGit(
+        ["cat-file", "-e", `${cachedSha}^{commit}`],
+        repoRoot,
+      );
+      reusable = verify.code === 0;
+    }
+    if (reusable && cachedSha) {
+      snapshotSha = cachedSha;
+    } else {
+      const committed = await runGit(
+        [
+          "commit-tree",
+          treeSha,
+          "-p",
+          headSha,
+          "-m",
+          "openpi: dirty-workspace snapshot",
+        ],
+        repoRoot,
+      );
+      if (committed.code !== 0 || !firstLine(committed.stdout)) {
+        return {
+          ok: false,
+          reason: firstLine(committed.stderr) || "git commit-tree failed",
+        };
+      }
+      snapshotSha = firstLine(committed.stdout);
+      rememberSnapshotSha(dedupeKey, snapshotSha);
+    }
+
+    const scopeSlug = worktreeSlug(options.sessionScope ?? "session", "s", 36);
+    await runGit(
+      [
+        "update-ref",
+        `refs/openpi/snapshots/${scopeSlug}/${snapshotSha.slice(0, 12)}`,
+        snapshotSha,
+      ],
+      repoRoot,
+    );
+  }
+
+  // Phase 4: Checkout isolated worktree at `snapshotSha`.
+  const name = [
+    "snap",
+    worktreeSlug(options.label, "agent", 24),
+    worktreeSlug(options.id, "0", 16),
+    randomBytes(3).toString("hex"),
+  ].join("-");
+  const worktreePath = path.join(worktreesDir, name);
+  const branch = `${WORKTREE_NAME_PREFIX}${name}`;
+
+  const added = await runGit(
+    ["worktree", "add", "--quiet", "-b", branch, worktreePath, snapshotSha],
+    repoRoot,
+  );
+  if (added.code !== 0) {
+    return {
+      ok: false,
+      reason: firstLine(added.stderr) || "git worktree add failed for snapshot",
+    };
+  }
+
+  if (options.linkNodeModules !== false) {
+    linkNodeModules(repoRoot, worktreePath);
+  }
+
+  return {
+    ok: true,
+    worktree: {
+      path: worktreePath,
+      branch,
+      baseSha: snapshotSha,
+      parentHeadSha: headSha,
+      mode: "snapshot",
+      ...(subdir ? { subdir } : {}),
+    },
+  };
+}
+
+/**
+ * Best-effort cleanup of session-scoped temporary snapshot & handoff anchor refs.
+ */
+export async function cleanupSessionSnapshotRefs(
+  cwd: string,
+  sessionScope: string | undefined,
+) {
+  if (!sessionScope) return;
+  const scopeSlug = worktreeSlug(sessionScope, "s", 36);
+  for (const namespace of ["snapshots", "handoffs"] as const) {
+    const prefix = `refs/openpi/${namespace}/${scopeSlug}/`;
+    const listed = await runGit(
+      ["for-each-ref", "--format=%(refname)", prefix],
+      cwd,
+      3_000,
+    );
+    if (listed.code !== 0 || !listed.stdout.trim()) continue;
+    for (const ref of listed.stdout.split("\n").map((l) => l.trim())) {
+      if (!ref.startsWith(prefix)) continue;
+      await runGit(["update-ref", "-d", ref], cwd, 2_000);
+    }
+  }
+}
+
 function linkNodeModules(repoCwd: string, worktreePath: string) {
   const source = path.join(repoCwd, "node_modules");
   const target = path.join(path.dirname(worktreePath), "node_modules");
@@ -313,19 +749,6 @@ export interface WorktreeCommitCount {
 
 /**
  * Reclaim a worktree, keeping anything the child actually produced.
- *
- * Deliberately no `--force`, plus explicit ignored-file and index inspection.
- * A child that changed nothing costs nothing to discard; a child with
- * uncommitted work keeps its directory so the parent can look at it. The
- * branch is deleted only when it holds no commits, so a child that committed
- * always leaves something to merge, and a child that did nothing leaves no
- * litter behind.
- *
- * "Produced nothing" is measured against the worktree's OWN head and its
- * creation-time base, never against the parent's current HEAD. Both matter:
- * a child is free to `checkout -b` and commit somewhere else, and the parent
- * is free to move on (or merge the child's branch) before teardown runs.
- * Getting either wrong deletes a branch that holds real work.
  */
 export async function reclaimWorktree(
   repoCwd: string,
@@ -347,8 +770,6 @@ export async function reclaimWorktree(
     observed: Partial<WorktreeCleanup> = {},
   ): WorktreeCleanup => ({ ...base, ...observed, reason });
 
-  // Inspect everything that automatic removal could destroy before asking Git
-  // to remove anything. An unknown state is productive until proven otherwise.
   const head = await run([
     "-C",
     worktree.path,
@@ -382,8 +803,6 @@ export async function reclaimWorktree(
   const branch = headBranch || worktree.branch;
   const observed = { branch, headSha, detached };
 
-  // Status and even non-force removal trust flags that can hide local edits.
-  // Do not clear flags (including sparse-checkout flags) to guess at safety.
   const index = await run(["-C", worktree.path, "ls-files", "-v", "-z"]);
   if (index.code !== 0) {
     return preserve(
@@ -413,9 +832,6 @@ export async function reclaimWorktree(
     }
   }
 
-  // Cleanup needs presence, not every descendant path. Git's normal status
-  // summarizes untracked directories (including Windows junctions), avoiding
-  // inventory overflow while still forbidding removal of any untracked data.
   const status = await run([
     "--no-optional-locks",
     "-C",
@@ -434,9 +850,6 @@ export async function reclaimWorktree(
   const untracked = statusLines.some((line) => line.startsWith("??"));
   const dirty = statusLines.length > 0;
 
-  // Only presence matters here. Git's directory summary avoids expanding an
-  // installed dependency tree, while any nonempty result still forbids removal.
-  // Overflow/timeouts remain unknown and preserve the checkout.
   const ignoredFiles = await run([
     "-C",
     worktree.path,
@@ -511,9 +924,6 @@ export async function reclaimWorktree(
     ].filter(Boolean);
     return preserve(`worktree contains ${contents.join(" and ")}`, inspected);
   }
-  // Detachment is itself an intentional checkout-state change, and productive
-  // detached commits have no surviving ref. Preserve all detached checkouts
-  // rather than guessing that a clean one is disposable.
   if (detached) {
     return preserve(
       commitCount.count > 0
@@ -537,8 +947,6 @@ export async function reclaimWorktree(
     return { ...base, ...inspected, removed: true };
   }
 
-  // Only delete the branch this module created, after proving it is clean and
-  // has no commits beyond its immutable creation baseline.
   const deleted = await run(["branch", "-D", worktree.branch]);
   return {
     ...base,

@@ -10,6 +10,7 @@ import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { Data } from "effect";
 import type { ChildToolSources } from "../../shared/child-session.ts";
 import type { ToolArgumentPreview } from "../../shared/tool-arguments.ts";
+import type { WorkspaceHandoffSummary } from "../../shared/workspace-handoff.ts";
 
 export const BACKEND_NAMES = ["pi"] as const;
 export type BackendName = (typeof BACKEND_NAMES)[number];
@@ -96,6 +97,9 @@ export interface SpawnTask {
     readonly repoCwd: string;
     /** Creation-time commit; reclaim measures "produced nothing" against it. */
     readonly baseSha?: string;
+    readonly mode?: "worktree" | "snapshot";
+    readonly parentHeadSha?: string;
+    readonly subdir?: string;
   };
   readonly parent: ParentContext;
 }
@@ -272,8 +276,10 @@ export interface SubagentSnapshot {
   readonly outcome?: SubagentOutcome;
   /** Terminal presentation after a stop deadline is not proof of quiescence. */
   readonly executionUncertain?: boolean;
+  readonly worktreePath?: string;
   readonly worktreeBranch?: string;
   readonly worktreeBaseSha?: string;
+  readonly worktreeMode?: "worktree" | "snapshot";
   readonly requestedCwd?: string;
   /** Parent branch leaf entry active when this subagent was spawned. */
   readonly parentOriginEntryId?: string | null;
@@ -327,6 +333,7 @@ export interface DirectEvidenceBinding {
     readonly path?: string;
     readonly digest?: string;
   };
+  readonly handoff?: WorkspaceHandoffSummary;
 }
 
 export interface StructuredSubagentResult {

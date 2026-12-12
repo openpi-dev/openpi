@@ -4,6 +4,10 @@ import type {
   SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import type { DelegationCompletion } from "../../shared/delegation-completion.ts";
+import {
+  filterUnifiedDiff,
+  type WorkspaceHandoffArtifact,
+} from "../../shared/workspace-handoff.ts";
 import type { DirectEvidenceBinding } from "./domain.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -36,7 +40,13 @@ export interface DirectFinishedEvidence {
 export interface DirectEvidenceQuery {
   readonly id: string;
   readonly generation?: number;
-  readonly evidence?: "transcript" | "final" | "structured";
+  readonly evidence?:
+    | "transcript"
+    | "final"
+    | "structured"
+    | "handoff"
+    | "patch";
+  readonly paths?: readonly string[];
   /** Unicode code-point offset, not a file or entry offset. */
   readonly offset?: number;
   readonly limit?: number;
@@ -218,6 +228,84 @@ export async function queryDirectEvidence(
       completion: data.completion,
     };
 
+  if (query.evidence === "handoff" || query.evidence === "patch") {
+    const handoffMeta = binding.handoff;
+    if (!handoffMeta?.artifactPath || !handoffMeta.artifactDigest) {
+      return unavailable("no-workspace-handoff");
+    }
+    const rawHandoff = await readPagedLines({
+      ctx,
+      path: handoffMeta.artifactPath,
+      signal,
+    });
+    if (rawHandoff.status !== "available") return rawHandoff;
+    const handoffJson = rawHandoff.lines.join("\n");
+    if (
+      createHash("sha256").update(handoffJson, "utf8").digest("hex") !==
+      handoffMeta.artifactDigest
+    ) {
+      return unavailable("artifact-identity-mismatch");
+    }
+    let parsedHandoff: WorkspaceHandoffArtifact;
+    try {
+      parsedHandoff = JSON.parse(handoffJson) as WorkspaceHandoffArtifact;
+    } catch {
+      return unavailable("invalid-handoff-artifact");
+    }
+    let handoffText: string;
+    if (query.evidence === "handoff") {
+      const { patch: _omittedPatch, ...summaryOnly } = parsedHandoff;
+      handoffText = JSON.stringify(summaryOnly, null, 2);
+    } else if (parsedHandoff.patchTruncated) {
+      return unavailable("oversized");
+    } else if (!parsedHandoff.patch) {
+      handoffText = "";
+    } else if (query.paths && query.paths.length > 0) {
+      try {
+        handoffText = filterUnifiedDiff(parsedHandoff.patch, {
+          paths: query.paths,
+        }).patch;
+      } catch {
+        return unavailable("requested-paths-not-in-patch");
+      }
+    } else {
+      handoffText = parsedHandoff.patch;
+    }
+
+    const points = Array.from(handoffText);
+    const offset = query.offset ?? 0;
+    const limit = query.limit ?? 2048;
+    if (
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      offset > points.length ||
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > 4096
+    ) {
+      return unavailable("invalid-pagination");
+    }
+    let end = Math.min(points.length, offset + limit);
+    const page = {
+      status: "available" as const,
+      generation: binding.generation,
+      evidence: query.evidence,
+      offset,
+      text: points.slice(offset, end).join(""),
+      nextOffset: end < points.length ? end : undefined,
+      total: points.length,
+    };
+    while (
+      Buffer.byteLength(JSON.stringify(page)) > DIRECT_EVIDENCE_MAX_BYTES &&
+      end > offset
+    ) {
+      end--;
+      page.text = points.slice(offset, end).join("");
+      page.nextOffset = end;
+    }
+    return page;
+  }
+
   if (!binding.sessionPath) return unavailable("missing-session-binding");
   const source = await readPagedLines({
     ctx,
@@ -347,4 +435,109 @@ export async function queryDirectEvidence(
     page.nextOffset = end;
   }
   return page;
+}
+
+/**
+ * Resolves and SHA-256-verifies a generation-bound workspace handoff artifact
+ * for `op: "apply"`, enforcing active parent branch ownership.
+ */
+export async function resolveVerifiedHandoffArtifact(
+  ctx: ExtensionToolContext,
+  query: { readonly id: string; readonly generation?: number },
+  signal?: AbortSignal,
+): Promise<
+  | {
+      readonly ok: true;
+      readonly generation: number;
+      readonly artifact: WorkspaceHandoffArtifact;
+    }
+  | { readonly ok: false; readonly reason: string }
+> {
+  const branch = ctx.sessionManager.getBranch();
+  const candidates = branch.filter(
+    (entry) =>
+      entry.type === "custom" && entry.customType === "subagent-finished",
+  );
+  const record = [...candidates].reverse().find((entry) => {
+    const data =
+      entry.type === "custom"
+        ? (entry.data as Partial<DirectFinishedEvidence> | undefined)
+        : undefined;
+    return (
+      data?.id === query.id &&
+      (query.generation === undefined ||
+        data.evidence?.generation === query.generation)
+    );
+  });
+  if (!record || record.type !== "custom") {
+    return {
+      ok: false,
+      reason: `No settled subagent "${query.id}"${query.generation !== undefined ? ` (generation ${query.generation})` : ""} found on the active session branch.`,
+    };
+  }
+  const data = record.data as Partial<DirectFinishedEvidence> | undefined;
+  const binding = data?.evidence;
+  if (data?.origin !== "model" || !binding || !directEvidenceRef(binding)) {
+    return {
+      ok: false,
+      reason: `Subagent "${query.id}" has no sealed execution evidence.`,
+    };
+  }
+  const originIndex = branch.findIndex(
+    (entry) => entry.id === binding.parentOriginEntryId,
+  );
+  if (
+    binding.parentSessionId !== ctx.sessionManager.getSessionId() ||
+    originIndex < 0 ||
+    originIndex >= branch.indexOf(record)
+  ) {
+    return {
+      ok: false,
+      reason: `Subagent "${query.id}" belongs to a different session or tree branch.`,
+    };
+  }
+  const handoffMeta = binding.handoff;
+  if (!handoffMeta?.artifactPath || !handoffMeta.artifactDigest) {
+    return {
+      ok: false,
+      reason: `Subagent "${query.id}" was not run with worktree/snapshot isolation or has no saved workspace handoff.`,
+    };
+  }
+  if (handoffMeta.patchTruncated) {
+    return {
+      ok: false,
+      reason: `Subagent "${query.id}" handoff patch exceeded 512 KiB; merge branch/commit ${handoffMeta.commitSha.slice(0, 12)} directly via git.`,
+    };
+  }
+  const raw = await readPagedLines({
+    ctx,
+    path: handoffMeta.artifactPath,
+    signal,
+  });
+  if (raw.status !== "available") {
+    return {
+      ok: false,
+      reason: `Could not read handoff artifact (${raw.reason}).`,
+    };
+  }
+  const jsonText = raw.lines.join("\n");
+  if (
+    createHash("sha256").update(jsonText, "utf8").digest("hex") !==
+    handoffMeta.artifactDigest
+  ) {
+    return {
+      ok: false,
+      reason: "Handoff artifact SHA-256 digest mismatch (tampered or corrupt).",
+    };
+  }
+  try {
+    const artifact = JSON.parse(jsonText) as WorkspaceHandoffArtifact;
+    return {
+      ok: true,
+      generation: binding.generation,
+      artifact,
+    };
+  } catch {
+    return { ok: false, reason: "Handoff artifact JSON is malformed." };
+  }
 }

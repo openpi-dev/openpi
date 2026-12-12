@@ -684,8 +684,12 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
               status: "running",
               ...(task.worktree
                 ? {
+                    worktreePath: task.worktree.path,
                     worktreeBranch: task.worktree.branch,
                     worktreeBaseSha: task.worktree.baseSha,
+                    ...(task.worktree.mode
+                      ? { worktreeMode: task.worktree.mode }
+                      : {}),
                   }
                 : {}),
               createdAt: Date.now(),

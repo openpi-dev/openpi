@@ -59,7 +59,10 @@ import {
   formatModelPalette,
 } from "../shared/model-palette.ts";
 import { subagentCompletion } from "./src/completion.ts";
-import { queryDirectEvidence } from "./src/evidence.ts";
+import {
+  queryDirectEvidence,
+  resolveVerifiedHandoffArtifact,
+} from "./src/evidence.ts";
 import {
   sessionChildExecutionAdmission,
   type ChildExecutionAdmission,
@@ -100,11 +103,17 @@ import {
   registerWebCapabilityActions,
 } from "../shared/web-observer-registry.ts";
 import {
+  cleanupSessionSnapshotRefs,
+  createSnapshotWorktree,
   createWorktree,
   formatWorktreeCleanupWarning,
   reclaimWorktree,
   type Worktree,
 } from "../shared/worktree.ts";
+import {
+  applyWorkspaceHandoff,
+  formatWorkspaceHandoffHeader,
+} from "../shared/workspace-handoff.ts";
 import {
   normalizeSubagentTitle,
   SubagentStripWidget,
@@ -328,13 +337,22 @@ export function createSubagentResultDispatcher(
 ) {
   return (snaps: readonly SubagentSnapshot[]) => {
     if (snaps.length === 0) return;
-    const emptyMessages = snaps.map((snap) =>
+    const handoffHeaders = snaps.map((snap) =>
+      snap.evidence?.handoff
+        ? `${formatWorkspaceHandoffHeader(
+            snap.id,
+            snap.completionGeneration ?? snap.runGeneration ?? 1,
+            snap.evidence.handoff,
+          )}\n\n`
+        : "",
+    );
+    const emptyMessages = snaps.map((snap, index) =>
       buildSubagentResultDisplayMessage({
         id: snap.id,
         title: snap.title,
         status: snap.status,
         errorText: snap.errorText,
-        output: delegationCompletionText(subagentCompletion(snap)),
+        output: `${handoffHeaders[index]}${delegationCompletionText(subagentCompletion(snap))}`,
       }),
     );
     const wrapperBytes =
@@ -368,7 +386,7 @@ export function createSubagentResultDispatcher(
     );
     const outputs = projections.map(
       (projection, index) =>
-        `${projection.text}\n\n${delegationCompletionText(subagentCompletion(snaps[index]!))}`,
+        `${handoffHeaders[index]}${projection.text}\n\n${delegationCompletionText(subagentCompletion(snaps[index]!))}`,
     );
     const displayContent = boundAutomaticResultBatch(
       snaps
@@ -1114,6 +1132,8 @@ export default function (
     } catch {
       // UI may already be disposed.
     }
+    const closingCwd = sessionContext?.cwd;
+    const closingSessionId = sessionContext?.sessionManager?.getSessionId?.();
     statusWriter.reset();
     sessionContext = undefined;
     recordedSessions.clear();
@@ -1132,6 +1152,11 @@ export default function (
     // Disposing the runtime runs the manager finalizer, which tears down all
     // subagent scopes (and, later, their real child processes).
     await closing?.dispose();
+    if (closingCwd && closingSessionId) {
+      await cleanupSessionSnapshotRefs(closingCwd, closingSessionId).catch(
+        () => undefined,
+      );
+    }
   });
 
   // --- Agent types ---------------------------------------------------------
@@ -1218,20 +1243,35 @@ export default function (
         );
 
         let worktree: Worktree | undefined;
-        if (params.isolation === "worktree") {
-          const created = await createWorktree({
-            cwd,
-            label: title,
-            id: String(++worktreeCounter),
-          });
+        if (
+          params.isolation === "worktree" ||
+          params.isolation === "snapshot"
+        ) {
+          const created =
+            params.isolation === "snapshot"
+              ? await createSnapshotWorktree({
+                  cwd,
+                  label: title,
+                  id: String(++worktreeCounter),
+                  sessionScope: ctx.sessionManager?.getSessionId?.(),
+                })
+              : await createWorktree({
+                  cwd,
+                  label: title,
+                  id: String(++worktreeCounter),
+                });
           if (!created.ok) {
             throw new Error(
-              `isolation: "worktree" requested but could not be created (${created.reason}). Omit isolation to run in ${cwd}.`,
+              `isolation: "${params.isolation}" requested but could not be created (${created.reason}). Omit isolation to run in ${cwd}.`,
             );
           }
           worktree = created.worktree;
         }
-        const childCwd = worktree?.path ?? cwd;
+        const childCwd = worktree
+          ? worktree.subdir
+            ? path.join(worktree.path, worktree.subdir)
+            : worktree.path
+          : cwd;
 
         const projectTrusted = resolveStandaloneChildProjectTrust({
           parentCwd: ctx.cwd,
@@ -1350,7 +1390,12 @@ export default function (
                 harness,
                 modelLabel: snap.meta.modelLabel ?? "?",
                 cwd: childCwd,
-                ...(worktree ? { worktreeBranch: worktree.branch } : {}),
+                ...(worktree
+                  ? {
+                      worktreeBranch: worktree.branch,
+                      worktreeMode: worktree.mode,
+                    }
+                  : {}),
                 ...(agentType ? { agentTypeName: agentType.name } : {}),
                 ...(childTools ? { tools: childTools } : {}),
                 ...(params.output_schema !== undefined
@@ -1421,6 +1466,13 @@ export default function (
           const verb = snap.status === "error" ? "failed" : "finished";
           let header = `## ${snap.id} "${snap.title}" ${verb}`;
           if (snap.errorText) header += `\nError: ${snap.errorText}`;
+          if (snap.evidence?.handoff) {
+            header += `\n\n${formatWorkspaceHandoffHeader(
+              snap.id,
+              snap.completionGeneration ?? snap.runGeneration ?? 1,
+              snap.evidence.handoff,
+            )}`;
+          }
           header += `\n\n${delegationCompletionText(subagentCompletion(snap))}`;
           return { id, snap, header };
         });
@@ -1611,6 +1663,122 @@ export default function (
         };
       }
 
+      if (params.op === "apply") {
+        if (!params.id) {
+          throw new Error(
+            'Provide a source subagent id for op: "apply" (e.g. agent({ op: "apply", id: "sa-1" })).',
+          );
+        }
+        const resolved = await resolveVerifiedHandoffArtifact(
+          ctx,
+          { id: params.id, generation: params.generation },
+          signal,
+        );
+        if (!resolved.ok) {
+          throw new Error(resolved.reason);
+        }
+        if (resolved.artifact.changedFiles === 0 || !resolved.artifact.patch) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Subagent ${params.id} (generation ${resolved.generation}) produced 0 file changes; nothing to apply.`,
+              },
+            ],
+            details: {
+              op: "apply" as const,
+              id: params.id,
+              generation: resolved.generation,
+              applied: false,
+              dryRun: Boolean(params.dry_run),
+              touchedPaths: [] as string[],
+            },
+          };
+        }
+
+        let targetCwd = ctx.cwd;
+        let targetLabel = "parent workspace";
+        if (params.target !== undefined) {
+          if (params.target === params.id) {
+            throw new Error(
+              `Cannot apply subagent "${params.id}" onto itself.`,
+            );
+          }
+          const manager = await getManager();
+          const targetSnap = manager.view.get(params.target);
+          if (!targetSnap || !isModelVisibleOnBranch(targetSnap, ctx)) {
+            throw new Error(
+              `Unknown target subagent id "${params.target}" on active branch.`,
+            );
+          }
+          if (targetSnap.status === "running") {
+            throw new Error(
+              `Target subagent "${params.target}" is currently running; wait or cancel before applying changes into its checkout.`,
+            );
+          }
+          if (!targetSnap.worktreePath) {
+            throw new Error(
+              `Target subagent "${params.target}" does not have an isolated worktree/snapshot checkout.`,
+            );
+          }
+          targetCwd = targetSnap.worktreePath;
+          targetLabel = `subagent ${targetSnap.id} checkout`;
+        }
+
+        const applied = await applyWorkspaceHandoff({
+          patchText: resolved.artifact.patch,
+          targetCwd,
+          paths: params.paths,
+          hunks: params.hunks,
+          dryRun: params.dry_run,
+        });
+        if (!applied.ok) {
+          const conflictDetail = applied.conflicts
+            ? `\n\nGit 3-way conflict details:\n${applied.conflicts}`
+            : "";
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Could not cleanly fuse ${params.id} (gen ${resolved.generation}) into ${targetLabel}: ${applied.reason}${conflictDetail}`,
+              },
+            ],
+            details: {
+              op: "apply" as const,
+              id: params.id,
+              generation: resolved.generation,
+              target: params.target ?? "parent",
+              applied: false,
+              dryRun: Boolean(params.dry_run),
+              reason: applied.reason,
+              touchedPaths: applied.touchedPaths ?? [],
+            },
+          };
+        }
+
+        const verb = applied.dryRun
+          ? "Preflight 3-way check passed (dry_run=true, 0 files modified)"
+          : "Applied 3-way fused changes";
+        return {
+          content: [
+            {
+              type: "text",
+              text: `${verb} from ${params.id} (gen ${resolved.generation}) into ${targetLabel}: ${applied.touchedPaths.length} file(s) (${applied.touchedPaths.join(", ")}), ${applied.selectedHunks.length} hunk(s).`,
+            },
+          ],
+          details: {
+            op: "apply" as const,
+            id: params.id,
+            generation: resolved.generation,
+            target: params.target ?? "parent",
+            applied: !applied.dryRun,
+            dryRun: applied.dryRun,
+            touchedPaths: applied.touchedPaths,
+            selectedHunks: applied.selectedHunks,
+          },
+        };
+      }
+
       // op === "check"
       if (params.view === "models") {
         if (
@@ -1701,6 +1869,13 @@ export default function (
 
       let text = `${describeSubagent(snap)}\nTurns: ${snap.turns}`;
       if (snap.errorText) text += `\nError: ${snap.errorText}`;
+      if (snap.evidence?.handoff) {
+        text += `\n\n${formatWorkspaceHandoffHeader(
+          snap.id,
+          snap.completionGeneration ?? snap.runGeneration ?? 1,
+          snap.evidence.handoff,
+        )}`;
+      }
 
       const output = latestText(snap);
       if (output) {

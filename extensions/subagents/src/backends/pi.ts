@@ -52,6 +52,10 @@ import {
   formatWorktreeCleanupWarning,
   reclaimWorktree,
 } from "../../../shared/worktree.ts";
+import {
+  sealGenerationHandoff,
+  type WorkspaceHandoffSummary,
+} from "../../../shared/workspace-handoff.ts";
 import { resolveAgentModel } from "../agent-types.ts";
 import type {
   SubagentBackend,
@@ -307,6 +311,7 @@ const makePiSession = (
       finalText: string;
       liveText: string;
       partialTextAtCancel?: string;
+      handoff?: WorkspaceHandoffSummary;
       promise: Promise<void>;
     }
 
@@ -436,6 +441,7 @@ const makePiSession = (
         parentOriginEntryId: task.parent.originEntryId,
         sealed: prompt.promptSettled,
         structured,
+        ...(prompt.handoff ? { handoff: prompt.handoff } : {}),
       };
     };
 
@@ -837,6 +843,16 @@ const makePiSession = (
             }
           },
         )
+        .then(async () => {
+          if (!state.closed && task.worktree?.baseSha) {
+            activePrompt.handoff = await sealGenerationHandoff({
+              worktree: task.worktree,
+              generation: activePrompt.generation,
+              artifactRootDir: getAgentDir(),
+              sessionScope: task.parent.sessionId,
+            }).catch(() => undefined);
+          }
+        })
         .finally(() => {
           activePrompt.promptSettled = true;
           maybeSettle(activePrompt);

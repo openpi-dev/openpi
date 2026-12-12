@@ -166,7 +166,8 @@ export const SUBAGENT_SPAWN_PROMPT_GUIDELINES = [
 
 /** Model-facing schema descriptions for agent task and execution options. */
 export const SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS = {
-  isolation: "git worktree for concurrent writers (commit).",
+  isolation:
+    "git worktree for concurrent writers (snapshot includes dirty edits).",
   model: "provider/model-id.",
   reasoningEffort:
     "Role default or the parent level; honor any level the user requested.",
@@ -179,6 +180,7 @@ export const AGENT_OPERATIONS = [
   "check",
   "cancel",
   "wait",
+  "apply",
 ] as const;
 
 /** The exact name/description/wire-schema source used by registration/tests. */
@@ -192,7 +194,7 @@ export function createAgentToolSurface(agentTypes: readonly AgentType[]) {
       name: Type.Optional(Type.String()),
       working_dir: Type.Optional(Type.String()),
       isolation: Type.Optional(
-        Type.Enum(["worktree"] as const, {
+        Type.Enum(["worktree", "snapshot"] as const, {
           type: "string",
           description: SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS.isolation,
         }),
@@ -212,9 +214,12 @@ export function createAgentToolSurface(agentTypes: readonly AgentType[]) {
       ids: Type.Optional(Type.Array(Type.String(), { maxItems: 64 })),
       generation: Type.Optional(Type.Integer({ minimum: 1 })),
       evidence: Type.Optional(
-        Type.Enum(["transcript", "final", "structured"] as const, {
-          type: "string",
-        }),
+        Type.Enum(
+          ["transcript", "final", "structured", "handoff", "patch"] as const,
+          {
+            type: "string",
+          },
+        ),
       ),
       view: Type.Optional(
         Type.Enum(["models"] as const, {
@@ -222,6 +227,12 @@ export function createAgentToolSurface(agentTypes: readonly AgentType[]) {
         }),
       ),
       offset: Type.Optional(Type.Integer({ minimum: 0 })),
+      paths: Type.Optional(Type.Array(Type.String(), { maxItems: 64 })),
+      hunks: Type.Optional(
+        Type.Array(Type.Integer({ minimum: 1 }), { maxItems: 128 }),
+      ),
+      target: Type.Optional(Type.String()),
+      dry_run: Type.Optional(Type.Boolean()),
     }),
   };
 }
@@ -238,6 +249,7 @@ export function buildSubagentSpawnResult(options: {
   agentTypeName?: string;
   tools?: readonly string[];
   worktreeBranch?: string;
+  worktreeMode?: "worktree" | "snapshot";
   structured?: boolean;
   exitsAfterTurn?: boolean;
 }) {
@@ -257,7 +269,9 @@ export function buildSubagentSpawnResult(options: {
   // Direct child sessions can be steered after settling, so their checkout is
   // retained until the session retires; fail-closed cleanup preserves work.
   const worktreeNote = options.worktreeBranch
-    ? ` Isolated on branch "${options.worktreeBranch}" (invisible here until you merge; stays available for later send/review and reclaims on retirement only when bounded inspection proves it empty).`
+    ? options.worktreeMode === "snapshot"
+      ? ` Isolated dirty-workspace snapshot on branch "${options.worktreeBranch}" (invisible here until you fuse via agent({ op: "apply", id: "${options.id}" }) or merge; stays available for later send/review and reclaims on retirement only when bounded inspection proves it empty).`
+      : ` Isolated on branch "${options.worktreeBranch}" (invisible here until you merge; stays available for later send/review and reclaims on retirement only when bounded inspection proves it empty).`
     : "";
   const structuredNote = options.structured
     ? " Must finish with validated structured_output."
