@@ -522,7 +522,7 @@ it("dropping a whole folder preserves empty directories and reads every director
   ]);
   const view = render(node());
   await screen.findByRole("button", { name: "one.md" });
-  fireEvent.drop(view.container.querySelector(".files-preview-empty")!, {
+  fireEvent.drop(view.container.querySelector(".files-workspace")!, {
     dataTransfer: {
       types: ["Files"],
       items: [{ kind: "file", webkitGetAsEntry: () => dropped }],

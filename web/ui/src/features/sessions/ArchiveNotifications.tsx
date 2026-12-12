@@ -1,6 +1,6 @@
-import { Toast } from "@astryxdesign/core/Toast";
-import { Archive, LoaderCircle, X } from "lucide-react";
-import { useRef, useState } from "react";
+import { WorkspaceToast } from "./WorkspaceToast.tsx";
+import { LoaderCircle, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ArchiveNotice, WebStoreActions } from "../../store/web-store.ts";
 
@@ -12,26 +12,44 @@ type ArchiveActions = Pick<
 function ArchiveNotification({
   notice,
   actions,
+  onRevealArchived,
+  archiveFilterVisible,
 }: {
   notice: ArchiveNotice;
   actions: ArchiveActions;
+  onRevealArchived?: (notice: ArchiveNotice) => void | Promise<boolean | void>;
+  archiveFilterVisible: boolean;
 }) {
   const { t } = useTranslation();
   const inFlight = useRef(false);
   const [pending, setPending] = useState<"view" | "undo" | null>(null);
   const [failed, setFailed] = useState(false);
-  const dismiss = () => actions.dismissArchiveNotice(notice.key);
+  const dismiss = () => {
+    if (inFlight.current) return;
+    actions.dismissArchiveNotice(notice.key);
+  };
   const run = async (action: "view" | "undo") => {
     if (inFlight.current) return;
     inFlight.current = true;
     setPending(action);
     setFailed(false);
     try {
-      const result =
-        action === "undo"
-          ? await actions.unarchiveSession(notice.path)
-          : await actions.selectSession(notice.path, notice.sessionId);
-      if (result !== false) dismiss();
+      let result: boolean | void = true;
+      if (action === "undo") {
+        result = await actions.unarchiveSession(notice.path);
+      } else if (onRevealArchived) {
+        result = await onRevealArchived(notice);
+      } else {
+        const event = new CustomEvent("openpi:reveal-archived", {
+          detail: notice,
+          cancelable: true,
+        });
+        window.dispatchEvent(event);
+        if (!event.defaultPrevented) {
+          result = await actions.selectSession(notice.path, notice.sessionId);
+        }
+      }
+      if (result !== false) actions.dismissArchiveNotice(notice.key);
       else setFailed(true);
     } catch {
       setFailed(true);
@@ -41,78 +59,101 @@ function ArchiveNotification({
     }
   };
   return (
-    <div className="archive-notification" data-session-path={notice.path}>
-      <Toast
-        type="info"
-        body={t("archiveNoticeTitle")}
-        isAutoHide={!pending && !failed}
-        autoHideDuration={8000}
-        onDismiss={dismiss}
-        renderContent={() => (
-          <>
-            <Archive className="archive-notification-icon" aria-hidden="true" />
-            <div className="archive-notification-copy">
-              <strong>{t("archiveNoticeTitle")}</strong>
-              <span title={notice.title}>{notice.title}</span>
-              {failed && (
-                <span className="archive-notification-error" role="alert">
-                  {t("archiveNoticeFailed")}
-                </span>
-              )}
-            </div>
-            <button
-              type="button"
-              disabled={pending !== null}
-              onClick={() => void run("view")}
-            >
-              {t("archiveNoticeView")}
-            </button>
-            <button
-              type="button"
-              className="archive-notification-undo"
-              disabled={pending !== null}
-              onClick={() => void run("undo")}
-            >
-              {pending === "undo" && (
-                <LoaderCircle
-                  className="archive-notification-spinner"
-                  aria-hidden="true"
-                />
-              )}
-              {t("archiveNoticeUndo")}
-            </button>
-            <button
-              type="button"
-              className="archive-notification-close"
-              aria-label={t("close")}
-              onClick={dismiss}
-            >
-              <X aria-hidden="true" />
-            </button>
-          </>
+    <WorkspaceToast
+      archive
+      tone={failed ? "warning" : "success"}
+      holdMs={pending || failed ? null : 6000}
+      onDone={dismiss}
+    >
+      <span data-session-path={notice.path} title={notice.title}>
+        {failed ? (
+          <span role="alert">{t("archiveNoticeFailed")}</span>
+        ) : (
+          t("archiveNoticeTitle")
         )}
-      />
-    </div>
+        <span className="archive-notification-name sr-only">
+          {notice.title}
+        </span>
+      </span>
+      <button
+        type="button"
+        aria-label={
+          notice.title
+            ? `${t("archiveNoticeUndo")} · ${notice.title}`
+            : t("archiveNoticeUndo")
+        }
+        disabled={pending !== null}
+        onClick={() => void run("undo")}
+      >
+        {pending === "undo" && (
+          <LoaderCircle
+            className="archive-notification-spinner"
+            aria-hidden="true"
+          />
+        )}
+        {t("archiveNoticeUndo")}
+      </button>
+      {!archiveFilterVisible && (
+        <>
+          {t("archiveNoticeOr")}
+          <button
+            type="button"
+            aria-label={
+              notice.title
+                ? `${t("archiveNoticeView")} · ${notice.title}`
+                : t("archiveNoticeView")
+            }
+            disabled={pending !== null}
+            onClick={() => void run("view")}
+          >
+            {t("archiveNoticeView")}
+          </button>
+        </>
+      )}
+      {failed && (
+        <button type="button" aria-label={t("close")} onClick={dismiss}>
+          <X aria-hidden="true" />
+        </button>
+      )}
+    </WorkspaceToast>
   );
 }
 
 export function ArchiveNotifications({
   notices,
   actions,
+  onRevealArchived,
+  archiveFilterVisible,
 }: {
   notices: ArchiveNotice[];
   actions: ArchiveActions;
+  onRevealArchived?: (notice: ArchiveNotice) => void | Promise<boolean | void>;
+  archiveFilterVisible?: boolean;
 }) {
-  if (!notices.length) return null;
+  const [sidebarArchiveVisible, setSidebarArchiveVisible] = useState(false);
+  useEffect(() => {
+    if (archiveFilterVisible !== undefined) return;
+    const onArchiveFilter = (event: Event) => {
+      if (event instanceof CustomEvent && typeof event.detail === "boolean") {
+        setSidebarArchiveVisible(event.detail);
+      }
+    };
+    window.addEventListener("openpi:archive-filter-change", onArchiveFilter);
+    return () =>
+      window.removeEventListener(
+        "openpi:archive-filter-change",
+        onArchiveFilter,
+      );
+  }, [archiveFilterVisible]);
+  const notice = notices[0];
+  if (!notice) return null;
   return (
-    <div className="archive-notifications">
-      {notices.map((notice) => (
-        <ArchiveNotification
-          key={notice.key}
-          notice={notice}
-          actions={actions}
-        />
-      ))}
-    </div>
+    <ArchiveNotification
+      key={notice.key}
+      notice={notice}
+      actions={actions}
+      onRevealArchived={onRevealArchived}
+      archiveFilterVisible={archiveFilterVisible ?? sidebarArchiveVisible}
+    />
   );
 }

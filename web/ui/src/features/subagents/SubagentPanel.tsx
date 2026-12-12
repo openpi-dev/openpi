@@ -12,7 +12,7 @@ import type {
   WebWorkflowAgentDetail,
 } from "../../../../../extensions/shared/web-observer-registry.ts";
 import { Markdown } from "../../components/Markdown.tsx";
-import { formatElapsedMs } from "../../lib/format.ts";
+import { formatElapsedMs, relativeTime } from "../../lib/format.ts";
 import { WebApiError, WebClient } from "../../protocol/client.ts";
 import { webStore } from "../../store/web-store.ts";
 import { ArtifactContext } from "../artifacts/context.ts";
@@ -21,6 +21,7 @@ import type { RecordedSubagent } from "./recorded-subagents.ts";
 import { SubagentAvatar } from "./SubagentAvatar.tsx";
 import { subagentOverview } from "./subagent-overview.ts";
 import { subagentTranscriptSnapshot } from "./subagent-transcript.ts";
+import "./session-sources.css";
 
 export function SubagentDetailView({
   sessionId,
@@ -295,7 +296,10 @@ export function SubagentDetailView({
             </ArtifactContext.Provider>
           </div>
           {(readOnlyNote || updatedAt) && (
-            <p className="subagent-footnote">
+            <p
+              className="subagent-footnote"
+              data-readonly={readOnlyNote || undefined}
+            >
               {readOnlyNote && t("subagentReadOnly")}
               {readOnlyNote && updatedAt && " · "}
               {updatedAt}
@@ -395,12 +399,17 @@ export function SubagentPanel({
   const allTasks = subagentOverview(items, records, workflowItems, observed);
   const [now, setNow] = useState(Date.now);
   const hasRunningTasks = allTasks.some((item) => item.state === "running");
+  const hasTimedTasks =
+    hasRunningTasks || allTasks.some((item) => item.timestamp);
   useEffect(() => {
-    if (!hasRunningTasks || selectedId) return;
+    if (!hasTimedTasks || selectedId) return;
     setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    const timer = setInterval(
+      () => setNow(Date.now()),
+      hasRunningTasks ? 1_000 : 60_000,
+    );
     return () => clearInterval(timer);
-  }, [hasRunningTasks, selectedId]);
+  }, [hasRunningTasks, hasTimedTasks, selectedId]);
   const omittedTasks =
     (activity?.omitted ?? 0) +
     workflowItems.reduce((sum, item) => sum + (item.children?.omitted ?? 0), 0);
@@ -461,16 +470,6 @@ export function SubagentPanel({
       items: allTasks.filter((item) => !item.state),
     },
   ];
-  const relativeTime = (timestamp: number) => {
-    const elapsed = Math.max(0, Date.now() - timestamp);
-    const unit =
-      elapsed < 3_600_000 ? "minute" : elapsed < 86_400_000 ? "hour" : "day";
-    const divisor =
-      unit === "minute" ? 60_000 : unit === "hour" ? 3_600_000 : 86_400_000;
-    return new Intl.RelativeTimeFormat(i18n.language, {
-      numeric: "auto",
-    }).format(-Math.floor(elapsed / divisor), unit);
-  };
   const Surface = fullView ? "main" : "aside";
   const Heading = fullView ? "h1" : "h2";
   const GroupHeading = fullView ? "h2" : "h3";
@@ -630,7 +629,7 @@ export function SubagentPanel({
                                 i18n.language,
                               )}
                             >
-                              {relativeTime(item.timestamp)}
+                              {relativeTime(t, item.timestamp, now, "activity")}
                             </time>
                           ) : null}
                           {description && (

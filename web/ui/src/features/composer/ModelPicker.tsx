@@ -10,6 +10,7 @@ import {
   RotateCcw,
   Search,
   Settings2,
+  X,
 } from "lucide-react";
 import { Fragment, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -22,9 +23,13 @@ import type {
   ModelSearchState,
   WebStoreActions,
 } from "../../store/web-store.ts";
-import { modelIdentity } from "./model-identity.ts";
-import { ThinkingPicker } from "./ThinkingPicker.tsx";
 import { ProviderIcon } from "../settings/ProviderIcon.tsx";
+import { modelIdentity } from "./model-identity.ts";
+import {
+  formatThinkingLevel,
+  getVisibleThinkingLevels,
+  ThinkingPicker,
+} from "./ThinkingPicker.tsx";
 
 interface ModelPickerProps {
   openRequest?: number;
@@ -44,22 +49,35 @@ interface ModelPickerProps {
   actions: WebStoreActions;
 }
 
+type PickerPane = "root" | "models" | "thinking";
+
 const MODEL_SEARCH_DEBOUNCE_MS = 250;
 
 export function ModelPicker(props: ModelPickerProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const isZh = (i18n.resolvedLanguage ?? i18n.language ?? "en")
+    .toLowerCase()
+    .startsWith("zh");
+  const effortTitle = isZh ? "推理等级" : t("thinkingLevel");
   const [query, setQuery] = useState("");
-  const [view, setView] = useState<"models" | "thinking" | null>(null);
+  const [view, setView] = useState<PickerPane | null>(null);
   const [open, setOpen] = useState(false);
   const shownSearch = useRef(props.modelSearch);
   useEffect(() => {
     if (open) shownSearch.current = props.modelSearch;
   }, [open, props.modelSearch]);
   const modelSearch = open ? props.modelSearch : shownSearch.current;
-  const preparationStarted = useRef(false);
+  const preparation = useRef<ReturnType<
+    WebStoreActions["prepareSession"]
+  > | null>(null);
   const outsideFocus = useRef<HTMLElement | null>(null);
+  const returningFrom = useRef<"models" | "thinking" | null>(null);
   const selector = useRef<ComplexSelectorHandle>(null);
   const input = useRef<HTMLInputElement>(null);
+  const backButton = useRef<HTMLButtonElement>(null);
+  const settingsButton = useRef<HTMLButtonElement>(null);
+  const rootModelCell = useRef<HTMLButtonElement>(null);
+  const rootThinkingCell = useRef<HTMLButtonElement>(null);
   const optionsId = useId();
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const selected = props.draftModel ?? props.currentModel;
@@ -69,12 +87,29 @@ export function ModelPicker(props: ModelPickerProps) {
       : props.snapshot?.thinking;
   const supportsThinking = thinking?.supported === true;
   const level = props.thinkingPendingLevel ?? thinking?.level ?? "off";
-  const thinkingView =
-    (view ?? (supportsThinking ? "thinking" : "models")) === "thinking";
+  const visibleThinkingLevels = getVisibleThinkingLevels(
+    props.snapshot,
+    props.thinkingPendingLevel ?? null,
+  );
+  // Before the first Session, Pi may only advertise a placeholder "off".
+  // Resolve native capabilities when the user actually opens this submenu.
+  const hasRootMenu =
+    supportsThinking ||
+    Boolean(props.thinkingNeedsSession && selected && thinking);
+  const activePane: PickerPane = view ?? (hasRootMenu ? "root" : "models");
   const snapshotModels = props.snapshot?.models ?? [];
   const canSearch = (props.snapshot?.truncation.modelsOmitted ?? 0) > 0;
   const hasCatalog = snapshotModels.length > 0 || canSearch;
-  const normalizedQuery = query.trim();
+  const totalModels =
+    snapshotModels.length + (props.snapshot?.truncation.modelsOmitted ?? 0);
+  const showSearch = hasCatalog && (totalModels > 4 || canSearch);
+  const normalizedQuery = showSearch ? query.trim() : "";
+  useEffect(() => {
+    if (!showSearch && query) {
+      setQuery("");
+      props.actions.clearModelSearch();
+    }
+  }, [showSearch, query, props.actions]);
   const searchMatchesQuery = modelSearch.query === normalizedQuery;
   const searchPending =
     canSearch &&
@@ -100,6 +135,10 @@ export function ModelPicker(props: ModelPickerProps) {
     else groups.set(model.provider, [model]);
   }
   const models = [...groups.values()].flat();
+  const selectedModelOptionIndex = useRef(-1);
+  selectedModelOptionIndex.current = models.findIndex(
+    (m) => m.provider === selected?.provider && m.id === selected?.id,
+  );
   const searchModels = props.actions.searchModels;
   const searchQuery = props.modelSearch.query;
   const searchStatus = props.modelSearch.status;
@@ -107,6 +146,7 @@ export function ModelPicker(props: ModelPickerProps) {
   useEffect(() => {
     if (
       !open ||
+      activePane !== "models" ||
       !canSearch ||
       !normalizedQuery ||
       (searchQuery === normalizedQuery && searchStatus !== "idle")
@@ -118,6 +158,7 @@ export function ModelPicker(props: ModelPickerProps) {
     return () => window.clearTimeout(timer);
   }, [
     open,
+    activePane,
     canSearch,
     normalizedQuery,
     searchModels,
@@ -128,6 +169,11 @@ export function ModelPicker(props: ModelPickerProps) {
   const select = (model: WebModelSummary, close: () => void) => {
     void props.actions.selectModel(`${model.provider}/${model.id}`);
     close();
+  };
+
+  const backToRoot = (from: "models" | "thinking") => () => {
+    returningFrom.current = from;
+    setView("root");
   };
 
   const triggerLabel = selected
@@ -151,23 +197,58 @@ export function ModelPicker(props: ModelPickerProps) {
 
   useEffect(() => {
     if (!open) {
-      preparationStarted.current = false;
+      preparation.current = null;
       return;
     }
     if (
       props.thinkingNeedsSession &&
-      (selected || thinkingView) &&
-      !preparationStarted.current
+      activePane === "thinking" &&
+      !preparation.current
     ) {
-      preparationStarted.current = true;
-      void props.actions.prepareSession();
+      const pending = props.actions.prepareSession();
+      preparation.current = pending;
+      void pending.then((target) => {
+        if (preparation.current === pending && !target) {
+          preparation.current = null;
+          selector.current?.close();
+        }
+      });
     }
-  }, [open, thinkingView, selected, props.thinkingNeedsSession, props.actions]);
+  }, [open, activePane, props.thinkingNeedsSession, props.actions]);
+
   useEffect(() => {
-    if (!open || thinkingView) return;
-    const frame = requestAnimationFrame(() => input.current?.focus());
+    if (!open || (props.thinkingNeedsSession && activePane === "thinking"))
+      return;
+    const frame = requestAnimationFrame(() => {
+      if (activePane === "root") {
+        const target =
+          returningFrom.current === "thinking"
+            ? rootThinkingCell.current
+            : rootModelCell.current;
+        returningFrom.current = null;
+        target?.focus();
+      } else if (activePane === "models") {
+        if (showSearch) {
+          input.current?.focus();
+        } else {
+          const selectedIndex = selectedModelOptionIndex.current;
+          const selectedButton =
+            selectedIndex >= 0 ? optionRefs.current[selectedIndex] : null;
+          const target =
+            (selectedButton && !selectedButton.disabled
+              ? selectedButton
+              : null) ??
+            optionRefs.current.find(
+              (button) => button !== null && !button.disabled,
+            ) ??
+            settingsButton.current;
+          target?.focus();
+        }
+      }
+    });
     return () => cancelAnimationFrame(frame);
-  }, [open, thinkingView]);
+  }, [open, activePane, showSearch, props.thinkingNeedsSession]);
+
   useEffect(() => {
     if (!open) return;
     const rememberOutsideClick = (event: PointerEvent) => {
@@ -184,6 +265,7 @@ export function ModelPicker(props: ModelPickerProps) {
     return () =>
       document.removeEventListener("pointerdown", rememberOutsideClick, true);
   }, [open]);
+
   const owner = JSON.stringify([
     props.snapshot?.currentSessionId,
     props.snapshot?.currentSessionPath,
@@ -192,21 +274,16 @@ export function ModelPicker(props: ModelPickerProps) {
   ]);
   const previousOwner = useRef(owner);
   useEffect(() => {
-    if (previousOwner.current !== owner) {
+    if (previousOwner.current !== owner && !preparation.current) {
       setView(null);
+      if (activePane === "thinking") selector.current?.close();
     }
-    if (
-      thinkingView &&
-      previousOwner.current !== owner &&
-      !preparationStarted.current
-    )
-      selector.current?.close();
     previousOwner.current = owner;
-    if (!props.thinkingNeedsSession) preparationStarted.current = false;
-  }, [owner, thinkingView, props.thinkingNeedsSession]);
+    if (!props.thinkingNeedsSession) preparation.current = null;
+  }, [owner, activePane, props.thinkingNeedsSession]);
 
   useEffect(() => {
-    if (disabled && !preparationStarted.current) selector.current?.close();
+    if (disabled && !preparation.current) selector.current?.close();
   }, [disabled]);
   const consumedOpenRequest = useRef(props.openRequest);
   useEffect(() => {
@@ -218,12 +295,68 @@ export function ModelPicker(props: ModelPickerProps) {
     }
   }, [props.openRequest, disabled]);
 
+  const handleRootKeyDown = (
+    event: React.KeyboardEvent<HTMLButtonElement>,
+    targetPane: "models" | "thinking",
+    close: () => void,
+  ) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      return;
+    }
+    if (event.key === "ArrowRight") {
+      event.preventDefault();
+      event.stopPropagation();
+      setView(targetPane);
+      return;
+    }
+    const cells = [rootModelCell.current, rootThinkingCell.current].filter(
+      (cell): cell is HTMLButtonElement => cell !== null && !cell.disabled,
+    );
+    if (cells.length === 0) return;
+    const index = cells.indexOf(event.currentTarget);
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      event.stopPropagation();
+      const delta = event.key === "ArrowDown" ? 1 : -1;
+      cells[(index + delta + cells.length) % cells.length]?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      event.stopPropagation();
+      cells[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      event.stopPropagation();
+      cells[cells.length - 1]?.focus();
+    }
+  };
+
+  const findEnabledOptionIndex = (
+    startIndex: number,
+    delta: 1 | -1,
+    wrap = true,
+  ): number | null => {
+    const count = models.length;
+    if (count === 0) return null;
+    for (let step = 0; step < count; step++) {
+      const candidate = startIndex + delta * step;
+      if (!wrap && (candidate < 0 || candidate >= count)) return null;
+      const idx = ((candidate % count) + count) % count;
+      const button = optionRefs.current[idx];
+      if (button && !button.disabled) return idx;
+    }
+    return null;
+  };
+
   return (
     <ComplexSelector
       className={`model-selector model-picker${open ? " is-open" : ""}`}
       label={
         supportsThinking
-          ? `${triggerLabel}, ${t("thinkingLevel")}: ${level}`
+          ? `${triggerLabel}, ${effortTitle}: ${level}`
           : triggerLabel
       }
       isLabelHidden
@@ -242,7 +375,7 @@ export function ModelPicker(props: ModelPickerProps) {
           </span>
           {supportsThinking && (
             <span className="model-picker-thinking">
-              {level[0]!.toUpperCase() + level.slice(1)}
+              {formatThinkingLevel(level, t("unknownState"))}
             </span>
           )}
         </span>
@@ -254,10 +387,13 @@ export function ModelPicker(props: ModelPickerProps) {
       isDisabled={disabled}
       isLoading={props.modelSelectionPending}
       handleRef={selector}
-      onOpenChange={(open: boolean) => {
-        setOpen(open);
-        if (open) setQuery("");
-        if (!open) {
+      onOpenChange={(nextOpen: boolean) => {
+        setOpen(nextOpen);
+        if (nextOpen) {
+          setQuery("");
+        } else {
+          setView(null);
+          returningFrom.current = null;
           props.actions.clearModelSearch();
           // ComplexSelector restores its trigger first; preserve an explicit
           // outside click so the user can immediately continue composing.
@@ -272,34 +408,118 @@ export function ModelPicker(props: ModelPickerProps) {
         _onChange: (value: string) => void,
         close: () => void,
       ) =>
-        props.thinkingNeedsSession && (selected || thinkingView) ? (
+        props.thinkingNeedsSession && activePane === "thinking" ? (
           <p className="thinking-preparing" role="status">
             {t("switchingSession")}
           </p>
-        ) : thinkingView ? (
+        ) : activePane === "root" ? (
+          <div
+            className="model-picker-root"
+            role="menu"
+            aria-label={t("selectModel")}
+          >
+            <button
+              ref={rootModelCell}
+              type="button"
+              role="menuitem"
+              className="model-picker-cell"
+              onClick={() => setView("models")}
+              onKeyDown={(event) => handleRootKeyDown(event, "models", close)}
+            >
+              <span className="model-picker-cell-label">
+                {t("composerModel")}
+              </span>
+              <span className="model-picker-cell-value">
+                {selected?.name || selected?.id || triggerLabel}
+              </span>
+              <ChevronRight
+                className="model-picker-cell-chevron"
+                aria-hidden="true"
+              />
+            </button>
+            {hasRootMenu && (
+              <button
+                ref={rootThinkingCell}
+                type="button"
+                role="menuitem"
+                className="model-picker-cell"
+                onClick={() => setView("thinking")}
+                onKeyDown={(event) =>
+                  handleRootKeyDown(event, "thinking", close)
+                }
+              >
+                <span className="model-picker-cell-label">{effortTitle}</span>
+                {supportsThinking && (
+                  <span className="model-picker-cell-value">
+                    {formatThinkingLevel(level, t("unknownState"))}
+                  </span>
+                )}
+                <ChevronRight
+                  className="model-picker-cell-chevron"
+                  aria-hidden="true"
+                />
+              </button>
+            )}
+            {thinking && !visibleThinkingLevels.includes(thinking.level) && (
+              <p className="thinking-control-notice" role="status">
+                {t("thinkingLevelMismatch")}
+              </p>
+            )}
+          </div>
+        ) : activePane === "thinking" ? (
           <ThinkingPicker
             key={JSON.stringify([owner, open])}
             active={open}
             snapshot={props.snapshot}
-            model={selected}
             pending={props.thinkingPendingLevel ?? null}
             disabled={disabled || !!props.thinkingDisabledReason}
             actions={props.actions}
+            onBack={hasRootMenu ? backToRoot("thinking") : undefined}
             onClose={close}
-            onChooseModel={() => setView("models")}
           />
         ) : (
           <div
             className={`model-search-panel ${canSearch ? "searchable" : ""}`}
           >
-            {supportsThinking && (
+            {hasRootMenu && (
               <button
+                ref={backButton}
                 type="button"
                 className="model-thinking-back"
-                onClick={() => setView("thinking")}
+                onClick={backToRoot("models")}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229)
+                    return;
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    backToRoot("models")();
+                  } else if (event.key === "ArrowDown") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (showSearch) input.current?.focus();
+                    else {
+                      const nextIndex = findEnabledOptionIndex(0, 1, false);
+                      if (nextIndex !== null) {
+                        optionRefs.current[nextIndex]?.focus();
+                      }
+                    }
+                  } else if (event.key === "ArrowUp") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const lastIndex = findEnabledOptionIndex(
+                      models.length - 1,
+                      -1,
+                      false,
+                    );
+                    if (lastIndex !== null) {
+                      optionRefs.current[lastIndex]?.focus();
+                    }
+                  }
+                }}
               >
                 <ArrowLeft aria-hidden="true" />
-                {t("thinkingLevel")}
+                <span>{t("composerModel")}</span>
               </button>
             )}
             {canSearch && (
@@ -315,7 +535,7 @@ export function ModelPicker(props: ModelPickerProps) {
                 {t("noModels")}
               </p>
             )}
-            {hasCatalog && (
+            {showSearch && (
               <label className="model-search-input">
                 <Search aria-hidden="true" />
                 <span className="sr-only">{t("searchModels")}</span>
@@ -338,14 +558,43 @@ export function ModelPicker(props: ModelPickerProps) {
                     if (event.key === "Escape") {
                       event.preventDefault();
                       event.stopPropagation();
-                      close();
+                      if (hasRootMenu) backToRoot("models")();
+                      else close();
                     } else if (event.key === "ArrowDown" && models.length) {
                       event.preventDefault();
                       event.stopPropagation();
-                      optionRefs.current[0]?.focus();
+                      const firstIndex = findEnabledOptionIndex(0, 1, false);
+                      if (firstIndex !== null) {
+                        optionRefs.current[firstIndex]?.focus();
+                      }
+                    } else if (event.key === "ArrowUp" && models.length) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      const lastIndex = findEnabledOptionIndex(
+                        models.length - 1,
+                        -1,
+                        false,
+                      );
+                      if (lastIndex !== null) {
+                        optionRefs.current[lastIndex]?.focus();
+                      }
                     }
                   }}
                 />
+                {query !== "" && (
+                  <button
+                    type="button"
+                    className="model-search-clear"
+                    aria-label={t("closeSearch")}
+                    onClick={() => {
+                      setQuery("");
+                      props.actions.clearModelSearch();
+                      input.current?.focus();
+                    }}
+                  >
+                    <X aria-hidden="true" />
+                  </button>
+                )}
               </label>
             )}
             {searchPending && (
@@ -357,11 +606,11 @@ export function ModelPicker(props: ModelPickerProps) {
               normalizedQuery &&
               searchMatchesQuery &&
               modelSearch.status === "error" && (
-                <p
+                <div
                   className="model-search-status model-search-error"
                   role="alert"
                 >
-                  {modelSearch.error ?? t("modelSearchFailed")}
+                  <span>{modelSearch.error ?? t("modelSearchFailed")}</span>
                   <Tooltip content={t("retryModelSearch")} placement="above">
                     <button
                       type="button"
@@ -372,7 +621,7 @@ export function ModelPicker(props: ModelPickerProps) {
                       <RotateCcw aria-hidden="true" />
                     </button>
                   </Tooltip>
-                </p>
+                </div>
               )}
             {hasCatalog &&
               normalizedQuery &&
@@ -438,29 +687,85 @@ export function ModelPicker(props: ModelPickerProps) {
                           if (event.key === "Escape") {
                             event.preventDefault();
                             event.stopPropagation();
-                            close();
+                            if (hasRootMenu) backToRoot("models")();
+                            else close();
                             return;
                           }
-                          if (event.key === "ArrowUp" && index === 0) {
+                          if (event.key === "Home") {
                             event.preventDefault();
                             event.stopPropagation();
-                            input.current?.focus();
+                            const firstIndex = findEnabledOptionIndex(
+                              0,
+                              1,
+                              false,
+                            );
+                            if (firstIndex !== null) {
+                              optionRefs.current[firstIndex]?.focus();
+                            }
                             return;
                           }
-                          const moveTo =
-                            event.key === "ArrowDown"
-                              ? Math.min(index + 1, models.length - 1)
-                              : event.key === "ArrowUp"
-                                ? Math.max(index - 1, 0)
-                                : event.key === "Home"
-                                  ? 0
-                                  : event.key === "End"
-                                    ? models.length - 1
-                                    : null;
-                          if (moveTo === null || moveTo === index) return;
-                          event.preventDefault();
-                          event.stopPropagation();
-                          optionRefs.current[moveTo]?.focus();
+                          if (event.key === "End") {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            const lastIndex = findEnabledOptionIndex(
+                              models.length - 1,
+                              -1,
+                              false,
+                            );
+                            if (lastIndex !== null) {
+                              optionRefs.current[lastIndex]?.focus();
+                            }
+                            return;
+                          }
+                          if (event.key === "ArrowUp") {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            const prevIndex = findEnabledOptionIndex(
+                              index - 1,
+                              -1,
+                              false,
+                            );
+                            if (prevIndex !== null) {
+                              optionRefs.current[prevIndex]?.focus();
+                            } else if (showSearch) {
+                              input.current?.focus();
+                            } else if (hasRootMenu) {
+                              backButton.current?.focus();
+                            } else {
+                              const wrapped = findEnabledOptionIndex(
+                                models.length - 1,
+                                -1,
+                                false,
+                              );
+                              if (wrapped !== null) {
+                                optionRefs.current[wrapped]?.focus();
+                              }
+                            }
+                            return;
+                          }
+                          if (event.key === "ArrowDown") {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            const nextIndex = findEnabledOptionIndex(
+                              index + 1,
+                              1,
+                              false,
+                            );
+                            if (nextIndex !== null) {
+                              optionRefs.current[nextIndex]?.focus();
+                            } else if (showSearch) {
+                              input.current?.focus();
+                            } else {
+                              const wrapped = findEnabledOptionIndex(
+                                0,
+                                1,
+                                false,
+                              );
+                              if (wrapped !== null) {
+                                optionRefs.current[wrapped]?.focus();
+                              }
+                            }
+                          }
                         }}
                       >
                         <span className="model-option-icon" aria-hidden="true">
@@ -481,10 +786,12 @@ export function ModelPicker(props: ModelPickerProps) {
                           )}
                         </span>
                         {isSelected && (
-                          <Check
+                          <span
                             className="model-option-check"
                             aria-hidden="true"
-                          />
+                          >
+                            <Check strokeWidth={2} />
+                          </span>
                         )}
                       </button>
                     </Fragment>
@@ -494,12 +801,16 @@ export function ModelPicker(props: ModelPickerProps) {
             )}
             {props.onOpenProviders && (
               <>
-                {selected && thinking && !supportsThinking && (
-                  <p className="model-search-status">
-                    {t("modelThinkingNotEnabled")}
-                  </p>
-                )}
+                {selected &&
+                  thinking &&
+                  !supportsThinking &&
+                  !props.thinkingNeedsSession && (
+                    <p className="model-search-status">
+                      {t("modelThinkingNotEnabled")}
+                    </p>
+                  )}
                 <button
+                  ref={settingsButton}
                   className="model-settings-command"
                   type="button"
                   onClick={() => {

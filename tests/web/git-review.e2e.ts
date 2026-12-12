@@ -61,7 +61,7 @@ test("explicit review bases recover missing/deleted refs and lazy detail drift u
   };
   const host = new WebHost({ runtime });
   const context = await browser.newContext({
-    viewport: { width: 1600, height: 1000 },
+    viewport: { width: 1440, height: 1000 },
     locale: "zh-CN",
   });
   const page = await context.newPage();
@@ -71,8 +71,12 @@ test("explicit review bases recover missing/deleted refs and lazy detail drift u
     await installConversationEntry(page);
     await page.goto(host.origin);
     await page.getByRole("button", { name: "打开工具", exact: true }).click();
+    // A prior file-viewer scenario can leave a maximized workbar in this
+    // worker. Lazy selection requires the single-column review layout.
+    await page.locator('[data-pane-resizer="right"]').press("Enter");
+    await page.getByRole("button", { name: /更多工具|More tools/u }).click();
     await page
-      .getByRole("menu", { name: /打开工具|Open tools/u })
+      .getByRole("menu", { name: /更多工具|More tools/u })
       .getByRole("menuitem", { name: /^变更/u })
       .click();
     const review = page.locator(".review-panel");
@@ -145,10 +149,7 @@ test("explicit review bases recover missing/deleted refs and lazy detail drift u
     const detailGate = new Promise<void>((resolve) => {
       releaseDetail = resolve;
     });
-    let detailReached = () => {};
-    const reached = new Promise<void>((resolve) => {
-      detailReached = resolve;
-    });
+    await expect(review).not.toHaveClass(/review-wide/u);
     let paused = false;
     await page.route("**/api/git-review?*", async (route) => {
       const query = new URL(route.request().url()).searchParams;
@@ -156,13 +157,12 @@ test("explicit review bases recover missing/deleted refs and lazy detail drift u
         paused = true;
         expect(query.get("baseRef")).toBe("refs/heads/release");
         expect(query.get("revision")).toMatch(/^[a-f0-9]{64}$/u);
-        detailReached();
         await detailGate;
       }
       await route.continue();
     });
     await review.locator('[data-review-file="feature.txt"]').click();
-    await reached;
+    await expect.poll(() => paused).toBe(true);
     await writeFile(
       join(root, "feature.txt"),
       "NEW AFTER SUMMARY\nsecond line\nthird line\n",
@@ -288,9 +288,18 @@ test("real Git rename details and index-only edits refresh the open browser diff
     await host.start();
     await installConversationEntry(page);
     await page.goto(host.origin);
-    await page.getByRole("button", { name: "会话概览", exact: true }).click();
-    await page.getByRole("button", { name: /^变更/u }).click();
+    const overview = page.getByRole("button", {
+      name: "会话概览",
+      exact: true,
+    });
+    if ((await overview.getAttribute("aria-expanded")) !== "true")
+      await overview.click();
+    await page
+      .locator("[data-session-panel]")
+      .getByTitle("当前审阅范围的更改")
+      .click();
     const workbar = page.locator(".workbar-panel");
+    await page.locator('[data-pane-resizer="right"]').press("Enter");
     await workbar
       .getByRole("combobox", { name: "变更范围" })
       .selectOption("staged");
@@ -324,13 +333,11 @@ test("real Git rename details and index-only edits refresh the open browser diff
     await workbar.getByRole("button", { name: "查看最新差异" }).click();
     await expect(diff).toContainText("staged-b", { timeout: 10_000 });
     await expect(diff).not.toContainText("staged-a");
-    await expect(draft).toHaveValue("保留正在编辑的草稿");
+    await expect(draft).toHaveText("保留正在编辑的草稿");
     await page.screenshot({
       path: testInfo.outputPath("native-index-refresh.png"),
     });
-    await workbar
-      .getByRole("button", { name: "展开审阅", exact: true })
-      .click();
+    await workbar.getByRole("button", { name: "全屏", exact: true }).click();
     await expect(workbar.locator(".review-wide")).toBeVisible();
     const navigation = workbar.locator(".review-navigation");
     const treeFile = navigation.getByRole("button", {
@@ -362,9 +369,9 @@ test("real Git rename details and index-only edits refresh the open browser diff
       path: testInfo.outputPath("review-tree-wide.png"),
     });
     await workbar
-      .getByRole("button", { name: "返回聊天", exact: true })
+      .getByRole("button", { name: "退出全屏", exact: true })
       .click();
-    await expect(draft).toHaveValue("保留正在编辑的草稿");
+    await expect(draft).toHaveText("保留正在编辑的草稿");
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(diff).toContainText("export const app = true");
     await workbar.getByRole("button", { name: "返回变更文件" }).click();

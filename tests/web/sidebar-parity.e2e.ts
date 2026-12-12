@@ -1,3 +1,5 @@
+import { showSidebarCollections } from "./workbench-chrome-e2e-support.ts";
+import { expectPrompt } from "./composer-browser.ts";
 import { expect, type Page, test } from "@playwright/test";
 import type {
   WebSessionSummary,
@@ -170,6 +172,7 @@ test("sidebar mixed project and conversation pins persist through reload and exc
     });
     await page.reload();
     const sidebar = page.locator(".session-sidebar");
+    await showSidebarCollections(page);
     const recent = sidebar.getByRole("region", { name: "最近", exact: true });
     const project = sidebar
       .locator(".workspace-tree > .workspace-group")
@@ -210,6 +213,7 @@ test("sidebar mixed project and conversation pins persist through reload and exc
       },
     });
     await page.reload();
+    await showSidebarCollections(page);
     await expect(items.nth(0)).toHaveClass(/pinned-workspace/u);
     await expect(items.nth(1)).toHaveClass(/session-row/u);
     await expect(sidebar.getByText("Formats B", { exact: true })).toHaveCount(
@@ -230,7 +234,7 @@ test("sidebar mixed project and conversation pins persist through reload and exc
   }
 });
 
-test("sidebar header search opens a keyboard palette and Escape restores the invoking control", async ({
+test("sidebar search filters inline and the keyboard palette returns to its invoking control", async ({
   browser,
 }) => {
   const fixture = await createAttachmentHost(browser);
@@ -238,6 +242,20 @@ test("sidebar header search opens a keyboard palette and Escape restores the inv
   try {
     const search = page.getByRole("button", { name: "搜索会话", exact: true });
     await search.click();
+    const inline = page.getByRole("searchbox", {
+      name: "搜索会话",
+      exact: true,
+    });
+    await expect(inline).toBeFocused();
+    await inline.fill("Formats B");
+    const sidebar = page.locator(".session-sidebar");
+    await expect(
+      sidebar.getByText("Formats B", { exact: true }).first(),
+    ).toBeVisible();
+    await expect(sidebar.getByText("Formats A", { exact: true })).toBeHidden();
+    await inline.press("Escape");
+    await expect(search).toBeFocused();
+    await search.press("ControlOrMeta+k");
     const dialog = page.getByRole("dialog", {
       name: "搜索消息内容",
       exact: true,
@@ -262,8 +280,6 @@ test("sidebar header search opens a keyboard palette and Escape restores the inv
     const composer = page.getByRole("textbox", { name: "描述任务" });
     await composer.fill("保留未发送的草稿");
     await page.keyboard.press("ControlOrMeta+k");
-    await expect(dialog).toBeHidden();
-    await search.click();
     await expect(query).toBeFocused();
     await query.fill("Formats B");
     await query.press("Home");
@@ -273,8 +289,8 @@ test("sidebar header search opens a keyboard palette and Escape restores the inv
     await expect(query).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
-    await expect(search).toBeFocused();
-    await expect(composer).toHaveValue("保留未发送的草稿");
+    await expect(composer).toBeFocused();
+    await expectPrompt(composer, "保留未发送的草稿");
     expect(fixture.prompts).toEqual([]);
     expect(fixture.errors).toEqual([]);
   } finally {
@@ -289,6 +305,7 @@ test("sidebar grouping and sort menus preserve default project Recent entries an
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/");
   const sidebar = page.locator(".session-sidebar");
+  await showSidebarCollections(page);
   const recent = sidebar.getByRole("region", { name: "最近", exact: true });
   const project = sidebar.getByRole("region", {
     name: "设计项目",
@@ -312,14 +329,14 @@ test("sidebar grouping and sort menus preserve default project Recent entries an
     name: "会话侧栏选项",
     exact: true,
   });
-  await recent.locator(".sidebar-section-heading").hover();
-  await recentOptions.click();
-  await page.getByRole("menuitem", { name: "会话排序", exact: true }).click();
+  await sidebar
+    .getByRole("button", { name: "项目侧栏选项", exact: true })
+    .click();
+  await expect(page.getByText("会话排序", { exact: true })).toBeVisible();
   await page.getByRole("menuitem", { name: "手动排序", exact: true }).click();
   await expect(recent.locator(".session-title").first()).toHaveText("当前会话");
   await recent.locator(".sidebar-section-heading").hover();
   await recentOptions.click();
-  await page.getByRole("menuitem", { name: "显示", exact: true }).click();
   await page
     .getByRole("menuitem", { name: "在最近列表显示项目会话", exact: true })
     .click();
@@ -329,11 +346,12 @@ test("sidebar grouping and sort menus preserve default project Recent entries an
     .getByRole("button", { name: "项目侧栏选项", exact: true })
     .focus();
   await page.keyboard.press("Enter");
-  await page.getByRole("menuitem", { name: "会话分组", exact: true }).click();
+  await expect(page.getByText("会话分组", { exact: true })).toBeVisible();
   await page.getByRole("menuitem", { name: "所有会话", exact: true }).click();
   await expect(project).toHaveCount(0);
   await expect(recent.locator(".session-row")).toHaveCount(5);
   await page.reload();
+  await showSidebarCollections(page);
   await expect(project).toHaveCount(0);
   await expect(recent.locator(".session-title").first()).toHaveText("当前会话");
   expect(fixture.preferenceWrites).toEqual([
@@ -381,9 +399,9 @@ for (const width of [1440, 536]) {
     );
     const pin = current.locator(".session-pin-button");
     await page.mouse.move(width - 4, 10);
-    await expect(row).toHaveCSS("height", "30px");
+    await expect(row).toHaveCSS("height", "32px");
     await expect(session).toHaveAttribute("aria-current", "page");
-    for (const control of [actions, sectionActions, sessionActions, pin]) {
+    for (const control of [actions, sessionActions, pin]) {
       await expect(control).toHaveCSS("opacity", "0");
       await expect(control).toHaveCSS("pointer-events", "none");
     }
@@ -392,11 +410,9 @@ for (const width of [1440, 536]) {
     });
     await row.hover();
     await expect(actions).toHaveCSS("opacity", "1");
-    await expect(sectionActions).toHaveCSS("opacity", "0");
-    await expect(heading.locator(".lucide-chevron-down")).toHaveCSS(
-      "opacity",
-      "1",
-    );
+    await expect(sectionActions).toHaveCSS("opacity", "1");
+    await expect(row.locator(".workspace-folder-slot")).toBeHidden();
+    await expect(row.locator(".workspace-chevron-slot")).toBeVisible();
     await expect(current.locator(".workspace-row-actions")).toHaveCSS(
       "opacity",
       "0",
@@ -439,15 +455,13 @@ for (const width of [1440, 536]) {
 
     await heading.hover();
     await expect(sectionActions).toHaveCSS("opacity", "1");
-    const sectionToggle = heading.getByRole("button", {
-      name: "项目",
+    const search = heading.getByRole("button", {
+      name: "搜索会话",
       exact: true,
     });
-    await sectionToggle.click();
+    await search.focus();
     await page.mouse.move(width - 4, 10);
-    await expect(sectionToggle).toBeFocused();
-    // The section title uses focus-within; ordinary project rows use keyboard-visible focus.
-    await expect(sectionActions).toHaveCSS("opacity", "1");
+    await expect(search).toBeFocused();
     await page.keyboard.press("Tab");
     await expect(
       heading.getByRole("button", { name: "项目侧栏选项", exact: true }),
@@ -459,7 +473,6 @@ for (const width of [1440, 536]) {
     ).toBeVisible();
     await expect(sectionActions).toHaveCSS("opacity", "1");
     await page.keyboard.press("Escape");
-    await sectionToggle.click();
 
     await session.click();
     if (width <= 760) {
@@ -562,7 +575,7 @@ for (const theme of ["light", "dark"] as const) {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/");
     await expect(
-      page.getByRole("button", { name: "项目", exact: true }),
+      page.locator(".workspace-heading").getByText("工作区", { exact: true }),
     ).toBeVisible();
     const project = page.getByRole("region", { name: "设计项目", exact: true });
     const toggle = project.locator(".workspace-label");
@@ -577,17 +590,19 @@ for (const theme of ["light", "dark"] as const) {
     );
     const initialOrder = ["当前项目", "设计项目"];
     await expect(projectNames).toHaveText(initialOrder);
-    const blue = theme === "light" ? "rgb(66, 99, 235)" : "rgb(139, 167, 255)";
+    const blue = theme === "light" ? "rgb(65, 118, 230)" : "rgb(122, 170, 255)";
     await expect(currentProject.locator(".workspace-folder")).toHaveCSS(
       "color",
       blue,
     );
     await expect(folder).not.toHaveCSS("color", blue);
     await expect(toggle).toHaveAttribute("aria-expanded", "true");
-    await row.hover();
     await expect(folder).toHaveClass(/lucide-folder-open/);
-    await expect(folder).toHaveCSS("opacity", "1");
+    await expect(folder).toBeVisible();
     await expect(folder).toHaveCSS("width", "16px");
+    await row.hover();
+    await expect(folder).toBeHidden();
+    await expect(toggle.locator(".workspace-chevron")).toBeVisible();
     const create = project.getByRole("button", {
       name: "新建会话 设计项目",
       exact: true,
@@ -596,8 +611,8 @@ for (const theme of ["light", "dark"] as const) {
     await project
       .getByRole("button", { name: "工作区选项", exact: true })
       .click();
-    await expect(folder).toHaveCSS("opacity", "1");
     await page.keyboard.press("Escape");
+    await page.mouse.move(0, 0);
     await toggle.focus();
     await expect(folder).toHaveCSS("opacity", "1");
     await toggle.press("Enter");
@@ -654,7 +669,9 @@ test("sidebar activity retains read Priority rows until cleared and keeps waitin
   const fixture = await installSidebarFixture(page);
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/");
-  await expect(page.locator(".connection-state")).toHaveText("已连接");
+  await expect(
+    page.getByRole("heading", { name: "当前会话", exact: true }),
+  ).toBeVisible();
   const sidebar = page.locator(".session-sidebar");
   await expect(sidebar.locator(".sidebar-unread-dot")).toBeVisible();
   await sidebar.getByRole("button", { name: "查看动态", exact: true }).click();
@@ -716,6 +733,10 @@ test("sidebar activity retains read Priority rows until cleared and keeps waitin
   await expect(priority.locator(".session-title")).toHaveText("等待回复");
   await sidebar.getByRole("button", { name: "查看会话", exact: true }).click();
   await expect(activity).toHaveCount(0);
+  await expect(
+    sidebar.locator(".workspace-tree .session.active"),
+  ).toContainText("已完成工作");
+  await showSidebarCollections(page);
   await expect(
     sidebar.locator(".workspace-tree .session.active"),
   ).toContainText(["已完成工作", "已完成工作"]);

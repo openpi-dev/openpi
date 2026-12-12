@@ -1,3 +1,4 @@
+import { setModelsTheme } from "./workbench-chrome-e2e-support.ts";
 import { AxeBuilder } from "@axe-core/playwright";
 import { expect, type Page, test } from "@playwright/test";
 import { projectWebModelSearch } from "../../web/runtime/model-discovery.ts";
@@ -98,11 +99,13 @@ test("multiple connections keep current selection separate from the native futur
 }) => {
   const { writes, models } = await connectionsFixture(page);
   await page
-    .locator(".models-default-card")
+    .locator(".models-default-inline")
     .getByRole("button", { name: "选择模型", exact: true })
     .click();
   await page.getByRole("button", { name: "保存默认模型", exact: true }).click();
-  await expect(page.locator(".models-default-value")).toContainText("OpenAI");
+  await expect(page.locator(".models-default-inline-value")).toContainText(
+    "OpenAI",
+  );
   expect(writes).toEqual(["default:openai"]);
   expect(models.find((model) => model.current)?.provider).toBe("openai");
   await page
@@ -110,7 +113,9 @@ test("multiple connections keep current selection separate from the native futur
     .click();
   await page.getByRole("button", { name: "用于当前会话", exact: true }).click();
   await expect(page.locator(".models-connection-choice")).toHaveCount(0);
-  await expect(page.locator(".models-default-value")).toContainText("OpenAI");
+  await expect(page.locator(".models-default-inline-value")).toContainText(
+    "OpenAI",
+  );
   expect(writes).toEqual(["default:openai", "current:anthropic"]);
   expect(models.find((model) => model.current)?.provider).toBe("anthropic");
   await page
@@ -120,7 +125,7 @@ test("multiple connections keep current selection separate from the native futur
     .getByRole("checkbox", { name: "同时设为新会话默认模型", exact: true })
     .check();
   await page.getByRole("button", { name: "用于当前会话", exact: true }).click();
-  await expect(page.locator(".models-default-value")).toContainText(
+  await expect(page.locator(".models-default-inline-value")).toContainText(
     "Anthropic",
   );
   expect(writes).toEqual([
@@ -140,7 +145,7 @@ test("model connections and colored marks remain readable at 320px in both theme
     .getByRole("button", { name: "选择 Anthropic 的模型", exact: true })
     .click();
   for (const colorScheme of ["light", "dark"] as const) {
-    await page.emulateMedia({ colorScheme });
+    await setModelsTheme(page, colorScheme);
     await expect(
       page.getByRole("combobox", { name: "选择模型", exact: true }),
     ).toBeVisible();

@@ -129,6 +129,26 @@ function snapshot(): WebSnapshot {
   };
 }
 
+function searchableCatalog() {
+  const catalog = snapshot();
+  catalog.models.push(
+    {
+      provider: "gamma",
+      id: "sequoia",
+      name: "Sequoia",
+      label: "Sequoia",
+      current: false,
+    },
+    {
+      provider: "gamma",
+      id: "cedar",
+      name: "Cedar",
+      label: "Cedar",
+      current: false,
+    },
+  );
+  return catalog;
+}
 function setup(overrides: Partial<Props> = {}) {
   const store = createWebStore();
   const searchModels = vi.fn(async (_query: string) => {});
@@ -211,8 +231,16 @@ it("keeps a provider together when the current model is prepended to the catalog
     label: "Second",
     current: false,
   });
-  const ui = setup({ snapshot: catalog });
-  await ui.open();
+  setup({ snapshot: catalog });
+  fireEvent.click(screen.getByRole("button", { name: "Zen (alpha/zen)" }));
+  expect(
+    screen.queryByRole("textbox", { name: i18n.t("searchModels") }),
+  ).toBeNull();
+  await waitFor(() =>
+    expect(document.activeElement).toBe(
+      screen.getByRole("option", { name: "Zen (alpha/zen)" }),
+    ),
+  );
   expect(
     screen
       .getAllByRole("option")
@@ -264,7 +292,10 @@ it("shows model brand icons for custom providers in the trigger and catalog", as
       name: "DeepSeek V4 Pro (magpie/workbuddy/deepseek-v4-pro)",
     }),
   );
-  await screen.findByRole("textbox", { name: i18n.t("searchModels") });
+  expect(
+    screen.queryByRole("textbox", { name: i18n.t("searchModels") }),
+  ).toBeNull();
+  expect(screen.getAllByRole("option")).toHaveLength(3);
   for (const option of screen.getAllByRole("option")) {
     const icon = option.querySelector(".models-provider-icon");
     expect(icon?.classList.contains("models-provider-connection")).toBe(false);
@@ -291,9 +322,9 @@ it("does not treat an unreceived catalog as an empty one", () => {
   ).toBeNull();
 });
 
-it("distinguishes an emptied catalog from old search misses without discarding the query", async () => {
-  const catalog = snapshot();
-  const ui = setup({ onOpenProviders: vi.fn() });
+it("clears a hidden filter when a searchable catalog shrinks, even if it disappears temporarily", async () => {
+  const catalog = searchableCatalog();
+  const ui = setup({ snapshot: catalog, onOpenProviders: vi.fn() });
   const input = await ui.open();
   fireEvent.change(input, { target: { value: "missing model" } });
   expect(screen.getByText(i18n.t("noMatchingModels"))).toBeTruthy();
@@ -311,7 +342,8 @@ it("distinguishes an emptied catalog from old search misses without discarding t
     screen.getByRole<HTMLInputElement>("textbox", {
       name: i18n.t("searchModels"),
     }).value,
-  ).toBe("missing model");
+  ).toBe("");
+  expect(screen.getAllByRole("option")).toHaveLength(5);
 });
 
 it("does not present the first catalog item as an unselected composer's current model", () => {
@@ -363,7 +395,10 @@ it("closes model search before opening settings and leaves the new focus alone a
     capturedOpener = document.activeElement;
     destination.focus();
   });
-  const ui = setup({ onOpenProviders: openSettings });
+  const ui = setup({
+    snapshot: searchableCatalog(),
+    onOpenProviders: openSettings,
+  });
   const input = await ui.open();
   fireEvent.change(input, { target: { value: "no matching model" } });
   expect(screen.getByText(i18n.t("noMatchingModels"))).toBeTruthy();
@@ -410,7 +445,7 @@ it.each([
 );
 
 it("filters complete catalogs locally by provider, name and slash-bearing id", async () => {
-  const ui = setup();
+  const ui = setup({ snapshot: searchableCatalog() });
   const input = await ui.open();
   fireEvent.change(input, { target: { value: "BETA" } });
   expect(screen.getAllByRole("option")).toHaveLength(2);
@@ -424,24 +459,24 @@ it("filters complete catalogs locally by provider, name and slash-bearing id", a
 });
 
 it("reports an empty local search and restores all options when cleared", async () => {
-  const ui = setup();
+  const ui = setup({ snapshot: searchableCatalog() });
   const input = await ui.open();
   fireEvent.change(input, { target: { value: "missing" } });
   expect(screen.getByText(i18n.t("noMatchingModels"))).toBeTruthy();
   expect(screen.queryAllByRole("option")).toHaveLength(0);
   fireEvent.change(input, { target: { value: "" } });
-  expect(screen.getAllByRole("option")).toHaveLength(3);
+  expect(screen.getAllByRole("option")).toHaveLength(5);
 });
 
 it("moves between search and options and consumes only the picker Escape", async () => {
-  const ui = setup();
+  const ui = setup({ snapshot: searchableCatalog() });
   const input = await ui.open();
   const options = screen.getAllByRole("option");
   fireEvent.keyDown(input, { key: "ArrowDown" });
   expect(document.activeElement).toBe(options[0]);
   fireEvent.keyDown(options[0]!, { key: "End" });
-  expect(document.activeElement).toBe(options[2]);
-  fireEvent.keyDown(options[2]!, { key: "Home" });
+  expect(document.activeElement).toBe(options.at(-1));
+  fireEvent.keyDown(options.at(-1)!, { key: "Home" });
   expect(document.activeElement).toBe(options[0]);
   fireEvent.keyDown(options[0]!, { key: "ArrowUp" });
   expect(document.activeElement).toBe(input);
@@ -457,7 +492,7 @@ it("moves between search and options and consumes only the picker Escape", async
 });
 
 it("does not navigate or close while the search input is composing", async () => {
-  const ui = setup();
+  const ui = setup({ snapshot: searchableCatalog() });
   const input = await ui.open();
   fireEvent.keyDown(input, { key: "ArrowDown", isComposing: true });
   expect(document.activeElement).toBe(input);
@@ -479,7 +514,7 @@ it("disables a copied native id at another path", () => {
 });
 
 it("closes an open picker when its exact input authority is revoked", async () => {
-  const ui = setup();
+  const ui = setup({ snapshot: searchableCatalog() });
   await ui.open();
   const copy = snapshot();
   copy.currentSessionPath = "/workspace/copy.jsonl";

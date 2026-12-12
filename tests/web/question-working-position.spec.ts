@@ -409,6 +409,10 @@ it("preserves an uncertain dismiss as null rather than converting it to draft an
       screen.getByRole("button", { name: "关闭提问，不提交答案" }),
     ),
   );
+  expect(answer).not.toHaveBeenCalled();
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "确认放弃全部回答" })),
+  );
   expect(answer.mock.calls[0]![1]).toBeNull();
   view.unmount();
   render(card(cache, request(), undefined, answer));

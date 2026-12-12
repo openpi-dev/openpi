@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import type { WebSnapshot } from "../../web/protocol/types.ts";
 
 export function includeConversationEntry(snapshot: WebSnapshot) {
@@ -23,4 +23,38 @@ export async function installConversationEntry(page: Page) {
     includeConversationEntry(snapshot);
     await route.fulfill({ json: snapshot });
   });
+}
+
+export async function showSidebarCollections(page: Page) {
+  await page
+    .locator(".session-sidebar")
+    .getByRole("button", { name: "更多", exact: true })
+    .click();
+  await page
+    .getByRole("menuitem", { name: "置顶和最近会话", exact: true })
+    .click();
+}
+
+export async function setModelsTheme(
+  page: Page,
+  colorScheme: "light" | "dark",
+) {
+  await page.emulateMedia({ colorScheme });
+  await expect(page.locator("html")).toHaveAttribute("data-theme", colorScheme);
+  // The provider surface animates its background between theme colors.
+  await expect
+    .poll(() =>
+      page
+        .locator(".models-page")
+        .evaluate((node) =>
+          node
+            .getAnimations({ subtree: true })
+            .some(
+              (animation) =>
+                animation instanceof CSSTransition &&
+                animation.transitionProperty === "background-color",
+            ),
+        ),
+    )
+    .toBe(false);
 }

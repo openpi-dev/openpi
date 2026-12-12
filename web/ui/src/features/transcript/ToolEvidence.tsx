@@ -1,5 +1,5 @@
 import { Check, ChevronRight, Clipboard, Terminal } from "lucide-react";
-import { type ReactNode, useContext, useState } from "react";
+import { type ReactNode, useContext, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   type EvidenceState,
@@ -68,6 +68,7 @@ export function ToolEvidence({
   observed = true,
   cwd,
   defaultOpen = false,
+  onOpenArtifactTab,
   children,
 }: {
   call: Extract<WebMessagePart, { type: "toolCall" }>;
@@ -76,6 +77,7 @@ export function ToolEvidence({
   observed?: boolean;
   cwd?: string;
   defaultOpen?: boolean;
+  onOpenArtifactTab?: (path: string, opener?: HTMLElement) => void;
   children?: ReactNode;
 }) {
   const { t } = useTranslation();
@@ -83,6 +85,31 @@ export function ToolEvidence({
     source: string;
     status: "copiedCode" | "copyCodeFailed";
   } | null>(null);
+  const copyTimerRef = useRef<number | undefined>(undefined);
+  const copyGenerationRef = useRef(0);
+  useEffect(
+    () => () => {
+      copyGenerationRef.current += 1;
+      window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+  const handleCopy = async (source: string, text: string) => {
+    if (copied?.source === source && copied.status === "copiedCode") return;
+    const generation = ++copyGenerationRef.current;
+    window.clearTimeout(copyTimerRef.current);
+    const ok = await copyText(text);
+    if (generation !== copyGenerationRef.current) return;
+    setCopied({
+      source,
+      status: ok ? "copiedCode" : "copyCodeFailed",
+    });
+    if (ok) {
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied((current) => (current?.source === source ? null : current));
+      }, 1000);
+    }
+  };
   const artifacts = useContext(ArtifactContext);
   const view = projectToolEvidence(call, result, liveState);
   const state = !observed && view.state === "running" ? "unknown" : view.state;
@@ -168,11 +195,15 @@ export function ToolEvidence({
           !view.diff && (
             <p>
               <strong>{t("toolRequestedFile")}</strong>{" "}
-              {artifacts && fileReference ? (
+              {(onOpenArtifactTab || artifacts) && fileReference ? (
                 <button
                   className="artifact-link"
                   type="button"
-                  onClick={() => artifacts.open(fileReference)}
+                  onClick={(event) =>
+                    onOpenArtifactTab
+                      ? onOpenArtifactTab(fileReference, event.currentTarget)
+                      : artifacts?.open(fileReference)
+                  }
                 >
                   <code>{fileLabel}</code>
                 </button>
@@ -219,13 +250,7 @@ export function ToolEvidence({
                 title={t(
                   copyFeedback === "copiedCode" ? "copiedCode" : "copyCode",
                 )}
-                onClick={async () => {
-                  const ok = await copyText(shellText);
-                  setCopied({
-                    source: copySource,
-                    status: ok ? "copiedCode" : "copyCodeFailed",
-                  });
-                }}
+                onClick={() => void handleCopy(copySource, shellText)}
               >
                 {copyFeedback === "copiedCode" ? <Check /> : <Clipboard />}
               </button>
@@ -277,13 +302,17 @@ export function ToolEvidence({
         {shell || result?.outputUnavailable ? null : view.diff ? (
           <figure className="evidence-diff" aria-label="Change diff">
             <figcaption>
-              {artifacts && fileReference ? (
+              {(onOpenArtifactTab || artifacts) && fileReference ? (
                 <button
                   className="evidence-diff-file"
                   type="button"
                   title={fileLabel}
                   aria-label={fileLabel}
-                  onClick={() => artifacts.open(fileReference)}
+                  onClick={(event) =>
+                    onOpenArtifactTab
+                      ? onOpenArtifactTab(fileReference, event.currentTarget)
+                      : artifacts?.open(fileReference)
+                  }
                 >
                   {filename}
                 </button>
@@ -303,13 +332,7 @@ export function ToolEvidence({
                 title={t(
                   diffCopyFeedback === "copiedCode" ? "copiedCode" : "copyCode",
                 )}
-                onClick={async () => {
-                  const ok = await copyText(view.diff ?? "");
-                  setCopied({
-                    source: diffCopySource,
-                    status: ok ? "copiedCode" : "copyCodeFailed",
-                  });
-                }}
+                onClick={() => void handleCopy(diffCopySource, view.diff ?? "")}
               >
                 {diffCopyFeedback === "copiedCode" ? <Check /> : <Clipboard />}
               </button>

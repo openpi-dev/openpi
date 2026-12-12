@@ -3,7 +3,7 @@ import { expect, test } from "@playwright/test";
 import type { BrowserSettingsStatus } from "../../web/protocol/browser.ts";
 import { installThinkingFixture } from "./thinking-e2e-support.ts";
 
-test("browser installation remains reachable by wheel in short and narrow settings windows", async ({
+test("browser installation remains reachable by wheel on short and narrow plugin pages", async ({
   page,
 }, info) => {
   await installThinkingFixture(page);
@@ -25,8 +25,7 @@ test("browser installation remains reachable by wheel in short and narrow settin
   for (const width of [1147, 390]) {
     await page.setViewportSize({ width, height: 640 });
     await page.goto("/?settings=browser");
-    const dialog = page.getByRole("dialog", { name: "设置", exact: true });
-    const panel = dialog.locator("#settings-panel-browser");
+    const panel = page.getByRole("region", { name: "插件", exact: true });
     await panel
       .getByRole("button", { name: "设置 OpenPI 内置浏览器", exact: true })
       .click();
@@ -49,7 +48,7 @@ test("browser installation remains reachable by wheel in short and narrow settin
       guide.getByRole("button", { name: "已添加，连接 OpenPI", exact: true }),
     ).toBeInViewport({ ratio: 1 });
     await expect(
-      dialog.getByRole("button", { name: "关闭", exact: true }),
+      panel.getByRole("button", { name: "返回会话", exact: true }),
     ).toBeInViewport({ ratio: 1 });
     await page.screenshot({
       path: info.outputPath(`browser-install-scroll-${width}.png`),
@@ -110,8 +109,8 @@ test("separate guide shares live connection state, native family steps and opene
     route.fulfill({ json: { opened: true } }),
   );
   await page.goto("/?settings=browser");
-  const dialog = page.getByRole("dialog", { name: "设置", exact: true });
-  await dialog.getByText("更多浏览器", { exact: true }).click();
+  const panel = page.getByRole("region", { name: "插件", exact: true });
+  await panel.getByText("更多浏览器", { exact: true }).click();
   for (const browser of [
     "Chrome",
     "Microsoft Edge",
@@ -121,16 +120,14 @@ test("separate guide shares live connection state, native family steps and opene
     "Firefox",
   ])
     await expect(
-      dialog.getByRole("button", { name: `设置 ${browser}`, exact: true }),
+      panel.getByRole("button", { name: `设置 ${browser}`, exact: true }),
     ).toBeVisible();
-  await dialog
-    .getByRole("button", { name: "设置 Safari", exact: true })
-    .click();
-  await dialog
+  await panel.getByRole("button", { name: "设置 Safari", exact: true }).click();
+  await panel
     .getByRole("button", { name: "打开 Safari 扩展页", exact: true })
     .click();
   const popupReady = page.waitForEvent("popup");
-  await dialog
+  await panel
     .getByRole("button", { name: "在独立窗口中跟随操作", exact: true })
     .click();
   const popup = await popupReady;
@@ -186,25 +183,23 @@ test("separate guide shares live connection state, native family steps and opene
   expect(status.config.externalBrowsers).toEqual([]);
   await popup.close();
   await expect(
-    dialog.getByRole("region", { name: "连接 Safari", exact: true }),
+    panel.getByRole("region", { name: "连接 Safari", exact: true }),
   ).toBeVisible();
-  await dialog
+  await panel
     .getByRole("button", { name: "设置 Firefox", exact: true })
     .click();
-  await dialog
+  await panel
     .getByRole("button", { name: "第 2 步：此 Firefox", exact: true })
     .click();
   await expect(
-    dialog.getByRole("heading", { name: "选择「此 Firefox」" }),
+    panel.getByRole("heading", { name: "选择「此 Firefox」" }),
   ).toBeVisible();
-  await dialog
+  await panel
     .getByRole("button", { name: "已选中，下一步", exact: true })
     .click();
-  await expect(
-    dialog.getByText("manifest.json", { exact: true }),
-  ).toBeVisible();
+  await expect(panel.getByText("manifest.json", { exact: true })).toBeVisible();
   const secondReady = page.waitForEvent("popup");
-  await dialog
+  await panel
     .getByRole("button", { name: "在独立窗口中跟随操作", exact: true })
     .click();
   const second = await secondReady;
@@ -217,11 +212,11 @@ test("separate guide shares live connection state, native family steps and opene
   await second.screenshot({
     path: info.outputPath("firefox-guide-step-3.png"),
   });
-  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await panel.getByRole("button", { name: "返回会话", exact: true }).click();
   await expect.poll(() => second.isClosed()).toBe(true);
 });
 
-test("browser setup preserves the settings shell, works during a turn and explains installation before granting access", async ({
+test("browser setup preserves the plugin shell, works during a turn and explains installation before granting access", async ({
   page,
 }, info) => {
   // A separate window is optional; the main install flow must stay in this page.
@@ -265,21 +260,20 @@ test("browser setup preserves the settings shell, works during a turn and explai
   });
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto("/");
-  await page.getByRole("button", { name: "设置", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "设置", exact: true });
-  await dialog.getByRole("tab", { name: "浏览器", exact: true }).click();
-  const panel = dialog.locator("#settings-panel-browser");
+  await page.getByRole("button", { name: "插件", exact: true }).click();
+  const panel = page.getByRole("region", { name: "插件", exact: true });
+  await panel.locator('[data-plugin-view="browser"]').click();
   await expect(
     panel.getByRole("heading", { name: "浏览器", exact: true }),
   ).toBeVisible();
   await expect(
     panel.getByRole("switch", { name: "浏览器控制", exact: true }),
   ).toBeDisabled();
-  await dialog.screenshot({
+  await panel.screenshot({
     path: info.outputPath("browser-settings-light.png"),
   });
   const accessibility = await new AxeBuilder({ page })
-    .include("#settings-panel-browser")
+    .include(".dsh-plugin-page")
     .withTags(["wcag2a", "wcag2aa"])
     .analyze();
   expect(accessibility.violations).toEqual([]);
@@ -289,7 +283,7 @@ test("browser setup preserves the settings shell, works during a turn and explai
   await expect(
     guide.getByRole("heading", { name: "打开 Chrome 扩展页", exact: true }),
   ).toBeVisible();
-  await dialog.screenshot({
+  await panel.screenshot({
     path: info.outputPath("browser-settings-step-1.png"),
   });
   await guide
@@ -298,7 +292,7 @@ test("browser setup preserves the settings shell, works during a turn and explai
   await expect(
     guide.getByRole("heading", { name: "开启「开发者模式」", exact: true }),
   ).toBeVisible();
-  await dialog.screenshot({
+  await panel.screenshot({
     path: info.outputPath("browser-settings-step-2.png"),
   });
   expect(actions).toEqual([{ browser: "chrome", action: "manage" }]);
@@ -315,7 +309,7 @@ test("browser setup preserves the settings shell, works during a turn and explai
     guide.getByText("把文件夹拖到 Chrome 扩展页", { exact: true }),
   ).toBeVisible();
   await guide.scrollIntoViewIfNeeded();
-  await dialog.screenshot({
+  await panel.screenshot({
     path: info.outputPath("browser-settings-step-3.png"),
   });
   await guide
@@ -346,7 +340,7 @@ test("browser setup preserves the settings shell, works during a turn and explai
   await expect(
     guide.getByRole("heading", { name: "连接 OpenPI", exact: true }),
   ).toBeVisible();
-  await dialog.screenshot({
+  await panel.screenshot({
     path: info.outputPath("browser-settings-step-4.png"),
   });
   expect(actions).toEqual([
@@ -363,12 +357,12 @@ test("browser setup preserves the settings shell, works during a turn and explai
     .getByRole("button", { name: "第 3 步：添加扩展", exact: true })
     .click();
   await page.emulateMedia({ colorScheme: "dark" });
-  await dialog.screenshot({
+  await panel.screenshot({
     path: info.outputPath("browser-settings-guide-dark.png"),
   });
   await page.setViewportSize({ width: 390, height: 844 });
   await guide.scrollIntoViewIfNeeded();
-  await dialog.screenshot({
+  await panel.screenshot({
     path: info.outputPath("browser-settings-guide-mobile.png"),
   });
   expect(
@@ -377,7 +371,7 @@ test("browser setup preserves the settings shell, works during a turn and explai
     ),
   ).toBe(false);
   const guideAccessibility = await new AxeBuilder({ page })
-    .include("#settings-panel-browser")
+    .include(".dsh-plugin-page")
     .withTags(["wcag2a", "wcag2aa"])
     .analyze();
   expect(guideAccessibility.violations).toEqual([]);
@@ -401,7 +395,7 @@ test("browser setup preserves the settings shell, works during a turn and explai
     guide.getByRole("button", { name: "允许 OpenPI 使用", exact: true }),
   ).toBeVisible({ timeout: 6000 });
   expect(writes).toEqual([]);
-  await dialog.screenshot({
+  await panel.screenshot({
     path: info.outputPath("browser-settings-ready.png"),
   });
   await guide.getByRole("button", { name: "收起浏览器设置引导" }).click();
@@ -435,16 +429,16 @@ test("browser setup preserves the settings shell, works during a turn and explai
   await expect(
     panel.getByRole("button", { name: "管理 Chrome", exact: true }),
   ).toBeVisible({ timeout: 6000 });
-  await dialog.screenshot({
+  await panel.screenshot({
     path: info.outputPath("browser-settings-connected.png"),
   });
   await page.emulateMedia({ colorScheme: "dark" });
-  await dialog.screenshot({
+  await panel.screenshot({
     path: info.outputPath("browser-settings-dark.png"),
   });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(panel.getByRole("button", { name: "默认浏览器" })).toBeVisible();
-  await dialog.screenshot({
+  await panel.screenshot({
     path: info.outputPath("browser-settings-mobile.png"),
   });
   const overflows = await panel.evaluate(

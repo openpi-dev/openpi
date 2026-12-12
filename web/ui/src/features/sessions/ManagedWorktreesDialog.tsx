@@ -2,8 +2,8 @@ import { Dialog } from "@astryxdesign/core/Dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type {
-  WebWorktreeReleaseTarget,
   WebWorktreeReleaseResult,
+  WebWorktreeReleaseTarget,
 } from "../../../../runtime/types.ts";
 import { WebApiError, type WebClient } from "../../protocol/client.ts";
 import type { WebStoreActions } from "../../store/web-store.ts";

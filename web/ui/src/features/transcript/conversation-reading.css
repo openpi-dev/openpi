@@ -1,4 +1,11 @@
-/* Chat typography must win over the component library's UI text presets. */
+/* ==========================================================================
+ * OpenPI Transcript & Conversation Reading — DeepSeek Harness (DSH) Parity
+ *
+ * Specificity uses `:root body ...` where needed so component rules cleanly
+ * override legacy rules in styles.css and earlier base tokens across Light
+ * and Dark themes as well as mist / rose / pine palettes.
+ * ========================================================================== */
+
 .composer-session-notice {
   display: flex;
   align-items: center;
@@ -6,193 +13,1935 @@
   gap: 12px;
   padding: 8px 12px;
   margin-bottom: 8px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--page);
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
   color: var(--muted);
   font-size: 12px;
+  line-height: 18px;
 }
 
-.conversation .message-row.response .markdown {
-  line-height: var(--reading-leading);
+/* ==========================================================================
+ * 1. Conversation Flow, User Message Bubbles & Actions
+ *    (DSH ChatView.module.css, UserMessageBubble.module.css, MessageItem.module.css)
+ * ========================================================================== */
+
+:root body .conversation:where(:not(.trajectory)) {
+  padding-top: 16px;
+}
+
+:root body .conversation .conversation-turn {
+  width: min(var(--conversation-content-width), calc(100% - 64px));
+  padding-block: 0 16px;
+}
+
+:root body .has-docked-session-panel > .transcript-surface .conversation .conversation-turn {
+  width:min(var(--conversation-content-width), calc(100% - 32px));
+}
+
+:root body .conversation .conversation-turn + .conversation-turn {
+  padding-top: 0;
+}
+
+:root body .conversation .message-row.user {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 4px 0 16px;
+}
+
+:root body .conversation .message-row.user .message-content {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  max-width: min(calc(var(--conversation-content-width, 742px) * 0.702), 82%);
+}
+
+:root body .conversation .message-row.user:has(> .message-editor) > .message-content {
+  display: none;
+}
+
+:root body .conversation .message-row.user .message-body {
+  max-width: 100%;
+  padding: 10px 16px;
+  border: 0;
+  border-radius: var(--dsw-radius-xl);
+  background: var(--dsw-specific-bubble);
+  color: var(--text);
+  font-size: var(--conversation-font-size);
+  line-height: calc(var(--conversation-font-size) + 8px);
+  box-shadow: none;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+:root body .conversation .message-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 100%;
+  gap: 8px;
+  margin-bottom: 0;
+}
+
+:root body .conversation .message-attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 240px;
+  min-height: 44px;
+  padding: 6px 12px 6px 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-specific-input-major);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+:root body .conversation .message-attachment img {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--dsw-radius-sm);
+  object-fit: cover;
+  background: var(--dsw-specific-selector);
+}
+
+:root body .conversation .message-row.response {
+  margin: 0;
+  padding: 0;
+}
+
+:root body .conversation .message-row.response .message-content,
+:root body .conversation .message-row.response > .message-actions {
+  max-width: 100%;
+  width: 100%;
+}
+
+:root body .conversation :is(.conversation-turn, .turn-response-body) > .process-sequence {
+  margin: 4px 0;
+}
+
+:root body .conversation :is(.conversation-turn, .turn-response-body) > :is(.response, .process-sequence) + :is(.response, .process-sequence) {
+  margin-top: 12px;
+}
+
+:root body .conversation .response + .turn-response-body:not([hidden]),
+:root body .conversation .turn-response-body:not([hidden]) + .response,
+:root body .conversation :is(.conversation-turn, .turn-response-body) > .process-sequence ~ .response {
+  margin-top: 12px;
+}
+
+/* Message Icon Actions (DSH MessageIconActions.module.css) */
+:root body .conversation .message-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  margin-top: 0;
+  color: var(--subtle);
+}
+
+:root body .conversation .message-row.user > .message-actions {
+  justify-content: flex-end;
+  opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :root body .conversation .message-row.user:not([data-latest="true"]) > .message-actions {
+    opacity: 0;
+    transition: opacity 80ms ease;
+  }
+
+  :root body .conversation .message-row.user:not([data-latest="true"]):is(:hover, :focus-within) > .message-actions,
+  :root body .conversation .message-row.user:not([data-latest="true"]) > .message-actions.copy-failed {
+    opacity: 1;
+  }
+}
+
+@media (hover: none) {
+  :root body .conversation .message-row.user > .message-actions,
+  :root body .conversation .message-row.response > .message-actions {
+    opacity: 1;
+  }
+}
+
+:root body .conversation .message-row.user > .message-actions time {
+  padding-right: 4px;
+  font-size: max(12px, calc(var(--conversation-font-size) - 1px));
+  line-height: 24px;
+  color: var(--subtle-text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+:root body .conversation .message-row.response > .message-actions {
+  justify-content: flex-start;
+  gap: 8px;
+  height: 28px;
+  margin-top: 16px;
+  margin-left: -6px;
+  color: var(--subtle);
+  opacity: 1;
+}
+
+:root body .conversation .message-row.response > .message-actions.copy-failed {
+  height: auto;
+  min-height: 28px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :root body .conversation .conversation-turn:not(:last-child) .message-row.response > .message-actions {
+    opacity: 0;
+    transition: opacity 80ms ease;
+  }
+
+  :root body .conversation .conversation-turn:not(:last-child) .message-row.response:is(:hover, :focus-within) > .message-actions,
+  :root body .conversation .conversation-turn:not(:last-child) .message-row.response > .message-actions.copy-failed {
+    opacity: 1;
+  }
+}
+
+:root body .conversation .message-row.response > .message-actions time {
+  order: 1;
+  margin-left: auto;
+  font-size: max(11px, calc(var(--conversation-font-size) - 2px));
+  line-height: 24px;
+  color: var(--subtle-text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+:root body .conversation .message-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 6px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--subtle);
+  cursor: pointer;
+}
+
+:root body .conversation .message-actions button:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--muted);
+}
+
+:root body .conversation .message-actions button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+:root body .conversation .message-actions button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+:root body .conversation .message-actions svg {
+  width: 15px;
+  height: 15px;
+}
+
+:root body .conversation .message-row.response > .message-actions svg {
+  width: 16px;
+  height: 16px;
+}
+
+:root body .conversation .message-editor textarea {
+  padding: 10px 14px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-specific-input-major);
+  color: var(--text);
+}
+
+:root body .conversation .message-edit-actions button {
+  height: 32px;
+  padding: 0 14px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-button-elevated-fill);
+  color: var(--text);
+}
+
+:root body .conversation .message-edit-actions .confirm {
+  border-color: transparent;
+  background: var(--text);
+  color: var(--page);
+}
+
+/* ==========================================================================
+ * 2. Assistant Markdown & Code Blocks
+ *    (DSH MarkdownText.module.css + CodeBlock.module.css)
+ * ========================================================================== */
+
+:root body .markdown,
+:root body .conversation .message-row.response .markdown {
+  min-width: 0;
+  color: var(--text);
+  font-size: var(--conversation-font-size);
+  line-height: calc(var(--dsh-chat-font-size, var(--conversation-font-size, 14px)) + 10px);
   letter-spacing: var(--reading-tracking);
+  overflow-wrap: anywhere;
 }
 
-.conversation .message-row.response .markdown :is(p, ul, ol, li, table) {
+:root body .markdown :is(p, ul, ol, li) {
   font-size: inherit;
   line-height: inherit;
   font-weight: inherit;
 }
 
-.conversation .message-row.response .message-content,
-.conversation .message-row.response > .message-actions {
-  max-width: 100%;
-  width: 100%;
+:root body .markdown p {
+  margin: 16px 0;
 }
 
-.conversation .message-row.response { margin: 0; padding: 0; }
-.conversation :is(.conversation-turn, .turn-response-body) > .process-sequence { margin: 0; }
-.conversation :is(.conversation-turn, .turn-response-body) > :is(.response, .process-sequence) + :is(.response, .process-sequence) { margin-top: 16px; }
-.conversation .turn-response-body:not([hidden]) + .response { margin-top: 16px; }
-.conversation .message-row.response .markdown p { margin-block: 0 1em; }
-.conversation .message-row.response .markdown :is(ul, ol) { margin-block: 0 1em; padding-left: 1.65em; }
-.conversation .message-row.response .markdown ul { list-style: disc outside; }
-.conversation .message-row.response .markdown ol { list-style: decimal outside; }
-.conversation .message-row.response .markdown .contains-task-list { list-style: none; }
-.conversation .message-row.response .markdown li + li { margin-top: .25em; }
-.conversation .message-row.response .markdown li > :is(p, ul, ol) { margin-block: 0; }
-.conversation .message-row.response .markdown li > p + p { margin-top: 1em; }
-.conversation .message-row.response .markdown :is(h1, h2, h3, h4) { margin-top: 1.6em; margin-bottom: .65em; font-weight: var(--weight-heading); line-height: 1.45; }
-.conversation .message-row.response .markdown h1 { font-size: 1.5em; line-height: calc(var(--conversation-font-size) * 2); }
-.conversation .message-row.response .markdown h2 { font-size: 1.25em; }
-.conversation .message-row.response .markdown h3 { font-size: 1.125em; }
-.conversation .message-row.response .markdown strong { font-weight: var(--weight-heading); }
-.conversation .message-row.response .markdown > :first-child { margin-top: 0; }
-.conversation .message-row.response .markdown > :last-child { margin-bottom: 0; }
+:root body .markdown :is(ul, ol) {
+  margin: 16px 0;
+  padding-left: 18px;
+}
 
-.conversation .message-row.response .markdown :not(pre) > code {
-  padding: .08em .35em;
-  border: 0;
-  border-radius: .4em;
-  background: color-mix(in srgb, var(--text) 8%, var(--page));
+:root body .markdown ul {
+  list-style: disc outside;
+}
+
+:root body .markdown ol {
+  list-style: decimal outside;
+}
+
+:root body .markdown :is(ul, ol) ol {
+  list-style-position: inside;
+  padding-left: 0;
+}
+
+:root body .markdown .contains-task-list {
+  list-style: none;
+  padding-left: 0;
+}
+
+:root body .markdown li + li {
+  margin-top: 6px;
+}
+
+:root body .markdown li::marker {
+  line-height: 24px;
+  color: var(--muted);
+}
+
+:root body .markdown li > :is(ul, ol) {
+  margin-top: 4px;
+  margin-bottom: 0;
+}
+
+:root body .markdown li > p {
+  margin: 8px 0;
+}
+
+:root body .markdown li > :first-child {
+  margin-top: 0;
+}
+
+:root body .markdown li > :last-child {
+  margin-bottom: 0;
+}
+
+:root body .markdown :is(h1, h2, h3) {
+  margin: 32px 0 16px;
   color: var(--text);
-  font-size: .93em;
+  font-weight: 700;
+}
+
+:root body .markdown :is(h1, h2, h3, h4, h5, h6) strong {
+  font-weight: inherit;
+}
+
+:root body .markdown h1 {
+  font-size: calc(var(--conversation-font-size) + 7px);
+  line-height: calc(var(--conversation-font-size) + 16px);
+}
+
+:root body .markdown h2 {
+  font-size: calc(var(--conversation-font-size) + 5px);
+  line-height: calc(var(--conversation-font-size) + 14px);
+}
+
+:root body .markdown h3 {
+  font-size: calc(var(--conversation-font-size) + 4px);
+  line-height: calc(var(--conversation-font-size) + 12px);
+}
+
+:root body .markdown :is(h4, h5, h6) {
+  margin: 16px 0;
+  color: var(--text);
+  font-size: var(--conversation-font-size);
+  font-weight: 600;
+  line-height: calc(var(--conversation-font-size) + 10px);
+}
+
+:root body .markdown :is(h4, h5, h6):has(+ :is(ul, ol)) {
+  margin-bottom: 8px;
+}
+
+:root body .markdown :is(h4, h5, h6) + :is(ul, ol) {
+  margin-top: 8px;
+}
+
+:root body .markdown strong {
+  font-weight: 600;
+}
+
+/* The outside gap belongs to the message, including fenced code and tables. */
+:root body .markdown > :first-child,
+:root body .markdown p:first-child {
+  margin-top: 0 !important;
+}
+
+:root body .markdown > :last-child,
+:root body .markdown p:last-child {
+  margin-bottom: 0 !important;
+}
+
+:root body .markdown hr {
+  display: block;
+  border: 0;
+  height: 0.5px;
+  margin: 32px 0;
+  background: var(--dsw-alias-border-l2);
+}
+
+:root body .markdown blockquote {
+  margin: 16px 0;
+  padding: 0 0 0 14px;
+  border: 0;
+  border-left: 2px solid var(--dsw-alias-label-caption);
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+}
+
+:root body .markdown blockquote > :first-child {
+  margin-top: 0;
+}
+
+:root body .markdown blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+:root body .markdown :is(a, .artifact-link) {
+  color: var(--accent-text);
+  font-weight: 500;
+  text-decoration: none;
+  text-align: start;
+}
+
+:root body .markdown :is(a, .artifact-link):hover,
+:root body .markdown :is(a, .artifact-link):focus-visible {
+  text-decoration: underline dotted var(--accent);
+  text-underline-offset: 3px;
+}
+
+:root body .markdown .artifact-link {
+  max-width: 100%;
+}
+
+:root body .markdown .markdown-link-icon {
+  flex: none;
+  display: inline-block;
+  width: 1.1em;
+  height: 1.1em;
+  margin-inline: 0.25em 0.125em;
+  vertical-align: calc(0.5cap - 0.55em);
+}
+
+:root body .markdown code .markdown-link-icon {
+  margin-inline-start: 0;
+}
+
+:root body .markdown .artifact-link-path {
+  display: none;
+}
+
+:root body .markdown .artifact-link:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+:root body .markdown input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0 8px 0 0;
+  vertical-align: -0.1em;
+  accent-color: var(--muted);
+  opacity: 1;
+}
+
+:root body .conversation .message-row.response :is(.markdown, .markdown-content) :not(pre) > code,
+:root body :is(.markdown, .markdown-content) :not(pre) > code {
+  display: inline;
+  padding: 0 5px;
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: 8px;
+  background: var(--dsw-alias-markdown-inline-code);
+  color: var(--text);
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: 0.875em;
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
 }
 
-.conversation .message-row.response .markdown pre code { font-size: .9em; line-height: 1.65; letter-spacing: 0; }
-.conversation .message-row.response .markdown :is(a, .artifact-link) { text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: .2em; text-align: start; }
-.conversation .message-row.response .markdown :is(a, .artifact-link):hover { text-decoration: underline; text-underline-offset: .18em; }
-.conversation .message-row.response .markdown .artifact-link-path { display: none; }
-.conversation .message-row.response .markdown .artifact-link:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: 3px; }
-
-.conversation .conversation-turn { padding-block: 16px 24px; }
-.conversation .conversation-turn + .conversation-turn { padding-top: 24px; }
-.conversation .message-row.user { padding-block: 6px 18px; }
-.conversation .message-row.user .message-content { max-width: min(80%, 640px); }
-.conversation .message-row.user .message-body {
-  padding: 12px 16px;
-  border: 1px solid color-mix(in srgb, var(--text) 4%, transparent);
-  border-radius: 14px 14px 4px 14px;
-  background: color-mix(in srgb, var(--text) 5%, var(--page));
-  box-shadow: none;
-  line-height: 1.625;
+/* CodeBlock (16px radius, borderless DSH surface, sticky top header) */
+:root body .markdown .markdown-code-block {
+  position: relative;
+  max-width: 100%;
+  margin: 16px 0;
+  border: 0;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-markdown-code-block);
+  color: var(--text);
+  overflow: visible;
 }
 
-.conversation .markdown :is(h1, h2, h3, h4) { text-wrap: balance; }
-.conversation .markdown blockquote { margin-block: 0 1em; padding: 10px 16px; border: 0; border-left: 1px solid var(--border-strong); border-radius: 0 8px 8px 0; background: var(--sidebar); color: var(--muted); }
-.conversation .markdown blockquote > :last-child { margin-bottom: 0; }
-.conversation .markdown .contains-task-list { padding-left: 0; }
-.conversation .markdown input[type="checkbox"] { width: 14px; height: 14px; margin: 0 .65em 0 0; vertical-align: -.1em; opacity: 1; }
-.conversation .markdown-code-block { border-radius: 10px; background: var(--surface-panel); }
-.conversation .markdown-code-toolbar { min-height: 38px; padding: 5px 10px 5px 14px; background: color-mix(in srgb, var(--text) 2%, var(--page)); font-size: 12px; }
-.markdown-code-language { margin-right: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-.conversation .markdown-code-toolbar button { width: var(--control-compact); height: var(--control-compact); border-radius: var(--radius-compact); }
-.conversation .markdown-code-toolbar button[aria-pressed="true"] { color: var(--text); background: var(--sidebar-active); }
-.conversation .markdown-code-toolbar button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.conversation .markdown-code-scroll { max-height: min(480px, 60dvh); overflow: auto; overscroll-behavior: auto; }
-.conversation .markdown-code-block[data-wrap="true"] pre { width: 100%; }
-.conversation .markdown-code-block[data-wrap="true"] pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
-.conversation .markdown-code-scroll:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-.conversation .markdown-table-scroll { border: 1px solid var(--border); border-radius: var(--radius-panel); }
-.conversation .markdown-table-scroll:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.conversation .markdown table { font-variant-numeric: tabular-nums; }
-.conversation .markdown :is(th, td) { padding: 10px 12px; border: 0; border-bottom: var(--hairline) solid var(--border); }
-.conversation .markdown th { background: var(--sidebar); }
-.conversation .markdown tbody tr:hover { background: color-mix(in srgb, var(--text) 2%, var(--page)); }
-.conversation .markdown tr:last-child td { border-bottom: 0; }
-
-.conversation .message-row.response > .message-actions { justify-content: flex-start; gap: 4px; height: 32px; margin-top: 12px; color: var(--muted); opacity: 1; }
-.conversation .message-row.response > .message-actions.copy-failed { height: auto; min-height: 32px; }
-@media (hover: hover) and (pointer: fine) {
-  .conversation .conversation-turn:not(:last-child) .message-row.response > .message-actions { opacity: 0; transition: opacity var(--motion-feedback) ease; }
-  .conversation .conversation-turn:not(:last-child) .message-row.response:is(:hover, :focus-within) > .message-actions,
-  .conversation .conversation-turn:not(:last-child) .message-row.response > .message-actions.copy-failed { opacity: 1; }
+:root body .markdown .markdown-code-block:not(:last-child) {
+  margin-bottom: 11px;
 }
-.conversation .message-row.response > .message-actions time { order: 1; margin-left: auto; font-size: 11px; font-variant-numeric: tabular-nums; }
-.conversation .message-actions button { width: var(--control-compact); height: var(--control-compact); border-radius: var(--radius-compact); color: inherit; }
-.conversation .message-actions button:hover:not(:disabled) { background: var(--sidebar-hover); color: var(--text); }
-.conversation .message-actions button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.conversation .message-actions button:disabled { opacity: .4; cursor: not-allowed; }
-.conversation .message-actions svg { width: 14px; height: 14px; }
-.conversation :is(.message-actions, .markdown-code-toolbar, .evidence-shell figcaption, .evidence-diff) button { transition: background-color var(--motion-feedback) ease, color var(--motion-feedback) ease, transform var(--motion-feedback) var(--motion-ease); }
-.conversation :is(.message-actions, .markdown-code-toolbar, .evidence-shell figcaption, .evidence-diff) button:active:not(:disabled) { transform: scale(.94); }
-.conversation :is(.message-actions, .markdown-code-toolbar, .evidence-shell figcaption, .evidence-diff) button[data-copied="true"] { color: var(--healthy); }
-.conversation button[data-copied="true"] svg { animation: copy-confirm 220ms var(--motion-ease); }
-@keyframes copy-confirm { from { opacity: .5; transform: scale(.65) rotate(-12deg); } to { opacity: 1; transform: none; } }
+
+:root body .markdown .markdown-code-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-height: 36px;
+  padding: 10px 18px 8px 22px;
+  border-bottom: 0;
+  border-top-left-radius: var(--dsw-radius-lg);
+  border-top-right-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-markdown-code-block-banner);
+  color: var(--dsw-alias-label-primary, var(--text));
+  font-size: 11px;
+  line-height: 18px;
+}
+
+:root body .markdown .markdown-code-toolbar:has([role="status"]) {
+  flex-wrap: wrap;
+}
+
+:root body .markdown .markdown-code-toolbar [role="status"] {
+  order: 1;
+  flex-basis: 100%;
+  color: var(--error);
+  font-size: 12px;
+}
+
+:root body .markdown .markdown-code-language {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-primary, var(--text));
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+}
+
+:root body .markdown .markdown-code-toolbar button {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+:root body .markdown .markdown-code-toolbar button[aria-disabled="true"] {
+  cursor: wait;
+  opacity: 0.55;
+}
+
+:root body .markdown .markdown-code-toolbar button:hover:not([aria-disabled="true"]) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--text);
+}
+
+:root body .markdown .markdown-code-toolbar button[aria-pressed="true"] {
+  background: var(--dsw-specific-selector);
+  color: var(--text);
+}
+
+:root body .markdown .markdown-code-toolbar button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+:root body .markdown .markdown-code-toolbar svg {
+  width: 14px;
+  height: 14px;
+}
+
+@media (any-pointer: coarse) {
+  :root body .markdown .markdown-code-toolbar {
+    padding-block: 4px;
+    padding-inline-end: 10px;
+  }
+
+  :root body .markdown .markdown-code-toolbar button {
+    width: 40px;
+    height: 40px;
+  }
+}
+
+:root body .markdown .markdown-code-scroll {
+  max-width: 100%;
+  max-height: min(480px, 60dvh);
+  overflow: auto;
+  overscroll-behavior: auto;
+}
+
+:root body .markdown .markdown-code-block:not([data-collapsible]) .markdown-code-scroll,
+:root body .markdown .markdown-code-block:not([data-collapsible]) pre {
+  border-bottom-left-radius: var(--dsw-radius-lg);
+  border-bottom-right-radius: var(--dsw-radius-lg);
+}
+
+:root body .markdown .markdown-code-block[data-collapsible] .markdown-code-expand {
+  border-bottom-left-radius: var(--dsw-radius-lg);
+  border-bottom-right-radius: var(--dsw-radius-lg);
+}
+
+:root body .markdown .markdown-code-block pre {
+  width: max-content;
+  min-width: 100%;
+  margin: 0;
+  padding: 6px 22px 20px;
+  border: 0;
+  background: var(--dsw-alias-markdown-code-block);
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: var(--dsh-code-font-size, 11px);
+  line-height: calc(var(--dsh-code-font-size, 11px) + 8px);
+}
+
+:root body .markdown .markdown-code-block code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: var(--dsh-code-font-size, 11px);
+  line-height: calc(var(--dsh-code-font-size, 11px) + 8px);
+  letter-spacing: 0;
+  white-space: pre;
+}
+
+:root body .markdown .markdown-code-block[data-wrap="true"] pre {
+  width: 100%;
+}
+
+:root body .markdown .markdown-code-block[data-wrap="true"] pre code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+:root body .markdown .markdown-code-scroll:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+:root body .markdown .markdown-code-block[data-collapsible]:not([data-expanded]) .markdown-code-body::after {
+  background: linear-gradient(transparent, var(--dsw-alias-markdown-code-block));
+}
+
+:root body .markdown .markdown-code-expand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 12px;
+  border: 0;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-markdown-code-block-banner);
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+:root body .markdown .markdown-code-expand:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--text);
+}
+
+/* Tables (DSH MarkdownText.module.css: clean hairline rules, no heavy box) */
+:root body .markdown .markdown-table-scroll {
+  max-width: 100%;
+  margin: 16px 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+:root body .markdown .markdown-table-scroll:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+:root body .markdown table {
+  border-collapse: collapse;
+  width: 100%;
+  min-width: 100%;
+  font-size: 13px;
+  line-height: 22px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* In replies, comparison tables wrap long labels before their column
+   minimums require scrolling. Short tables and quoted tables fill the text. */
+:root body .markdown table:not(blockquote table):has(tr > :is(th, td):nth-child(4)) {
+  width: auto;
+  min-width: 0;
+}
+
+:root body .markdown :is(th, td) {
+  min-width: 100px;
+  max-width: min(30vw, 320px);
+}
+
+:root body .markdown blockquote .markdown-table-scroll {
+  margin: 10px 0;
+}
+
+:root body .markdown th {
+  text-align: start;
+  padding: 10px 16px;
+  border: 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l3);
+  background: transparent;
+  color: var(--text);
+  font-weight: 500;
+}
+
+:root body .markdown td {
+  padding: 10px 16px;
+  border: 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+  background: transparent;
+  color: var(--text);
+}
+
+:root body .markdown :is(th, td):first-child {
+  padding-left: 0;
+}
+
+:root body .markdown :is(th, td):last-child {
+  padding-right: 0;
+}
+
+:root body .markdown tbody tr:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+/* ==========================================================================
+ * 3. Copy feedback & details disclosure motion
+ * ========================================================================== */
+
+:root body .conversation :is(.message-actions, .markdown-code-toolbar, .evidence-shell figcaption, .evidence-diff) button {
+  transition:
+    background-color var(--ds-transition-duration-fast) ease,
+    color var(--ds-transition-duration-fast) ease,
+    transform var(--ds-transition-duration-fast) var(--ds-ease-in-out);
+}
+
+:root body .conversation :is(.message-actions, .markdown-code-toolbar, .evidence-shell figcaption, .evidence-diff) button:active:not(:disabled, [aria-disabled="true"]) {
+  transform: scale(0.94);
+}
+
+:root body .conversation :is(.message-actions, .markdown-code-toolbar, .evidence-shell figcaption, .evidence-diff) button[data-copied="true"] {
+  color: var(--healthy);
+}
+
+:root body .conversation button[data-copied="true"] svg {
+  animation: copy-confirm 220ms var(--ds-ease-in-out);
+}
+
+@keyframes copy-confirm {
+  from {
+    opacity: 0.5;
+    transform: scale(0.65) rotate(-12deg);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 @supports (interpolate-size: allow-keywords) {
-  .conversation :is(.tool-evidence-card, .thinking-line, .tool-line) { interpolate-size: allow-keywords; }
+  .conversation :is(.tool-evidence-card, .thinking-line, .tool-line) {
+    interpolate-size: allow-keywords;
+  }
   .conversation :is(.tool-evidence-card, .thinking-line, .tool-line)::details-content {
     height: 0;
     opacity: 0;
     overflow: hidden;
-    transition: height var(--motion-layout) var(--motion-ease), opacity var(--motion-reveal) ease, content-visibility var(--motion-layout) allow-discrete;
+    transition:
+      height var(--motion-layout) var(--motion-ease),
+      opacity var(--motion-reveal) ease,
+      content-visibility var(--motion-layout) allow-discrete;
   }
-  .conversation :is(.tool-evidence-card, .thinking-line, .tool-line)[open]::details-content { height:auto; opacity:1; }
+  .conversation :is(.tool-evidence-card, .thinking-line, .tool-line)[open]::details-content {
+    height: auto;
+    opacity: 1;
+  }
 }
+
 @media (prefers-reduced-motion: reduce) {
-  .conversation :is(.message-actions, .markdown-code-toolbar, .evidence-shell figcaption, .evidence-diff) button { transition: none; }
-  .conversation button[data-copied="true"] svg { animation: none; }
-  .conversation :is(.tool-evidence-card, .thinking-line, .tool-line)::details-content { transition:none; }
+  .conversation :is(.message-actions, .markdown-code-toolbar, .evidence-shell figcaption, .evidence-diff) button {
+    transition: none;
+  }
+  .conversation button[data-copied="true"] svg {
+    animation: none;
+  }
+  .conversation :is(.tool-evidence-card, .thinking-line, .tool-line)::details-content {
+    transition: none;
+  }
 }
 
-.conversation-waiting { display: flex; align-items: center; gap: 10px; min-height: 32px; margin-block: 6px; color: var(--muted); font-size: 13px; }
-.conversation-waiting-dots { display: inline-flex; align-items: center; gap: 4px; padding-inline: 2px; }
-.conversation-waiting-dots i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; animation: waiting-pulse 1900ms var(--motion-ease) infinite; }
-.conversation-waiting-dots i:nth-child(2) { animation-delay: 180ms; }
-.conversation-waiting-dots i:nth-child(3) { animation-delay: 360ms; }
-.conversation .message-row.response[data-streaming="true"] .markdown { animation: response-arrive 160ms cubic-bezier(.16, 1, .3, 1); }
-@keyframes waiting-pulse { 0%, 8%, 80%, 100% { opacity: .3; transform:translateY(1px); } 25%, 40% { opacity: 1; transform:translateY(-2px); } 60% { opacity:.7; transform:translateY(0); } }
-@keyframes response-arrive { from { opacity: .6; } to { opacity: 1; } }
+/* ==========================================================================
+ * 4. Running status indicator & Jump-to-latest
+ * ========================================================================== */
+
+:root body .conversation-waiting {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  margin-block: 6px;
+  color: var(--subtle);
+  font-size: max(12px, calc(var(--conversation-font-size) - 2px));
+  line-height: 22px;
+}
+
+.conversation-waiting-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-inline: 2px;
+}
+
+.conversation-waiting-dots i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: waiting-pulse 1900ms var(--motion-ease) infinite;
+}
+
+.conversation-waiting-dots i:nth-child(2) {
+  animation-delay: 180ms;
+}
+
+.conversation-waiting-dots i:nth-child(3) {
+  animation-delay: 360ms;
+}
+
+.conversation .message-row.response[data-streaming="true"] .markdown {
+  animation: response-arrive 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes waiting-pulse {
+  0%, 8%, 80%, 100% {
+    opacity: 0.3;
+    transform: translateY(1px);
+  }
+  25%, 40% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+  60% {
+    opacity: 0.7;
+    transform: translateY(0);
+  }
+}
+
+@keyframes response-arrive {
+  from {
+    opacity: 0.6;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .conversation-waiting-dots i, .conversation .message-row.response[data-streaming="true"] .markdown { animation: none; }
+  .conversation-waiting-dots i,
+  .conversation .message-row.response[data-streaming="true"] .markdown {
+    animation: none;
+  }
 }
 
-.conversation .process-sequence:not(.single-process) > summary { min-height: 32px; padding: 4px 8px; margin-left: -8px; font-size: max(12px, calc(var(--conversation-font-size) - 1px)); }
-.conversation .process-sequence[open]:not(.single-process) > summary { background: var(--sidebar); }
-.conversation .process-sequence > summary .tool-disclosure { opacity: 1; }
-.conversation .process-sequence-title strong { color: var(--text); }
-.conversation .process-sequence.running .process-sequence-title { flex-shrink: 0; }
-.conversation .process-sequence-preview { flex: 1; }
-.conversation .process-sequence > summary > .tool-disclosure { margin-left: auto; }
-.conversation .process-sequence-body { margin-top: 8px; }
-.conversation .process-sequence-scroll { overscroll-behavior-y: auto; }
-.conversation .process-sequence:not(.running) > .process-sequence-scroll { max-height: none; overflow: visible; overscroll-behavior: auto; mask-image: none; }
-.conversation .process-sequence:not(.running):not(.single-process) .thinking-evidence { max-height: 280px; overflow: auto; }
-.conversation .process-sequence.running > .process-sequence-scroll[data-scroll-below] { border-bottom: 1px solid var(--border); }
-.conversation .process-sequence.running > .process-sequence-scroll[data-scroll-above] { border-top: 1px solid var(--border); }
-.conversation .process-step :is(.tool-line, .tool-evidence-card) > summary { padding-inline: 8px; }
-.conversation .single-tool-step :is(.tool-line, .tool-evidence-card) > summary { padding-inline: 0; }
-.conversation .process-step :is(.details-title, .evidence-target) { flex: 1 1 auto; }
-.conversation .process-step > .message-row :is(.tool-disclosure, .evidence-chevron) { order: 1; }
+:root body .transcript-surface .jump-to-latest {
+  width: 34px;
+  height: 34px;
+  border: 0;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l3);
+  border-radius: 999px;
+  background: var(--dsw-alias-button-elevated-fill);
+  color: var(--text);
+  box-shadow: var(--dsw-elevation-panel);
+}
 
-.conversation .tool-evidence-card[open] > summary { color: var(--text); }
-.conversation .tool-evidence-card[open] > summary .evidence-chevron { opacity: 1; }
-.conversation .tool-evidence-card:is(.evidence-terminal, .evidence-test)[open] .evidence-command { display: none; }
-.conversation .evidence-content { margin: 8px 0 12px 26px; }
-.conversation .evidence-shell { border-radius: 12px; background: color-mix(in srgb, var(--text) 3%, var(--page)); }
-.conversation .evidence-shell figcaption { min-height: 38px; padding: 5px 10px 5px 14px; border-bottom: 1px solid var(--border); }
-.evidence-shell-label { display: inline-flex; align-items: center; gap: 7px; margin-right: auto; }
-.conversation .evidence-shell-label svg { width: 14px; height: 14px; }
-.conversation .evidence-shell figcaption button { width: 28px; height: 28px; }
-.conversation .evidence-shell figcaption button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.conversation .evidence-shell .evidence-shell-command { padding: 12px 14px; border-bottom: 1px solid var(--border); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
-.conversation .evidence-shell .evidence-shell-output { max-height: 280px; padding: 12px 14px; white-space: pre; overflow-wrap: normal; color: var(--text); }
-.conversation .evidence-shell-output:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-.conversation .evidence-process-meta { flex: none; padding: 2px 6px; border-radius: 4px; background: var(--sidebar-hover); color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
-.conversation .tool-evidence-card[data-state="returned"] .evidence-process-meta { color: color-mix(in srgb, var(--healthy) 70%, var(--text)); }
-.conversation .tool-evidence-card[data-state="failed"] .evidence-process-meta { color: var(--error); }
-.conversation .tool-evidence-card:is([data-state="timed_out"], [data-state="cancelled"]) .evidence-process-meta { color: var(--warning); }
-.conversation .evidence-content :is(.evidence-lines, .evidence-log) { border: 1px solid var(--border); border-radius: 10px; background: var(--sidebar); color: var(--text); font: 12px/1.7 ui-monospace, SFMono-Regular, Menlo, monospace; }
-.conversation .evidence-content pre:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-.conversation .evidence-test-summary { margin: 12px 0; padding-top: 10px; border-top: 1px solid var(--border); }
-.conversation .evidence-test-summary figcaption { color: var(--text); }
-.conversation .evidence-test-summary p { margin: 4px 0; }
-.conversation .evidence-test-summary p:last-child { color: var(--muted); }
+:root body .transcript-surface .jump-to-latest:hover {
+  background: var(--dsw-alias-button-floating-hover);
+  color: var(--text);
+}
+
+:root body .transcript-surface .jump-to-latest svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* ==========================================================================
+ * 5. Reasoning / Thinking & Tool Call Rows (DSH DisclosureRow, ReasoningRow,
+ *    ToolRow, ToolDetails, ExitCodeBadge, TerminalBlock, DiffBlock)
+ * ========================================================================== */
+
+:root body .conversation .process-sequence {
+  width: 100%;
+  margin: 4px 0;
+}
+
+:root body .conversation :is(.tool-evidence-card, .tool-line, .thinking-line, .process-sequence:not(.single-process)) > summary {
+  display: flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 0;
+  margin-left: 0;
+  gap: 6px;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--subtle-text);
+  font-size: max(12px, calc(var(--conversation-font-size) - 1px));
+  line-height: 24px;
+  transition: color 100ms ease;
+}
+
+:root body .conversation :is(.tool-evidence-card, .tool-line, .thinking-line, .process-sequence:not(.single-process)) > summary:hover,
+:root body .conversation .process-sequence[open]:not(.single-process) > summary,
+:root body .conversation .tool-evidence-card[open] > summary,
+:root body .conversation .thinking-line[open] > summary {
+  background: transparent;
+  color: var(--muted);
+}
+
+:root body .conversation .process-sequence-title strong {
+  color: inherit;
+  font-weight: 400;
+}
+
+:root body .conversation .process-sequence.running .process-sequence-title {
+  flex-shrink: 0;
+}
+
+:root body .conversation .process-sequence-preview {
+  flex: 1;
+  color: inherit;
+}
+
+:root body .conversation :is(.tool-icon, .evidence-icon) {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  background: transparent;
+  color: inherit;
+}
+
+:root body .conversation :is(.tool-icon, .evidence-icon) svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.75;
+}
+
+:root body .conversation .tool-line.error :is(.tool-icon, .tool-name, .tool-action),
+:root body .conversation .tool-evidence-card[data-state="failed"] > summary :is(.tool-action, .evidence-icon) {
+  color: var(--error);
+  background: transparent;
+}
+
+:root body .conversation .tool-line.warn :is(.tool-icon, .tool-name, .tool-action),
+:root body .conversation .tool-evidence-card:is([data-state="cancelled"], [data-state="timed_out"]) > summary :is(.tool-action, .evidence-icon) {
+  color: var(--warning);
+  background: transparent;
+}
+
+:root body .conversation .tool-line .tool-action,
+:root body .conversation .tool-evidence-card .tool-action {
+  flex: none;
+  font-weight: 400;
+  color: inherit;
+  white-space: nowrap;
+}
+
+:root body .conversation .tool-evidence-card > summary .tool-action:not(:only-child)::after,
+:root body .conversation .tool-line > summary .tool-action:not(:only-child)::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 2px;
+  margin: 0 8px;
+  border-radius: 1px;
+  background: var(--dsw-alias-label-caption);
+  vertical-align: middle;
+}
+
+:root body .conversation .evidence-target,
+:root body .conversation .tool-line .details-title {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 0;
+  min-width: 0;
+  color: inherit;
+}
+
+:root body .conversation .evidence-filename,
+:root body .conversation .evidence-command,
+:root body .conversation .tool-line:not(.thinking-line) .tool-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: max(11.5px, calc(var(--conversation-font-size) - 1.5px));
+  line-height: 24px;
+}
+
+:root body .conversation .evidence-filename {
+  text-decoration: underline dotted;
+  text-decoration-color: color-mix(in srgb, currentColor 55%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+:root body .conversation .tool-evidence-card > summary:is(:hover, :focus-visible) .evidence-filename {
+  text-decoration-color: currentColor;
+}
+
+:root body .conversation .evidence-summary-meta {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  margin-left: 6px;
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: max(11px, calc(var(--conversation-font-size) - 2px));
+  font-variant-numeric: tabular-nums;
+}
+
+:root body .conversation .evidence-chevron,
+:root body .conversation .tool-disclosure {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: inherit;
+  opacity: 0;
+  transition: opacity 100ms ease, transform 140ms ease;
+}
+
+:root body .conversation :is(.tool-evidence-card, .tool-line, .thinking-line, .process-sequence) > summary:is(:hover, :focus-visible, :has(:focus-visible)) :is(.evidence-chevron, .tool-disclosure),
+:root body .conversation :is(.tool-evidence-card, .tool-line, .thinking-line, .process-sequence)[open] > summary :is(.evidence-chevron, .tool-disclosure) {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root body .conversation :is(.evidence-chevron, .tool-disclosure) {
+    transition: none;
+  }
+}
+
+@media (hover: none) {
+  :root body .conversation :is(.tool-evidence-card, .tool-line, .thinking-line, .process-sequence) > summary :is(.evidence-chevron, .tool-disclosure) {
+    opacity: 1;
+  }
+}
+
+:root body .conversation .tool-line:not(.error):not(.warn) .tool-name,
+:root body .conversation .tool-kind {
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: 400;
+}
+
+:root body .conversation .process-sequence-body {
+  display: grid;
+  gap: 4px;
+  margin: 4px 0 6px 8px;
+  padding-left: 14px;
+  border-left: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+:root body .conversation .process-sequence-scroll {
+  overscroll-behavior-y: auto;
+}
+
+:root body .conversation .process-sequence:not(.running) > .process-sequence-scroll {
+  max-height: none;
+  overflow: visible;
+  overscroll-behavior: auto;
+  mask-image: none;
+}
+
+:root body .conversation .process-sequence.running > .process-sequence-scroll[data-scroll-below] {
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+:root body .conversation .process-sequence.running > .process-sequence-scroll[data-scroll-above] {
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+/* Reasoning / Thinking disclosure: crisp vertical hairline border when expanded */
+:root body .conversation .thinking-line .tool-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: inherit;
+  font-size: max(12px, calc(var(--conversation-font-size) - 1px));
+  line-height: 24px;
+  color: inherit;
+}
+
+:root body .conversation .thinking-line .thinking-evidence {
+  margin: 4px 0 6px 8px;
+  padding: 2px 0 2px 14px;
+  border-left: 0.5px solid var(--dsw-alias-border-l2);
+  color: var(--subtle);
+  font-size: max(12px, calc(var(--conversation-font-size) - 1px));
+  line-height: 1.65;
+  white-space: normal;
+}
+
+:root body .conversation .thinking-line .thinking-evidence .markdown {
+  color: inherit;
+  font-size: inherit;
+  line-height: 1.65;
+}
+
+:root body .conversation .thinking-line .thinking-evidence .markdown :is(p, ul, ol) {
+  margin-block: 0 8px;
+}
+
+:root body .conversation .process-sequence:not(.running):not(.single-process) .thinking-evidence {
+  max-height: 280px;
+  overflow: auto;
+}
+
+/* Expanded Tool Evidence Cards (TerminalBlock, DiffBlock, ReadBlock, ToolDetails) */
+:root body .conversation .evidence-content {
+  margin: 4px 0 8px 22px;
+  font-size: 12px;
+}
+
+:root body .conversation .evidence-content .artifact-link {
+  color: var(--accent-text);
+  text-align: start;
+}
+
+:root body .tool-evidence-card .review-additions {
+  color: var(--success-text);
+}
+
+:root body .tool-evidence-card .review-deletions {
+  color: var(--deletion-text);
+}
+
+:root body .conversation .evidence-content > p {
+  margin: 4px 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+:root body .conversation .evidence-shell,
+:root body .conversation .evidence-diff,
+:root body .conversation .evidence-content :is(.evidence-lines, .evidence-log),
+:root body .conversation .tool-line .tool-evidence {
+  margin: 4px 0 6px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-markdown-code-block);
+  color: var(--muted);
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: var(--dsh-code-font-size, 11px);
+  line-height: calc(var(--dsh-code-font-size, 11px) + 7px);
+  overflow: hidden;
+}
+
+:root body .conversation .evidence-shell pre {
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: var(--dsh-code-font-size, 11px);
+  line-height: calc(var(--dsh-code-font-size, 11px) + 7px);
+}
+
+:root body .conversation .tool-line .tool-evidence {
+  margin: 4px 0 8px 22px;
+  padding: 12px 16px;
+}
+
+:root body .conversation .evidence-content :is(.evidence-lines, .evidence-log) {
+  padding: 12px 16px;
+  overflow: auto;
+}
+
+:root body .conversation .evidence-shell figcaption,
+:root body .conversation .evidence-diff figcaption {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 10px 6px 14px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-markdown-code-block-banner);
+  color: var(--muted);
+  font-family: var(--openpi-default-font);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+:root body .conversation .evidence-shell-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: auto;
+  color: var(--text);
+  font-weight: 500;
+}
+
+:root body .conversation .evidence-shell-label svg {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}
+
+:root body .conversation .evidence-shell figcaption button,
+:root body .conversation .evidence-diff .evidence-copy {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+:root body .conversation .evidence-shell figcaption button:hover,
+:root body .conversation .evidence-diff .evidence-copy:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--text);
+}
+
+/* ExitCodeBadge-style subtle status pill */
+:root body .conversation .evidence-shell figcaption .evidence-process-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  margin-left: auto;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--dsw-specific-selector);
+  color: var(--muted);
+  font-family: var(--dsh-font-code);
+  font-size: 11px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+:root body .conversation .evidence-shell figcaption .evidence-process-meta::before {
+  content: "";
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+:root body .conversation .tool-evidence-card[data-state="returned"] .evidence-shell figcaption .evidence-process-meta {
+  background: color-mix(in srgb, var(--healthy) 10%, var(--dsw-specific-selector));
+  color: var(--healthy);
+}
+
+:root body .conversation .tool-evidence-card[data-state="failed"] .evidence-shell figcaption .evidence-process-meta {
+  background: color-mix(in srgb, var(--error) 10%, var(--dsw-specific-selector));
+  color: var(--error);
+}
+
+:root body .conversation .tool-evidence-card:is([data-state="timed_out"], [data-state="cancelled"]) .evidence-shell figcaption .evidence-process-meta {
+  background: color-mix(in srgb, var(--warning) 10%, var(--dsw-specific-selector));
+  color: var(--warning);
+}
+
+:root body .conversation .evidence-shell .evidence-shell-command {
+  margin: 0;
+  padding: 10px 16px;
+  border: 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: var(--dsh-code-font-size, 11px);
+  line-height: calc(var(--dsh-code-font-size, 11px) + 7px);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+:root body .conversation .evidence-shell .evidence-shell-output {
+  max-height: 240px;
+  margin: 0;
+  padding: 12px 16px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: var(--dsh-code-font-size, 11px);
+  line-height: calc(var(--dsh-code-font-size, 11px) + 7px);
+  white-space: pre;
+  overflow: auto;
+}
+
+:root body .conversation .evidence-diff-file {
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: var(--dsh-code-font-size, 11px);
+  color: var(--text);
+}
+
+:root body .conversation .evidence-diff .evidence-diff-lines {
+  margin: 0;
+  padding: 6px 0 10px;
+  max-height: 280px;
+  border: 0;
+  border-radius: 0;
+  background: var(--dsw-alias-markdown-code-block);
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: var(--dsh-code-font-size, 11px);
+  line-height: calc(var(--dsh-code-font-size, 11px) + 7px);
+}
+
+:root body .conversation .evidence-diff-row.diff-added {
+  background: var(--dsw-alias-file-diff-added-bg);
+  box-shadow: inset 3px 0 0 var(--dsw-alias-file-diff-added-marker);
+}
+
+:root body .conversation .evidence-diff-row.diff-added :is(.evidence-line-number, .evidence-diff-marker) {
+  color: var(--dsw-alias-file-diff-added-marker);
+}
+
+:root body .conversation .evidence-diff-row.diff-removed {
+  background: var(--dsw-alias-file-diff-deleted-bg);
+  box-shadow: inset 3px 0 0 var(--dsw-alias-file-diff-deleted-marker);
+}
+
+:root body .conversation .evidence-diff-row.diff-removed :is(.evidence-line-number, .evidence-diff-marker) {
+  color: var(--dsw-alias-file-diff-deleted-marker);
+}
+
+:root body .conversation .evidence-diff-row.diff-meta {
+  background: var(--dsw-alias-markdown-code-block-banner);
+  color: var(--subtle);
+}
+
+:root body .conversation .evidence-content > details > summary {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* ==========================================================================
+ * 6. Plan Card (60px compact entry card, 40px icon tile, DSH PlanPreview)
+ * ========================================================================== */
+
+:root body .conversation-shell .plan-card {
+  min-width: 0;
+  margin: 12px 0;
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-card-fill, var(--dsw-alias-bg-layer-1));
+  overflow: hidden;
+}
+
+:root body .conversation-shell .plan-card-header {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 60px;
+  padding: 8px 10px;
+}
+
+:root body .conversation-shell .plan-card-header button {
+  min-height: 28px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+:root body .conversation-shell .plan-card-header button:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--text);
+}
+
+:root body .conversation-shell .plan-card-toggle {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+  padding: 0;
+  text-align: left;
+}
+
+:root body .conversation-shell .plan-card-toggle:hover:not(:disabled) {
+  background: transparent;
+}
+
+:root body .conversation-shell .plan-card-icon {
+  box-sizing: border-box;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: 10px;
+  background: var(--dsw-alias-card-tile-fill, var(--dsw-alias-bg-layer-2));
+  color: var(--muted);
+}
+
+:root body .conversation-shell .plan-card-icon svg {
+  width: 20px;
+  height: 20px;
+}
+
+:root body .conversation-shell .plan-card-details {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+:root body .conversation-shell .plan-card-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+:root body .conversation-shell .plan-card-description {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--subtle-text);
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 16px;
+}
+
+:root body .conversation-shell .plan-card-disclosure {
+  box-sizing: border-box;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 28px;
+  padding: 4px 8px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-button-floating-fill);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+}
+
+:root body .conversation-shell .plan-card-copy {
+  width: 28px;
+  height: 28px;
+}
+
+:root body .conversation-shell .plan-card-body {
+  padding: 14px 20px 18px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+:root body .conversation-shell .plan-card-note {
+  margin: 0 0 12px;
+  color: var(--subtle);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+:root body .conversation-shell .plan-card-evidence .tool-evidence {
+  margin-top: 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-markdown-code-block);
+}
+
+/* ==========================================================================
+ * 7. Question Panel (DSH Card 20px radius, 0.5px border & AskQuestionCard)
+ * ========================================================================== */
+
+:root body .conversation-shell .question-panel {
+  width: min(100% - 32px, var(--conversation-content-width, 742px));
+  margin: 8px auto 12px;
+}
+
+:root body .conversation-shell .question-card {
+  display: flex;
+  flex-direction: column;
+  max-height: min(60vh, 520px);
+  min-height: 0;
+  border: 0;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-xl);
+  background: var(--dsw-specific-input-major);
+  color: var(--text);
+  box-shadow: var(--dsw-elevation-panel);
+  overflow: clip;
+}
+
+:root body .conversation-shell .question-card-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 8px 12px 8px 20px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+:root body .conversation-shell .question-status {
+  color: var(--subtle-text);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+:root body .conversation-shell .question-count {
+  margin-left: auto;
+  color: var(--subtle-text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+:root body .conversation-shell .question-card-body {
+  padding: 16px 20px 12px;
+}
+
+:root body .conversation-shell .question-card h2 {
+  margin: 0 0 14px;
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 22px;
+}
+
+:root body .conversation-shell .question-choice {
+  padding: 10px 12px;
+  min-height: 48px;
+  border: 0.5px solid transparent;
+  border-radius: var(--dsw-radius-md);
+}
+
+:root body .conversation-shell .question-choice:hover:not(:has(input:disabled)) {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+:root body .conversation-shell .question-choice.is-selected {
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+  background: color-mix(in srgb, var(--accent) 7%, var(--dsw-specific-input-major));
+}
+
+:root body .conversation-shell .question-choice-number {
+  width: 22px;
+  height: 22px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+:root body .conversation-shell .is-selected > .question-choice-number {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+}
+
+:root body .conversation-shell .question-notes textarea {
+  padding: 8px 12px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--text);
+}
+
+:root body .conversation-shell .question-preview {
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-markdown-code-block);
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+}
+
+:root body .conversation-shell .question-card-footer {
+  padding: 10px 20px 14px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+:root body .conversation-shell .question-primary {
+  min-height: 34px;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: var(--dsw-radius-md);
+  background: var(--text);
+  color: var(--page);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+:root body .conversation-shell .question-secondary {
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: var(--dsw-radius-md);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+:root body .conversation-shell .question-skip {
+  border: 0.5px solid var(--dsw-alias-border-l3);
+}
+
+:root body .conversation-shell .question-discard-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+:root body .conversation-shell .question-discard-message {
+  color: var(--error);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+:root body .conversation-shell .question-discard-confirm-action {
+  border: 0.5px solid color-mix(in srgb, var(--error) 35%, transparent);
+  color: var(--error);
+}
+
+:root body .conversation-shell .question-discard-confirm-action:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--error) 8%, transparent);
+  color: var(--error);
+}
+
+:root body .conversation-shell .question-secondary:hover:not(:disabled),
+:root body .conversation-shell .question-icon:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--text);
+}
+
+:root body .conversation-shell .question-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--dsw-radius-sm);
+}
+
+:root body .conversation-shell .question-review-list li + li {
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+:root body .conversation-shell .question-receipt {
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-specific-input-major);
+  color: var(--muted);
+}
+
+/* Settled ask_user history card (DSH AskQuestionCard.module.css) */
+:root body .conversation .dsh-ask-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 360px;
+  margin: 4px 0 4px 4px;
+  padding: 16px 20px;
+  overflow-y: auto;
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-base);
+}
+
+:root body .conversation .dsh-ask-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin: 0;
+}
+
+:root body .conversation .dsh-ask-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+:root body .conversation .dsh-ask-question,
+:root body .conversation .dsh-ask-answer {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--conversation-font-size, 14px);
+  line-height: calc(var(--conversation-font-size, 14px) + 10px);
+}
+
+:root body .conversation .dsh-ask-question {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+:root body .conversation .dsh-ask-answer {
+  color: var(--dsw-alias-label-primary);
+}
+
+:root body .conversation .dsh-ask-answer-line {
+  display: block;
+}
+
+:root body .conversation .dsh-ask-answer-note {
+  display: block;
+  margin-top: 2px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+}
+
+:root body .conversation .dsh-ask-skipped {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+:root body .conversation .dsh-ask-unanswered {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+:root body .conversation .dsh-ask-verdict {
+  margin: 0;
+  color: var(--dsw-alias-label-primary);
+  font-size: var(--conversation-font-size, 14px);
+  line-height: calc(var(--conversation-font-size, 14px) + 10px);
+}
+
+:root body .conversation .dsh-ask-card[data-ask-state="cancelled"] .dsh-ask-verdict {
+  color: var(--dsw-alias-state-warn-primary, var(--warning));
+}
+
+:root body .conversation .dsh-ask-question-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding-left: 20px;
+}
+
+:root body .conversation .dsh-ask-unanswered-question {
+  color: var(--dsw-alias-label-tertiary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--conversation-font-size, 14px);
+  line-height: calc(var(--conversation-font-size, 14px) + 10px);
+}
+
+:root body .conversation .dsh-ask-evidence {
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+:root body .conversation .dsh-ask-evidence > summary {
+  color: var(--subtle);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+:root body .conversation .dsh-ask-evidence > pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-markdown-code-block);
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: var(--dsh-code-font-size, 11px);
+  line-height: calc(var(--dsh-code-font-size, 11px) + 7px);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ==========================================================================
+ * 8. Activity Bar (DSH QueueDock floating dock & hairline pills)
+ * ========================================================================== */
+
+:root body .conversation-shell .activity-summary {
+  width: 100%;
+  max-width: calc(var(--conversation-content-width) + 32px);
+  margin: 0 auto 4px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-menu-surface-fill);
+  backdrop-filter: var(--dsw-menu-backdrop-filter);
+  box-shadow: var(--dsw-elevation-panel);
+  color: var(--text);
+  font-size: 13px;
+  overflow: hidden;
+}
+
+:root body .conversation-shell .activity-summary > summary {
+  min-height: 36px;
+  padding: 4px 12px;
+  gap: 8px;
+  border-radius: var(--dsw-radius-md);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 24px;
+}
+
+:root body .conversation-shell .activity-summary > summary:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+:root body .conversation-shell .activity-summary .activity-bar {
+  max-height: 180px;
+  padding: 6px 12px 10px;
+  gap: 6px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+:root body .conversation-shell .activity-summary .activity-chip {
+  height: 26px;
+  padding: 0 10px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 20px;
+}
+
+:root body .conversation-shell .activity-summary button.activity-chip:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--text);
+  filter: none;
+}
+
+/* ==========================================================================
+ * 9. Image Lightbox & Zoom Controls (DSH ImageLightbox + ZoomControls)
+ * ========================================================================== */
+
+:root body dialog[aria-modal="true"].draft-image-dialog {
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-xl);
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: var(--dsw-elevation-prominent);
+  overflow: hidden;
+}
+
+:root body dialog[aria-modal="true"].draft-image-dialog::backdrop {
+  background: var(--dsw-alias-bg-mask-1);
+}
+
+:root body section.draft-image-preview-body {
+  padding: 20px;
+  background: var(--dsw-alias-bg-base);
+}
+
+:root body section.draft-image-preview-body[data-mode="fit"] .image-zoom-layer img {
+  border-radius: var(--dsw-radius-lg);
+  box-shadow: var(--dsw-elevation-prominent);
+}
+
+:root body section.draft-image-preview-body .image-zoom-controls {
+  bottom: 14px;
+  gap: 2px;
+  padding: 4px 6px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--text);
+  box-shadow: var(--dsw-elevation-panel);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+:root body section.draft-image-preview-body .image-zoom-controls button {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--muted);
+}
+
+:root body section.draft-image-preview-body .image-zoom-controls button:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--text);
+}
+
+:root body section.draft-image-preview-body .image-zoom-controls output {
+  min-width: 52px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
 
 @container conversation-shell (max-width: 560px) {
-  .conversation .message-row.user .message-content { max-width: 94%; }
-  .conversation .message-row.user .message-body { padding: 10px 14px; border-radius: 16px; }
-  .conversation .evidence-content { margin-left: 0; }
+  :root body .conversation .conversation-turn {
+    width: calc(100% - 64px);
+    padding-block: 0 16px;
+  }
+  :root body .conversation .conversation-turn + .conversation-turn {
+    padding-top: 0;
+  }
+  :root body .conversation .message-row.user .message-body {
+    padding: 10px 16px;
+    border-radius: var(--dsw-radius-xl);
+  }
+  :root body .conversation .evidence-content {
+    margin-left: 0;
+  }
 }

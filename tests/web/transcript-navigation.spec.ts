@@ -401,7 +401,7 @@ it("cancels an unloaded reveal on a loaded click or hidden view and never hydrat
   [...rail.querySelectorAll<HTMLElement>(".turn-tick")].forEach(
     (button, index) => {
       vi.spyOn(button, "getBoundingClientRect").mockReturnValue(
-        new DOMRect(952, index * 10, 36, 10),
+        new DOMRect(12, index * 10, 28, 10),
       );
     },
   );
@@ -443,7 +443,7 @@ it("keeps the complete native index usable for keyboard reveal after the rail gu
         return new DOMRect(0, 0, 1000, 500);
       const id = this.dataset.historyEntry;
       const top = id ? (Number(id.slice(1)) - 4) * 100 + 16 : 16;
-      return new DOMRect(80, top, 920 - gutter, 120);
+      return new DOMRect(gutter, top, 920 - gutter, 120);
     },
   );
   const latest = session(6, 7);

@@ -145,6 +145,20 @@ const CONFIG_FIELD_CONTRACT = [
     setupTerms: ["chat width"],
   },
   {
+    path: "ui.webChatWidthAuto",
+    writerTokens: ["params.ui_web_chat_width"],
+    statusTokens: ["config.ui.webChatWidthAuto"],
+    readmeTerms: ["automatic chat width"],
+    setupTerms: ["automatic chat width"],
+  },
+  {
+    path: "ui.webAuxiliaryWidthAuto",
+    writerTokens: ["params.ui_web_auxiliary_width"],
+    statusTokens: ["config.ui.webAuxiliaryWidthAuto"],
+    readmeTerms: ["automatic tool pane width"],
+    setupTerms: ["automatic tool pane width"],
+  },
+  {
     path: "ui.webChatFontSize",
     writerTokens: ["params.ui_web_chat_font_size"],
     statusTokens: ["config.ui.webChatFontSize"],

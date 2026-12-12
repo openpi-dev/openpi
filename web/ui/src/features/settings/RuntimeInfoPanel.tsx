@@ -8,7 +8,11 @@ import { WebClient } from "../../protocol/client.ts";
 
 declare const __OPENPI_WEB_BUILD__: WebBuildInfo;
 
-export function RuntimeInfoPanel() {
+export function RuntimeInfoPanel({
+  embedded = false,
+}: {
+  embedded?: boolean;
+} = {}) {
   const pageBuild =
     typeof __OPENPI_WEB_BUILD__ === "undefined" ? null : __OPENPI_WEB_BUILD__;
   const { t } = useTranslation();
@@ -44,11 +48,15 @@ export function RuntimeInfoPanel() {
     pageBuild.id !== info.frontendAtStartup.id;
   return (
     <section
-      className="settings-section-block"
+      className={embedded ? "runtime-info-embedded" : "settings-section-block"}
       aria-label={t("runtimeIdentity")}
     >
-      <h2>{t("runtimeIdentity")}</h2>
-      <p>{t("runtimeIdentityHint")}</p>
+      {!embedded && (
+        <>
+          <h2>{t("runtimeIdentity")}</h2>
+          <p>{t("runtimeIdentityHint")}</p>
+        </>
+      )}
       {state === "loading" && (
         <p role="status">{t("settingsCatalogLoading")}</p>
       )}
@@ -98,6 +106,7 @@ export function RuntimeInfoPanel() {
       {mismatch && <p role="status">{t("runtimeBuildMismatch")}</p>}
       <button
         type="button"
+        className="settings-runtime-refresh"
         onClick={() => setRequest((value) => value + 1)}
         disabled={state === "loading"}
       >

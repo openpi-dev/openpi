@@ -134,11 +134,11 @@ test("saved native images preview after reload at exact part indices, with reada
       });
     });
     await page.reload();
-    const smallCard = page.getByRole("button", {
+    const smallCard = page.locator(".message-attachments").getByRole("button", {
       name: "小图片.png",
       exact: true,
     });
-    const largeCard = page.getByRole("button", {
+    const largeCard = page.locator(".message-attachments").getByRole("button", {
       name: "大图片.png",
       exact: true,
     });
@@ -208,8 +208,9 @@ test("saved native images preview after reload at exact part indices, with reada
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
     await expect(largeCard).toBeFocused();
-    await page.getByRole("button", { name: "会话概览", exact: true }).click();
     const overview = page.locator(".session-overview");
+    if (!(await overview.isVisible()))
+      await page.getByRole("button", { name: "会话概览", exact: true }).click();
     const sourceFile = overview.getByRole("button", {
       name: "中文 100% [1].txt",
       exact: true,
@@ -260,6 +261,8 @@ test("offscreen saved images wait for actual visibility before reading bytes", a
   const fixture = await createAttachmentHost(browser);
   const { page } = fixture;
   try {
+    // Keep the separate Sources thumbnail out of view as well.
+    await page.setViewportSize({ width: 960, height: 760 });
     const entryId = fixture.first.appendMessage({
       role: "user",
       timestamp: Date.now(),
@@ -279,7 +282,9 @@ test("offscreen saved images wait for actual visibility before reading bytes", a
         reads.push(url.searchParams.get("entryId")!);
     });
     await page.reload();
-    const card = page.getByRole("button", { name: "旧图片.png", exact: true });
+    const card = page
+      .locator(".message-attachments")
+      .getByRole("button", { name: "旧图片.png", exact: true });
     await expect(card).toHaveCount(1);
     await expect(page.locator(".message-row.user")).toHaveCount(14);
     await expect
@@ -317,7 +322,7 @@ test("a delayed explicit image preview is cancelled when the selected Session ch
       content: [nativeImage("延迟图片.png", png(2, 2))],
     });
     await page.reload();
-    const card = page.getByRole("button", {
+    const card = page.locator(".message-attachments").getByRole("button", {
       name: "延迟图片.png",
       exact: true,
     });

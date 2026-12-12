@@ -21,13 +21,13 @@ function entriesFor(scenario: Scenario): Entry[] {
   if (scenario === "empty") return [];
   const count =
     scenario === "five-hundred" ? 500 : scenario === "hundred" ? 100 : 12;
-  const wideTable = `| ${"Column_".repeat(18)} | Result |\n| --- | --- |\n| ${"宽表格 ".repeat(16)} | 通过 |`;
+  const longHeaderTable = `| ${"Column_".repeat(18)} | Result |\n| --- | --- |\n| ${"宽表格 ".repeat(16)} | 通过 |`;
   return Array.from({ length: count }, (_, index): Entry => {
     const user = index % 2 === 0;
     const content = user
       ? `问题 ${index}: 长中文段落 ${"保持阅读位置。".repeat(scenario === "long" ? 40 : 2)}`
       : scenario === "long" && index === count - 1
-        ? `末尾答案\n\n${wideTable}\n\n\`\`\`ts\nconst value = "中文";\n\`\`\``
+        ? `末尾答案\n\n${longHeaderTable}\n\n\`\`\`ts\nconst value = "中文";\n\`\`\``
         : `答案 ${index}: **确定性文本**`;
     return {
       id: `m12-${index}`,
@@ -251,11 +251,14 @@ for (const width of [1280, 390]) {
         await expect(conversation.locator("table")).toHaveCount(1);
         const table = conversation.locator(".markdown-table-scroll");
         await expect(table).toHaveCount(1);
+        // The fixture has two columns. Its long heading should wrap inside the
+        // answer. The conversation suite checks scrolling with a 12-column table.
         expect(
           await table.evaluate(
-            (element) => element.scrollWidth > element.clientWidth,
+            (element) => element.scrollWidth - element.clientWidth,
           ),
-        ).toBe(true);
+        ).toBe(0);
+        await expect(table.getByRole("cell", { name: "通过" })).toBeVisible();
         await expect(
           conversation
             .locator(".process-sequence, .tool-evidence-card")
@@ -362,17 +365,32 @@ test("transport interruption refreshes the same synthetic session without prompt
     if (connections === 1) await route.abort("failed");
     else await route.continue();
   });
-  await page.goto("/");
+  const [stream] = await Promise.all([
+    page.waitForResponse(
+      (response) => new URL(response.url()).pathname === "/events",
+    ),
+    page.goto("/"),
+  ]);
+  expect(stream.status()).toBe(200);
+  expect(stream.headers()["content-type"]).toContain("text/event-stream");
+  await expect.poll(() => connections).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => fixture.requests()).toBeGreaterThanOrEqual(2);
+  const session = page.getByRole("listitem", {
+    name: "M12 synthetic",
+    exact: true,
+  });
+  await expect(session).toHaveAttribute(
+    "data-session-key",
+    JSON.stringify([fixturePath, sessionId]),
+  );
+  await expect(
+    session.getByRole("button", { name: fixturePath }),
+  ).toHaveAttribute("aria-current", "page");
   await expect(
     page
       .getByRole("log", { name: "Conversation" })
       .locator(".message-row:not(.detail-only)"),
   ).toHaveCount(100);
-  await expect.poll(() => fixture.requests()).toBeGreaterThanOrEqual(2);
-  await expect.poll(() => connections).toBeGreaterThanOrEqual(2);
-  await expect(page.locator(".connection-state").first()).toHaveClass(
-    /connected/,
-  );
   expect(admissions).toBe(0);
   const path = testInfo.outputPath("m12-transport-recovery.json");
   await writeFile(

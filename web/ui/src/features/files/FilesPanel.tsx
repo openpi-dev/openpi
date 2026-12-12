@@ -6,32 +6,27 @@ import { Tooltip } from "@astryxdesign/core/Tooltip";
 import {
   ChevronDown,
   ChevronRight,
-  File,
-  FileCode2,
-  FileImage,
   FilePlus2,
-  FileText,
   Folder,
   FolderInput,
   FolderOpen,
   FolderPlus,
-  Link,
   ListChecks,
   MoreHorizontal,
   RefreshCw,
   Search,
-  Sheet,
   Trash2,
-  TriangleAlert,
   Upload,
+  X,
 } from "lucide-react";
 import {
+  type CSSProperties,
   type FormEvent,
   type KeyboardEvent,
   type ReactNode,
   type RefObject,
-  useContext,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -47,6 +42,7 @@ import type {
 } from "../../../../protocol/artifacts.ts";
 import { ARTIFACT_MAX_BYTES } from "../../../../protocol/artifacts.ts";
 import { WEB_PROMPT_FILE_MAX_BYTES } from "../../../../protocol/prompt-files.ts";
+import { FileIcon } from "../../components/FileIcon.tsx";
 import { copyText } from "../../lib/clipboard.ts";
 import { WebApiError, WebClient } from "../../protocol/client.ts";
 import {
@@ -54,8 +50,13 @@ import {
   type ArtifactProviderHandle,
 } from "../artifacts/Artifacts.tsx";
 import { ArtifactContext } from "../artifacts/context.ts";
-import { useWorkbarReadingState } from "../workbar/workbar-reading-state.ts";
+import {
+  useWorkbarReadingState,
+  WorkbarReadingContext,
+  type WorkbarReadingState,
+} from "../workbar/workbar-reading-state.ts";
 import "./files.css";
+import { useFileOperations } from "./use-file-operations.ts";
 import { moveFileDrafts } from "./use-file-editor.ts";
 
 function fileBase64(file: File, signal: AbortSignal) {
@@ -96,102 +97,162 @@ interface ImportedFile {
   message?: string;
 }
 
-export function FileIcon({
-  name,
-  kind = "file",
-  expanded = false,
-}: {
-  name: string;
-  kind?: WorkspaceFileEntry["kind"];
-  expanded?: boolean;
-}) {
-  const category =
-    kind === "directory"
-      ? "folder"
-      : kind === "symlink"
-        ? "link"
-        : /\.(?:md|markdown)$/iu.test(name)
-          ? "markdown"
-          : /\.(?:csv|tsv|xlsx?)$/iu.test(name)
-            ? "sheet"
-            : /\.(?:png|jpe?g|gif|webp|svg|bmp|ico)$/iu.test(name)
-              ? "image"
-              : /\.(?:pdf|docx?|pptx?)$/iu.test(name)
-                ? "document"
-                : /\.(?:[cm]?[jt]sx?|json|html?|css|py|rs|go|sh|ya?ml|toml|xml)$/iu.test(
-                      name,
-                    )
-                  ? "code"
-                  : "file";
-  const Icon =
-    category === "folder"
-      ? expanded
-        ? FolderOpen
-        : Folder
-      : category === "link"
-        ? Link
-        : category === "sheet"
-          ? Sheet
-          : category === "image"
-            ? FileImage
-            : category === "markdown" || category === "document"
-              ? FileText
-              : category === "code"
-                ? FileCode2
-                : File;
+const DEFAULT_NAVIGATOR_WIDTH = 260;
+const NAVIGATOR_MINIMUM = 180;
+const PUSH_FROM = 560;
+const FILL_BELOW = 400;
+const PREVIEW_MINIMUM = 320;
+const ROW_REMAINDER = 120;
+const PUSH_MARGINS = 16;
+const RESIZE_STEP = 20;
+
+interface DedicatedFileUiState {
+  reading: WorkbarReadingState;
+  treeVisible: boolean;
+  navigatorWidth: number;
+}
+
+const dedicatedReadingByFile = new Map<string, DedicatedFileUiState>();
+
+function getDedicatedFileReading(
+  sessionId: string,
+  sessionPath: string,
+  filePath: string,
+): DedicatedFileUiState {
+  const key = JSON.stringify([sessionId, sessionPath, filePath]);
+  let entry = dedicatedReadingByFile.get(key);
+  if (!entry) {
+    const parts = filePath.includes("/")
+      ? filePath.split("/").slice(0, -1)
+      : [];
+    entry = {
+      reading: {
+        files: {
+          selected: filePath,
+          treeVisible: false,
+          query: "",
+          expanded: [
+            ".",
+            ...parts.map((_, index) => parts.slice(0, index + 1).join("/")),
+          ],
+          treeScroll: 0,
+        },
+      },
+      treeVisible: false,
+      navigatorWidth: DEFAULT_NAVIGATOR_WIDTH,
+    };
+    dedicatedReadingByFile.set(key, entry);
+    if (dedicatedReadingByFile.size > 128) {
+      const oldest = dedicatedReadingByFile.keys().next().value;
+      if (oldest !== undefined) dedicatedReadingByFile.delete(oldest);
+    }
+  }
+  return entry;
+}
+
+type NavigatorMode = "push" | "overlay" | "fill";
+
+function navigatorMode(rowWidth: number | undefined): NavigatorMode {
+  if (rowWidth === undefined) return "overlay";
+  return rowWidth >= PUSH_FROM
+    ? "push"
+    : rowWidth >= FILL_BELOW
+      ? "overlay"
+      : "fill";
+}
+
+function navigatorFillsViewport(navMode?: NavigatorMode) {
   return (
-    <Icon className={`file-icon file-icon-${category}`} aria-hidden="true" />
+    navMode === "fill" ||
+    (typeof window !== "undefined" && window.innerWidth < 768)
   );
 }
 
+function navigatorGeometry(available: number | undefined, width: number) {
+  if (available === undefined) {
+    const drawn = Math.max(NAVIGATOR_MINIMUM, width);
+    return { minimum: NAVIGATOR_MINIMUM, maximum: drawn, width: drawn };
+  }
+  const maximum = Math.max(
+    0,
+    available -
+      (available >= PUSH_FROM ? PUSH_MARGINS + PREVIEW_MINIMUM : ROW_REMAINDER),
+  );
+  const minimum = Math.min(NAVIGATOR_MINIMUM, maximum);
+  return {
+    minimum,
+    maximum,
+    width: Math.min(Math.max(minimum, width), maximum),
+  };
+}
+
 function FileTree({
+  operations,
   sessionId,
   sessionPath,
   cwd,
   canWrite,
   active,
   selected,
+  standalone,
+  navigatorMode: navMode,
   onSelect,
+  onOpenFileTab,
+  persistReading = true,
+  onCloseTree,
   dropTarget,
   onShowTree,
   onRemoved,
-  onReadStateChange,
-  refreshRequest,
 }: {
+  operations: ReturnType<typeof useFileOperations>;
   sessionId: string;
   sessionPath: string;
   cwd: string;
   canWrite: boolean;
   active: boolean;
   selected: string;
+  standalone: boolean;
+  navigatorMode?: NavigatorMode;
   onSelect: (path: string) => void;
+  onOpenFileTab?: (path: string) => void;
+  persistReading?: boolean;
+  onCloseTree?: () => void;
   dropTarget: RefObject<HTMLDivElement | null>;
   onShowTree: (visible: boolean) => void;
   onRemoved: (paths: string[]) => void;
-  onReadStateChange: (state: {
-    error: FileReadFailure | null;
-    loading: boolean;
-  }) => void;
-  refreshRequest: number;
 }) {
   const { t } = useTranslation();
   const artifacts = useContext(ArtifactContext);
   const reading = useWorkbarReadingState();
   const client = useMemo(() => new WebClient(), []);
-  const [query, setQuery] = useState(reading?.files?.query ?? "");
-  const [expanded, setExpanded] = useState<string[]>(
-    reading?.files?.expanded ?? ["."],
+  const [query, setQuery] = useState(
+    persistReading ? (reading?.files?.query ?? "") : "",
   );
+  const [searchOpen, setSearchOpen] = useState(
+    persistReading ? Boolean(reading?.files?.query) : false,
+  );
+  const [expanded, setExpanded] = useState<string[]>(() => {
+    if (persistReading && reading?.files?.expanded)
+      return reading.files.expanded;
+    if (!selected || !selected.includes("/")) return ["."];
+    const parts = selected.split("/").slice(0, -1);
+    return [".", ...parts.map((_, i) => parts.slice(0, i + 1).join("/"))];
+  });
   const [listings, setListings] = useState<
     Record<string, WorkspaceFileListing>
   >({});
   const [results, setResults] = useState<WorkspaceFileListing | null>(null);
   const [error, setError] = useState<FileReadFailure | null>(null);
   const [loading, setLoading] = useState(false);
-  const [refresh, setRefresh] = useState(0);
-  useEffect(() => {
-    onReadStateChange({ error, loading });
-  }, [error, loading, onReadStateChange]);
+  const {
+    refresh,
+    setRefresh,
+    organizationResults,
+    setOrganizationResults,
+    recentTrash,
+    setRecentTrash,
+  } = operations;
+  const searchInput = useRef<HTMLInputElement>(null);
   const readFailure = useCallback(
     (reason: unknown) => ({
       message: t(
@@ -222,16 +283,12 @@ function FileTree({
   } | null>(null);
   const [moveDirectory, setMoveDirectory] = useState(".");
   const [moveName, setMoveName] = useState("");
-  const [organizationResults, setOrganizationResults] = useState<
-    { path: string; error?: string }[]
-  >([]);
   const [trashOpen, setTrashOpen] = useState(false);
   const [trashEntries, setTrashEntries] = useState<WorkspaceTrashEntry[]>([]);
   const [trashUnavailable, setTrashUnavailable] = useState(0);
   const [trashLoading, setTrashLoading] = useState(false);
   const [trashCursor, setTrashCursor] = useState<string | undefined>();
   const trashGeneration = useRef(0);
-  const [recentTrash, setRecentTrash] = useState<WorkspaceTrashEntry[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [copyMessage, setCopyMessage] = useState("");
   const uploadInput = useRef<HTMLInputElement>(null);
@@ -302,10 +359,13 @@ function FileTree({
     if (creating) nameInput.current?.focus();
   }, [creating]);
   const tree = useRef<HTMLDivElement>(null);
-  const restoreScroll = useRef<number | null>(reading?.files?.treeScroll ?? 0);
+  const restoreScroll = useRef<number | null>(
+    persistReading ? (reading?.files?.treeScroll ?? 0) : 0,
+  );
   useLayoutEffect(() => {
-    if (reading?.files) Object.assign(reading.files, { query, expanded });
-  }, [reading, query, expanded]);
+    if (persistReading && reading?.files)
+      Object.assign(reading.files, { query, expanded });
+  }, [persistReading, reading, query, expanded]);
   useLayoutEffect(() => {
     if (!active || !(results || listings["."])) return;
     if (restoreScroll.current !== null && tree.current) {
@@ -343,7 +403,7 @@ function FileTree({
       : reason instanceof Error
         ? reason.message
         : t("filesMutationFailed");
-  const reveal = (result: WorkspaceFileMutationResult) => {
+  const reveal = (result: WorkspaceFileMutationResult, preview = true) => {
     setQuery("");
     const parts = result.path.split("/");
     const count = result.kind === "directory" ? parts.length : parts.length - 1;
@@ -358,9 +418,17 @@ function FileTree({
     ]);
     pendingFocus.current = result.path;
     setRefresh((value) => value + 1);
-    if (result.kind === "file" && (result.bytes ?? 0) <= ARTIFACT_MAX_BYTES) {
-      onSelect(result.path);
-      artifacts?.open(encodeURI(result.path));
+    if (
+      preview &&
+      result.kind === "file" &&
+      (result.bytes ?? 0) <= ARTIFACT_MAX_BYTES
+    ) {
+      if (onOpenFileTab && standalone) {
+        onOpenFileTab(result.path);
+      } else {
+        onSelect(result.path);
+        artifacts?.open(encodeURI(result.path));
+      }
     }
   };
   const closeCreate = () => {
@@ -506,7 +574,9 @@ function FileTree({
                 ? t("filesImportedNoPreview")
                 : t("filesImported"),
           });
-          reveal(result);
+          // Keep the import queue visible. Opening each uploaded file as a
+          // new tab would hide the queue and replace an unrelated preview.
+          reveal(result, !onOpenFileTab);
         } catch (reason) {
           if (mutationScope.current !== owner) return;
           update(item, { state: "error", message: mutationFailure(reason) });
@@ -662,7 +732,8 @@ function FileTree({
               artifacts?.open(encodeURI(path));
             }
           }
-          if (kind === "move") reveal(result);
+          if (kind === "move")
+            reveal(result, !onOpenFileTab || entry.path === selected);
           setOrganizationResults((current) => [
             ...current,
             { path: entry.path },
@@ -726,7 +797,7 @@ function FileTree({
             ...current,
             { path: entry.path },
           ]);
-          reveal(result);
+          reveal(result, !onOpenFileTab);
         } catch (reason) {
           if (mutationScope.current !== owner) return;
           setOrganizationResults((current) => [
@@ -923,7 +994,6 @@ function FileTree({
   useEffect(() => {
     void refresh;
     if (!active) return;
-    void refreshRequest;
     const controller = new AbortController();
     listRequest.current = controller;
     let timer: ReturnType<typeof setTimeout>;
@@ -1034,7 +1104,7 @@ function FileTree({
     sessionId,
     sessionPath,
     refresh,
-    refreshRequest,
+    setRefresh,
     readFailure,
   ]);
 
@@ -1107,6 +1177,12 @@ function FileTree({
       </li>
     ) : null;
   const keydown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Escape" && !standalone && onCloseTree) {
+      event.preventDefault();
+      event.stopPropagation();
+      onCloseTree();
+      return;
+    }
     const buttons = [
       ...(tree.current?.querySelectorAll<HTMLButtonElement>(
         "button[data-file-row]:not(:disabled)",
@@ -1200,12 +1276,23 @@ function FileTree({
                       ? entry.path.slice(0, entry.path.lastIndexOf("/"))
                       : ".",
                   );
-                  onSelect(entry.path);
-                  artifacts?.open(
-                    encodeURI(entry.path),
-                    undefined,
-                    event.currentTarget,
-                  );
+                  if (
+                    onOpenFileTab &&
+                    (standalone || entry.path !== selected)
+                  ) {
+                    onOpenFileTab(entry.path);
+                    if (!standalone && navigatorFillsViewport(navMode))
+                      onCloseTree?.();
+                  } else {
+                    onSelect(entry.path);
+                    artifacts?.open(
+                      encodeURI(entry.path),
+                      undefined,
+                      event.currentTarget,
+                    );
+                    if (!standalone && navigatorFillsViewport(navMode))
+                      onCloseTree?.();
+                  }
                 }
               }}
             >
@@ -1276,163 +1363,252 @@ function FileTree({
         </li>
       );
     });
+  const fileActions = (
+    <fieldset
+      className="file-write-actions"
+      aria-label={t("filesWorkspaceActions")}
+    >
+      <DropdownMenu
+        button={{
+          ref: createOpener,
+          label: t("filesCreateMenu"),
+          icon: <FilePlus2 aria-hidden="true" />,
+          variant: "ghost",
+          className: "icon-button files-header-tool",
+          size: "sm",
+          isIconOnly: true,
+          tooltip: canWrite && !mutationBusy ? t("filesCreateMenu") : undefined,
+          isDisabled: !canWrite || mutationBusy,
+        }}
+        items={(["create-file", "create-directory"] as const).map((kind) => ({
+          label: t(
+            kind === "create-file" ? "filesNewFile" : "filesNewDirectory",
+          ),
+          icon:
+            kind === "create-file" ? (
+              <FilePlus2 aria-hidden="true" />
+            ) : (
+              <FolderPlus aria-hidden="true" />
+            ),
+          isDisabled: !canWrite || mutationBusy,
+          onClick: () => {
+            setCreating(kind);
+            setName("");
+            setOperationMessage(null);
+          },
+        }))}
+        menuWidth={190}
+        alignment="end"
+        hasChevron={false}
+      />
+      <DropdownMenu
+        button={{
+          label: t("filesImportMenu"),
+          icon: <Upload aria-hidden="true" />,
+          variant: "ghost",
+          className: "icon-button files-header-tool",
+          size: "sm",
+          isIconOnly: true,
+          tooltip: canWrite && !mutationBusy ? t("filesImportMenu") : undefined,
+          isDisabled: !canWrite || mutationBusy,
+        }}
+        items={[
+          {
+            label: t("filesImport"),
+            icon: <Upload aria-hidden="true" />,
+            isDisabled: !canWrite || mutationBusy,
+            onClick: () => uploadInput.current?.click(),
+          },
+          {
+            label: t("filesImportFolder"),
+            icon: <FolderInput aria-hidden="true" />,
+            isDisabled: !canWrite || mutationBusy,
+            onClick: () => folderInput.current?.click(),
+          },
+        ]}
+        menuWidth={190}
+        alignment="end"
+        hasChevron={false}
+      />{" "}
+      <DropdownMenu
+        button={{
+          label: t("filesMoreMenu"),
+          icon: <MoreHorizontal aria-hidden="true" />,
+          variant: "ghost",
+          className: "icon-button files-header-tool",
+          size: "sm",
+          isIconOnly: true,
+          tooltip: t("filesMoreMenu"),
+        }}
+        menuWidth={210}
+        alignment="end"
+        hasChevron={false}
+      >
+        <DropdownMenuCheckboxItem
+          label={t("filesSelectMultiple")}
+          icon={<ListChecks aria-hidden="true" />}
+          value={selecting}
+          isDisabled={!canWrite || mutationBusy}
+          hasCloseOnSelect
+          onChange={(value: boolean) => {
+            setSelecting(value);
+            setChecked([]);
+          }}
+        />
+        <DropdownMenuCheckboxItem
+          label={t("filesTrash")}
+          icon={<Trash2 aria-hidden="true" />}
+          value={trashOpen}
+          hasCloseOnSelect
+          onChange={setTrashOpen}
+        />
+      </DropdownMenu>
+    </fieldset>
+  );
+
   return (
     <aside
       className="file-explorer"
       aria-label={t("filesExplorer")}
       data-drag-over={dragOver || undefined}
+      data-standalone={standalone || undefined}
     >
-      <div className="file-search">
-        <Search aria-hidden="true" />
-        <input
-          value={query}
-          onChange={(event) =>
-            setQuery(event.currentTarget.value.slice(0, 200))
-          }
-          placeholder={t("filesSearch")}
-          aria-label={t("filesSearch")}
-        />
-        <span
-          className="file-search-progress"
-          aria-hidden="true"
-          data-loading={loading || undefined}
-        />
-        <Tooltip content={t("refreshFiles")} placement="below">
-          <button
-            type="button"
-            className="icon-button"
-            aria-label={t("refreshFiles")}
-            onClick={() => setRefresh((value) => value + 1)}
-            disabled={loading}
-          >
-            <RefreshCw aria-hidden="true" />
-          </button>
-        </Tooltip>
-      </div>
-      <div className="file-create-toolbar">
-        <fieldset
-          className="file-write-actions"
-          aria-label={t("filesWorkspaceActions")}
-        >
-          <DropdownMenu
-            button={{
-              ref: createOpener,
-              label: t("filesCreateMenu"),
-              variant: "ghost",
-              className: "file-toolbar-button",
-              tooltip:
-                canWrite && !mutationBusy ? t("filesCreateMenu") : undefined,
-              isDisabled: !canWrite || mutationBusy,
-            }}
-            items={(["create-file", "create-directory"] as const).map(
-              (kind) => ({
-                label: t(
-                  kind === "create-file" ? "filesNewFile" : "filesNewDirectory",
-                ),
-                icon:
-                  kind === "create-file" ? (
-                    <FilePlus2 aria-hidden="true" />
-                  ) : (
-                    <FolderPlus aria-hidden="true" />
-                  ),
-                isDisabled: !canWrite || mutationBusy,
-                onClick: () => {
-                  setCreating(kind);
-                  setName("");
-                  setOperationMessage(null);
-                },
-              }),
-            )}
-            menuWidth={190}
-          />
-          <DropdownMenu
-            button={{
-              label: t("filesImportMenu"),
-              variant: "ghost",
-              className: "file-toolbar-button",
-              tooltip:
-                canWrite && !mutationBusy ? t("filesImportMenu") : undefined,
-              isDisabled: !canWrite || mutationBusy,
-            }}
-            items={[
-              {
-                label: t("filesImport"),
-                icon: <Upload aria-hidden="true" />,
-                isDisabled: !canWrite || mutationBusy,
-                onClick: () => uploadInput.current?.click(),
-              },
-              {
-                label: t("filesImportFolder"),
-                icon: <FolderInput aria-hidden="true" />,
-                isDisabled: !canWrite || mutationBusy,
-                onClick: () => folderInput.current?.click(),
-              },
-            ]}
-            menuWidth={190}
-          />
-          <input
-            ref={uploadInput}
-            type="file"
-            multiple
-            hidden
-            aria-label={t("filesImportChoose")}
-            onChange={(event) => {
-              stageImports([...(event.currentTarget.files ?? [])]);
-              event.currentTarget.value = "";
-            }}
-          />
-          <input
-            ref={folderInput}
-            type="file"
-            multiple
-            hidden
-            aria-label={t("filesImportFolderChoose")}
-            onChange={(event) => {
-              stageImports([...(event.currentTarget.files ?? [])]);
-              event.currentTarget.value = "";
-            }}
-          />
-          <DropdownMenu
-            button={{
-              label: t("filesMoreMenu"),
-              variant: "ghost",
-              className: "file-toolbar-button",
-              tooltip: t("filesMoreMenu"),
-            }}
-            menuWidth={210}
-          >
-            <DropdownMenuCheckboxItem
-              label={t("filesSelectMultiple")}
-              icon={<ListChecks aria-hidden="true" />}
-              value={selecting}
-              isDisabled={!canWrite || mutationBusy}
-              hasCloseOnSelect
-              onChange={(value: boolean) => {
-                setSelecting(value);
-                setChecked([]);
-              }}
-            />
-            <DropdownMenuCheckboxItem
-              label={t("filesTrash")}
-              icon={<Trash2 aria-hidden="true" />}
-              value={trashOpen}
-              hasCloseOnSelect
-              onChange={setTrashOpen}
-            />
-          </DropdownMenu>
-        </fieldset>
-        <p className="file-write-directory" title={directory}>
-          <span>
-            {t("filesTargetDirectory")}:{" "}
-            {directory === "." ? t("filesWorkspaceRoot") : directory}
+      {standalone && (
+        <header className="files-header">
+          <span className="files-header-path" title={cwd}>
+            {cwd}
           </span>
-          {directory !== "." && (
+          <Tooltip content={t("refreshFiles")} placement="below">
+            <button
+              type="button"
+              className="icon-button files-header-tool"
+              aria-label={t("refreshFiles")}
+              onClick={() => setRefresh((value) => value + 1)}
+              disabled={loading}
+            >
+              <RefreshCw aria-hidden="true" />
+            </button>
+          </Tooltip>
+          <Tooltip content={t("filesSearch")} placement="below">
+            <button
+              type="button"
+              className="icon-button files-header-tool"
+              aria-label={t("filesSearch")}
+              aria-expanded={searchOpen || Boolean(query)}
+              aria-pressed={searchOpen || Boolean(query)}
+              onClick={() => {
+                if (searchOpen || query) {
+                  setQuery("");
+                  setSearchOpen(false);
+                } else {
+                  setSearchOpen(true);
+                  requestAnimationFrame(() => searchInput.current?.focus());
+                }
+              }}
+            >
+              <Search aria-hidden="true" />
+            </button>
+          </Tooltip>
+          {fileActions}
+        </header>
+      )}
+      {(!standalone || searchOpen || Boolean(query)) && (
+        <div className="file-search">
+          <Search aria-hidden="true" />
+          <input
+            ref={searchInput}
+            value={query}
+            onChange={(event) =>
+              setQuery(event.currentTarget.value.slice(0, 200))
+            }
+            onKeyDown={(event) => {
+              if (event.key !== "Escape" || event.nativeEvent.isComposing)
+                return;
+              if (query) {
+                event.preventDefault();
+                event.stopPropagation();
+                setQuery("");
+              } else if (standalone && searchOpen) {
+                event.preventDefault();
+                event.stopPropagation();
+                setSearchOpen(false);
+              }
+            }}
+            placeholder={t("filesSearch")}
+            aria-label={t("filesSearch")}
+          />
+          <span
+            className="file-search-progress"
+            aria-hidden="true"
+            data-loading={loading || undefined}
+          />
+          {query && (
+            <Tooltip content={t("close")} placement="below">
+              <button
+                type="button"
+                className="icon-button"
+                aria-label={t("close")}
+                onClick={() => {
+                  setQuery("");
+                  searchInput.current?.focus();
+                }}
+              >
+                <X aria-hidden="true" />
+              </button>
+            </Tooltip>
+          )}
+          {!standalone && (
+            <>
+              <Tooltip content={t("refreshFiles")} placement="below">
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label={t("refreshFiles")}
+                  onClick={() => setRefresh((value) => value + 1)}
+                  disabled={loading}
+                >
+                  <RefreshCw aria-hidden="true" />
+                </button>
+              </Tooltip>
+              {fileActions}
+            </>
+          )}
+        </div>
+      )}
+      <input
+        ref={uploadInput}
+        type="file"
+        multiple
+        hidden
+        aria-label={t("filesImportChoose")}
+        onChange={(event) => {
+          stageImports([...(event.currentTarget.files ?? [])]);
+          event.currentTarget.value = "";
+        }}
+      />
+      <input
+        ref={folderInput}
+        type="file"
+        multiple
+        hidden
+        aria-label={t("filesImportFolderChoose")}
+        onChange={(event) => {
+          stageImports([...(event.currentTarget.files ?? [])]);
+          event.currentTarget.value = "";
+        }}
+      />
+      {directory !== "." && (
+        <div className="file-create-toolbar">
+          <p className="file-write-directory" title={directory}>
+            <span>
+              {t("filesTargetDirectory")}: {directory}
+            </span>
             <button type="button" onClick={() => setDirectory(".")}>
               {t("filesWorkspaceRoot")}
             </button>
-          )}
-        </p>
-      </div>
+          </p>
+        </div>
+      )}
       {selecting && (
         <div className="file-organization-bar">
           <span>{t("filesSelectedCount", { count: checked.length })}</span>
@@ -1645,7 +1821,7 @@ function FileTree({
       <span className="sr-only" role="status">
         {copyMessage}
       </span>
-      {error && selected && (
+      {error && (
         <div className="file-tree-note file-tree-error" role="alert">
           <p>{error.message}</p>
           {error.detail && (
@@ -1669,7 +1845,7 @@ function FileTree({
         ref={tree}
         onKeyDown={keydown}
         onScroll={(event) => {
-          if (reading?.files)
+          if (persistReading && reading?.files)
             reading.files.treeScroll = event.currentTarget.scrollTop;
         }}
         aria-busy={loading}
@@ -1700,154 +1876,270 @@ function FileTree({
 }
 
 export function FilesPanel({
+  operations,
   sessionId,
   sessionPath,
   cwd,
   active,
   canWrite = true,
+  filePath,
+  onOpenFileTab,
+  onCloseFileTab,
 }: {
+  operations?: ReturnType<typeof useFileOperations>;
   sessionId: string;
   sessionPath: string;
   cwd: string;
   active: boolean;
   canWrite?: boolean;
+  filePath?: string;
+  onOpenFileTab?: (path: string) => void;
+  onCloseFileTab?: () => void;
 }) {
   const { t } = useTranslation();
   const reading = useWorkbarReadingState();
-  const [selected, setSelected] = useState(reading?.files?.selected ?? "");
-  const [treeVisible, setTreeVisible] = useState(
-    reading?.files?.treeVisible ?? true,
+  const localOperations = useFileOperations();
+  const dedicated = Boolean(filePath);
+  const dedicatedState = filePath
+    ? getDedicatedFileReading(sessionId, sessionPath, filePath)
+    : undefined;
+  const activeReading = dedicatedState?.reading ?? reading;
+  const [selected, setSelected] = useState(
+    () => filePath ?? (onOpenFileTab ? "" : (reading?.files?.selected ?? "")),
   );
-  const [readState, setReadState] = useState<{
-    error: FileReadFailure | null;
-    loading: boolean;
-  }>({ error: null, loading: true });
-  const [refreshRequest, setRefreshRequest] = useState(0);
+  useEffect(() => {
+    if (filePath !== undefined) setSelected(filePath);
+  }, [filePath]);
+  const [treeVisible, setTreeVisible] = useState(() =>
+    dedicatedState
+      ? dedicatedState.treeVisible
+      : (reading?.files?.treeVisible ?? true),
+  );
+  const [containerWidth, setContainerWidth] = useState<number | undefined>();
+  const [viewportNarrow, setViewportNarrow] = useState(
+    () => typeof window !== "undefined" && window.innerWidth < 768,
+  );
+  const treeToggle = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncViewport = () => setViewportNarrow(window.innerWidth < 768);
+    syncViewport();
+    window.addEventListener("resize", syncViewport);
+    return () => window.removeEventListener("resize", syncViewport);
+  }, []);
+  const [navigatorWidth, setNavigatorWidth] = useState(
+    () => dedicatedState?.navigatorWidth ?? DEFAULT_NAVIGATOR_WIDTH,
+  );
+  const [dragging, setDragging] = useState(false);
+  const drag = useRef<{ x: number; width: number } | undefined>(undefined);
   const dropTarget = useRef<HTMLDivElement>(null);
   const provider = useRef<ArtifactProviderHandle>(null);
+
   useLayoutEffect(() => {
-    if (reading)
-      reading.files = {
+    const target = dropTarget.current;
+    if (!target) return;
+    if (target.clientWidth > 0) setContainerWidth(target.clientWidth);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? target.clientWidth;
+      if (width > 0) setContainerWidth(width);
+    });
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, []);
+
+  useLayoutEffect(() => {
+    if (dedicatedState) {
+      dedicatedState.treeVisible = treeVisible;
+      dedicatedState.navigatorWidth = navigatorWidth;
+      dedicatedState.reading.files = {
         query: "",
         expanded: ["."],
         treeScroll: 0,
-        ...reading.files,
+        ...dedicatedState.reading.files,
         selected,
         treeVisible,
       };
-  }, [reading, selected, treeVisible]);
+      return;
+    }
+    if (!reading) return;
+    reading.files = {
+      query: "",
+      expanded: ["."],
+      treeScroll: 0,
+      ...reading.files,
+      selected,
+      treeVisible,
+    };
+  }, [dedicatedState, navigatorWidth, reading, selected, treeVisible]);
+
+  const previewOpen = Boolean(selected);
+  const rawMode = previewOpen ? navigatorMode(containerWidth) : undefined;
+  const mode =
+    rawMode && (viewportNarrow || rawMode === "fill") ? "fill" : rawMode;
+  const geometry = previewOpen
+    ? navigatorGeometry(containerWidth, navigatorWidth)
+    : undefined;
+  const effectiveTreeVisible = !previewOpen || treeVisible;
+
   return (
     <div
       ref={dropTarget}
       className="files-workspace"
-      data-tree-visible={treeVisible}
-      data-preview-open={Boolean(selected)}
+      data-tree-visible={effectiveTreeVisible}
+      data-preview-open={previewOpen}
+      data-navigator-mode={mode}
+      data-dragging={dragging || undefined}
     >
-      <ArtifactProvider
-        ref={provider}
-        sessionId={sessionId}
-        sessionPath={sessionPath}
-        embedded
-        active={active}
-        onClose={() => {
-          setSelected("");
-          setTreeVisible(true);
-        }}
-      >
-        <Tooltip
-          content={t(treeVisible ? "filesHideTree" : "filesShowTree")}
-          placement="below"
+      <WorkbarReadingContext.Provider value={activeReading}>
+        <ArtifactProvider
+          ref={provider}
+          sessionId={sessionId}
+          sessionPath={sessionPath}
+          embedded
+          active={active}
+          initialReference={filePath ? encodeURI(filePath) : undefined}
+          persistReading
+          showCloseButton={!dedicated || Boolean(onCloseFileTab)}
+          onClose={() => {
+            if (dedicated) {
+              onCloseFileTab?.();
+            } else {
+              setSelected("");
+              setTreeVisible(true);
+            }
+          }}
         >
-          <button
-            type="button"
-            className="files-tree-toggle icon-button"
-            aria-label={t(treeVisible ? "filesHideTree" : "filesShowTree")}
-            aria-pressed={treeVisible}
-            onClick={() => setTreeVisible((value) => !value)}
-          >
-            {treeVisible ? (
-              <FolderOpen aria-hidden="true" />
-            ) : (
-              <Folder aria-hidden="true" />
-            )}
-          </button>
-        </Tooltip>
-        {!selected && (
-          <div className="files-empty-header" title={cwd}>
-            <FolderOpen aria-hidden="true" />
-            {cwd.split(/[\\/]/u).filter(Boolean).at(-1) || cwd}
-          </div>
-        )}
-        {!selected && (
-          <div className="files-preview-empty">
-            {readState.error ? (
-              <TriangleAlert aria-hidden="true" />
-            ) : (
-              <FileText aria-hidden="true" />
-            )}
-            <h3>
-              {t(
-                readState.error
-                  ? "filesReadFailed"
-                  : readState.loading
-                    ? "readingFile"
-                    : "filesChoose",
-              )}
-            </h3>
-            {readState.error ? (
-              <div className="files-read-failure" role="alert">
-                <p>{readState.error.message}</p>
-                {readState.error.detail && (
-                  <details>
-                    <summary>{t("filesErrorDetails")}</summary>
-                    <p>{readState.error.detail}</p>
-                  </details>
-                )}
-              </div>
-            ) : !readState.loading ? (
-              <p role="status">{t("filesChooseDetail")}</p>
-            ) : null}
-            {readState.error && (
+          {previewOpen && (
+            <Tooltip
+              content={t(treeVisible ? "filesHideTree" : "filesShowTree")}
+              placement="below"
+            >
               <button
+                ref={treeToggle}
                 type="button"
-                disabled={readState.loading}
-                onClick={() => {
-                  setTreeVisible(true);
-                  setRefreshRequest((value) => value + 1);
-                }}
+                className="files-tree-toggle icon-button"
+                aria-label={t(treeVisible ? "filesHideTree" : "filesShowTree")}
+                aria-pressed={treeVisible}
+                onClick={() => setTreeVisible((value) => !value)}
               >
-                <RefreshCw aria-hidden="true" />
-                {t(readState.loading ? "readingFile" : "filesRetryRead")}
+                {treeVisible ? (
+                  <FolderOpen aria-hidden="true" />
+                ) : (
+                  <Folder aria-hidden="true" />
+                )}
               </button>
+            </Tooltip>
+          )}
+          <div
+            className="files-tree-container"
+            data-navigator-mode={mode}
+            hidden={previewOpen && !treeVisible}
+            style={
+              previewOpen && mode !== "fill" && geometry
+                ? ({
+                    "--files-navigator-width": `${geometry.width}px`,
+                  } as CSSProperties)
+                : undefined
+            }
+          >
+            {previewOpen && mode !== "fill" && geometry && (
+              <hr
+                className="files-tree-separator"
+                aria-orientation="vertical"
+                aria-label={t("filesExplorer")}
+                aria-valuemin={geometry.minimum}
+                aria-valuemax={geometry.maximum}
+                aria-valuenow={geometry.width}
+                tabIndex={0}
+                onKeyDown={(event) => {
+                  const clamp = (next: number) =>
+                    Math.min(
+                      Math.max(next, geometry.minimum),
+                      geometry.maximum,
+                    );
+                  const next =
+                    event.key === "ArrowLeft"
+                      ? geometry.width + RESIZE_STEP
+                      : event.key === "ArrowRight"
+                        ? geometry.width - RESIZE_STEP
+                        : event.key === "Home"
+                          ? geometry.minimum
+                          : event.key === "End"
+                            ? geometry.maximum
+                            : undefined;
+                  if (next === undefined) return;
+                  event.preventDefault();
+                  setNavigatorWidth(clamp(next));
+                }}
+                onPointerDown={(event) => {
+                  if (event.button !== 0) return;
+                  event.preventDefault();
+                  event.currentTarget.setPointerCapture(event.pointerId);
+                  drag.current = { x: event.clientX, width: geometry.width };
+                  setDragging(true);
+                }}
+                onPointerMove={(event) => {
+                  const origin = drag.current;
+                  if (!origin) return;
+                  const clamp = (next: number) =>
+                    Math.min(
+                      Math.max(next, geometry.minimum),
+                      geometry.maximum,
+                    );
+                  setNavigatorWidth(
+                    clamp(origin.width + origin.x - event.clientX),
+                  );
+                }}
+                onPointerUp={(event) => {
+                  event.currentTarget.releasePointerCapture(event.pointerId);
+                }}
+                onLostPointerCapture={() => {
+                  drag.current = undefined;
+                  setDragging(false);
+                }}
+              />
             )}
+            <FileTree
+              key={JSON.stringify([sessionId, sessionPath, cwd])}
+              sessionId={sessionId}
+              sessionPath={sessionPath}
+              cwd={cwd}
+              canWrite={canWrite}
+              active={active && effectiveTreeVisible}
+              selected={selected}
+              standalone={!previewOpen}
+              navigatorMode={mode}
+              onSelect={setSelected}
+              onOpenFileTab={onOpenFileTab}
+              persistReading
+              onCloseTree={() => {
+                setTreeVisible(false);
+                treeToggle.current?.focus();
+              }}
+              dropTarget={dropTarget}
+              onShowTree={setTreeVisible}
+              onRemoved={(paths) => {
+                if (
+                  paths.some(
+                    (path) =>
+                      path === selected || selected.startsWith(`${path}/`),
+                  )
+                ) {
+                  if (filePath) {
+                    dedicatedReadingByFile.delete(
+                      JSON.stringify([sessionId, sessionPath, filePath]),
+                    );
+                  }
+                  if (dedicated) onCloseFileTab?.();
+                  else provider.current?.close({ restoreFocus: false });
+                }
+              }}
+              operations={operations ?? localOperations}
+            />
           </div>
-        )}
-        <div className="files-tree-container" hidden={!treeVisible}>
-          <FileTree
-            key={JSON.stringify([sessionId, sessionPath, cwd])}
-            sessionId={sessionId}
-            sessionPath={sessionPath}
-            cwd={cwd}
-            canWrite={canWrite}
-            active={active && treeVisible}
-            selected={selected}
-            onSelect={setSelected}
-            dropTarget={dropTarget}
-            onShowTree={setTreeVisible}
-            onReadStateChange={setReadState}
-            refreshRequest={refreshRequest}
-            onRemoved={(paths) => {
-              if (
-                paths.some(
-                  (path) =>
-                    path === selected || selected.startsWith(`${path}/`),
-                )
-              )
-                provider.current?.close({ restoreFocus: false });
-            }}
-          />
-        </div>
-      </ArtifactProvider>
+        </ArtifactProvider>
+      </WorkbarReadingContext.Provider>
     </div>
   );
 }

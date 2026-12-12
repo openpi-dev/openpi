@@ -1,3 +1,4 @@
+import { setModelsTheme } from "./workbench-chrome-e2e-support.ts";
 import { AxeBuilder } from "@axe-core/playwright";
 import { expect, type Page, test } from "@playwright/test";
 import type { WebProviderLogin } from "../../web/protocol/provider-login.ts";
@@ -269,8 +270,7 @@ test("account login device flow stays readable at 320px in light and dark themes
   const card = page.locator(".models-add-card");
   const provider = card.getByRole("combobox", { name: "服务商", exact: true });
   for (const theme of ["light", "dark"] as const) {
-    await page.emulateMedia({ colorScheme: theme });
-    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await setModelsTheme(page, theme);
     await provider.click();
     const menu = page.getByRole("listbox");
     await expect(
@@ -295,8 +295,7 @@ test("account login device flow stays readable at 320px in light and dark themes
     card.getByText("已登录，但这里没有更新？", { exact: true }),
   ).toHaveCount(0);
   for (const theme of ["light", "dark"] as const) {
-    await page.emulateMedia({ colorScheme: theme });
-    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await setModelsTheme(page, theme);
     const overflow = await page.evaluate(() => ({
       page: document.documentElement.scrollWidth,
       viewport: window.innerWidth,

@@ -70,7 +70,11 @@ test("saved per-turn review and full native message load at desktop and mobile w
   };
   manager.appendCustomEntry(WEB_TURN_CHANGES_ENTRY, changes);
   const longMessage = `Initial question: ${"long message content ".repeat(800)}END_OF_NATIVE_MESSAGE`;
-  manager.appendMessage({ role: "user", content: longMessage, timestamp: 3 });
+  const second = manager.appendMessage({
+    role: "user",
+    content: longMessage,
+    timestamp: 3,
+  });
   manager.appendMessage({
     role: "assistant",
     content: [{ type: "text", text: "A separate, later answer." }],
@@ -81,6 +85,15 @@ test("saved per-turn review and full native message load at desktop and mobile w
     stopReason: "stop",
     timestamp: 4,
   });
+  manager.appendCustomEntry(WEB_TURN_CHANGES_ENTRY, {
+    ...changes,
+    promptEntryId: second,
+    state: "complete",
+    fileCount: 1,
+    additions: 1,
+    deletions: 1,
+    files: [{ ...changes.files[0]!, path: "src/long-report-file-name-1.ts" }],
+  } satisfies WebTurnChangesDetail);
   const runtime: WebRuntimeController = {
     cwd,
     workspaceSelected: true,
@@ -119,11 +132,15 @@ test("saved per-turn review and full native message load at desktop and mobile w
       .first()
       .locator(".turn-changes");
     await expect(card).toContainText("已编辑 5 个文件");
-    const summary = card.getByRole("button", { name: "已编辑 5 个文件" });
+    const summary = card.getByRole("button", { name: "展开 (1)" });
     await expect(summary).toHaveAttribute("aria-expanded", "false");
-    await expect(card.locator(".turn-changes-list")).toBeHidden();
+    await expect(
+      card.locator(".turn-changes-list .turn-changes-file"),
+    ).toHaveCount(4);
     await summary.click();
-    await expect(summary).toHaveAttribute("aria-expanded", "true");
+    await expect(
+      card.getByRole("button", { name: "收起", exact: true }),
+    ).toHaveAttribute("aria-expanded", "true");
     await expect(
       card.locator(".turn-changes-list .turn-changes-file"),
     ).toHaveCount(5);
@@ -157,6 +174,22 @@ test("saved per-turn review and full native message load at desktop and mobile w
     await expect(page.getByText("END_OF_NATIVE_MESSAGE")).toHaveCount(0);
     await full.click();
     await expect(page.getByText("END_OF_NATIVE_MESSAGE")).toBeVisible();
+    await page.setViewportSize({ width: 320, height: 844 });
+    const single = page.locator(
+      ".turn-changes-single-row:has(.turn-changes-single)",
+    );
+    await single.scrollIntoViewIfNeeded();
+    const filename = single.locator(".turn-changes-path strong");
+    const review = single.getByText("查看变更", { exact: true });
+    const current = single.getByRole("button", { name: /^打开当前文件/u });
+    await expect(current).toBeVisible();
+    const nameRect = (await filename.boundingBox())!;
+    const reviewRect = (await review.boundingBox())!;
+    const currentRect = (await current.boundingBox())!;
+    expect(nameRect.width).toBeGreaterThan(40);
+    expect(nameRect.x + nameRect.width).toBeLessThanOrEqual(reviewRect.x);
+    expect(reviewRect.x + reviewRect.width).toBeLessThanOrEqual(currentRect.x);
+    expect(currentRect.x + currentRect.width).toBeLessThanOrEqual(320);
     await page.setViewportSize({ width: 390, height: 844 });
     await card.scrollIntoViewIfNeeded();
     await expect(card).toBeVisible();
@@ -180,12 +213,19 @@ test("saved per-turn review and full native message load at desktop and mobile w
       page.locator(".workbar-panel").getByRole("figure"),
     ).toContainText("saved-turn-1");
     await expect(page.locator(".composer")).toHaveCount(1);
-    await expect(page.locator(".composer")).toBeVisible();
+    await expect(page.locator(".workbar-panel")).toHaveAttribute(
+      "data-auto-fullscreen",
+      "true",
+    );
+    await expect(page.locator(".composer")).toBeHidden();
     await expect(page.locator(".task-header")).toBeHidden();
+    await expect(page.locator(".review-file-preview:visible")).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(page.locator(".session-review-file")).toHaveCount(5);
     await page.keyboard.press("Escape");
     await expect(card).toBeVisible();
+    await expect(card.locator(".turn-changes-file").nth(1)).toBeFocused();
+    await expect(page.locator(".composer")).toBeVisible();
   } finally {
     await context.close();
     await host.stop();

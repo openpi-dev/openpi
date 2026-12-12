@@ -1,22 +1,30 @@
-.message-branch-origin {
+:root body .message-branch-origin {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 16px;
+  gap: 8px 12px;
   margin-bottom: 16px;
   color: var(--subtle);
-  font-size: 12px;
+  font-size: max(12px, calc(var(--conversation-font-size) - 1px));
 }
-.message-branch-origin button {
+
+:root body .message-branch-origin button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 8px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
+  padding: 4px 10px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+:root body .message-branch-origin button:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
   color: var(--text);
 }
+
 .message-branch-origin svg {
   width: 14px;
   height: 14px;

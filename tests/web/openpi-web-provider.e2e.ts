@@ -1,3 +1,4 @@
+import { expectPrompt } from "./composer-browser.ts";
 import { AxeBuilder } from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -177,7 +178,7 @@ test("ordinary file attachments preserve original bytes and reach native Pi read
       ),
     ).toBe(true);
     await expect(page.locator(".composer-file-attachment")).toHaveCount(0);
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     await expect(
       page.locator(".message-row.assistant.response").last(),
     ).toContainText("The native file contents were received.");
@@ -273,7 +274,7 @@ test("uploaded screenshots reach the real Host and provider without preview meta
     expect(
       content.find((part) => part.type === "image_url")?.image_url?.url,
     ).toBe(`data:image/png;base64,${imageData}`);
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     await expect(page.locator(".composer-attachment")).toHaveCount(0);
     await expect(page.locator(".message-row.assistant")).toContainText(
       "Thinking level acknowledged.",
@@ -380,12 +381,23 @@ test("thinking level reaches the provider request end to end", async ({
         new URL(response.url()).pathname === "/api/thinking" &&
         response.request().method() === "POST",
     );
-    await thinkingPicker.click();
-    await page.getByRole("slider", { name: "思考等级" }).press("End");
+    const levels = page.getByRole("menuitemradio");
+    const openLevels = async () => {
+      await thinkingPicker.click();
+      await page.getByRole("menuitem", { name: /^推理等级/ }).click();
+      await expect(levels.first()).toBeVisible();
+    };
+    await openLevels();
+    await page
+      .getByRole("menuitemradio", { name: "High", exact: true })
+      .click();
     expect((await thinkingWrite).status()).toBe(200);
     const thinkingWrap = page.locator(".model-picker-wrap");
     await expect(thinkingWrap).toHaveAttribute("data-level", "high");
     await expect(thinkingWrap).toHaveAttribute("data-pending", "false");
+    await expect(
+      thinkingWrap.getByRole("dialog", { includeHidden: true }),
+    ).toBeHidden();
     expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
     await page.getByRole("textbox", { name: "描述任务" }).click();
 
@@ -431,8 +443,8 @@ test("thinking level reaches the provider request end to end", async ({
     expect((await reloadedSnapshot.json()).thinking.level).toBe("high");
 
     // `off` must omit reasoning_effort rather than send "off".
-    await thinkingPicker.click();
-    await page.getByRole("slider", { name: "思考等级" }).press("Home");
+    await openLevels();
+    await page.getByRole("menuitemradio", { name: "Off", exact: true }).click();
     await expect(thinkingWrap).toHaveAttribute("data-level", "off");
     await page.getByRole("textbox", { name: "描述任务" }).click();
     await page
@@ -541,13 +553,9 @@ test("thinking level reaches the provider request end to end", async ({
       max: "max",
     });
     await page.getByRole("button", { name: "关闭", exact: true }).click();
-    await thinkingPicker.click();
-    const supportedSlider = page.getByRole("slider", { name: "思考等级" });
-    await expect(supportedSlider).toHaveAttribute("max", "2");
-    await expect(
-      page.getByText("可选等级：Low · High · Max", { exact: true }),
-    ).toBeVisible();
-    await supportedSlider.press("End");
+    await openLevels();
+    await expect(levels).toHaveText(["Low", "High", "Max"]);
+    await page.getByRole("menuitemradio", { name: "Max", exact: true }).click();
     await expect(thinkingWrap).toHaveAttribute("data-level", "max");
     await page.screenshot({
       path: testInfo.outputPath("thinking-picker-desktop.png"),

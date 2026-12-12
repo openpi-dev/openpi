@@ -69,7 +69,7 @@ test("native command feedback survives refresh without model calls", async ({
       (await (await page.request.get("/api/snapshot", { headers })).json())
         .runtime.plan,
     ).toBe("inactive");
-    await expect(input).not.toHaveAttribute("placeholder", /Plan/);
+    await expect(input).not.toHaveAttribute("aria-placeholder", /Plan/);
     await page.screenshot({ path: info.outputPath("commands-light.png") });
   } finally {
     await rm(workspace, { recursive: true, force: true });

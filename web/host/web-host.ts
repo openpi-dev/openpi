@@ -29,7 +29,7 @@ import {
   webCapabilityDetail,
   webCapabilitySnapshot,
 } from "../../extensions/shared/web-observer-registry.ts";
-import { DEFAULT_WEB_APPEARANCE, inspectSetupConfig, isDetailDisplay, isFooterStyle, isHiddenThinkingLevels, isWebAppearancePreference, isWebTheme, loadSetupConfig, updateSetupConfig } from "../../extensions/shared/setup-config.ts";
+import { DEFAULT_WEB_APPEARANCE, MAX_WEB_CHAT_WIDTH, MIN_WEB_CHAT_WIDTH, webWidthPatch, MAX_WEB_AUXILIARY_WIDTH, MAX_WEB_CHAT_FONT_SIZE, MAX_WEB_SIDEBAR_WIDTH, MIN_WEB_AUXILIARY_WIDTH, MIN_WEB_CHAT_FONT_SIZE, MIN_WEB_SIDEBAR_WIDTH, inspectSetupConfig, isDetailDisplay, isFooterStyle, isHiddenThinkingLevels, isWebAppearancePreference, isWebTheme, loadSetupConfig, updateSetupConfig } from "../../extensions/shared/setup-config.ts";
 import { projectWebSetupConfig, projectWebSetupInspection } from "../runtime/settings-catalog.ts";
 import { validModelConfiguration, validProviderConfigurationChange } from "../runtime/model-configuration.ts";
 import { projectPlanControl } from "../../extensions/plan-mode/control.ts";
@@ -1417,10 +1417,10 @@ export class WebHost {
         (projectsInRecents !== undefined && typeof projectsInRecents !== "boolean") ||
         (theme !== undefined && !isWebTheme(theme)) ||
         (appearance !== undefined && !isWebAppearancePatch(appearance)) ||
-        (chatWidth !== undefined && (typeof chatWidth !== "number" || !Number.isInteger(chatWidth) || chatWidth < 820 || chatWidth > 2000)) ||
-        (sidebarWidth !== undefined && (typeof sidebarWidth !== "number" || !Number.isInteger(sidebarWidth) || sidebarWidth < 220 || sidebarWidth > 520)) ||
-        (auxiliaryWidth !== undefined && (typeof auxiliaryWidth !== "number" || !Number.isInteger(auxiliaryWidth) || auxiliaryWidth < 360 || auxiliaryWidth > 720)) ||
-        (chatFontSize !== undefined && (typeof chatFontSize !== "number" || !Number.isInteger(chatFontSize) || chatFontSize < 12 || chatFontSize > 24)) ||
+        (chatWidth !== undefined && chatWidth !== "auto" && (typeof chatWidth !== "number" || !Number.isInteger(chatWidth) || chatWidth < MIN_WEB_CHAT_WIDTH || chatWidth > MAX_WEB_CHAT_WIDTH)) ||
+        (sidebarWidth !== undefined && (typeof sidebarWidth !== "number" || !Number.isInteger(sidebarWidth) || sidebarWidth < MIN_WEB_SIDEBAR_WIDTH || sidebarWidth > MAX_WEB_SIDEBAR_WIDTH)) ||
+        (auxiliaryWidth !== undefined && auxiliaryWidth !== "auto" && (typeof auxiliaryWidth !== "number" || !Number.isInteger(auxiliaryWidth) || auxiliaryWidth < MIN_WEB_AUXILIARY_WIDTH || auxiliaryWidth > MAX_WEB_AUXILIARY_WIDTH)) ||
+        (chatFontSize !== undefined && (typeof chatFontSize !== "number" || !Number.isInteger(chatFontSize) || chatFontSize < MIN_WEB_CHAT_FONT_SIZE || chatFontSize > MAX_WEB_CHAT_FONT_SIZE)) ||
         (expandThinking !== undefined && typeof expandThinking !== "boolean")) {
         return this.json(response, 400, { error: "Invalid Web appearance preferences" });
       }
@@ -1436,9 +1436,8 @@ export class WebHost {
               ...current.ui,
               ...(theme !== undefined ? { webTheme: theme } : migratePalette ? { webTheme: legacyPalette === "pine" ? "dark" : "light" } : {}),
               ...(appearancePatch || migratePalette ? { webAppearance: { ...current.ui.webAppearance, ...(migratePalette ? { palette: legacyPalette } : {}), ...appearancePatch } } : {}),
-              ...(chatWidth !== undefined ? { webChatWidth: chatWidth } : {}),
+              ...webWidthPatch(chatWidth, auxiliaryWidth),
               ...(sidebarWidth !== undefined ? { webSidebarWidth: sidebarWidth } : {}),
-              ...(auxiliaryWidth !== undefined ? { webAuxiliaryWidth: auxiliaryWidth } : {}),
               ...(chatFontSize !== undefined ? { webChatFontSize: chatFontSize } : {}),
               ...(expandThinking !== undefined ? { webExpandThinking: expandThinking } : {}),
               ...(followUpBehavior !== undefined ? { webFollowUpBehavior: followUpBehavior } : {}),
@@ -2074,6 +2073,30 @@ export class WebHost {
       }
       return this.json(response, 200, this.runtime.listCommands());
     }
+    if (url.pathname === "/api/settings/catalog/global") {
+      // Read-only browsing without a Session or workspace: never selects,
+      // creates, or marks a Session, and never trusts a project scope.
+      if ([...url.searchParams.keys()].length > 0) {
+        return this.json(response, 400, {
+          code: "INVALID_SETTINGS_CATALOG_REQUEST",
+          error: "the global settings catalog takes no parameters",
+        });
+      }
+      if (!this.runtime.listGlobalSettingsResources) {
+        return this.json(response, 501, {
+          code: "SETTINGS_CATALOG_UNAVAILABLE",
+          error: "Pi settings resources are unavailable",
+        });
+      }
+      const inspectedSetup = inspectSetupConfig();
+      const resources = this.runtime.listGlobalSettingsResources();
+      const setupErrors = inspectedSetup.diagnostics.filter((diagnostic) => diagnostic.severity === "error").length;
+      return this.json(response, 200, {
+        sessionId: "",
+        ...projectWebSetupInspection(inspectedSetup),
+        resources: { ...resources, diagnostics: { ...resources.diagnostics, settingsErrors: (resources.diagnostics.settingsErrors ?? 0) + setupErrors } },
+      });
+    }
     if (url.pathname === "/api/settings/catalog") {
       if (
         diagnosticSession === null ||
@@ -2260,11 +2283,20 @@ export class WebHost {
     if (url.pathname === "/api/sessions/search" && request.method === "GET") {
       const query = url.searchParams.get("q") ?? "";
       const archived = url.searchParams.get("includeArchived");
+      const archiveFilterParam = url.searchParams.get("archiveFilter");
+      const archiveFilter =
+        archiveFilterParam === "exclude" ||
+        archiveFilterParam === "all" ||
+        archiveFilterParam === "only"
+          ? archiveFilterParam
+          : undefined;
       if (!query.trim() || query.length > WEB_TRANSCRIPT_SEARCH_MAX_QUERY_CHARACTERS ||
         /[\u0000-\u001f\u007f]/u.test(query) ||
         (archived !== null && archived !== "1") ||
-        [...url.searchParams.keys()].some((key) => !["q", "includeArchived"].includes(key)) ||
-        url.searchParams.getAll("q").length !== 1 || url.searchParams.getAll("includeArchived").length > 1) {
+        (archiveFilterParam !== null && !archiveFilter) ||
+        [...url.searchParams.keys()].some((key) => !["q", "includeArchived", "archiveFilter"].includes(key)) ||
+        url.searchParams.getAll("q").length !== 1 || url.searchParams.getAll("includeArchived").length > 1 ||
+        url.searchParams.getAll("archiveFilter").length > 1) {
         return this.json(response, 400, { code: "INVALID_TRANSCRIPT_QUERY", error: "A bounded message query is required" });
       }
       const controller = new AbortController();
@@ -2272,7 +2304,11 @@ export class WebHost {
       request.once("aborted", abort);
       response.once("close", abort);
       try {
-        return this.json(response, 200, await this.adapter.searchTranscripts(query, { includeArchived: archived === "1", signal: controller.signal }));
+        return this.json(response, 200, await this.adapter.searchTranscripts(query, {
+          ...(archiveFilter ? { archiveFilter } : {}),
+          includeArchived: archived === "1",
+          signal: controller.signal,
+        }));
       } finally {
         request.off("aborted", abort);
         response.off("close", abort);
@@ -2539,8 +2575,10 @@ export class WebHost {
           theme: setup.ui.webTheme,
           appearance: { ...setup.ui.webAppearance },
           chatWidth: setup.ui.webChatWidth,
+          chatWidthAuto: setup.ui.webChatWidthAuto,
           sidebarWidth: setup.ui.webSidebarWidth,
           auxiliaryWidth: setup.ui.webAuxiliaryWidth,
+          auxiliaryWidthAuto: setup.ui.webAuxiliaryWidthAuto,
           chatFontSize: setup.ui.webChatFontSize,
           expandThinking: setup.ui.webExpandThinking,
           followUpBehavior: setup.ui.webFollowUpBehavior,

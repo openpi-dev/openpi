@@ -84,12 +84,13 @@ test("workspace actions create, import and copy paths through the real Host on d
       .getByRole("button", { name: /打开工具|Open tools/u, exact: true })
       .click();
     await page
-      .getByRole("menu", { name: /打开工具|Open tools/u })
-      .getByRole("menuitem", { name: /^(文件|Files)/u })
+      .getByRole("region", { name: /打开工具|Open tools/u })
+      .getByRole("button", { name: /^(工作区文件|Workspace files)/u })
       .click();
     await page.locator('[data-pane-resizer="right"]').press("End");
-    const tree = page.locator(".file-tree");
-    const actions = page.locator(".file-explorer");
+    const active = page.locator(".workbar-tool-panel:not([hidden])");
+    const tree = active.locator(".file-tree");
+    const actions = active.locator(".file-explorer");
     await expect(tree.locator('[data-file-row="existing.txt"]')).toBeVisible();
     const dropFile = async (selector: string, name: string) => {
       const transfer = await page.evaluateHandle((filename) => {
@@ -102,12 +103,9 @@ test("workspace actions create, import and copy paths through the real Host on d
         return data;
       }, name);
       try {
-        const target = page.locator(selector);
+        const target = active.locator(selector);
         await target.dispatchEvent("dragover", { dataTransfer: transfer });
-        await expect(page.locator(".file-explorer")).toHaveAttribute(
-          "data-drag-over",
-          "true",
-        );
+        await expect(actions).toHaveAttribute("data-drag-over", "true");
         await target.dispatchEvent("drop", { dataTransfer: transfer });
         await expect(tree.locator(`[data-file-row="${name}"]`)).toBeVisible();
         expect(await readFile(join(cwd, name))).toEqual(Buffer.from([4, 5, 6]));
@@ -119,7 +117,7 @@ test("workspace actions create, import and copy paths through the real Host on d
         await transfer.dispose();
       }
     };
-    await dropFile(".files-preview-empty", "empty-preview-drop.bin");
+    await dropFile(".files-workspace", "empty-preview-drop.bin");
     await actions
       .getByRole("button", {
         name: /清除已完成的导入|Clear completed imports/u,
@@ -156,9 +154,17 @@ test("workspace actions create, import and copy paths through the real Host on d
       .getByRole("textbox", { name: /文件名称|File name/u })
       .fill("notes.md");
     await actions.getByRole("button", { name: /^(创建|Create)$/u }).click();
+    const noteTab = page
+      .getByRole("toolbar")
+      .getByRole("button", { name: "notes.md", exact: true });
+    await expect(noteTab).toHaveAttribute("aria-pressed", "true");
+    await expect(noteTab).toBeFocused();
+    await active
+      .getByRole("button", { name: /显示文件树|Show file tree/u })
+      .click();
     const note = tree.locator('[data-file-row="新目录/notes.md"]');
     await expect(note).toBeVisible();
-    await expect(note).toBeFocused();
+    await expect(note).toHaveAttribute("aria-current", "true");
     expect(await readFile(join(cwd, "新目录", "notes.md"), "utf8")).toBe("");
     await expect(page.locator(".artifact-panel-embedded")).toBeVisible();
     await page.getByRole("button", { name: /^(编辑|Edit)$/u }).click();
@@ -213,10 +219,10 @@ test("workspace actions create, import and copy paths through the real Host on d
 
     await dropFile(".file-explorer", "dropped.bin");
     await dropFile(".artifact-panel-body", "preview-drop.bin");
-    await page.locator(".files-tree-toggle").click();
-    await expect(page.locator(".files-tree-container")).toBeHidden();
+    await active.locator(".files-tree-toggle").click();
+    await expect(active.locator(".files-tree-container")).toBeHidden();
     await dropFile(".artifact-panel-body", "hidden-tree-drop.bin");
-    await expect(page.locator(".files-tree-container")).toBeVisible();
+    await expect(active.locator(".files-tree-container")).toBeVisible();
 
     const large = Buffer.alloc(21 * 1024 * 1024, 0x33);
     await actions
@@ -405,10 +411,16 @@ test("workspace actions create, import and copy paths through the real Host on d
     });
     await mobileName.fill("mobile.txt");
     await actions.getByRole("button", { name: /^(创建|Create)$/u }).click();
+    await expect(
+      active.getByRole("heading", { name: "mobile.txt" }),
+    ).toBeVisible();
+    await active
+      .getByRole("button", { name: /显示文件树|Show file tree/u })
+      .click();
     await expect(tree.locator('[data-file-row="mobile.txt"]')).toBeVisible();
     expect((await stat(join(cwd, "mobile.txt"))).size).toBe(0);
     expect(
-      await page
+      await active
         .locator(".files-workspace")
         .evaluate((node) => node.scrollWidth > node.clientWidth),
     ).toBe(false);

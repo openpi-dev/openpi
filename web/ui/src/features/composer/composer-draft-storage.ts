@@ -1,4 +1,11 @@
 import {
+  WEB_PROMPT_FILE_MAX_BYTES,
+  WEB_PROMPT_FILE_MAX_COUNT,
+  WEB_PROMPT_FILE_MAX_TEXT_BYTES,
+  WEB_PROMPT_FILE_MAX_TOTAL_BYTES,
+} from "../../../../protocol/prompt-files.ts";
+import {
+  WEB_MAX_COMMAND_NAME,
   WEB_PROMPT_IMAGE_MAX_BYTES,
   WEB_PROMPT_IMAGE_MAX_COUNT,
   WEB_PROMPT_IMAGE_MAX_TOTAL_BYTES,
@@ -7,14 +14,8 @@ import {
 import type { ComposerDraft, ComposerDraftStorage } from "./composer-drafts.ts";
 import type { StagedPromptFile } from "./file-attachments.ts";
 import {
-  WEB_PROMPT_FILE_MAX_BYTES,
-  WEB_PROMPT_FILE_MAX_TOTAL_BYTES,
-  WEB_PROMPT_FILE_MAX_COUNT,
-  WEB_PROMPT_FILE_MAX_TEXT_BYTES,
-} from "../../../../protocol/prompt-files.ts";
-import {
-  sniffPromptImageMime,
   type StagedPromptImage,
+  sniffPromptImageMime,
 } from "./image-attachments.ts";
 
 export const COMPOSER_DRAFT_LIMITS = {
@@ -208,9 +209,18 @@ export function parseStoredComposerDraft(key: string, value: unknown) {
     }
   }
   if (value.files !== undefined && !Array.isArray(value.files)) invalid = true;
+  const commandName =
+    typeof value.commandName === "string" &&
+    value.commandName.length <= WEB_MAX_COMMAND_NAME &&
+    /^[^\s/\p{Cc}]+$/u.test(value.commandName) &&
+    value.prompt.startsWith(`/${value.commandName}`)
+      ? value.commandName
+      : undefined;
+  if (value.commandName !== commandName) invalid = true;
   return {
     draft: {
       prompt: value.prompt,
+      ...(commandName ? { commandName } : {}),
       caret,
       images,
       ...(files.length ? { files } : {}),
@@ -322,6 +332,9 @@ export function createBrowserComposerDraftStorage(): ComposerDraftStorage {
                   key,
                   draft: {
                     prompt: draft.prompt,
+                    ...(draft.commandName
+                      ? { commandName: draft.commandName }
+                      : {}),
                     caret: draft.caret,
                     images: draft.images.map(
                       ({ previewUrl: _previewUrl, ...image }) => image,

@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import type { WebSessionSummary } from "../../../protocol/types.ts";
 
 export function sessionTitle(
@@ -27,16 +28,29 @@ export function compactSummary(value: unknown, limit = 96) {
   return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
 }
 
-export function relativeTime(value: string) {
-  const elapsed = Date.now() - new Date(value).getTime();
+export function relativeTime(
+  t: TFunction,
+  value: string | number,
+  now: number,
+  style: "short" | "ago" | "activity" = "short",
+) {
+  const elapsed = now - new Date(value).getTime();
   if (!Number.isFinite(elapsed)) return "";
-  if (elapsed < 60_000) return "now";
-  if (elapsed < 3_600_000) return `${Math.floor(elapsed / 60_000)}m`;
-  if (elapsed < 86_400_000) return `${Math.floor(elapsed / 3_600_000)}h`;
-  return new Date(value).toLocaleDateString(undefined, {
-    day: "numeric",
-    month: "short",
-  });
+  if (elapsed < 60_000) return t("timeNow");
+  const day = 86_400_000;
+  const label =
+    elapsed < 3_600_000
+      ? t(style === "activity" ? "timeActivityMinutes" : "timeMinutes", {
+          n: Math.floor(elapsed / 60_000),
+        })
+      : elapsed < day
+        ? t("timeHours", { n: Math.floor(elapsed / 3_600_000) })
+        : elapsed < 30 * day
+          ? t("timeDays", { n: Math.floor(elapsed / day) })
+          : elapsed < 365 * day
+            ? t("timeMonths", { n: Math.floor(elapsed / (30 * day)) })
+            : t("timeYears", { n: Math.floor(elapsed / (365 * day)) });
+  return style === "short" ? label : t("timeAgo", { label });
 }
 
 export function formatTurnTime(timestamp?: string) {

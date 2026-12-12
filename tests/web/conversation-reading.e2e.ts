@@ -1,6 +1,10 @@
 import { expect, test } from "@playwright/test";
 import type { WebSnapshot } from "../../web/protocol/types.ts";
 
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "wait" });
+});
+
 for (const theme of ["light", "dark"] as const) {
   test(`compaction interruption and reconnect notices stay aligned in ${theme}`, async ({
     page,
@@ -70,9 +74,10 @@ for (const theme of ["light", "dark"] as const) {
     await expect(compaction).toBeVisible();
     await expect(reconnect).toBeVisible();
     await expect(notice).toHaveText(reason);
-    await expect(notice.locator("p")).toHaveCSS("font-size", "16px");
+    await expect(notice.locator("p")).toHaveCSS("font-size", "13px");
     await expect(notice.locator("svg.lucide-circle-alert")).toBeVisible();
-    await expect(notice).toHaveCSS("border-top-style", "solid");
+    await expect(notice).toHaveCSS("border-top-style", "none");
+    await expect(notice).toHaveCSS("line-height", "20px");
     await page.evaluate(() => document.fonts.ready);
     // The conversation column can move during the sidebar width transition.
     // Read all three rectangles in one frame so alignment compares one layout.
@@ -121,6 +126,85 @@ for (const theme of ["light", "dark"] as const) {
     });
   });
 }
+
+test("comparison tables wrap long cells and keep wide rows scrollable inside the answer", async ({
+  page,
+}, testInfo) => {
+  const table = (columns: number) => {
+    const headers = Array.from({ length: columns }, (_, i) =>
+      i === 0 ? "Column_".repeat(18) : "结果 " + i,
+    );
+    return [
+      headers.join(" | "),
+      headers.map(() => "---").join(" | "),
+      headers.map((_, i) => "值 " + i).join(" | "),
+    ].join("\n");
+  };
+  await page.route("**/api/snapshot**", async (route) => {
+    const response = await route.fetch();
+    const snapshot = (await response.json()) as WebSnapshot;
+    if (!snapshot.selectedSession)
+      throw new Error("Missing real Session fixture");
+    snapshot.selectedSession.entries = [
+      {
+        id: "table-question",
+        type: "message",
+        timestamp: "2026-10-13T00:00:00Z",
+        message: { role: "user", content: "比较两组结果。" },
+      },
+      {
+        id: "table-answer",
+        type: "message",
+        timestamp: "2026-10-13T00:00:01Z",
+        message: {
+          role: "assistant",
+          content: [table(2), table(4), table(12)].join("\n\n"),
+        },
+      },
+    ];
+    await route.fulfill({ response, json: snapshot });
+  });
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.goto("/");
+  const tables = page.getByRole("region", { name: "Table", exact: true });
+  await expect(tables).toHaveCount(3);
+  const overflow = (index: number) =>
+    tables
+      .nth(index)
+      .evaluate((element) => element.scrollWidth - element.clientWidth);
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 960 });
+    await expect.poll(() => overflow(0)).toBe(0);
+    const result = tables
+      .first()
+      .getByRole("cell", { name: "值 1", exact: true });
+    await expect
+      .poll(async () => (await result.boundingBox())!.width)
+      .toBeGreaterThanOrEqual(100);
+    if (width === 1440) await expect.poll(() => overflow(1)).toBe(0);
+    else await expect.poll(() => overflow(1)).toBeGreaterThan(0);
+    const wide = tables.last();
+    await expect.poll(() => overflow(2)).toBeGreaterThan(0);
+    await wide.evaluate((el) => (el.scrollLeft = 0));
+    await wide.focus();
+    await page.keyboard.press("ArrowRight");
+    await expect
+      .poll(() => wide.evaluate((el) => el.scrollLeft))
+      .toBeGreaterThan(0);
+    await wide.evaluate((el) => (el.scrollLeft = el.scrollWidth));
+    await expect(
+      wide.getByRole("cell", { name: "值 11", exact: true }),
+    ).toBeInViewport();
+    expect(
+      await page
+        .locator(".conversation")
+        .evaluate((el) => el.scrollWidth - el.clientWidth),
+    ).toBe(0);
+    await page.screenshot({
+      path: testInfo.outputPath("comparison-table-" + width + ".png"),
+    });
+  }
+});
 
 test("conversation text stays readable and file links retain their exact target", async ({
   page,
@@ -264,7 +348,7 @@ test("conversation text stays readable and file links retain their exact target"
     const link = page
       .locator(".message-row.final-response .markdown")
       .getByRole("button", { name: "session-history.ts", exact: true });
-    await expect(link).toHaveAttribute("title", `Open read-only file: ${path}`);
+    await expect(link).toHaveAttribute("title", `以只读方式打开文件：${path}`);
     await expect(link.locator(".artifact-link-path")).toBeHidden();
     await expect(page.locator(".process-sequence")).toBeVisible();
     expect(
@@ -276,15 +360,20 @@ test("conversation text stays readable and file links retain their exact target"
     await expect(response).toHaveCSS("font-size", `${fontSize}px`);
     await expect(response.locator("h2")).toHaveCSS(
       "font-size",
-      `${fontSize * 1.25}px`,
+      `${fontSize + 5}px`,
+    );
+    await expect(response.locator("h2")).toHaveCSS("font-weight", "700");
+    await expect(response.locator("h2")).toHaveCSS(
+      "line-height",
+      `${fontSize + 14}px`,
     );
     await expect(response.locator("strong")).toHaveCSS("font-weight", "600");
     for (const node of await page
       .locator(".message-row.response .markdown :is(p, li)")
       .all()) {
       await expect(node).toHaveCSS("font-size", `${fontSize}px`);
-      await expect(node).toHaveCSS("line-height", `${fontSize * 1.625}px`);
-      await expect(node).toHaveCSS("font-weight", "430");
+      await expect(node).toHaveCSS("line-height", `${fontSize + 10}px`);
+      await expect(node).toHaveCSS("font-weight", "400");
     }
     await expect(response.locator(":scope > :last-child")).toHaveCSS(
       "margin-bottom",
@@ -296,18 +385,20 @@ test("conversation text stays readable and file links retain their exact target"
     const toolBounds = (await tool.boundingBox())!;
     expect(
       Math.abs(
-        toolBounds.y - commentaryBounds.y - commentaryBounds.height - 16,
+        toolBounds.y - commentaryBounds.y - commentaryBounds.height - 12,
       ),
     ).toBeLessThanOrEqual(1);
     const paragraph = commentary.locator("p");
     expect((await paragraph.boundingBox())!.height).toBeGreaterThanOrEqual(
-      fontSize * 1.625 - 1,
+      fontSize + 10 - 1,
     );
     if (paneWidth || width === 390) {
       const pane = (await page.locator(".conversation-shell").boundingBox())!;
       const turn = (await page.locator(".conversation-turn").boundingBox())!;
-      expect(turn.x - pane.x).toBeCloseTo(16, 0);
-      expect(turn.width).toBeCloseTo(pane.width - 32, 0);
+      const input = (await page.locator("form.composer").boundingBox())!;
+      expect(turn.x - input.x).toBeCloseTo(16, 0);
+      expect(turn.width).toBeCloseTo(input.width - 32, 0);
+      expect(turn.x).toBeGreaterThanOrEqual(pane.x + 32);
     }
     if (fontSize === 20) {
       // The opened process body animates its height. Measure both elements in
@@ -321,7 +412,7 @@ test("conversation text stays readable and file links retain their exact target"
           process.getBoundingClientRect().bottom
         );
       });
-      expect(Math.abs(gap - 16)).toBeLessThanOrEqual(1);
+      expect(Math.abs(gap - 12)).toBeLessThanOrEqual(1);
       await page.locator(".turn-duration-toggle").click();
       await expect(page.locator(".turn-response-body")).toBeHidden();
       await expect(response).toBeVisible();
@@ -451,7 +542,7 @@ for (const touch of [false, true]) {
       if (!touch) {
         await page.mouse.move(0, 0);
         await expect(counts).toBeHidden();
-        await expect(arrow).toHaveCSS("opacity", "1");
+        await expect(arrow).toHaveCSS("opacity", "0");
         await page.evaluate(() => document.fonts.ready);
         const shell = page.locator(".app-shell");
         // Observe the saved width before waiting, so a not-yet-started startup
@@ -482,8 +573,8 @@ for (const touch of [false, true]) {
       const toolRows = group.locator(".tool-evidence-card > summary");
       await expect(toolRows).toHaveCount(2);
       for (const row of await toolRows.all()) {
-        await expect(row).toHaveCSS("line-height", "21px");
-        expect((await row.boundingBox())!.height).toBe(touch ? 40 : 21);
+        await expect(row).toHaveCSS("line-height", "24px");
+        expect((await row.boundingBox())!.height).toBe(24);
       }
       const firstTool = (await toolRows.nth(0).boundingBox())!;
       const nextTool = (await toolRows.nth(1).boundingBox())!;
@@ -492,7 +583,12 @@ for (const touch of [false, true]) {
       const thinkingSummary = thinking.locator(":scope > summary");
       const thinkingArrow = thinkingSummary.locator(".tool-disclosure");
       await expect(thinking).toHaveJSProperty("open", false);
-      await expect(thinkingSummary).toHaveText("Inspecting implementation");
+      await expect(thinkingSummary).toHaveAccessibleName(
+        "思考过程 · 先读取配置，再核对检查结果。",
+      );
+      await expect(thinkingSummary.locator(".tool-summary")).toHaveText(
+        "先读取配置，再核对检查结果。",
+      );
       await expect(thinkingSummary.locator(".lucide-lightbulb")).toBeVisible();
       expect(firstTool.x).toBeCloseTo(nextTool.x, 0);
       if (!touch) {
@@ -513,6 +609,9 @@ for (const touch of [false, true]) {
       await expect(thinkingArrow).toHaveCSS(
         "transform",
         "matrix(0, 1, -1, 0, 0, 0)",
+      );
+      await expect(thinking.locator(".thinking-evidence")).toContainText(
+        "Inspecting implementation",
       );
       await expect(thinking.locator(".thinking-evidence")).toContainText(
         "先读取配置，再核对检查结果。",

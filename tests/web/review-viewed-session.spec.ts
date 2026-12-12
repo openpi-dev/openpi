@@ -128,6 +128,10 @@ function panel() {
 
 async function openReview() {
   fireEvent.click(screen.getByRole("button", { name: i18n.t("openTools") }));
+  const more = screen.queryByRole("button", {
+    name: i18n.t("workbarMoreTools"),
+  });
+  if (more) fireEvent.click(more);
   fireEvent.click(
     screen.getByRole("menuitem", {
       name: new RegExp("^" + i18n.t("changeEvidence")),

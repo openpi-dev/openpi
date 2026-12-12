@@ -1,7 +1,7 @@
 import { browserAddress } from "./browser-address.ts";
 import type { WorkbarTool } from "./types.ts";
 import type { WorkbarReadingState } from "./workbar-reading-state.ts";
-import type { WorkbarTabId } from "./workbar-tabs.ts";
+import { MAX_BROWSER_TABS, type WorkbarTabId } from "./workbar-tabs.ts";
 
 export const WORKBAR_POSITION_STORAGE_KEY = "openpi:workbar-positions:v1";
 
@@ -58,7 +58,9 @@ function tabId(value: unknown): value is WorkbarTabId {
       "side-conversation",
       "sources",
     ].includes(value) ||
-      /^terminal:[a-zA-Z0-9-]{1,128}$/u.test(value))
+      /^terminal:[a-zA-Z0-9-]{1,128}$/u.test(value) ||
+      (/^browser:[1-9]\d*$/u.test(value) &&
+        Number(value.slice("browser:".length)) < MAX_BROWSER_TABS))
   );
 }
 function tool(value: unknown): value is WorkbarTool {
@@ -187,7 +189,7 @@ function reading(value: unknown) {
           },
         ];
       })
-      .slice(0, 8);
+      .slice(0, MAX_BROWSER_TABS);
     const pages: NonNullable<WorkbarReadingState["browser"]>["pages"] = {};
     for (const tab of tabs) {
       const page = object(browser.pages) ? browser.pages[tab.id] : undefined;

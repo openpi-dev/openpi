@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { enterPrompt, readPrompt } from "./composer-editor-fixture.ts";
 import {
   act,
   cleanup,
@@ -141,7 +142,7 @@ function setup(overrides: Partial<Props> = {}) {
   return {
     view,
     sendPrompt,
-    input: screen.getByRole<HTMLTextAreaElement>("textbox", {
+    input: screen.getByRole<HTMLElement>("textbox", {
       name: i18n.t("describeTask"),
     }),
     update(patch: Partial<Props>) {
@@ -197,7 +198,7 @@ it("previews an attached local image without reading files or altering the draft
   const resolve = vi.spyOn(WebClient.prototype, "resolveArtifact");
   const download = vi.spyOn(WebClient.prototype, "downloadArtifact");
   const { view, input, sendPrompt } = setup();
-  fireEvent.change(input, { target: { value: "Inspect this screenshot" } });
+  enterPrompt(input, "Inspect this screenshot");
   await addImage(view);
   const { trigger, dialog } = openPreview();
   expect(dialog.querySelector("img")?.src).toBe(`data:image/png;base64,${png}`);
@@ -207,7 +208,7 @@ it("previews an attached local image without reading files or altering the draft
   );
   expect(dialog.open).toBe(false);
   expect(document.activeElement).toBe(trigger);
-  expect(input.value).toBe("Inspect this screenshot");
+  expect(readPrompt(input)).toBe("Inspect this screenshot");
   expect(imageTrigger()).toBe(trigger);
   expect(sendPrompt).not.toHaveBeenCalled();
   expect(resolve).not.toHaveBeenCalled();

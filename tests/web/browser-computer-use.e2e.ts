@@ -41,8 +41,9 @@ test("embedded computer-use targets exact same-process and cross-process documen
     await installConversationEntry(page);
     await page.goto("/");
     await page.getByRole("button", { name: "打开工具", exact: true }).click();
+    await page.getByRole("button", { name: "更多工具" }).click();
     await page
-      .getByRole("menu", { name: "打开工具" })
+      .getByRole("menu", { name: "更多工具" })
       .getByRole("menuitem", { name: /^浏览器/ })
       .click();
     // Native readiness is acknowledged only after this tab's DNR rules install.
@@ -52,7 +53,9 @@ test("embedded computer-use targets exact same-process and cross-process documen
       "ready",
       { timeout: 15_000 },
     );
-    const active = page.locator(".browser-page:not([hidden])");
+    const active = page.locator(
+      ".workbar-tool-panel:not([hidden]) .browser-workspace",
+    );
     // This test covers the native provider. Host/controller and stale-state authority have separate broker tests.
     const control = (
       id: string,
@@ -128,6 +131,8 @@ test("embedded computer-use targets exact same-process and cross-process documen
           }),
         { id, document, request, requestId, cancelOnStart },
       );
+    const pages = new Set<string>();
+    const documents = new Set<string>();
     for (const host of ["127.0.0.1", "localhost"]) {
       await active
         .getByRole("textbox", { name: "浏览器地址" })
@@ -142,6 +147,12 @@ test("embedded computer-use targets exact same-process and cross-process documen
       const documentId = (await frame.getAttribute(
         "data-openpi-browser-document",
       ))!;
+      expect(id).toBeTruthy();
+      expect(documentId).toBeTruthy();
+      expect(pages.has(id)).toBe(false);
+      expect(documents.has(documentId)).toBe(false);
+      pages.add(id);
+      documents.add(documentId);
       const observed = await control(id, documentId, {
         operation: "observe",
         image: true,

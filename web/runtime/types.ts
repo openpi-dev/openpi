@@ -370,6 +370,8 @@ export interface WebRuntimeController {
   searchModels(query: string, limit?: number, provider?: string): WebModelSearchResult;
   listCommands?(): WebCommandDiscoveryResult;
   listSettingsResources?(): WebSettingsResourceCatalog;
+  /** Read-only user/global catalog; valid without a selected workspace and never creates a Session. */
+  listGlobalSettingsResources?(): WebSettingsResourceCatalog;
   getWebSearchSupport?(): { available: boolean; reason?: string; model?: string; provider?: string };
   getResponseSupport?(): { verbosity: boolean; reasoningSummary: boolean };
   applySetupConfiguration?(): Promise<void>;

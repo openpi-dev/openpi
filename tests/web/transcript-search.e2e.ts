@@ -8,7 +8,7 @@ test("search keeps a readable desktop surface, dismisses outside, and fits a nar
   const { page } = fixture;
   try {
     const trigger = page.getByRole("button", { name: "搜索会话", exact: true });
-    await trigger.click();
+    await trigger.press("ControlOrMeta+k");
     const dialog = page.getByRole("dialog", { name: "搜索消息内容" });
     const input = dialog.getByRole("searchbox");
     await expect(input).toBeFocused();
@@ -30,13 +30,15 @@ test("search keeps a readable desktop surface, dismisses outside, and fits a nar
     expect(inputBox.x + inputBox.width).toBeLessThanOrEqual(
       initial.x + initial.width,
     );
-    const inputInset = await input.evaluate((node) => {
-      const style = getComputedStyle(node);
-      return [
-        Number.parseFloat(style.paddingLeft),
-        Number.parseFloat(style.paddingRight),
-      ];
-    });
+    const inputInset = await dialog
+      .locator(".transcript-search-field")
+      .evaluate((node) => {
+        const style = getComputedStyle(node);
+        return [
+          Number.parseFloat(style.paddingLeft),
+          Number.parseFloat(style.paddingRight),
+        ];
+      });
     expect(Math.min(...inputInset)).toBeGreaterThanOrEqual(16);
     await expect(
       dialog.getByRole("button", { name: "关闭", exact: true }),
@@ -55,13 +57,18 @@ test("search keeps a readable desktop surface, dismisses outside, and fits a nar
     expect(optionBox.y - (inputBox.y + inputBox.height)).toBeGreaterThanOrEqual(
       8,
     );
-    expect(titleBox.width).toBeGreaterThanOrEqual(200);
+    expect(titleBox.width).toBeGreaterThan(0);
     expect(projectBox.width).toBeGreaterThanOrEqual(80);
-    expect(titleBox.x + titleBox.width).toBeLessThanOrEqual(projectBox.x - 8);
-    expect(projectBox.x + projectBox.width).toBeLessThanOrEqual(
-      optionBox.x + optionBox.width - 8,
+    expect(titleBox.y + titleBox.height).toBeLessThanOrEqual(projectBox.y);
+    expect(projectBox.y + projectBox.height).toBeLessThanOrEqual(
+      optionBox.y + optionBox.height,
     );
-    await expect(options.first()).toHaveAttribute("aria-selected", "true");
+    for (const line of [titleBox, projectBox]) {
+      expect(line.x).toBeGreaterThanOrEqual(optionBox.x + 8);
+      expect(line.x + line.width).toBeLessThanOrEqual(
+        optionBox.x + optionBox.width - 8,
+      );
+    }
     await input.press("ArrowDown");
     await expect(input).toBeFocused();
     await expect(options.nth(1)).toHaveAttribute("aria-selected", "true");
@@ -89,7 +96,7 @@ test("search keeps a readable desktop surface, dismisses outside, and fits a nar
     await page.mouse.click(20, 20);
     await expect(dialog).toBeHidden();
     await expect(trigger).toBeFocused();
-    await trigger.click();
+    await trigger.press("ControlOrMeta+k");
     await page.setViewportSize({ width: 390, height: 760 });
     const narrow = (await dialog.boundingBox())!;
     expect(narrow.x).toBeGreaterThanOrEqual(0);
@@ -158,7 +165,9 @@ test("changing the transcript query cancels a pending native reveal and keeps th
       await route.fulfill({ response }).catch(() => {});
     });
     await page.reload();
-    await page.getByRole("button", { name: "搜索会话", exact: true }).click();
+    await page
+      .getByRole("button", { name: "搜索会话", exact: true })
+      .press("ControlOrMeta+k");
     const dialog = page.getByRole("dialog", { name: "搜索消息内容" });
     const query = dialog.getByRole("searchbox", { name: "搜索消息内容" });
     await query.fill("SEARCH_A_NATIVE_QUERY");

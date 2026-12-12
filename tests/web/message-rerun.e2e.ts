@@ -1,3 +1,4 @@
+import { expectPrompt } from "./composer-browser.ts";
 import { expect, test } from "@playwright/test";
 import type { WebSnapshot } from "../../web/protocol/types.ts";
 import type { WebSessionForkRequest } from "../../web/runtime/types.ts";
@@ -179,7 +180,8 @@ for (const width of [1440, 390]) {
       path: testInfo.outputPath(`edit-from-here-${width}.png`),
     });
     await page.getByRole("button", { name: "保存并重新运行" }).click();
-    await expect(page.getByRole("textbox", { name: "描述任务" })).toHaveValue(
+    await expectPrompt(
+      page.getByRole("textbox", { name: "描述任务" }),
       "修改后的第一条问题\n\n[attached.txt](</mock/workspace/original/attached.txt>)",
     );
     await expect(page.locator(".composer-attachment")).toHaveCount(1);

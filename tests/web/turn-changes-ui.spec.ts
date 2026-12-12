@@ -23,6 +23,7 @@ import { WebClient } from "../../web/ui/src/protocol/client.ts";
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -191,7 +192,10 @@ it("starts with a summary, reveals files locally, and opens the exact saved turn
   const { container } = render(
     withI18n(createElement(TurnChangesCard, { changes, onReview })),
   );
-  expect(screen.queryByRole("button", { name: /file-1.ts/u })).toBeNull();
+  expect(screen.getAllByRole("button", { name: /file-\d\.ts/u })).toHaveLength(
+    4,
+  );
+  expect(screen.queryByRole("button", { name: /file-5\.ts/u })).toBeNull();
   expect(screen.queryByText("Modified")).toBeNull();
   expect(screen.getByText("+15")).toBeTruthy();
   const disclosure = screen.getByRole("button", { expanded: false });
@@ -383,6 +387,33 @@ it("rejects mismatched saved identity and never falls back to the current worksp
   );
   expect(git).not.toHaveBeenCalled();
 });
+it("keeps arrow-key navigation on the selected tab when a saved review reopens", async () => {
+  vi.useFakeTimers({
+    toFake: ["requestAnimationFrame", "cancelAnimationFrame"],
+  });
+  vi.spyOn(WebClient.prototype, "turnChanges").mockImplementation(
+    async (_session, _path, promptEntryId) => ({
+      ok: true as const,
+      changes: { ...emptyDetail, promptEntryId },
+    }),
+  );
+  const { rerender, container } = render(panel("prompt-1"));
+  const filePicker = () =>
+    screen.findByRole("combobox", { name: "Select turn changed file" });
+  await filePicker();
+  rerender(panel("prompt-2"));
+  await filePicker();
+  act(() => vi.advanceTimersToNextFrame());
+  const tabs = container.querySelectorAll<HTMLButtonElement>(
+    '.workbar-tab[data-kind="review"] button[aria-pressed]',
+  );
+  expect(tabs).toHaveLength(2);
+  tabs[1]!.focus();
+  fireEvent.keyDown(tabs[1]!, { key: "ArrowLeft" });
+  act(() => vi.advanceTimersToNextFrame());
+  expect(tabs[0]!.getAttribute("aria-pressed")).toBe("true");
+  expect(document.activeElement).toBe(tabs[0]);
+});
 it("ignores late evidence from a previous turn and does not steal focus on completion", async () => {
   let finish!: (result: { ok: true; changes: WebTurnChangesDetail }) => void;
   vi.spyOn(WebClient.prototype, "turnChanges")
@@ -396,10 +427,18 @@ it("ignores late evidence from a previous turn and does not steal focus on compl
       ok: true,
       changes: { ...emptyDetail, promptEntryId: "prompt-2" },
     });
+  // Let the user reach the selector before the pending tab focus runs.
+  vi.useFakeTimers({
+    toFake: ["requestAnimationFrame", "cancelAnimationFrame"],
+  });
   const { rerender, container } = render(panel("prompt-1"));
   rerender(panel("prompt-2"));
-  const scope = screen.getByRole("combobox");
+  const scope = await screen.findByRole("combobox", {
+    name: "Select turn changed file",
+  });
   scope.focus();
+  act(() => vi.advanceTimersToNextFrame());
+  expect(document.activeElement).toBe(scope);
   await waitFor(() =>
     expect(container.querySelector(".review-file-context")).toBeTruthy(),
   );

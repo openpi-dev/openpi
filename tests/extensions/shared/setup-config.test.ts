@@ -4,13 +4,13 @@ import { once } from "node:events";
 import {
   existsSync,
   linkSync,
-  mkdtempSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   renameSync,
-  rmSync,
   rmdirSync,
+  rmSync,
   statSync,
   utimesSync,
   writeFileSync,
@@ -1235,17 +1235,81 @@ test("legacy system fonts resolve to Codex without rewriting preferences on read
   }
 });
 
+test("older sidebar and font sizes keep the whole setup usable and migrate only on an explicit save", async () => {
+  for (const configVersion of [undefined, 1]) {
+    for (const [sidebar, expectedSidebar, font, expectedFont] of [
+      [260, 280, 14, 14],
+      [220, 264, 23, 22],
+      [520, 420, 24, 22],
+      [350, 350, 16, 16],
+    ] as const) {
+      const raw = JSON.stringify({
+        configVersion,
+        codeMode: { enabled: true },
+        ui: {
+          webTheme: "dark",
+          webSidebarWidth: sidebar,
+          webChatFontSize: font,
+          webChatWidth: 820,
+          webAuxiliaryWidth: 520,
+        },
+        future: { keep: true },
+      });
+      writeFileSync(SETUP_CONFIG_PATH, raw);
+      const read = inspectSetupConfig();
+      assert.equal(read.writable, true);
+      assert.equal(read.config.codeMode.enabled, true);
+      assert.equal(read.config.ui.webTheme, "dark");
+      assert.equal(read.config.ui.webSidebarWidth, expectedSidebar);
+      assert.equal(read.config.ui.webChatFontSize, expectedFont);
+      assert.equal(read.config.ui.webChatWidthAuto, true);
+      assert.equal(read.config.ui.webAuxiliaryWidthAuto, true);
+      assert.equal(readFileSync(SETUP_CONFIG_PATH, "utf8"), raw);
+
+      const receipt = await updateSetupConfig((config) => ({
+        ...config,
+        ui: { ...config.ui, webExpandThinking: true },
+      }));
+      assert.equal(
+        receipt.replaced.includes("ui.webSidebarWidth"),
+        sidebar !== expectedSidebar,
+      );
+      assert.equal(
+        receipt.replaced.includes("ui.webChatFontSize"),
+        font !== expectedFont,
+      );
+      const saved = JSON.parse(readFileSync(SETUP_CONFIG_PATH, "utf8"));
+      assert.equal(saved.ui.webSidebarWidth, expectedSidebar);
+      assert.equal(saved.ui.webChatFontSize, expectedFont);
+      assert.equal(saved.ui.webExpandThinking, true);
+      assert.equal(saved.codeMode.enabled, true);
+      assert.deepEqual(saved.future, { keep: true });
+    }
+  }
+  for (const ui of [
+    { webSidebarWidth: 219 },
+    { webSidebarWidth: 521 },
+    { webChatFontSize: 25 },
+    { webSidebarWidth: 250.5 },
+    { webSidebarWidth: 260, webChatWidthAuto: false },
+    { webChatFontSize: 24, webAuxiliaryWidthAuto: true },
+  ]) {
+    writeFileSync(SETUP_CONFIG_PATH, JSON.stringify({ ui }));
+    assert.equal(inspectSetupConfig().writable, false);
+  }
+});
+
 test("Web appearance fields accept canonical bounds and remain known on explicit saves", async () => {
   for (const configVersion of [undefined, 1]) {
     for (const ui of [
-      { webChatWidth: 820, webChatFontSize: 12, webExpandThinking: false },
+      { webChatWidth: 820, webChatFontSize: 10, webExpandThinking: false },
       { webChatWidth: 960, webChatFontSize: 16, webExpandThinking: true },
-      { webChatWidth: 2000, webChatFontSize: 24, webExpandThinking: true },
+      { webChatWidth: 2000, webChatFontSize: 22, webExpandThinking: true },
       { webFollowUpBehavior: "followUp" },
       { webFollowUpBehavior: "steer" },
-      { webSidebarWidth: 220, webAuxiliaryWidth: 360 },
+      { webSidebarWidth: 264, webAuxiliaryWidth: 300 },
       { webSidebarWidth: 340, webAuxiliaryWidth: 520 },
-      { webSidebarWidth: 520, webAuxiliaryWidth: 720 },
+      { webSidebarWidth: 420, webAuxiliaryWidth: 1200 },
       {
         webSidebarGrouping: "project",
         webChatsSort: "updated",
@@ -1299,9 +1363,9 @@ test("invalid Web appearance values are diagnosed and block both stored and cand
       { ...DEFAULT_WEB_APPEARANCE, unknown: true },
     ],
     webChatWidth: [819, 2001, 960.5, "960", null, true, {}, []],
-    webChatFontSize: [11, 25, 16.5, "16", null, false, {}, []],
-    webSidebarWidth: [219, 521, 320.5, "320", null, false],
-    webAuxiliaryWidth: [359, 721, 520.5, "520", null, false],
+    webChatFontSize: [9, 23, 16.5, "16", null, false, {}, []],
+    webSidebarWidth: [263, 421, 320.5, "320", null, false],
+    webAuxiliaryWidth: [299, 1201, 520.5, "520", null, false],
     webExpandThinking: [0, 1, "true", null, {}, []],
     webFollowUpBehavior: ["queue", "unknown", null, true, {}, []],
     webSidebarGrouping: ["connection", "unknown", false, null, {}, []],
@@ -1312,7 +1376,10 @@ test("invalid Web appearance values are diagnosed and block both stored and cand
     for (const value of values) {
       const ui = { [key]: value };
       for (const configVersion of [undefined, 1]) {
-        const raw = JSON.stringify({ configVersion, ui });
+        const raw = JSON.stringify({
+          configVersion,
+          ui: { webChatWidthAuto: true, ...ui },
+        });
         writeFileSync(SETUP_CONFIG_PATH, raw);
         const inspected = inspectSetupConfig();
         assert.equal(

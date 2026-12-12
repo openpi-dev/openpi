@@ -14,9 +14,8 @@ import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { WEB_TURN_TIMING_ENTRY } from "../../web/protocol/turn-timing.ts";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
   projectWorkflowAgentDetail,
   registerWebCapability,
@@ -32,6 +31,7 @@ import {
   type InteractiveTerminalService,
 } from "../../web/host/interactive-terminal.ts";
 import type { WebHostOptions } from "../../web/host/web-host.ts";
+import { WEB_TURN_TIMING_ENTRY } from "../../web/protocol/turn-timing.ts";
 import {
   WEB_PROMPT_IMAGE_MAX_BYTES,
   WEB_PROMPT_IMAGE_MAX_TOTAL_BYTES,
@@ -299,10 +299,10 @@ test("appearance writes preserve package config, reject extra authority, and nev
       { chatWidth: 819 },
       { chatWidth: 2001 },
       { chatWidth: "1040" },
-      { sidebarWidth: 219 },
-      { sidebarWidth: 521 },
-      { auxiliaryWidth: 359 },
-      { auxiliaryWidth: 721 },
+      { sidebarWidth: 263 },
+      { sidebarWidth: 421 },
+      { auxiliaryWidth: 299 },
+      { auxiliaryWidth: 1201 },
       { sidebarWidth: "320" },
       { auxiliaryWidth: 520.5 },
       { chatFontSize: 12.5 },
@@ -359,6 +359,8 @@ test("appearance writes preserve package config, reject extra authority, and nev
         webTheme: "dark",
         webAppearance: appearance,
         webChatWidth: 1040,
+        webChatWidthAuto: false,
+        webAuxiliaryWidthAuto: false,
         webSidebarWidth: 320,
         webAuxiliaryWidth: 600,
         webChatFontSize: 16,
@@ -404,6 +406,14 @@ test("appearance writes preserve package config, reject extra authority, and nev
     assert.equal(preferences.chatWidth, 1200);
     assert.equal(preferences.sidebarWidth, 320);
     assert.equal(preferences.auxiliaryWidth, 600);
+    const fixed = await post({ chatWidth: 820, auxiliaryWidth: 520 });
+    assert.equal(fixed.status, 200);
+    assert.equal(loadSetupConfig().ui.webChatWidthAuto, false);
+    assert.equal(loadSetupConfig().ui.webAuxiliaryWidthAuto, false);
+    const automatic = await post({ chatWidth: "auto", auxiliaryWidth: "auto" });
+    assert.equal(automatic.status, 200);
+    assert.equal(loadSetupConfig().ui.webChatWidthAuto, true);
+    assert.equal(loadSetupConfig().ui.webAuxiliaryWidthAuto, true);
     assert.equal(preferences.followUpBehavior, "steer");
     assert.equal(preferences.subagentResultDisplay, "full");
     assert.equal(preferences.bashToolDisplay, "full");
@@ -4017,6 +4027,72 @@ test("serves a Session-bound settings catalog and rejects unsupported preference
     assert.deepEqual(await writeAttempt.json(), {
       error: "Invalid Web appearance preferences",
     });
+  } finally {
+    await host.stop();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("serves the read-only global settings catalog without a workspace or Session", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "openpi-web-global-catalog-"));
+  const runtime = testRuntime(cwd);
+  Object.defineProperty(runtime, "workspaceSelected", {
+    configurable: true,
+    get: () => false,
+  });
+  let newSessions = 0;
+  runtime.newSession = async () => {
+    newSessions++;
+    return {
+      cancelled: false,
+      sessionId: runtime.sessionManager.getSessionId(),
+    };
+  };
+  runtime.listSettingsResources = () => {
+    throw new Error("Session catalog must not be read");
+  };
+  runtime.listGlobalSettingsResources = () => ({
+    skills: [],
+    plugins: [],
+    totals: { extensions: 1, skills: 0, prompts: 0, themes: 0 },
+    diagnostics: { extensionErrors: 0, skillErrors: 0 },
+    truncation: {
+      truncated: false,
+      skillsOmitted: 0,
+      pluginsOmitted: 0,
+      resourcesOmitted: 0,
+    },
+  });
+  const { host, launched, headers } = await startTestHost(runtime);
+  try {
+    const response = await fetch(
+      `${launched.origin}/api/settings/catalog/global`,
+      { headers },
+    );
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as {
+      sessionId: string;
+      sessionPath?: string;
+      setup: { ui: { webTheme: string } };
+      resources: { totals: { extensions: number } };
+    };
+    assert.equal(body.sessionId, "");
+    assert.equal(body.sessionPath, undefined);
+    assert.equal(typeof body.setup.ui.webTheme, "string");
+    assert.equal(body.resources.totals.extensions, 1);
+    assert.equal(newSessions, 0);
+
+    const withSession = await fetch(
+      `${launched.origin}/api/settings/catalog/global?sessionId=x`,
+      { headers },
+    );
+    assert.equal(withSession.status, 400);
+    const sessionCatalog = await fetch(
+      `${launched.origin}/api/settings/catalog?sessionId=${runtime.sessionManager.getSessionId()}`,
+      { headers },
+    );
+    assert.equal(sessionCatalog.status, 409);
+    assert.equal((await sessionCatalog.json()).code, "WORKSPACE_REQUIRED");
   } finally {
     await host.stop();
     await rm(cwd, { recursive: true, force: true });

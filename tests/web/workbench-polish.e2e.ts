@@ -1,9 +1,13 @@
+import { expectPrompt } from "./composer-browser.ts";
 import { expect, type Page, test } from "@playwright/test";
 import type {
   WebCommandDiscoveryResult,
   WebSnapshot,
 } from "../../web/protocol/types.ts";
-import { includeConversationEntry } from "./workbench-chrome-e2e-support.ts";
+import {
+  includeConversationEntry,
+  showSidebarCollections,
+} from "./workbench-chrome-e2e-support.ts";
 
 async function installSidebarActionsFixture(page: Page) {
   let selected = "first";
@@ -215,9 +219,11 @@ test("conversation pin persists through browser reload and unpin returns it to i
   ).toBeVisible();
   await page.keyboard.press("Escape");
   await row.getByRole("button", { name: "置顶会话", exact: true }).click();
+  await showSidebarCollections(page);
   const pins = sidebar.getByRole("region", { name: "置顶", exact: true });
   await expect(pins.locator(".session-title")).toHaveText(title!);
   await page.reload();
+  await showSidebarCollections(page);
   await expect(pins.locator(".session-title")).toHaveText(title!);
   await pins.locator(".session-row").hover();
   await pins.getByRole("button", { name: "会话选项" }).click();
@@ -289,6 +295,7 @@ test("pinned section supports drag, keyboard ordering and light dark narrow mous
   });
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/");
+  await showSidebarCollections(page);
   const pins = page.getByRole("region", { name: "置顶", exact: true });
   const rows = pins.locator(".session-row");
   await expect(rows).toHaveCount(3);
@@ -319,6 +326,7 @@ test("pinned section supports drag, keyboard ordering and light dark narrow mous
   theme = "dark";
   await page.reload();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await showSidebarCollections(page);
   await page.screenshot({ path: testInfo.outputPath("pinned-dark.png") });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "打开侧边栏" }).click();
@@ -456,21 +464,19 @@ test("workspace rail keeps names readable and settings navigation reachable acro
   await expect(
     sidebar.locator(".sidebar-brand [aria-haspopup='menu']"),
   ).toHaveCount(0);
-  await expect(sidebar.locator(".session.active")).toHaveCSS("height", "30px");
+  await expect(sidebar.locator(".session.active")).toHaveCSS("height", "32px");
   await expect(sidebar.locator(".session.active")).toHaveCSS(
     "border-radius",
-    "10px",
+    "12px",
   );
   await expect(sidebar.locator(".session.active .session-title")).toHaveCSS(
     "font-size",
     "14px",
   );
-  await expect(
-    page.locator(".task-header .sidebar-shell-toggle"),
-  ).toBeVisible();
+  await expect(page.locator(".task-header .sidebar-shell-toggle")).toBeHidden();
   await expect(
     sidebar.getByRole("button", { name: "收起侧边栏" }),
-  ).toBeHidden();
+  ).toBeVisible();
   await expect(sidebar.locator(".workspace-identity small")).toHaveCount(0);
   await expect(workspace).toHaveAttribute("title", /openpi/);
   await expect(sidebar.locator(".session.active")).toHaveCSS(
@@ -518,10 +524,10 @@ test("workspace rail keeps names readable and settings navigation reachable acro
   );
   for (const control of [
     settings,
-    workspace,
+    sidebar.locator(".workspace-button").first(),
     sidebar.locator(".session").first(),
   ]) {
-    expect((await control.boundingBox())!.height).toBe(30);
+    expect((await control.boundingBox())!.height).toBe(32);
   }
   expect(
     await sidebar.evaluate(
@@ -706,7 +712,7 @@ test("native command discovery offers real Web panels without sending a model pr
   ).toBeVisible();
   await input.fill("/btw keep this question");
   await page.getByRole("button", { name: "发送", exact: true }).click();
-  await expect(input).toHaveValue("/btw keep this question");
+  await expectPrompt(input, "/btw keep this question");
   await expect(page.getByRole("alert")).toContainText("不能携带参数或图片");
   expect(prompts).toEqual([]);
   await input.fill("/subagents");
@@ -715,6 +721,6 @@ test("native command discovery offers real Web panels without sending a model pr
   await expect(
     page.getByRole("complementary", { name: "子代理", exact: true }),
   ).toBeVisible();
-  await expect(input).toHaveValue("");
+  await expectPrompt(input, "");
   expect(prompts).toEqual([]);
 });

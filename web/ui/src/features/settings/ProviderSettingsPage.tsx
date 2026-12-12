@@ -1,43 +1,22 @@
 import { AlertDialog } from "@astryxdesign/core/AlertDialog";
 import { Button } from "@astryxdesign/core/Button";
 import { Dialog } from "@astryxdesign/core/Dialog";
-import {
-  Archive,
-  Bot,
-  Cpu,
-  Globe2,
-  Layers3,
-  Plug,
-  Search,
-  Shield,
-  SlidersHorizontal,
-  Sun,
-  X,
-} from "lucide-react";
-import { BrowserSettingsPanel } from "./BrowserSettingsPanel.tsx";
-import { ConfigurationSettingsPanel } from "./ConfigurationSettingsPanel.tsx";
-import { WebSearchSettingsPanel } from "./WebSearchSettingsPanel.tsx";
+import type { TFunction } from "i18next";
+import { Database, Search, Settings, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { WebCapabilitySnapshot } from "../../../../../extensions/shared/web-observer-registry.ts";
 import type {
   WebModelSummary,
-  WebSettingsPreferencesPatch,
   WebSnapshot,
   WebThemePreference,
   WebWorkspaceSummary,
 } from "../../../../protocol/types.ts";
-import { WebClient } from "../../protocol/client.ts";
 import { ProviderModelsSection } from "./ProviderModelsSection.tsx";
-import {
-  GeneralSettingsPanel,
-  PluginsSettingsPanel,
-  SkillsSettingsPanel,
-  SubagentsSettingsPanel,
-} from "./SettingsPanels.tsx";
-import { useSettingsCatalog } from "./useSettingsCatalog.ts";
-import { AppearanceSettingsPanel } from "./AppearanceSettingsPanel.tsx";
-import { ArchivedChatsSettingsPanel } from "./ArchivedChatsSettingsPanel.tsx";
+import { GeneralSettingsPanel } from "./SettingsPanels.tsx";
+import { useSettingsCopy } from "./settings-copy.ts";
+import { useSettingsLocation } from "./useSettingsLocation.ts";
+import { useSettingsSetupController } from "./useSettingsSetupController.ts";
 
 export type SettingsSection =
   | "general"
@@ -51,107 +30,116 @@ export type SettingsSection =
   | "subagents"
   | "plugins";
 
-const settingsSections = [
-  {
-    id: "general",
-    group: "settingsPersonal",
-    label: "generalSettings",
-    Icon: SlidersHorizontal,
-    terms: [
-      "agentBehavior",
-      "resultDisplay",
-      "workflowLimits",
-      "runtimeIdentity",
-      "runtimeBackendVersion",
-      "runtimePackageRoot",
-      "runtimeStartedAt",
-      "runtimeGitRevision",
-      "runtimeGitState",
-      "runtimeFrontendVersion",
-      "runtimeFrontendBuild",
-      "runtimeStartupBuild",
+type ModalSettingsSection = "general" | "models";
+
+function findGeneralSetting(
+  query: string,
+  t: TFunction,
+  copy: ReturnType<typeof useSettingsCopy>,
+) {
+  const labels = {
+    preferences: [copy.preferencesGroup, t("appearance"), t("appearanceMode")],
+    "advanced-theme": [
+      copy.advancedAppearance,
+      t("appearanceTheme"),
+      t("appearanceImport"),
+      t("appearanceCopy"),
     ],
-  },
-  {
-    id: "appearance",
-    group: "settingsPersonal",
-    label: "appearance",
-    Icon: Sun,
-    terms: [
-      "appearanceTheme",
-      "appearanceAccent",
-      "appearanceFont",
-      "chatContentWidth",
-      "chatFontSize",
+    "advanced-accent": [t("appearanceAccent"), t("appearanceCustomAccent")],
+    "advanced-background": [t("appearanceBackground")],
+    "advanced-foreground": [t("appearanceForeground")],
+    "advanced-width": [t("chatContentWidth")],
+    "advanced-reset": [t("appearanceReset"), t("appearanceResetAction")],
+    size: [copy.fontSizeTitle, t("chatFontSize")],
+    "fonts-text": [copy.textFontTitle, t("appearanceFont"), copy.fontSizeMore],
+    "fonts-code": [copy.codeFontTitle, copy.codeFontSizeTitle],
+    "fonts-terminal": [copy.terminalFontTitle, copy.terminalFontSizeTitle],
+    chat: [copy.chatExperienceGroup, t("expandThinkingByDefault")],
+    suggestions: [t("nextActionSuggestions")],
+    subagentResults: [t("resultDisplay"), t("subagentResults")],
+    bashOperations: [t("bashOperations")],
+    fileMutations: [t("fileMutations")],
+    footer: [t("terminalFooter")],
+    footerStyle: [t("terminalFooterStyle")],
+    interaction: [copy.interactionAndShortcutsGroup, t("followUpBehavior")],
+    shortcuts: [
+      copy.shortcutsSummaryTitle,
+      copy.shortcutSendLabel,
+      copy.shortcutNewlineLabel,
+      copy.shortcutNewSessionLabel,
+      copy.shortcutSearchLabel,
     ],
-  },
-  {
-    id: "archived-chats",
-    group: "settingsPersonal",
-    label: "settingsArchivedChats",
-    Icon: Archive,
-    terms: ["restoreConversation"],
-  },
-  {
-    id: "configuration",
-    group: "settingsPersonal",
-    label: "configurationSettings",
-    Icon: Shield,
-    terms: [
-      "configurationApproval",
-      "configurationSandbox",
-      "configurationVerbosity",
-      "configurationSummary",
-      "configurationReasoningLevels",
-      "configurationDependencies",
+    data: [copy.dataManagementGroup, t("settingsArchivedChats")],
+    runtime: [
+      copy.versionAndRuntimeInfo,
+      t("runtimeIdentity"),
+      t("runtimeBackendVersion"),
+      t("runtimePackageRoot"),
+      t("runtimeStartedAt"),
+      t("runtimeGitRevision"),
+      t("runtimeGitState"),
+      t("runtimeFrontendVersion"),
+      t("runtimeFrontendBuild"),
+      t("runtimeStartupBuild"),
     ],
+    setup: [t("configureOpenPi"), t("openRuntimeDetails")],
+    updates: [
+      copy.versionAndSetupGroup,
+      t("workflowLimits"),
+      t("workflowConcurrency"),
+      t("workflowCalls"),
+    ],
+  };
+  let partial: string | undefined;
+  for (const [target, terms] of Object.entries(labels)) {
+    for (const term of terms) {
+      const label = term.toLocaleLowerCase();
+      if (label === query) return target;
+      if (!partial && label.includes(query)) partial = target;
+    }
+  }
+  return partial;
+}
+
+const modalSections = [
+  {
+    id: "general" as const,
+    Icon: Settings,
   },
   {
-    id: "models",
-    group: "settingsAgent",
-    label: "modelSettings",
-    Icon: Cpu,
-    terms: ["modelDefaultTitle"],
-  },
-  {
-    id: "subagents",
-    group: "settingsAgent",
-    label: "subagentsSettings",
-    Icon: Bot,
-    terms: [],
-  },
-  {
-    id: "web-search",
-    group: "settingsAgent",
-    label: "webSearchSettings",
-    Icon: Search,
-    terms: [],
-  },
-  {
-    id: "skills",
-    group: "settingsIntegrations",
-    label: "skillsSettings",
-    Icon: Layers3,
-    terms: [],
-  },
-  {
-    id: "plugins",
-    group: "settingsIntegrations",
-    label: "pluginsSettings",
-    Icon: Plug,
-    terms: [],
-  },
-  {
-    id: "browser",
-    group: "settingsIntegrations",
-    label: "browserSettings",
-    Icon: Globe2,
-    terms: [],
+    id: "models" as const,
+    Icon: Database,
   },
 ] as const;
 
-export function settingsSectionFromUrl(value: string | null) {
-  return settingsSections.find(({ id }) => id === value)?.id;
+const allSettingsSectionIds: readonly SettingsSection[] = [
+  "general",
+  "appearance",
+  "archived-chats",
+  "configuration",
+  "models",
+  "browser",
+  "web-search",
+  "skills",
+  "subagents",
+  "plugins",
+];
+
+export function settingsSectionFromUrl(
+  value: string | null,
+): SettingsSection | undefined {
+  const matched = allSettingsSectionIds.find((id) => id === value);
+  if (!matched) return undefined;
+  if (matched === "appearance" || matched === "configuration") {
+    return "general";
+  }
+  return matched;
+}
+
+function normalizeModalSection(
+  entry: SettingsSection | "credentials",
+): ModalSettingsSection {
+  return entry === "credentials" || entry === "models" ? "models" : "general";
 }
 
 export function ProviderSettingsPage({
@@ -166,7 +154,7 @@ export function ProviderSettingsPage({
   preferences,
   workspaces = [],
   onRestoreSession,
-  capabilities,
+  capabilities: _capabilities,
   setupBusy: sessionBusy,
   setupBlockedReason,
   plan,
@@ -207,203 +195,143 @@ export function ProviderSettingsPage({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
+  const copy = useSettingsCopy();
   const setupBusy = sessionBusy || Boolean(setupBlockedReason);
   const closeButton = useRef<HTMLButtonElement>(null);
   const tabs = useRef<HTMLDivElement>(null);
-  const [search, setSearch] = useState("");
-  const [section, setSection] = useState<SettingsSection>(
-    entry === "credentials" ? "models" : entry,
+  const previousNavigationFocusRef = useRef<HTMLElement | null>(null);
+  const wasPendingNavigationRef = useRef(false);
+  const [narrowNav, setNarrowNav] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      (window.matchMedia?.("(max-width: 767px)").matches ?? false),
   );
+  const [section, setSection] = useState<ModalSettingsSection>(() =>
+    normalizeModalSection(entry),
+  );
+  const [search, setSearch] = useState<string | null>(null);
+  const [reveal, setReveal] = useState<{ group: string } | undefined>(() =>
+    entry === "archived-chats" ? { group: "data" } : undefined,
+  );
+  const searchInput = useRef<HTMLInputElement>(null);
+  const searchTrigger = useRef<HTMLButtonElement>(null);
+  const initialSectionRef = useRef(section);
   const [modelsVisited, setModelsVisited] = useState(
     entry === "credentials" || entry === "models",
   );
-  const [setupPending, setSetupPending] = useState(false);
-  const [setupSubmitted, setSetupSubmitted] = useState(false);
-  const [setupSection, setSetupSection] = useState<SettingsSection>("general");
-  const setupRefreshPending = useRef(false);
-  const setupObservedBusy = useRef(false);
-  const setupRefreshTimer = useRef(0);
-  const [preferencePending, setPreferencePending] = useState(false);
-  const preferenceInFlight = useRef(false);
-  const [preferencesSaved, setPreferencesSaved] = useState(false);
-  const [setupError, setSetupError] = useState<string | null>(null);
   const [modelDraftDirty, setModelDraftDirty] = useState(false);
   const [modelSaving, setModelSaving] = useState(false);
   const [pendingNavigation, setPendingNavigation] = useState<{
     kind: "close" | "runtime";
   } | null>(null);
   const saving = modelSaving;
-  const setupBaseline = useRef<string | undefined>(undefined);
-  const planBlocked = plan !== undefined && plan !== "inactive";
-  const setupDisabled =
-    setupPending || setupBusy || planBlocked || planSelectionPending;
-  const currentOutcome =
-    (setupSubmitted && setupSection !== section) ||
-    (!setupSubmitted &&
-      (section === "skills" ||
-        section === "plugins" ||
-        section === "web-search"))
-      ? undefined
-      : !setupSubmitted || setupOutcome?.requestId !== setupBaseline.current
-        ? setupOutcome
-        : undefined;
+
   const {
     catalog,
-    error: catalogError,
+    catalogError,
     refresh,
-    updateSetup,
-  } = useSettingsCatalog(
-    sessionId,
-    currentModel ? `${currentModel.provider}/${currentModel.id}` : "",
-    JSON.stringify(preferences),
-  );
-  const setupNeedsAttention =
-    currentOutcome !== undefined &&
-    ["failed", "cancelled", "unconfirmed"].includes(currentOutcome.status);
-  useEffect(() => {
-    closeButton.current?.focus();
-  }, []);
-  useEffect(() => {
-    if (!setupSubmitted) return;
-    if (
-      currentOutcome &&
-      currentOutcome.status !== "pending" &&
-      setupRefreshPending.current
-    ) {
-      setupRefreshPending.current = false;
-      setupObservedBusy.current = false;
-      window.clearTimeout(setupRefreshTimer.current);
-      void refresh();
-      void onPreferencesChanged();
-      return;
-    }
-    if (setupBusy) {
-      setupObservedBusy.current = true;
-      return;
-    }
-    if (!setupObservedBusy.current || !setupRefreshPending.current) return;
-    setupRefreshPending.current = false;
-    setupObservedBusy.current = false;
-    window.clearTimeout(setupRefreshTimer.current);
-    void refresh();
-    void onPreferencesChanged();
-  }, [
-    onPreferencesChanged,
-    refresh,
-    setupBusy,
+    setupPending,
     setupSubmitted,
+    setupSection,
+    preferencePending,
+    preferencesSaved,
+    setupError,
+    setSetupError,
+    planBlocked,
     currentOutcome,
-  ]);
-  useEffect(() => () => window.clearTimeout(setupRefreshTimer.current), []);
+    setupNeedsAttention,
+    configureOpenPi,
+    updateWebPreferences,
+  } = useSettingsSetupController<ModalSettingsSection>({
+    sessionId,
+    currentModel,
+    preferences,
+    activeSection: section,
+    setupBusy,
+    plan,
+    planSelectionPending,
+    setupOutcome,
+    onConfigureOpenPi,
+    onPreferencesChanged,
+  });
 
-  const configureOpenPi = async (request: string) => {
-    setPreferencesSaved(false);
-    if (setupDisabled) return false;
-    setupBaseline.current = setupOutcome?.requestId;
-    setSetupSection(section);
-    setSetupPending(true);
-    setSetupSubmitted(false);
-    setupRefreshPending.current = false;
-    setupObservedBusy.current = false;
-    window.clearTimeout(setupRefreshTimer.current);
-    setSetupError(null);
-    try {
-      const accepted = await onConfigureOpenPi(request);
-      if (!accepted) {
-        setSetupError(t("setupRequestFailed"));
-      } else {
-        setSetupSubmitted(true);
-        setupRefreshPending.current = true;
-        setupRefreshTimer.current = window.setTimeout(() => {
-          if (!setupRefreshPending.current || setupObservedBusy.current) return;
-          setupRefreshPending.current = false;
-          setupObservedBusy.current = false;
-          refresh();
-          void onPreferencesChanged();
-        }, 2_000);
-      }
-      return accepted;
-    } catch (reason) {
-      setSetupPending(false);
-      setSetupError(
-        reason instanceof Error ? reason.message : t("setupRequestFailed"),
-      );
-      return false;
-    } finally {
-      setSetupPending(false);
+  useEffect(() => {
+    const activeTab = tabs.current?.querySelector<HTMLButtonElement>(
+      `#settings-tab-${initialSectionRef.current}`,
+    );
+    (activeTab ?? closeButton.current)?.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    const media = window.matchMedia?.("(max-width: 767px)");
+    if (!media) return;
+    const sync = () => setNarrowNav(media.matches);
+    sync();
+    media.addEventListener("change", sync);
+    return () => media.removeEventListener("change", sync);
+  }, []);
+
+  useEffect(() => {
+    if (pendingNavigation) {
+      wasPendingNavigationRef.current = true;
+      return;
     }
-  };
+    if (!wasPendingNavigationRef.current) return;
+    wasPendingNavigationRef.current = false;
+    const target = previousNavigationFocusRef.current;
+    previousNavigationFocusRef.current = null;
+    const frame = window.requestAnimationFrame(() => {
+      if (target && target.isConnected) target.focus({ preventScroll: true });
+      else closeButton.current?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [pendingNavigation]);
 
-  const reloadResources = async () => {
-    if (setupDisabled || !catalog?.sessionPath)
-      throw new Error(t("resourceReloadFailed"));
-    setSetupPending(true);
-    try {
-      await new WebClient().reloadSettingsResources(
-        sessionId,
-        catalog.sessionPath,
-      );
-      refresh();
-      void onPreferencesChanged();
-    } finally {
-      setSetupPending(false);
-    }
-  };
-
-  const updateWebPreferences = async (patch: WebSettingsPreferencesPatch) => {
-    if (preferenceInFlight.current || !catalog) return false;
-    preferenceInFlight.current = true;
-    setPreferencePending(true);
-    setPreferencesSaved(false);
-    setSetupError(null);
-    try {
-      const result = await new WebClient().savePreferences(patch);
-      updateSetup(result.setup);
-      setPreferencesSaved(true);
-      void onPreferencesChanged();
-      return true;
-    } catch {
-      setSetupError(t("settingsPreferencesSaveFailed"));
-      return false;
-    } finally {
-      preferenceInFlight.current = false;
-      setPreferencePending(false);
-    }
-  };
-
-  const selectSection = (next: SettingsSection) => {
+  const query = search?.trim().toLocaleLowerCase() ?? "";
+  const matches = (text: string) => text.toLocaleLowerCase().includes(query);
+  const group = query && findGeneralSetting(query, t, copy);
+  const visibleSections = modalSections.filter(({ id }) =>
+    id === "models"
+      ? matches(t("modelSettings")) || matches(t("modelDefaultTitle"))
+      : matches(copy.generalNav) || group,
+  );
+  const searching = search !== null;
+  useEffect(() => {
+    if (searching) searchInput.current?.focus();
+  }, [searching]);
+  const selectSection = (next: ModalSettingsSection) => {
     if (saving) return;
     setSection(next);
-    setSearch("");
+    if (searching) setSearch("");
+    if (next === "general" && group) setReveal({ group });
     if (next === "models") setModelsVisited(true);
     setSetupError(null);
   };
-  useEffect(() => {
-    const url = new URL(window.location.href);
-    url.searchParams.set("settings", section);
-    window.history.replaceState(window.history.state, "", url);
-  }, [section]);
-  const visibleSections = settingsSections.filter(({ label, terms }) =>
-    [label, ...terms].some((key) =>
-      t(key)
-        .normalize("NFKC")
-        .toLocaleLowerCase()
-        .includes(search.trim().normalize("NFKC").toLocaleLowerCase()),
-    ),
-  );
+
+  useSettingsLocation(section);
+
   const navigate = (
     target: NonNullable<typeof pendingNavigation>,
     discard = false,
   ) => {
     if (saving) return;
     if (modelDraftDirty && !discard) {
+      previousNavigationFocusRef.current =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
       setPendingNavigation(target);
       return;
     }
+    wasPendingNavigationRef.current = false;
+    previousNavigationFocusRef.current = null;
     setPendingNavigation(null);
     if (target.kind === "runtime") onOpenRuntimeStatus();
     else onClose();
   };
+
+  const sectionLabel = (id: ModalSettingsSection) =>
+    id === "general" ? copy.generalNav : t("modelSettings");
 
   return (
     <Dialog
@@ -418,148 +346,158 @@ export function ProviderSettingsPage({
         if (!open && !pendingNavigation) navigate({ kind: "close" });
       }}
     >
-      <section className="provider-settings-surface">
-        <aside className="provider-settings-sidebar">
-          <header className="provider-settings-header">
-            <strong className="provider-settings-title">{t("settings")}</strong>
-            <select
-              className="provider-settings-mobile-picker"
-              aria-label={t("settingsNavigation")}
-              disabled={saving}
-              value={section}
-              onChange={(event) => {
-                const next = settingsSections.find(
-                  ({ id }) => id === event.target.value,
-                );
-                if (next) selectSection(next.id);
-              }}
-            >
-              {settingsSections.map(({ id, label }) => (
-                <option key={id} value={id}>
-                  {t(label)}
-                </option>
-              ))}
-            </select>
-          </header>
-          <label className="provider-settings-search">
-            <Search aria-hidden="true" />
-            <input
-              type="search"
-              aria-label={t("settingsSearch")}
-              placeholder={t("settingsSearch")}
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              disabled={saving}
-            />
-            {search && (
-              <button
-                type="button"
-                aria-label={t("settingsClearSearch")}
-                onClick={() => setSearch("")}
-              >
-                <X aria-hidden="true" />
-              </button>
-            )}
-          </label>
+      <section className="provider-settings-surface dsh-settings-grid">
+        <div className="dsh-settings-title-cell">
+          <strong className="provider-settings-title">{t("settings")}</strong>
+        </div>
+
+        <header className="dsh-settings-header-cell">
           <div
-            className="provider-settings-navigation"
-            ref={tabs}
-            aria-label={t("settingsNavigation")}
-            role="tablist"
-            aria-orientation="vertical"
+            className={
+              searching
+                ? "dsh-settings-header-actions dsh-settings-search"
+                : "dsh-settings-header-actions"
+            }
           >
-            {["settingsPersonal", "settingsAgent", "settingsIntegrations"].map(
-              (group) => (
-                <div className="provider-settings-nav-group" key={group}>
-                  {visibleSections.some((item) => item.group === group) && (
-                    <p>{t(group)}</p>
-                  )}
-                  {visibleSections
-                    .filter((item) => item.group === group)
-                    .map(({ id, label, Icon }) => (
-                      <button
-                        key={id}
-                        type="button"
-                        role="tab"
-                        disabled={saving}
-                        id={`settings-tab-${id}`}
-                        tabIndex={
-                          section === id ||
-                          (!visibleSections.some(
-                            (item) => item.id === section,
-                          ) &&
-                            visibleSections[0]?.id === id)
-                            ? 0
-                            : -1
-                        }
-                        aria-selected={section === id}
-                        aria-controls={`settings-panel-${id}`}
-                        className="provider-settings-tab"
-                        title={t(label)}
-                        onClick={() => selectSection(id)}
-                        onKeyDown={(event) => {
-                          if (
-                            event.altKey ||
-                            event.ctrlKey ||
-                            event.metaKey ||
-                            event.nativeEvent.isComposing
-                          )
-                            return;
-                          const index = visibleSections.findIndex(
-                            (item) => item.id === id,
-                          );
-                          const next =
-                            event.key === "Home"
-                              ? 0
-                              : event.key === "End"
-                                ? visibleSections.length - 1
-                                : event.key === "ArrowDown" ||
-                                    event.key === "ArrowRight"
-                                  ? (index + 1) % visibleSections.length
-                                  : event.key === "ArrowUp" ||
-                                      event.key === "ArrowLeft"
-                                    ? (index + visibleSections.length - 1) %
-                                      visibleSections.length
-                                    : undefined;
-                          if (next === undefined) return;
-                          event.preventDefault();
-                          const target = visibleSections[next]!.id;
-                          selectSection(target);
-                          tabs.current
-                            ?.querySelector<HTMLButtonElement>(
-                              `#settings-tab-${target}`,
-                            )
-                            ?.focus();
-                        }}
-                      >
-                        <Icon aria-hidden="true" />
-                        <span>{t(label)}</span>
-                      </button>
-                    ))}
-                </div>
-              ),
-            )}
-            {visibleSections.length === 0 && (
-              <p className="provider-settings-no-results" role="status">
-                {t("settingsNoResults")}
-              </p>
-            )}
+            {searching ? (
+              <>
+                <Search aria-hidden="true" />
+                <input
+                  ref={searchInput}
+                  type="search"
+                  aria-label={t("settingsSearch")}
+                  placeholder={t("settingsSearch")}
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return;
+                    if (e.key === "Enter" && visibleSections.length === 1) {
+                      e.preventDefault();
+                      selectSection(visibleSections[0].id);
+                    } else if (e.key === "Escape") {
+                      e.stopPropagation();
+                      e.preventDefault();
+                      setSearch(null);
+                      requestAnimationFrame(() =>
+                        searchTrigger.current?.focus(),
+                      );
+                    }
+                  }}
+                />
+              </>
+            ) : null}
+            <button
+              type="button"
+              ref={searchTrigger}
+              aria-label={
+                searching ? t("settingsClearSearch") : t("settingsSearch")
+              }
+              title={searching ? t("settingsClearSearch") : t("settingsSearch")}
+              className="icon-button dsh-settings-header-action"
+              onClick={() => setSearch(searching ? null : "")}
+            >
+              {searching ? (
+                <X aria-hidden="true" />
+              ) : (
+                <Search aria-hidden="true" />
+              )}
+            </button>
           </div>
           <button
             ref={closeButton}
             type="button"
-            className="icon-button provider-settings-close"
+            className="icon-button dsh-settings-header-action dsh-settings-close-btn"
             aria-label={t("close")}
             disabled={saving}
             title={saving ? t("savingSettings") : t("close")}
             onClick={() => navigate({ kind: "close" })}
           >
-            <X />
+            <X aria-hidden="true" />
           </button>
-        </aside>
+        </header>
 
-        <div className="provider-settings-body">
-          {planBlocked && section !== "browser" && (
+        <nav
+          className="dsh-settings-nav-cell"
+          aria-label={t("settingsNavigation")}
+        >
+          <div
+            className="dsh-settings-nav-list provider-settings-navigation"
+            ref={tabs}
+            role="tablist"
+            aria-label={t("settingsNavigation")}
+            aria-orientation={narrowNav ? "horizontal" : "vertical"}
+          >
+            {visibleSections.length === 0 && (
+              <span className="dsh-settings-empty" role="status">
+                {t("settingsNoResults")}
+              </span>
+            )}
+            {visibleSections.map(({ id, Icon }, index) => {
+              const label = sectionLabel(id);
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  disabled={saving}
+                  id={`settings-tab-${id}`}
+                  tabIndex={
+                    section === id || visibleSections.length === 1 ? 0 : -1
+                  }
+                  aria-selected={section === id}
+                  aria-controls={`settings-panel-${id}`}
+                  className={`provider-settings-tab dsh-settings-nav-item${section === id ? " is-active" : ""}`}
+                  title={label}
+                  onClick={() => selectSection(id)}
+                  onFocus={(event) => {
+                    event.currentTarget.scrollIntoView?.({
+                      block: "nearest",
+                      inline: "nearest",
+                    });
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      event.altKey ||
+                      event.ctrlKey ||
+                      event.metaKey ||
+                      event.nativeEvent.isComposing
+                    )
+                      return;
+                    const next =
+                      event.key === "Home"
+                        ? 0
+                        : event.key === "End"
+                          ? visibleSections.length - 1
+                          : event.key === "ArrowDown" ||
+                              event.key === "ArrowRight"
+                            ? (index + 1) % visibleSections.length
+                            : event.key === "ArrowUp" ||
+                                event.key === "ArrowLeft"
+                              ? (index + visibleSections.length - 1) %
+                                visibleSections.length
+                              : undefined;
+                    if (next === undefined) return;
+                    event.preventDefault();
+                    const target = visibleSections[next]?.id;
+                    if (!target) return;
+                    selectSection(target);
+                    tabs.current
+                      ?.querySelector<HTMLButtonElement>(
+                        `#settings-tab-${target}`,
+                      )
+                      ?.focus();
+                  }}
+                >
+                  <Icon aria-hidden="true" />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+
+        <div className="dsh-settings-options-cell provider-settings-body">
+          {planBlocked && (
             <div className="settings-plan-notice" role="status">
               <span>{t(setupBusy ? "setupPlanBusy" : "setupPlanBlocked")}</span>
               <Button
@@ -573,104 +511,22 @@ export function ProviderSettingsPage({
           )}
           <div className="provider-settings-main">
             <div
-              id="settings-panel-configuration"
-              aria-labelledby="settings-tab-configuration"
-              aria-label={t("configurationSettings")}
-              role="tabpanel"
-              hidden={section !== "configuration"}
-            >
-              {section === "configuration" && (
-                <ConfigurationSettingsPanel
-                  catalog={catalog}
-                  error={catalogError}
-                  pending={
-                    setupDisabled ||
-                    (setupSubmitted &&
-                      setupSection === "configuration" &&
-                      (!currentOutcome || currentOutcome.status === "pending"))
-                  }
-                  preferencePending={preferencePending}
-                  onConfigure={configureOpenPi}
-                  onUpdatePreferences={updateWebPreferences}
-                  onRefresh={refresh}
-                  onOpenRuntimeStatus={() => navigate({ kind: "runtime" })}
-                />
-              )}
-            </div>
-            <div
-              id="settings-panel-appearance"
-              aria-labelledby="settings-tab-appearance"
-              aria-label={t("appearance")}
-              role="tabpanel"
-              hidden={section !== "appearance"}
-            >
-              <AppearanceSettingsPanel
-                catalog={catalog}
-                theme={theme}
-                pending={preferencePending}
-                error={catalogError}
-                onRefresh={refresh}
-                onUpdatePreferences={updateWebPreferences}
-              />
-            </div>
-            <div
-              id="settings-panel-archived-chats"
-              aria-labelledby="settings-tab-archived-chats"
-              aria-label={t("settingsArchivedChats")}
-              role="tabpanel"
-              hidden={section !== "archived-chats"}
-            >
-              {section === "archived-chats" && (
-                <ArchivedChatsSettingsPanel
-                  workspaces={workspaces}
-                  onRestore={onRestoreSession ?? (async () => false)}
-                />
-              )}
-            </div>
-            <div
-              id="settings-panel-web-search"
-              aria-labelledby="settings-tab-web-search"
-              aria-label={t("webSearchSettings")}
-              role="tabpanel"
-              hidden={section !== "web-search"}
-            >
-              {section === "web-search" && (
-                <WebSearchSettingsPanel
-                  catalog={catalog}
-                  error={catalogError}
-                  pending={setupDisabled}
-                  onConfigure={configureOpenPi}
-                  onRefresh={refresh}
-                />
-              )}
-            </div>
-            <div
-              id="settings-panel-browser"
-              aria-labelledby="settings-tab-browser"
-              aria-label={t("browserSettings")}
-              role="tabpanel"
-              hidden={section !== "browser"}
-            >
-              {section === "browser" && (
-                <BrowserSettingsPanel
-                  onConfigure={configureOpenPi}
-                  setupPending={setupDisabled}
-                />
-              )}
-            </div>
-            <div
               id="settings-panel-general"
               aria-labelledby="settings-tab-general"
-              aria-label={t("generalSettings")}
+              aria-label={copy.generalNav}
               role="tabpanel"
               hidden={section !== "general"}
             >
               <GeneralSettingsPanel
+                reveal={reveal}
                 catalog={catalog}
                 error={catalogError}
                 currentModel={currentModel}
                 thinkingLevel={thinkingLevel}
                 cwd={cwd}
+                theme={theme}
+                workspaces={workspaces}
+                onRestoreSession={onRestoreSession}
                 setupPending={setupPending || setupBusy}
                 preferencePending={preferencePending || !catalog}
                 setupBusy={setupBusy}
@@ -710,62 +566,6 @@ export function ProviderSettingsPage({
                 />
               )}
             </section>
-
-            <div
-              id="settings-panel-skills"
-              aria-labelledby="settings-tab-skills"
-              aria-label={t("skillsSettings")}
-              role="tabpanel"
-              hidden={section !== "skills"}
-            >
-              <SkillsSettingsPanel
-                key={sessionId}
-                catalog={catalog}
-                error={catalogError}
-                onRefresh={refresh}
-                setupPending={setupDisabled}
-                onConfigure={configureOpenPi}
-                onReload={reloadResources}
-              />
-            </div>
-
-            <div
-              id="settings-panel-subagents"
-              aria-labelledby="settings-tab-subagents"
-              aria-label={t("subagentsSettings")}
-              role="tabpanel"
-              hidden={section !== "subagents"}
-            >
-              <SubagentsSettingsPanel
-                catalog={catalog}
-                error={catalogError}
-                currentModel={currentModel}
-                models={models}
-                activity={capabilities?.subagents}
-                setupPending={setupPending || setupBusy}
-                setupBlocked={planBlocked || planSelectionPending}
-                onConfigure={configureOpenPi}
-                onRefresh={refresh}
-              />
-            </div>
-
-            <div
-              id="settings-panel-plugins"
-              aria-labelledby="settings-tab-plugins"
-              aria-label={t("pluginsSettings")}
-              role="tabpanel"
-              hidden={section !== "plugins"}
-            >
-              <PluginsSettingsPanel
-                key={sessionId}
-                catalog={catalog}
-                error={catalogError}
-                onRefresh={refresh}
-                setupPending={setupDisabled}
-                onConfigure={configureOpenPi}
-                onReload={reloadResources}
-              />
-            </div>
           </div>
           {interaction}
           {setupError && (
@@ -797,24 +597,11 @@ export function ProviderSettingsPage({
                 role={currentOutcome?.status === "failed" ? "alert" : "status"}
               >
                 {currentOutcome
-                  ? t(
-                      (section === "skills" ||
-                        section === "plugins" ||
-                        section === "web-search") &&
-                        ["unconfirmed", "saved", "unchanged"].includes(
-                          currentOutcome.status,
-                        )
-                        ? "resourceRequestFinished"
-                        : `setupOutcome_${currentOutcome.status}`,
-                    )
+                  ? t(`setupOutcome_${currentOutcome.status}`)
                   : t(
                       setupBusy
                         ? "setupRequestRunning"
-                        : section === "skills" ||
-                            section === "plugins" ||
-                            section === "web-search"
-                          ? "resourceRequestSubmitted"
-                          : "setupRequestAccepted",
+                        : "setupRequestAccepted",
                     )}
                 {currentOutcome?.error && <p>{currentOutcome.error}</p>}
               </div>

@@ -137,9 +137,41 @@ it("keeps choices as drafts, permits revision and submits only from explicit rev
   expect(settled).toHaveBeenCalledWith({ state: "answered" });
 });
 
-it("dismisses without leaking draft answers", async () => {
+it.each(["editing", "reviewing"])(
+  "protects the entire answer set when closing while %s",
+  async (phase) => {
+    const { answer } = setup();
+    if (phase === "reviewing") chooseFirst();
+    else fireEvent.click(screen.getByRole("radio", { name: /完整交互/ }));
+    const close = screen.getByRole("button", { name: "关闭提问，不提交答案" });
+    fireEvent.click(close);
+    expect(answer).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "继续填写" }));
+    if (phase === "reviewing") {
+      expect(screen.getByText("保持现有主题")).toBeTruthy();
+      expect(screen.getByText("桌面与手机")).toBeTruthy();
+    } else {
+      expect(
+        screen.getByRole<HTMLInputElement>("radio", { name: /完整交互/ })
+          .checked,
+      ).toBe(true);
+    }
+    fireEvent.click(
+      phase === "reviewing"
+        ? close
+        : screen.getByRole("button", { name: "放弃全部回答" }),
+    );
+    expect(answer).not.toHaveBeenCalled();
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: "确认放弃全部回答" })),
+    );
+    expect(answer).toHaveBeenCalledOnce();
+    expect(answer.mock.calls[0]![1]).toBeNull();
+  },
+);
+
+it("dismisses an untouched question without an extra prompt", async () => {
   const { answer } = setup();
-  fireEvent.click(screen.getByRole("radio", { name: /完整交互/ }));
   await act(async () =>
     fireEvent.click(
       screen.getByRole("button", { name: "关闭提问，不提交答案" }),

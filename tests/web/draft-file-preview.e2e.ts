@@ -1,3 +1,4 @@
+import { expectPrompt } from "./composer-browser.ts";
 import { expect, test } from "@playwright/test";
 import { createAttachmentHost } from "./file-formats-e2e-support.ts";
 
@@ -53,7 +54,7 @@ test("a file preview closes when an accepted in-flight upload consumes its draft
     await expect.poll(() => fixture.prompts.length).toBe(1);
     await expect(dialog).toBeHidden();
     await expect(page.locator(".composer-file-attachment")).toHaveCount(0);
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     // The modal has closed before ordinary sidebar navigation is possible.
     await page
       .locator(".session-row")
@@ -62,7 +63,7 @@ test("a file preview closes when an accepted in-flight upload consumes its draft
       .first()
       .click();
     await expect(input).toBeEnabled();
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     await page
       .locator(".session-row")
       .filter({ has: page.locator(".session-title", { hasText: "Formats A" }) })

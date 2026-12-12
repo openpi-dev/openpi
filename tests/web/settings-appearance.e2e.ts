@@ -170,6 +170,74 @@ async function installSettingsFixture(page: Page) {
   };
 }
 
+test("settings search reveals the requested control inside a narrow viewport", async ({
+  page,
+}) => {
+  const { posts } = await installSettingsFixture(page);
+  await page.setViewportSize({ width: 320, height: 680 });
+  await page.goto("/?settings=general");
+  const dialog = page.getByRole("dialog", { name: "设置", exact: true });
+  const trigger = dialog.getByRole("button", { name: "搜索设置" });
+  await trigger.click();
+  const search = dialog.getByRole("searchbox", { name: "搜索设置" });
+  const find = async (label: string) => {
+    await search.fill(label);
+    await search.press("Enter");
+    await expect(search).toHaveValue("");
+  };
+  await find("代码字号");
+  await expect(
+    dialog.getByRole("spinbutton", { name: "代码字号", exact: true }),
+  ).toBeInViewport({ ratio: 1 });
+  await find("聊天内容宽度");
+  await expect(
+    dialog.getByRole("slider", { name: "聊天内容宽度", exact: true }),
+  ).toBeInViewport({ ratio: 1 });
+  await find("终端字号");
+  await expect(
+    dialog.getByRole("spinbutton", { name: "终端字号", exact: true }),
+  ).toBeInViewport({ ratio: 1 });
+  await search.press("Escape");
+  await expect(trigger).toBeFocused();
+  await expect(dialog).toBeVisible();
+  expect(posts).toEqual([]);
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await expect(page.getByRole("button", { name: "打开侧边栏" })).toBeFocused();
+});
+
+test("closing settings returns focus unless the user already selected another control", async ({
+  page,
+}) => {
+  await installSettingsFixture(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/?settings=general");
+  const dialog = page.getByRole("dialog", { name: "设置", exact: true });
+  const close = dialog.getByRole("button", { name: "关闭", exact: true });
+  const trigger = page.getByRole("button", { name: "设置", exact: true });
+  await close.click();
+  await expect(trigger).toBeFocused();
+
+  await trigger.click();
+  // Move focus in the first instant the inert shell becomes interactive again.
+  await dialog.evaluate((node) => {
+    const observer = new MutationObserver(() => {
+      if (node.isConnected) return;
+      observer.disconnect();
+      document
+        .querySelector<HTMLElement>('[data-pane-resizer="left"]')
+        ?.focus();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  });
+  await close.click();
+  await expect(dialog).toBeHidden();
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+  );
+  await expect(page.locator('[data-pane-resizer="left"]')).toBeFocused();
+});
+
 test("settings shell, hover/focus, mode previews, menus and disclosure follow the reference state table", async ({
   page,
 }, testInfo) => {
@@ -178,28 +246,34 @@ test("settings shell, hover/focus, mode previews, menus and disclosure follow th
   await page.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
   await page.goto("/?settings=appearance");
   const dialog = page.getByRole("dialog", { name: "设置", exact: true });
+  const modes = dialog.getByRole("group", { name: "模式", exact: true });
   await expect(
-    dialog.getByRole("heading", { name: "外观", exact: true }),
+    dialog.getByRole("heading", { name: "通用设置", exact: true }),
   ).toBeVisible();
-  await expect(
-    dialog.getByRole("radiogroup", { name: "模式", exact: true }),
-  ).toBeVisible();
-  await expect(
-    dialog
-      .getByRole("radiogroup", { name: "模式", exact: true })
-      .getByRole("radio"),
-  ).toHaveCount(3);
+  await expect(modes).toBeVisible();
+  await expect(modes.getByRole("button")).toHaveCount(3);
+  await expect(modes.getByRole("button", { name: "跟随系统" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
   await expect(dialog.getByRole("slider")).toHaveCount(0);
-  const font = dialog.getByRole("button", { name: "字体", exact: true });
-  await expect(font).toHaveText("Codex 默认");
+  await dialog.getByRole("button", { name: "更多字体设置" }).click();
+  const font = dialog.getByRole("button", { name: "正文字体", exact: true });
+  await expect(font).toHaveText("默认");
   await font.click();
   await expect(
-    page.getByRole("menuitem", { name: "Codex 默认", exact: true }),
+    page.getByRole("menuitem", { name: "默认", exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("menuitem", { name: "系统", exact: true }),
   ).toHaveCount(0);
   await page.keyboard.press("Escape");
+  const advanced = dialog.getByRole("button", {
+    name: "高级外观",
+    exact: true,
+  });
+  await advanced.click();
+  await expect(advanced).toHaveAttribute("aria-expanded", "true");
   await page.emulateMedia({ colorScheme: "dark" });
   await expect(
     dialog.getByRole("textbox", { name: "背景", exact: true }),
@@ -208,43 +282,41 @@ test("settings shell, hover/focus, mode previews, menus and disclosure follow th
   await expect(
     dialog.getByRole("textbox", { name: "背景", exact: true }),
   ).toHaveValue("#FFFFFF");
-  const geometry = await page.evaluate(() => {
-    const sidebar = document
-      .querySelector(".provider-settings-sidebar")!
-      .getBoundingClientRect();
-    const content = document
-      .querySelector(".settings-appearance-panel")!
-      .getBoundingClientRect();
-    const previews = [
-      ...document.querySelectorAll(".appearance-mode-preview"),
-    ].map((node) => {
-      const box = node.getBoundingClientRect();
-      return { ratio: box.width / box.height, top: box.top };
-    });
-    return {
-      sidebarWidth: sidebar.width,
-      contentWidth: content.width,
-      previews,
-    };
-  });
-  expect(geometry.sidebarWidth).toBe(240);
-  expect(geometry.contentWidth).toBe(768);
-  for (const preview of geometry.previews) {
-    expect(preview.ratio).toBeCloseTo(4 / 3, 1);
-    expect(preview.top).toBe(geometry.previews[0]!.top);
+  const box = await dialog.boundingBox();
+  expect(box).toMatchObject({ width: 824, height: 800 });
+  const nav = await dialog.getByRole("navigation").boundingBox();
+  expect(nav?.width).toBe(212);
+  const content = await dialog
+    .locator(".dsh-settings-options-cell")
+    .boundingBox();
+  expect(content?.width).toBe(612);
+  const previews = await modes.getByRole("button").evaluateAll((nodes) =>
+    nodes.map((node) => {
+      const { width, height, x, y } = node.getBoundingClientRect();
+      return { width, height, x, y };
+    }),
+  );
+  for (const [index, preview] of previews.entries()) {
+    expect(preview.width).toBeCloseTo(previews[0]!.width, 0);
+    expect(preview.height).toBe(84);
+    expect(preview.y).toBe(previews[0]!.y);
+    if (index)
+      expect(
+        preview.x - previews[index - 1]!.x - previews[index - 1]!.width,
+      ).toBeCloseTo(8, 0);
   }
-  const general = dialog.getByRole("tab", { name: "常规", exact: true });
-  const background = await general.evaluate(
+  const models = dialog.getByRole("tab", { name: "模型", exact: true });
+  const background = await models.evaluate(
     (node) => getComputedStyle(node).backgroundColor,
   );
-  await general.hover();
+  await models.hover();
   expect(
-    await general.evaluate((node) => getComputedStyle(node).backgroundColor),
+    await models.evaluate((node) => getComputedStyle(node).backgroundColor),
   ).not.toBe(background);
-  await general.focus();
+  await models.focus();
   await page.keyboard.press("ArrowDown");
   await expect(
-    dialog.getByRole("tab", { name: "外观", exact: true }),
+    dialog.getByRole("tab", { name: "通用设置", exact: true }),
   ).toBeFocused();
   const themes = dialog.getByRole("radiogroup", { name: "主题", exact: true });
   await expect(themes.getByRole("radio")).toHaveCount(4);
@@ -253,9 +325,6 @@ test("settings shell, hover/focus, mode previews, menus and disclosure follow th
   await expect(mist).toBeFocused();
   await page.keyboard.press("Space");
   await expect(mist).toBeChecked();
-  const advanced = dialog.getByRole("button", { name: "高级", exact: true });
-  await advanced.click();
-  await expect(advanced).toHaveAttribute("aria-expanded", "true");
   await expect(
     dialog.getByRole("slider", { name: "聊天内容宽度", exact: true }),
   ).toBeVisible();
@@ -271,12 +340,14 @@ test("palette preview cards save, survive reload, and retain the previous palett
 }) => {
   const fixture = await installSettingsFixture(page);
   await page.goto("/?settings=appearance");
+  await page.getByRole("button", { name: "高级外观", exact: true }).click();
   const themes = page.getByRole("radiogroup", { name: "主题", exact: true });
   const mist = themes.getByRole("radio", { name: "雾青", exact: true });
   await mist.click();
   await expect(mist).toBeChecked();
   expect(fixture.posts.at(-1)).toEqual({ appearance: { palette: "mist" } });
   await page.reload();
+  await page.getByRole("button", { name: "高级外观", exact: true }).click();
   await expect(mist).toBeChecked();
   fixture.failNextWrite();
   const rose = themes.getByRole("radio", { name: "蔷薇", exact: true });
@@ -294,6 +365,7 @@ test("appearance import applies canonical tokens and font, survives reload, and 
   const fixture = await installSettingsFixture(page);
   await page.goto("/?settings=appearance");
   const dialog = page.getByRole("dialog", { name: "设置", exact: true });
+  await page.getByRole("button", { name: "高级外观", exact: true }).click();
   await dialog.getByRole("button", { name: "导入主题", exact: true }).click();
   const importer = page.getByRole("dialog", { name: "导入主题", exact: true });
   await importer.getByRole("textbox").fill(
@@ -313,35 +385,49 @@ test("appearance import applies canonical tokens and font, survives reload, and 
   await expect(importer).toBeHidden();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await expect(
-    dialog.getByRole("radio", { name: "深色", exact: true }),
-  ).toBeChecked();
-  expect(
-    await dialog.evaluate((node) => getComputedStyle(node).backgroundColor),
-  ).toBe("rgb(23, 33, 43)");
-  expect(
-    await dialog.evaluate((node) => getComputedStyle(node).fontFamily),
-  ).toContain("Georgia");
+    dialog.getByRole("button", { name: "深色", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  const checkImportedTheme = async () => {
+    await expect(page.locator(".conversation-shell")).toHaveCSS(
+      "background-color",
+      "rgb(23, 33, 43)",
+    );
+    // DSH renders the dialog on the raised layer. Resolve its six percent
+    // foreground tint in the browser so CSS color serialization can vary.
+    const { actual, raised } = await dialog.evaluate((node) => {
+      const sample = document.createElement("span");
+      sample.style.backgroundColor = "color-mix(in srgb, #f2f5f8 6%, #17212b)";
+      node.append(sample);
+      const raised = getComputedStyle(sample).backgroundColor;
+      sample.remove();
+      return { actual: getComputedStyle(node).backgroundColor, raised };
+    });
+    expect(actual).toBe(raised);
+    expect(
+      await dialog.evaluate((node) => getComputedStyle(node).fontFamily),
+    ).toContain("Georgia");
+  };
+  await checkImportedTheme();
   expect(fixture.posts).toHaveLength(1);
   await page.reload();
   await expect(
-    dialog.getByRole("heading", { name: "外观", exact: true }),
+    dialog.getByRole("heading", { name: "通用设置", exact: true }),
   ).toBeVisible();
   await expect(
-    dialog.getByRole("radio", { name: "深色", exact: true }),
-  ).toBeChecked();
+    dialog.getByRole("button", { name: "深色", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await checkImportedTheme();
   fixture.failNextWrite();
-  await dialog.getByRole("radio", { name: "浅色", exact: true }).click();
+  await dialog.getByRole("button", { name: "浅色", exact: true }).click();
   await expect(
     dialog.getByText("无法保存显示设置，请检查配置诊断后重试。", {
       exact: true,
     }),
   ).toBeVisible();
   await expect(
-    dialog.getByRole("radio", { name: "深色", exact: true }),
-  ).toBeChecked();
-  expect(
-    await dialog.evaluate((node) => getComputedStyle(node).backgroundColor),
-  ).toBe("rgb(23, 33, 43)");
+    dialog.getByRole("button", { name: "深色", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await checkImportedTheme();
   await dialog.screenshot({
     path: testInfo.outputPath("appearance-dark-failed-save.png"),
   });
@@ -353,6 +439,7 @@ test("legacy theme import selects the Codex default and keeps it after reload", 
   const fixture = await installSettingsFixture(page);
   await page.goto("/?settings=appearance");
   const dialog = page.getByRole("dialog", { name: "设置", exact: true });
+  await page.getByRole("button", { name: "高级外观", exact: true }).click();
   await dialog.getByRole("button", { name: "导入主题", exact: true }).click();
   const importer = page.getByRole("dialog", { name: "导入主题", exact: true });
   await importer.getByRole("textbox").fill(
@@ -366,9 +453,10 @@ test("legacy theme import selects the Codex default and keeps it after reload", 
   await expect(importer).toBeHidden();
   expect(fixture.posts[0]).toMatchObject({ appearance: { font: "codex" } });
   await page.reload();
+  await dialog.getByRole("button", { name: "更多字体设置" }).click();
   await expect(
-    dialog.getByRole("button", { name: "字体", exact: true }),
-  ).toHaveText("Codex 默认");
+    dialog.getByRole("button", { name: "正文字体", exact: true }),
+  ).toHaveText("默认");
   expect(
     await dialog.evaluate((node) => getComputedStyle(node).fontFamily),
   ).toMatch(/^-apple-system,/u);
@@ -382,11 +470,20 @@ test("narrow mouse and touch layouts remain distinct and fit the viewport", asyn
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/?settings=appearance");
   const dialog = page.getByRole("dialog", { name: "设置", exact: true });
-  await expect(
-    dialog.getByRole("combobox", { name: "设置导航", exact: true }),
-  ).toBeVisible();
-  await expect(dialog.getByRole("tablist")).toBeHidden();
-  const font = dialog.getByRole("button", { name: "字体", exact: true });
+  const tabs = dialog.getByRole("tablist");
+  await expect(tabs).toBeVisible();
+  await expect(tabs).toHaveAttribute("aria-orientation", "horizontal");
+  const sections = tabs.getByRole("tab");
+  await expect(sections).toHaveCount(2);
+  for (const tab of await sections.all()) {
+    await expect(tab).toBeInViewport({ ratio: 1 });
+    expect(
+      await tab.evaluate((node) => node.clientWidth),
+    ).toBeGreaterThanOrEqual(108);
+  }
+  await dialog.getByRole("button", { name: "高级外观" }).click();
+  await dialog.getByRole("button", { name: "更多字体设置" }).click();
+  const font = dialog.getByRole("button", { name: "正文字体", exact: true });
   expect(
     await font.evaluate((node) => node.getBoundingClientRect().height),
   ).toBeLessThan(44);
@@ -409,14 +506,33 @@ test("narrow mouse and touch layouts remain distinct and fit the viewport", asyn
   });
   try {
     const touch = await context.newPage();
-    await installSettingsFixture(touch);
+    const { posts } = await installSettingsFixture(touch);
     await touch.goto(`${new URL(page.url()).origin}/?settings=appearance`);
     const touchDialog = touch.getByRole("dialog", {
       name: "设置",
       exact: true,
     });
+    await touchDialog.getByRole("button", { name: "高级外观" }).click();
+    const size = touchDialog.getByRole("spinbutton", { name: "聊天字体大小" });
+    await size.scrollIntoViewIfNeeded();
+    await expect(size).toBeInViewport({ ratio: 1 });
+    // A tap on the second digit must not land in either arrow's hit area.
+    const digit = await size.evaluate((el) => {
+      const { width, height } = el.getBoundingClientRect();
+      return { x: width * 0.75, y: height / 2 };
+    });
+    await size.tap({ position: digit });
+    await expect(size).toHaveText("14");
+    await touchDialog.getByRole("button", { name: "增大字号" }).tap();
+    await expect(size).toHaveText("15");
+    await touchDialog.getByRole("button", { name: "减小字号" }).tap();
+    await expect(size).toHaveText("14");
+    await expect
+      .poll(() => posts)
+      .toEqual([{ chatFontSize: 15 }, { chatFontSize: 14 }]);
+    await touchDialog.getByRole("button", { name: "更多字体设置" }).click();
     const touchFont = touchDialog.getByRole("button", {
-      name: "字体",
+      name: "正文字体",
       exact: true,
     });
     await expect(touchFont).toBeVisible();
@@ -456,7 +572,7 @@ test("archived chats query project/sort before paging and restore without activa
   const dialog = page.getByRole("dialog", { name: "设置", exact: true });
   await expect(
     dialog.getByText("Archived design", { exact: true }),
-  ).toBeVisible();
+  ).toBeInViewport();
   await dialog
     .getByRole("button", { name: "归档聊天排序", exact: true })
     .click();

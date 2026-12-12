@@ -16,12 +16,18 @@ import type {
   WebSettingsCatalog,
 } from "../../web/protocol/types.ts";
 import { AppearanceSettingsPanel } from "../../web/ui/src/features/settings/AppearanceSettingsPanel.tsx";
+import {
+  PluginManagerPage,
+  type PluginManagerTab,
+} from "../../web/ui/src/features/settings/PluginManagerPage.tsx";
+import { FontSettingsGroup } from "../../web/ui/src/features/settings/FontSettingsGroup.tsx";
 import { ProviderSettingsPage } from "../../web/ui/src/features/settings/ProviderSettingsPage.tsx";
 import { i18n } from "../../web/ui/src/i18n.ts";
 
 beforeAll(() => {
   Object.defineProperty(window, "matchMedia", {
     configurable: true,
+    writable: true,
     value: vi.fn((query: string) => ({
       matches: false,
       media: query,
@@ -75,39 +81,91 @@ const models: WebModelSummary[] = [
   },
 ];
 
+function settingsProps(overrides: Record<string, unknown> = {}) {
+  return {
+    sessionId: "session-a",
+    cwd: "/workspace/openpi",
+    models,
+    currentModel: models[0],
+    thinkingLevel: "medium",
+    theme: "system" as const,
+    setupBusy: false,
+    modelSelectionPending: false,
+    onSelectModel: vi.fn(),
+    onConfigureOpenPi: vi.fn(async () => true),
+    onPreferencesChanged: vi.fn(async () => true),
+    onOpenRuntimeStatus: vi.fn(),
+    onClose: vi.fn(),
+    ...overrides,
+  };
+}
+
 function settingsElement(overrides: Record<string, unknown> = {}) {
   return createElement(
     I18nextProvider,
     { i18n },
-    createElement(ProviderSettingsPage, {
-      sessionId: "session-a",
-      cwd: "/workspace/openpi",
-      models,
-      currentModel: models[0],
-      thinkingLevel: "medium",
-      theme: "system",
-      setupBusy: false,
-      modelSelectionPending: false,
-      onSelectModel: vi.fn(),
-      onConfigureOpenPi: vi.fn(async () => true),
-      onPreferencesChanged: vi.fn(async () => true),
-      onOpenRuntimeStatus: vi.fn(),
-      onClose: vi.fn(),
-      ...overrides,
+    createElement(ProviderSettingsPage, settingsProps(overrides)),
+  );
+}
+
+function pluginElement(
+  initialTab?: PluginManagerTab,
+  overrides: Record<string, unknown> = {},
+) {
+  return createElement(
+    I18nextProvider,
+    { i18n },
+    createElement(PluginManagerPage, {
+      ...settingsProps(overrides),
+      initialTab,
     }),
   );
+}
+
+function renderPlugin(
+  initialTab?: PluginManagerTab,
+  overrides: Record<string, unknown> = {},
+) {
+  return render(pluginElement(initialTab, overrides));
+}
+function pluginPage() {
+  return within(screen.getByRole("region", { name: "Plugins" }));
+}
+function visitPlugin(view: "skills" | "subagents" | "plugins") {
+  const back = screen.queryByRole("button", { name: "Back to plugins" });
+  if (back) fireEvent.click(back);
+  const names = {
+    skills: /^Skills\b/u,
+    subagents: /^Sub-agents\b/u,
+    plugins: /^Pi Plugins\b/u,
+  };
+  fireEvent.click(pluginPage().getByRole("button", { name: names[view] }));
 }
 
 function renderSettings(overrides: Record<string, unknown> = {}) {
   return render(settingsElement(overrides));
 }
 
-function openAppearance(advanced = false) {
-  fireEvent.click(screen.getByRole("tab", { name: i18n.t("appearance") }));
-  if (advanced)
-    fireEvent.click(
-      screen.getByRole("button", { name: i18n.t("appearanceAdvanced") }),
-    );
+function openAdvancedAppearance() {
+  fireEvent.click(screen.getByRole("button", { name: "Advanced appearance" }));
+}
+function openFontSettings() {
+  fireEvent.click(screen.getByRole("button", { name: "More font settings" }));
+}
+
+function appearanceWithFonts(
+  props: Parameters<typeof AppearanceSettingsPanel>[0],
+) {
+  return createElement(
+    "div",
+    null,
+    createElement(AppearanceSettingsPanel, props),
+    createElement(FontSettingsGroup, {
+      catalog: props.catalog,
+      disabled: props.pending || props.catalog?.setupWritable === false,
+      onUpdatePreferences: props.onUpdatePreferences,
+    }),
+  );
 }
 
 function providerReply() {
@@ -142,10 +200,7 @@ function providerReply() {
 it("offers current-model native search with no external provider installation", async () => {
   vi.stubGlobal("fetch", settingsFetcher());
   const configure = vi.fn(async () => true);
-  renderSettings({ onConfigureOpenPi: configure });
-  fireEvent.click(
-    screen.getByRole("tab", { name: i18n.t("webSearchSettings") }),
-  );
+  renderPlugin("web-search", { onConfigureOpenPi: configure });
   await screen.findByText(i18n.t("webSearchDefaultOff"));
   expect(configure).not.toHaveBeenCalled();
   expect(
@@ -172,10 +227,7 @@ it("keeps the feature preference separate from current-model support and legacy 
   payload.webSearch.available = false;
   vi.stubGlobal("fetch", settingsFetcher(payload));
   const configure = vi.fn(async () => true);
-  renderSettings({ onConfigureOpenPi: configure });
-  fireEvent.click(
-    screen.getByRole("tab", { name: i18n.t("webSearchSettings") }),
-  );
+  renderPlugin("web-search", { onConfigureOpenPi: configure });
   await screen.findByText(i18n.t("webSearchUnsupported"));
   fireEvent.click(
     await screen.findByRole("button", { name: i18n.t("webSearchDisable") }),
@@ -283,7 +335,10 @@ function settingsFetcher(payload = settingsPayload()) {
             }
           : {}),
         ...(patch.chatWidth !== undefined
-          ? { webChatWidth: patch.chatWidth }
+          ? {
+              webChatWidth: patch.chatWidth === "auto" ? 820 : patch.chatWidth,
+              webChatWidthAuto: patch.chatWidth === "auto",
+            }
           : {}),
         ...(patch.chatFontSize !== undefined
           ? { webChatFontSize: patch.chatFontSize }
@@ -359,11 +414,8 @@ it("C12 aborts a previous model's catalog and rejects its late capabilities in t
       return fetcher(input, init);
     }),
   );
-  const view = renderSettings();
-  fireEvent.click(
-    screen.getByRole("tab", { name: i18n.t("configurationSettings") }),
-  );
-  view.rerender(settingsElement({ currentModel: models[1] }));
+  const view = renderPlugin("configuration");
+  view.rerender(pluginElement("configuration", { currentModel: models[1] }));
   const verbosity = await screen.findByRole<HTMLButtonElement>("button", {
     name: i18n.t("configurationVerbosity"),
   });
@@ -389,10 +441,7 @@ it("C01-C08 surfaces unreadable canonical configuration and recovers only after 
     ],
   };
   vi.stubGlobal("fetch", settingsFetcher(payload));
-  renderSettings();
-  fireEvent.click(
-    screen.getByRole("tab", { name: i18n.t("configurationSettings") }),
-  );
+  renderPlugin("configuration");
   await screen.findByText("response.verbosity: Invalid persisted value");
   expect(
     screen.queryByRole("button", { name: i18n.t("configurationVerbosity") }),
@@ -400,9 +449,7 @@ it("C01-C08 surfaces unreadable canonical configuration and recovers only after 
   payload.setupWritable = true;
   payload.setupDiagnostics = [];
   fireEvent.click(
-    within(screen.getByRole("tabpanel")).getByRole("button", {
-      name: i18n.t("refreshStatus"),
-    }),
+    pluginPage().getByRole("button", { name: i18n.t("refreshStatus") }),
   );
   expect(
     (
@@ -419,10 +466,7 @@ it("C01 shows configuration loading without claiming defaults or sandbox capabil
     vi.fn(() => new Promise<Response>(() => {})),
   );
   const configure = vi.fn(async () => true);
-  renderSettings({ onConfigureOpenPi: configure });
-  fireEvent.click(
-    screen.getByRole("tab", { name: i18n.t("configurationSettings") }),
-  );
+  renderPlugin("configuration", { onConfigureOpenPi: configure });
   expect(screen.getByRole("status").textContent).toBe(
     i18n.t("settingsCatalogLoading"),
   );
@@ -438,10 +482,7 @@ it("C01 shows configuration loading without claiming defaults or sandbox capabil
 it("C06 keeps accepted response setup distinct from a saved canonical value and blocks duplicate submission", async () => {
   vi.stubGlobal("fetch", settingsFetcher(configurationPayload()));
   const configure = vi.fn(async () => true);
-  const view = renderSettings({ onConfigureOpenPi: configure });
-  fireEvent.click(
-    screen.getByRole("tab", { name: i18n.t("configurationSettings") }),
-  );
+  const view = renderPlugin("configuration", { onConfigureOpenPi: configure });
   const verbosity = await screen.findByRole<HTMLButtonElement>("button", {
     name: i18n.t("configurationVerbosity"),
   });
@@ -463,7 +504,7 @@ it("C06 keeps accepted response setup distinct from a saved canonical value and 
   expect(screen.getByText(i18n.t("setupRequestAccepted"))).toBeTruthy();
   expect(screen.queryByText(i18n.t("setupOutcome_saved"))).toBeNull();
   view.rerender(
-    settingsElement({
+    pluginElement("configuration", {
       onConfigureOpenPi: configure,
       setupOutcome: {
         requestId: "new-configuration",
@@ -484,10 +525,7 @@ it("C06-C10 blocks already-open choices when the live Session becomes busy", asy
   const fetcher = vi.fn(settingsFetcher(configurationPayload()));
   vi.stubGlobal("fetch", fetcher);
   const configure = vi.fn(async () => true);
-  const view = renderSettings({ onConfigureOpenPi: configure });
-  fireEvent.click(
-    screen.getByRole("tab", { name: i18n.t("configurationSettings") }),
-  );
+  const view = renderPlugin("configuration", { onConfigureOpenPi: configure });
   fireEvent.click(
     await screen.findByRole("button", {
       name: i18n.t("configurationVerbosity"),
@@ -497,7 +535,10 @@ it("C06-C10 blocks already-open choices when the live Session becomes busy", asy
     name: (name) => name.startsWith(i18n.t("configurationVerbosity_high")),
   });
   view.rerender(
-    settingsElement({ setupBusy: true, onConfigureOpenPi: configure }),
+    pluginElement("configuration", {
+      setupBusy: true,
+      onConfigureOpenPi: configure,
+    }),
   );
   expect(high.getAttribute("aria-disabled")).toBe("true");
   fireEvent.click(high);
@@ -505,7 +546,10 @@ it("C06-C10 blocks already-open choices when the live Session becomes busy", asy
 
   fireEvent.keyDown(high, { key: "Escape" });
   view.rerender(
-    settingsElement({ setupBusy: false, onConfigureOpenPi: configure }),
+    pluginElement("configuration", {
+      setupBusy: false,
+      onConfigureOpenPi: configure,
+    }),
   );
   fireEvent.click(
     screen.getByRole("button", {
@@ -514,7 +558,10 @@ it("C06-C10 blocks already-open choices when the live Session becomes busy", asy
   );
   const max = await screen.findByRole("menuitemcheckbox", { name: "max" });
   view.rerender(
-    settingsElement({ setupBusy: true, onConfigureOpenPi: configure }),
+    pluginElement("configuration", {
+      setupBusy: true,
+      onConfigureOpenPi: configure,
+    }),
   );
   expect(max.getAttribute("aria-disabled")).toBe("true");
   fireEvent.click(max);
@@ -551,10 +598,7 @@ it("C08 retains a failed reasoning display preference and retries through the pr
     }),
   );
   const configure = vi.fn(async () => true);
-  renderSettings({ onConfigureOpenPi: configure });
-  fireEvent.click(
-    screen.getByRole("tab", { name: i18n.t("configurationSettings") }),
-  );
+  renderPlugin("configuration", { onConfigureOpenPi: configure });
   fireEvent.click(
     await screen.findByRole("button", {
       name: i18n.t("configurationReasoningLevels"),
@@ -583,10 +627,7 @@ it("C10 disables unsupported response controls and never offers editable permiss
   payload.responseSupport = { verbosity: false, reasoningSummary: false };
   vi.stubGlobal("fetch", settingsFetcher(payload));
   const runtime = vi.fn();
-  renderSettings({ onOpenRuntimeStatus: runtime });
-  fireEvent.click(
-    screen.getByRole("tab", { name: i18n.t("configurationSettings") }),
-  );
+  renderPlugin("configuration", { onOpenRuntimeStatus: runtime });
   expect(
     (
       await screen.findByRole<HTMLButtonElement>("button", {
@@ -620,10 +661,9 @@ it.each(["failed", "cancelled", "unconfirmed"] as const)(
   async (status) => {
     vi.stubGlobal("fetch", settingsFetcher(configurationPayload()));
     const configure = vi.fn(async () => true);
-    const view = renderSettings({ onConfigureOpenPi: configure });
-    fireEvent.click(
-      screen.getByRole("tab", { name: i18n.t("configurationSettings") }),
-    );
+    const view = renderPlugin("configuration", {
+      onConfigureOpenPi: configure,
+    });
     fireEvent.click(
       await screen.findByRole("button", {
         name: i18n.t("configurationVerbosity"),
@@ -635,14 +675,17 @@ it.each(["failed", "cancelled", "unconfirmed"] as const)(
       }),
     );
     await screen.findByText(i18n.t("setupRequestAccepted"));
-    openAppearance();
-    fireEvent.click(screen.getByRole("radio", { name: i18n.t("themeDark") }));
-    await screen.findByText(i18n.t("settingsPreferencesSaved"));
     fireEvent.click(
-      screen.getByRole("tab", { name: i18n.t("configurationSettings") }),
+      screen.getByRole("button", {
+        name: i18n.t("configurationReasoningLevels"),
+      }),
     );
+    fireEvent.click(
+      await screen.findByRole("menuitemcheckbox", { name: "max" }),
+    );
+    await screen.findByText(i18n.t("settingsPreferencesSaved"));
     view.rerender(
-      settingsElement({
+      pluginElement("configuration", {
         onConfigureOpenPi: configure,
         setupOutcome: { requestId: "configuration-terminal", status },
       }),
@@ -663,13 +706,14 @@ it("supports arrow, Home and End navigation with one tabbable settings tab", asy
   const general = screen.getByRole("tab", { name: i18n.t("generalSettings") });
   general.focus();
   fireEvent.keyDown(general, { key: "ArrowDown" });
-  const appearance = screen.getByRole("tab", { name: i18n.t("appearance") });
-  expect(appearance.getAttribute("aria-selected")).toBe("true");
-  expect(document.activeElement).toBe(appearance);
-  fireEvent.keyDown(appearance, { key: "End" });
-  const browser = screen.getByRole("tab", { name: i18n.t("browserSettings") });
-  expect(document.activeElement).toBe(browser);
-  fireEvent.keyDown(browser, { key: "Home" });
+  const modelTab = screen.getByRole("tab", { name: i18n.t("modelSettings") });
+  expect(modelTab.getAttribute("aria-selected")).toBe("true");
+  expect(document.activeElement).toBe(modelTab);
+  fireEvent.keyDown(modelTab, { key: "ArrowRight" });
+  expect(document.activeElement).toBe(general);
+  fireEvent.keyDown(general, { key: "End" });
+  expect(document.activeElement).toBe(modelTab);
+  fireEvent.keyDown(modelTab, { key: "Home" });
   expect(document.activeElement).toBe(general);
   expect(
     screen.getAllByRole("tab").filter((tab) => tab.tabIndex === 0),
@@ -679,12 +723,10 @@ it("supports arrow, Home and End navigation with one tabbable settings tab", asy
 it("submits role and skill changes through the canonical setup entry", async () => {
   vi.stubGlobal("fetch", settingsFetcher());
   const configure = vi.fn(async () => true);
-  renderSettings({ onConfigureOpenPi: configure });
-  await screen.findByText(i18n.t("agentBehavior"));
+  renderPlugin("subagents", { onConfigureOpenPi: configure });
   fireEvent.click(
-    screen.getByRole("tab", { name: i18n.t("subagentsSettings") }),
+    await screen.findByRole("button", { name: i18n.t("builtInRoles") }),
   );
-  fireEvent.click(screen.getByRole("button", { name: i18n.t("builtInRoles") }));
   fireEvent.click(
     screen.getByRole("menuitemradio", {
       name: i18n.t("subagentRole_reviewer"),
@@ -707,16 +749,12 @@ it("submits role and skill changes through the canonical setup entry", async () 
       expect.stringMatching(/reviewer.*3/u),
     ),
   );
-  fireEvent.click(screen.getByRole("tab", { name: i18n.t("skillsSettings") }));
+  visitPlugin("skills");
   fireEvent.click(
-    within(screen.getByRole("tabpanel")).getByText(
-      i18n.t("advancedResourceConfiguration"),
-    ),
+    pluginPage().getByText(i18n.t("advancedResourceConfiguration")),
   );
   fireEvent.change(
-    within(screen.getByRole("tabpanel")).getByLabelText(
-      i18n.t("setupConfigurationRequest"),
-    ),
+    pluginPage().getByLabelText(i18n.t("setupConfigurationRequest")),
     { target: { value: "Configure the local skill" } },
   );
   fireEvent.click(
@@ -730,19 +768,42 @@ it("submits role and skill changes through the canonical setup entry", async () 
 it("filters settings by translated setting names and preserves the active page until a result is chosen", async () => {
   vi.stubGlobal("fetch", settingsFetcher());
   renderSettings();
-  await screen.findByText(i18n.t("agentBehavior"));
+  await screen.findByRole("switch", {
+    name: i18n.t("expandThinkingByDefault"),
+  });
+  fireEvent.click(
+    screen.getByRole("button", { name: i18n.t("settingsSearch") }),
+  );
   const search = screen.getByRole("searchbox", {
     name: i18n.t("settingsSearch"),
   });
-  fireEvent.change(search, { target: { value: i18n.t("appearanceFont") } });
+  fireEvent.change(search, { target: { value: i18n.t("modelDefaultTitle") } });
   expect(screen.getAllByRole("tab")).toHaveLength(1);
   expect(
     screen.getByRole("heading", { name: i18n.t("generalSettings") }),
   ).toBeTruthy();
-  fireEvent.click(screen.getByRole("tab", { name: i18n.t("appearance") }));
+  fireEvent.click(screen.getByRole("tab", { name: i18n.t("modelSettings") }));
   expect(new URL(window.location.href).searchParams.get("settings")).toBe(
-    "appearance",
+    "models",
   );
+  fireEvent.change(search, { target: { value: i18n.t("appearanceFont") } });
+  fireEvent.keyDown(search, { key: "Enter" });
+  expect(new URL(window.location.href).searchParams.get("settings")).toBe(
+    "general",
+  );
+  expect(screen.getByRole("button", { name: "Text font" })).toBeTruthy();
+  expect(
+    screen
+      .getByRole("button", { name: "Advanced appearance" })
+      .getAttribute("aria-expanded"),
+  ).toBe("false");
+  fireEvent.change(search, { target: { value: i18n.t("appearanceTheme") } });
+  fireEvent.keyDown(search, { key: "Enter" });
+  expect(
+    screen
+      .getByRole("button", { name: "Advanced appearance" })
+      .getAttribute("aria-expanded"),
+  ).toBe("true");
   expect((search as HTMLInputElement).value).toBe("");
   fireEvent.change(search, { target: { value: "unmatched-setting-xyz" } });
   expect(screen.queryByRole("tab")).toBeNull();
@@ -750,8 +811,44 @@ it("filters settings by translated setting names and preserves the active page u
   fireEvent.click(
     screen.getByRole("button", { name: i18n.t("settingsClearSearch") }),
   );
-  expect(screen.getAllByRole("tab")).toHaveLength(10);
+  expect(screen.getAllByRole("tab")).toHaveLength(2);
 });
+
+it.each([
+  { language: "en", query: "Code font size", expand: "More font settings" },
+  { language: "zh", query: "终端字号", expand: "更多字体设置" },
+])(
+  "reopens the font controls for a translated size search in $language",
+  async ({ language, query, expand }) => {
+    const previousLanguage = i18n.language;
+    await i18n.changeLanguage(language);
+    try {
+      vi.stubGlobal("fetch", settingsFetcher());
+      renderSettings();
+      await screen.findByRole("switch", {
+        name: i18n.t("expandThinkingByDefault"),
+      });
+      fireEvent.click(
+        screen.getByRole("button", { name: i18n.t("settingsSearch") }),
+      );
+      const search = screen.getByRole("searchbox", {
+        name: i18n.t("settingsSearch"),
+      });
+      const findSize = () => {
+        fireEvent.change(search, { target: { value: query } });
+        fireEvent.keyDown(search, { key: "Enter" });
+        expect(screen.getByRole("spinbutton", { name: query })).toBeTruthy();
+      };
+      findSize();
+      fireEvent.click(screen.getByRole("button", { name: expand }));
+      expect(screen.queryByRole("spinbutton", { name: query })).toBeNull();
+      findSize();
+    } finally {
+      cleanup();
+      await i18n.changeLanguage(previousLanguage);
+    }
+  },
+);
 
 it.each([
   { language: "en", queries: ["runtime", "version", "build"] },
@@ -764,6 +861,9 @@ it.each([
     try {
       vi.stubGlobal("fetch", settingsFetcher());
       renderSettings({ entry: "appearance" });
+      fireEvent.click(
+        screen.getByRole("button", { name: i18n.t("settingsSearch") }),
+      );
       const search = screen.getByRole("searchbox", {
         name: i18n.t("settingsSearch"),
       });
@@ -797,7 +897,7 @@ it.each([
       createElement(
         I18nextProvider,
         { i18n },
-        createElement(AppearanceSettingsPanel, {
+        createElement(appearanceWithFonts, {
           catalog: {
             ...catalog,
             setupWritable: unreadable ? setupWritable : true,
@@ -817,6 +917,7 @@ it.each([
         }),
       );
     const view = render(element(true));
+    openAdvancedAppearance();
     expect(screen.getByRole("alert").textContent).toContain(
       i18n.t("configurationReadFailure"),
     );
@@ -839,7 +940,7 @@ it.each([
     expect(onUpdatePreferences).not.toHaveBeenCalled();
     view.rerender(element(false));
     expect(screen.queryByRole("alert")).toBeNull();
-    const dark = screen.getByRole<HTMLInputElement>("radio", {
+    const dark = screen.getByRole<HTMLButtonElement>("button", {
       name: i18n.t("themeDark"),
     });
     expect(dark.disabled).toBe(false);
@@ -861,7 +962,7 @@ it.each([
       createElement(
         I18nextProvider,
         { i18n },
-        createElement(AppearanceSettingsPanel, {
+        createElement(appearanceWithFonts, {
           catalog: {
             ...catalog,
             setupWritable: !(blocked && readonly),
@@ -874,7 +975,13 @@ it.each([
         }),
       );
     const view = render(element(false));
-    fireEvent.click(screen.getByRole("button", { name: i18n.t(menu) }));
+    openAdvancedAppearance();
+    if (menu === "appearanceFont") openFontSettings();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: menu === "appearanceFont" ? "Text font" : i18n.t(menu),
+      }),
+    );
     const choice = await screen.findByRole("menuitem", {
       name: i18n.t(option),
     });
@@ -894,7 +1001,7 @@ it("sends only the edited appearance field or mode, including legacy themes", as
     createElement(
       I18nextProvider,
       { i18n },
-      createElement(AppearanceSettingsPanel, {
+      createElement(appearanceWithFonts, {
         catalog,
         theme: "pine",
         pending: false,
@@ -904,9 +1011,9 @@ it("sends only the edited appearance field or mode, including legacy themes", as
       }),
     ),
   );
-  fireEvent.click(
-    screen.getByRole("button", { name: i18n.t("appearanceFont") }),
-  );
+  openAdvancedAppearance();
+  openFontSettings();
+  fireEvent.click(screen.getByRole("button", { name: "Text font" }));
   fireEvent.click(
     await screen.findByRole("menuitem", {
       name: i18n.t("appearanceFont_serif"),
@@ -926,7 +1033,11 @@ it("sends only the edited appearance field or mode, including legacy themes", as
   expect(onUpdatePreferences).toHaveBeenLastCalledWith({
     appearance: { palette: "mist" },
   });
-  fireEvent.click(screen.getByRole("radio", { name: i18n.t("themeLight") }));
+  fireEvent.click(
+    screen.getByRole<HTMLButtonElement>("button", {
+      name: i18n.t("themeLight"),
+    }),
+  );
   expect(onUpdatePreferences).toHaveBeenLastCalledWith({ theme: "light" });
 });
 
@@ -950,8 +1061,10 @@ it("saves palette cards through the existing writer and keeps the saved palette 
     }),
   );
   const view = renderSettings();
-  await screen.findByText(i18n.t("agentBehavior"));
-  openAppearance();
+  await screen.findByRole("switch", {
+    name: i18n.t("expandThinkingByDefault"),
+  });
+  openAdvancedAppearance();
   const group = () =>
     within(screen.getByRole("radiogroup", { name: i18n.t("appearanceTheme") }));
   expect(group().getAllByRole("radio")).toHaveLength(4);
@@ -969,8 +1082,10 @@ it("saves palette cards through the existing writer and keeps the saved palette 
   );
   view.unmount();
   renderSettings();
-  await screen.findByText(i18n.t("agentBehavior"));
-  openAppearance();
+  await screen.findByRole("switch", {
+    name: i18n.t("expandThinkingByDefault"),
+  });
+  openAdvancedAppearance();
   expect(
     group().getByRole<HTMLInputElement>("radio", { name: i18n.t("themeMist") })
       .checked,
@@ -1006,8 +1121,10 @@ it("validates and cancels theme imports without writes; a failed valid import ke
     ),
   );
   renderSettings();
-  await screen.findByText(i18n.t("agentBehavior"));
-  openAppearance();
+  await screen.findByRole("switch", {
+    name: i18n.t("expandThinkingByDefault"),
+  });
+  openAdvancedAppearance();
   fireEvent.click(
     screen.getByRole("button", { name: i18n.t("appearanceImport") }),
   );
@@ -1059,9 +1176,10 @@ it("validates and cancels theme imports without writes; a failed valid import ke
     within(dialog).getByRole("button", { name: i18n.t("cancel") }),
   );
   expect(
-    screen.getByRole<HTMLInputElement>("radio", { name: i18n.t("themeSystem") })
-      .checked,
-  ).toBe(true);
+    screen
+      .getByRole("button", { name: i18n.t("themeSystem") })
+      .getAttribute("aria-pressed"),
+  ).toBe("true");
 });
 
 it("commits only complete color values and rolls a failed change back to canonical color", async () => {
@@ -1079,8 +1197,10 @@ it("commits only complete color values and rolls a failed change back to canonic
     ),
   );
   renderSettings();
-  await screen.findByText(i18n.t("agentBehavior"));
-  openAppearance();
+  await screen.findByRole("switch", {
+    name: i18n.t("expandThinkingByDefault"),
+  });
+  openAdvancedAppearance();
   const color = screen.getByRole<HTMLInputElement>("textbox", {
     name: i18n.t("appearanceBackground"),
   });
@@ -1106,7 +1226,7 @@ it.each(["color", "width", "fontSize"])(
       createElement(
         I18nextProvider,
         { i18n },
-        createElement(AppearanceSettingsPanel, {
+        createElement(appearanceWithFonts, {
           catalog: current,
           theme: "system",
           pending,
@@ -1116,9 +1236,7 @@ it.each(["color", "width", "fontSize"])(
         }),
       );
     const view = render(element(catalog, false));
-    fireEvent.click(
-      screen.getByRole("button", { name: i18n.t("appearanceAdvanced") }),
-    );
+    openAdvancedAppearance();
     const color = screen.getByRole<HTMLInputElement>("textbox", {
       name: i18n.t("appearanceBackground"),
     });
@@ -1127,9 +1245,10 @@ it.each(["color", "width", "fontSize"])(
     else
       fireEvent.click(
         screen.getByRole("button", {
-          name: i18n.t(
-            field === "width" ? "resetChatContentWidth" : "resetChatFontSize",
-          ),
+          name:
+            field === "width"
+              ? i18n.t("resetChatContentWidth")
+              : "Decrease font size",
         }),
       );
     expect(onUpdatePreferences).toHaveBeenCalledOnce();
@@ -1151,16 +1270,52 @@ it.each(["color", "width", "fontSize"])(
     ).toBe("1500");
     expect(
       screen
-        .getByRole("slider", { name: i18n.t("chatFontSize") })
+        .getByRole("spinbutton", { name: i18n.t("chatFontSize") })
         .getAttribute("aria-valuenow"),
     ).toBe("20");
   },
 );
 
+it("opens setup drafts from the split add action without installing anything", async () => {
+  vi.stubGlobal("fetch", settingsFetcher());
+  const configure = vi.fn(async () => true);
+  renderPlugin(undefined, { onConfigureOpenPi: configure });
+  const panel = pluginPage();
+  fireEvent.click(
+    await panel.findByRole("button", { name: i18n.t("addPlugin") }),
+  );
+  const source = await panel.findByLabelText(i18n.t("resourcePackageSource"));
+  fireEvent.change(source, { target: { value: "npm:@fixture/plugin" } });
+  fireEvent.click(panel.getByRole("button", { name: "Back to plugins" }));
+  fireEvent.click(
+    panel.getByRole("button", { name: "Choose a resource to add" }),
+  );
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: i18n.t("addSkill") }),
+  );
+  expect(
+    (
+      await panel.findByLabelText<HTMLInputElement>(
+        i18n.t("resourcePackageSource"),
+      )
+    ).value,
+  ).toBe("");
+  fireEvent.click(panel.getByRole("button", { name: "Back to plugins" }));
+  fireEvent.click(panel.getByRole("button", { name: i18n.t("addPlugin") }));
+  expect(
+    (
+      await panel.findByLabelText<HTMLInputElement>(
+        i18n.t("resourcePackageSource"),
+      )
+    ).value,
+  ).toBe("npm:@fixture/plugin");
+  expect(configure).not.toHaveBeenCalled();
+});
+
 it("reviews an exact plugin source and scope without claiming installation or reusing an old setup failure", async () => {
   vi.stubGlobal("fetch", settingsFetcher());
   const configure = vi.fn(async () => true);
-  renderSettings({
+  renderPlugin("plugins", {
     onConfigureOpenPi: configure,
     setupOutcome: {
       requestId: "old",
@@ -1168,11 +1323,11 @@ it("reviews an exact plugin source and scope without claiming installation or re
       error: "Old unrelated failure",
     },
   });
-  await screen.findByText(i18n.t("agentBehavior"));
-  fireEvent.click(screen.getByRole("tab", { name: i18n.t("pluginsSettings") }));
   expect(screen.queryByText("Old unrelated failure")).toBeNull();
-  const panel = within(screen.getByRole("tabpanel"));
-  fireEvent.click(panel.getByRole("button", { name: i18n.t("addPlugin") }));
+  const panel = pluginPage();
+  fireEvent.click(
+    await panel.findByRole("button", { name: i18n.t("addPlugin") }),
+  );
   const source = "npm:@fixture/plugin@1.2.3";
   fireEvent.change(panel.getByLabelText(i18n.t("resourcePackageSource")), {
     target: { value: source },
@@ -1200,11 +1355,11 @@ it("reviews an exact plugin source and scope without claiming installation or re
     (panel.getByLabelText(i18n.t("resourcePackageSource")) as HTMLInputElement)
       .value,
   ).toBe(source);
-  fireEvent.click(screen.getByRole("tab", { name: i18n.t("skillsSettings") }));
-  fireEvent.click(screen.getByRole("tab", { name: i18n.t("pluginsSettings") }));
+  visitPlugin("skills");
+  visitPlugin("plugins");
   expect(
     (
-      within(screen.getByRole("tabpanel")).getByLabelText(
+      pluginPage().getByLabelText(
         i18n.t("resourcePackageSource"),
       ) as HTMLInputElement
     ).value,
@@ -1224,10 +1379,9 @@ it("keeps disabled package configuration distinct from still-loaded Session reso
     vi.fn(async () => reply(payload)),
   );
   const configure = vi.fn(async () => true);
-  renderSettings({ onConfigureOpenPi: configure });
-  await screen.findByText(i18n.t("agentBehavior"));
-  fireEvent.click(screen.getByRole("tab", { name: i18n.t("pluginsSettings") }));
-  const panel = within(screen.getByRole("tabpanel"));
+  renderPlugin("plugins", { onConfigureOpenPi: configure });
+  const panel = pluginPage();
+  fireEvent.click(await panel.findByRole("button", { name: /^openpi/i }));
   expect(
     panel.getAllByText(i18n.t("pluginState_disabled")).length,
   ).toBeGreaterThan(0);
@@ -1289,12 +1443,10 @@ it("filters skill bulk requests by scope and search while preserving the native 
     vi.fn(async () => reply(payload)),
   );
   const configure = vi.fn(async () => true);
-  renderSettings({ onConfigureOpenPi: configure });
-  await screen.findByText(i18n.t("agentBehavior"));
-  fireEvent.click(screen.getByRole("tab", { name: i18n.t("skillsSettings") }));
-  const panel = within(screen.getByRole("tabpanel"));
+  renderPlugin("skills", { onConfigureOpenPi: configure });
+  const panel = pluginPage();
   fireEvent.click(
-    panel.getByRole("button", { name: i18n.t("filterResourceScope") }),
+    await panel.findByRole("button", { name: i18n.t("filterResourceScope") }),
   );
   fireEvent.click(
     panel.getByRole("menuitemradio", {
@@ -1376,7 +1528,9 @@ it("shows canonical General state and routes real setup/runtime actions", async 
     onConfigureOpenPi,
     onPreferencesChanged,
   });
-  await screen.findByText(i18n.t("agentBehavior"));
+  await screen.findByRole("switch", {
+    name: i18n.t("expandThinkingByDefault"),
+  });
   expect(
     fetcher.mock.calls.filter(([input]) =>
       String(input).includes("/api/providers/auth-status"),
@@ -1389,37 +1543,33 @@ it("shows canonical General state and routes real setup/runtime actions", async 
       name: i18n.t("generalSettings"),
     }),
   ).toBeTruthy();
+  const appearancePanel = generalPanel;
   expect(
-    within(generalPanel).queryByRole("radiogroup", {
-      name: i18n.t("appearanceMode"),
-    }),
-  ).toBeNull();
-  expect(within(generalPanel).getByText("GPT 5.6 Luna")).toBeTruthy();
-  expect(within(generalPanel).getByText("medium")).toBeTruthy();
+    within(generalPanel).getByText(
+      /GPT 5.6 Luna · medium · \/workspace\/openpi/u,
+    ),
+  ).toBeTruthy();
   expect(within(generalPanel).getByText(/6 concurrent/u)).toBeTruthy();
-  openAppearance();
-  const appearancePanel = screen.getByRole("tabpanel");
-  expect(
-    within(
-      within(appearancePanel).getByRole("radiogroup", {
-        name: i18n.t("appearanceMode"),
-      }),
-    ).getAllByRole("radio"),
-  ).toHaveLength(3);
+  const modes = within(
+    within(generalPanel).getByRole("group", { name: i18n.t("appearanceMode") }),
+  );
+  expect(modes.getAllByRole("button")).toHaveLength(3);
   expect(within(appearancePanel).queryByRole("slider")).toBeNull();
   fireEvent.click(
-    within(appearancePanel).getByRole("radio", { name: i18n.t("themeDark") }),
+    within(appearancePanel).getByRole<HTMLButtonElement>("button", {
+      name: i18n.t("themeDark"),
+    }),
   );
   expect(
-    within(appearancePanel).getByRole<HTMLInputElement>("radio", {
-      name: i18n.t("themeDark"),
-    }).checked,
-  ).toBe(false);
+    modes
+      .getByRole("button", { name: i18n.t("themeDark") })
+      .getAttribute("aria-pressed"),
+  ).toBe("false");
   expect(
-    within(appearancePanel).getByRole<HTMLInputElement>("radio", {
-      name: i18n.t("themeSystem"),
-    }).checked,
-  ).toBe(true);
+    modes
+      .getByRole("button", { name: i18n.t("themeSystem") })
+      .getAttribute("aria-pressed"),
+  ).toBe("true");
   expect(onConfigureOpenPi).not.toHaveBeenCalled();
   await waitFor(() =>
     expect(
@@ -1430,15 +1580,13 @@ it("shows canonical General state and routes real setup/runtime actions", async 
   );
   await waitFor(() => expect(onPreferencesChanged).toHaveBeenCalledOnce());
   expect(
-    within(appearancePanel).getByRole<HTMLInputElement>("radio", {
-      name: i18n.t("themeDark"),
-    }).checked,
-  ).toBe(true);
+    modes
+      .getByRole("button", { name: i18n.t("themeDark") })
+      .getAttribute("aria-pressed"),
+  ).toBe("true");
   expect(screen.getByText(i18n.t("settingsPreferencesSaved"))).toBeTruthy();
   expect(screen.getByRole("dialog", { name: i18n.t("settings") })).toBeTruthy();
-  fireEvent.click(
-    screen.getByRole("button", { name: i18n.t("appearanceAdvanced") }),
-  );
+  openAdvancedAppearance();
   expect(
     screen
       .getByRole("slider", { name: i18n.t("chatContentWidth") })
@@ -1446,7 +1594,7 @@ it("shows canonical General state and routes real setup/runtime actions", async 
   ).toBe("820");
   expect(
     screen
-      .getByRole("slider", { name: i18n.t("chatFontSize") })
+      .getByRole("spinbutton", { name: i18n.t("chatFontSize") })
       .getAttribute("aria-valuenow"),
   ).toBe("14");
   await waitFor(() =>
@@ -1475,7 +1623,9 @@ it("keeps an accepted OpenPI setup request inside the settings dialog", async ()
   const onConfigureOpenPi = vi.fn(async () => true);
   vi.stubGlobal("fetch", fetcher);
   renderSettings({ onConfigureOpenPi });
-  await screen.findByText(i18n.t("agentBehavior"));
+  await screen.findByRole("switch", {
+    name: i18n.t("expandThinkingByDefault"),
+  });
 
   fireEvent.click(
     screen.getByRole("button", { name: i18n.t("configureOpenPi") }),
@@ -1496,10 +1646,12 @@ it("saves appearance during an active turn without invoking setup", async () => 
     setupBusy: true,
     onConfigureOpenPi: configure,
   });
-  await screen.findByText(i18n.t("agentBehavior"));
+  await screen.findByRole("switch", {
+    name: i18n.t("expandThinkingByDefault"),
+  });
   expect(screen.getByText(i18n.t("settingsSetupBusyHint"))).toBeTruthy();
-  openAppearance(true);
-  const theme = screen.getByRole<HTMLInputElement>("radio", {
+  openAdvancedAppearance();
+  const theme = screen.getByRole<HTMLButtonElement>("button", {
     name: i18n.t("themeDark"),
   });
   expect(theme.disabled).toBe(false);
@@ -1532,8 +1684,10 @@ it("restores sliders to persisted values when a direct save fails", async () => 
   );
   const configure = vi.fn(async () => false);
   renderSettings({ onConfigureOpenPi: configure });
-  await screen.findByText(i18n.t("agentBehavior"));
-  openAppearance(true);
+  await screen.findByRole("switch", {
+    name: i18n.t("expandThinkingByDefault"),
+  });
+  openAdvancedAppearance();
   const resetWidth = screen.getByRole<HTMLButtonElement>("button", {
     name: i18n.t("resetChatContentWidth"),
   });
@@ -1548,14 +1702,12 @@ it("restores sliders to persisted values when a direct save fails", async () => 
         .getAttribute("aria-valuenow"),
     ).toBe("1200"),
   );
-  fireEvent.click(
-    screen.getByRole("button", { name: i18n.t("resetChatFontSize") }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Decrease font size" }));
   expect(configure).not.toHaveBeenCalled();
   await waitFor(() =>
     expect(
       screen
-        .getByRole("slider", { name: i18n.t("chatFontSize") })
+        .getByRole("spinbutton", { name: i18n.t("chatFontSize") })
         .getAttribute("aria-valuenow"),
     ).toBe("18"),
   );
@@ -1566,7 +1718,9 @@ it("routes agent controls through canonical setup and waits for a save receipt",
   vi.stubGlobal("fetch", fetcher);
   const configure = vi.fn(async () => true);
   renderSettings({ onConfigureOpenPi: configure });
-  await screen.findByText(i18n.t("agentBehavior"));
+  await screen.findByRole("switch", {
+    name: i18n.t("expandThinkingByDefault"),
+  });
   const concurrency = screen.getByRole<HTMLInputElement>("spinbutton", {
     name: i18n.t("workflowConcurrency"),
   });
@@ -1607,29 +1761,40 @@ it("routes agent controls through canonical setup and waits for a save receipt",
 it("explains unresolved message admission instead of asking the user to keep waiting", async () => {
   vi.stubGlobal("fetch", settingsFetcher());
   renderSettings({ setupBlockedReason: i18n.t("setupResolveAdmission") });
-  await screen.findByText(i18n.t("agentBehavior"));
+  await screen.findByRole("switch", {
+    name: i18n.t("expandThinkingByDefault"),
+  });
   expect(screen.getByText(i18n.t("setupResolveAdmission"))).toBeTruthy();
   expect(screen.queryByText(i18n.t("settingsSetupBusyHint"))).toBeNull();
-  openAppearance();
+  openAdvancedAppearance();
   expect(
-    screen.getByRole<HTMLInputElement>("radio", { name: i18n.t("themeDark") })
+    screen.getByRole<HTMLButtonElement>("button", { name: i18n.t("themeDark") })
       .disabled,
   ).toBe(false);
 });
 
-it("switches sections through the compact settings picker", async () => {
+it("switches sections with horizontal arrow keys on compact screens", async () => {
   vi.stubGlobal("fetch", settingsFetcher());
-  renderSettings();
-  fireEvent.change(
-    screen.getByRole("combobox", { name: i18n.t("settingsNavigation") }),
-    { target: { value: "plugins" } },
-  );
-  expect(screen.getByRole("tabpanel").id).toBe("settings-panel-plugins");
-  expect(
-    screen
-      .getByRole("tab", { name: i18n.t("pluginsSettings") })
-      .getAttribute("aria-selected"),
-  ).toBe("true");
+  const original = window.matchMedia;
+  window.matchMedia = (q) => ({ ...original(q), matches: q.includes("767px") });
+  try {
+    renderSettings();
+    expect(screen.getByRole("tablist").getAttribute("aria-orientation")).toBe(
+      "horizontal",
+    );
+    fireEvent.keyDown(
+      screen.getByRole("tab", { name: i18n.t("generalSettings") }),
+      { key: "ArrowRight" },
+    );
+    expect(screen.getByRole("tabpanel").id).toBe("settings-panel-models");
+    expect(
+      screen
+        .getByRole("tab", { name: i18n.t("modelSettings") })
+        .getAttribute("aria-selected"),
+    ).toBe("true");
+  } finally {
+    window.matchMedia = original;
+  }
 });
 
 it("waits for a running setup request to settle before refreshing", async () => {
@@ -1638,7 +1803,9 @@ it("waits for a running setup request to settle before refreshing", async () => 
   const onPreferencesChanged = vi.fn(async () => true);
   vi.stubGlobal("fetch", fetcher);
   const view = renderSettings({ onConfigureOpenPi, onPreferencesChanged });
-  await screen.findByText(i18n.t("agentBehavior"));
+  await screen.findByRole("switch", {
+    name: i18n.t("expandThinkingByDefault"),
+  });
   vi.useFakeTimers();
 
   await act(async () => {
@@ -1682,7 +1849,9 @@ it("refreshes saved settings on the receipt before the model finishes its reply"
     setupOutcome: { requestId: "previous", status: "saved" },
   };
   const view = renderSettings(props);
-  await screen.findByText(i18n.t("agentBehavior"));
+  await screen.findByRole("switch", {
+    name: i18n.t("expandThinkingByDefault"),
+  });
   await act(async () => {
     fireEvent.click(
       screen.getByRole("button", { name: i18n.t("configureOpenPi") }),
@@ -1718,24 +1887,23 @@ it("renders Pi skills, subagent roles, plugins, refreshes, and closes", async ()
   const fetcher = settingsFetcher();
   const onClose = vi.fn();
   vi.stubGlobal("fetch", fetcher);
-  renderSettings({ onClose });
-  await screen.findByText(i18n.t("agentBehavior"));
-
-  fireEvent.click(screen.getByRole("tab", { name: i18n.t("skillsSettings") }));
+  renderPlugin(undefined, { onClose });
+  visitPlugin("skills");
   expect(await screen.findByText("Delegate a bounded task.")).toBeTruthy();
   expect(
     screen.getAllByText(i18n.t("resourceScope_user")).length,
   ).toBeGreaterThan(0);
   expect(screen.getByText("/skill:subagents")).toBeTruthy();
 
-  fireEvent.click(
-    screen.getByRole("tab", { name: i18n.t("subagentsSettings") }),
-  );
+  visitPlugin("subagents");
   expect(
     screen.getAllByText("codex-local/gpt-5.6-luna").length,
   ).toBeGreaterThan(0);
 
-  fireEvent.click(screen.getByRole("tab", { name: i18n.t("pluginsSettings") }));
+  visitPlugin("plugins");
+  fireEvent.click(
+    await pluginPage().findByRole("button", { name: /^openpi/i }),
+  );
   expect(
     screen.getByText("/workspace/openpi/extensions/subagents/index.ts"),
   ).toBeTruthy();
@@ -1755,7 +1923,7 @@ it("renders Pi skills, subagent roles, plugins, refreshes, and closes", async ()
     ),
   ).toHaveLength(0);
 
-  fireEvent.click(screen.getByRole("button", { name: i18n.t("close") }));
+  fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
   expect(onClose).toHaveBeenCalledTimes(1);
 });
 
@@ -1778,25 +1946,34 @@ it.each(["planning", "ready", "invalid"])(
     const onExitPlan = vi.fn(async () => {});
     const props = { plan, onConfigureOpenPi, onExitPlan };
     const view = renderSettings(props);
-    await screen.findByText(i18n.t("agentBehavior"));
-    openAppearance(true);
+    await screen.findByRole("switch", {
+      name: i18n.t("expandThinkingByDefault"),
+    });
+    openAdvancedAppearance();
     await screen.findByText("1200px");
-    await screen.findByText("18px");
-    await screen.findByText(i18n.t("agentBehavior"));
+    expect(
+      screen
+        .getByRole("spinbutton", { name: i18n.t("chatFontSize") })
+        .getAttribute("aria-valuenow"),
+    ).toBe("18");
     const theme = () =>
-      screen.getByRole<HTMLInputElement>("radio", {
+      screen.getByRole<HTMLButtonElement>("button", {
         name: i18n.t("themeDark"),
       });
     expect(theme().disabled).toBe(false);
     for (const name of [
-      "resetChatContentWidth",
-      "resetChatFontSize",
-    ] as const) {
-      const reset = screen.getByRole<HTMLButtonElement>("button", {
-        name: i18n.t(name),
-      });
-      expect(reset.disabled).toBe(false);
+      i18n.t("resetChatContentWidth"),
+      "Decrease font size",
+    ]) {
+      expect(
+        screen.getByRole<HTMLButtonElement>("button", { name }).disabled,
+      ).toBe(false);
     }
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", {
+        name: i18n.t("configureOpenPi"),
+      }).disabled,
+    ).toBe(true);
     fireEvent.click(theme());
     await screen.findByText(i18n.t("settingsPreferencesSaved"));
     expect(onConfigureOpenPi).not.toHaveBeenCalled();
@@ -1805,15 +1982,15 @@ it.each(["planning", "ready", "invalid"])(
     );
     expect(onExitPlan).toHaveBeenCalledOnce();
     expect(theme().disabled).toBe(false);
-    fireEvent.click(
-      screen.getByRole("tab", { name: i18n.t("skillsSettings") }),
-    );
-    expect(await screen.findByText("Delegate a bounded task.")).toBeTruthy();
-    fireEvent.click(
-      screen.getByRole("tab", { name: i18n.t("generalSettings") }),
-    );
     view.rerender(settingsElement({ ...props, plan: "inactive" }));
-    openAppearance();
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", {
+        name: i18n.t("configureOpenPi"),
+      }).disabled,
+    ).toBe(false);
+    const skills = renderPlugin("skills", props);
+    expect(await screen.findByText("Delegate a bounded task.")).toBeTruthy();
+    skills.unmount();
     expect(theme().disabled).toBe(false);
     expect(onConfigureOpenPi).not.toHaveBeenCalled();
   },
