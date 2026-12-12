@@ -1,5 +1,7 @@
 export const PROJECTED_OUTPUT_MARKER = "[projected ";
 export const GROUPED_LINES_MARKER = "[... grouped ";
+export const RESCUED_HEAD_MARKER =
+  "[rescued first root-cause diagnostic(s) from omitted lines";
 export const MIN_TURN0_PROJECTION_CHARS = 12_288; // 12 KiB
 export const MIN_TURN0_SAVED_CHARS = 6_144; // 6 KiB minimum savings
 export const MAX_TURN0_PROJECTED_RATIO = 0.65;
@@ -59,6 +61,143 @@ export function isHighSignalDiagnosticLine(line: string): boolean {
 export interface Turn0ShellObservation {
   readonly isError: boolean;
   readonly exitCode?: number;
+  readonly rescuedHeadBlock?: string;
+}
+
+const MAX_RESCUED_LINES = 24;
+const MAX_RESCUED_CHARS = 1_800;
+
+/**
+ * Extracts the earliest 1-2 root-cause diagnostic clusters from the omitted head
+ * of a >50 KiB tail-truncated shell output using transient `structuredContent.output`
+ * before Pi drops `structuredContent` on persistence.
+ */
+export function rescueTruncatedShellHead(options: {
+  readonly fullOutput: string;
+  readonly fullTruncated?: boolean;
+  readonly totalLines?: number;
+  readonly outputLines?: number;
+  readonly lastLinePartial?: boolean;
+  readonly isError: boolean;
+  readonly fullOutputPath?: string;
+}): string | null {
+  const {
+    fullOutput,
+    fullTruncated,
+    totalLines,
+    outputLines,
+    lastLinePartial,
+    isError,
+    fullOutputPath,
+  } = options;
+  if (!fullOutput) return null;
+
+  let headRegion = "";
+  let omittedEndLine = 0;
+  if (fullTruncated) {
+    const splitMarker = "\n\n[... ";
+    const markerIdx = fullOutput.indexOf(splitMarker);
+    headRegion =
+      markerIdx > 0
+        ? fullOutput.slice(0, markerIdx)
+        : fullOutput.slice(0, 262_144);
+    omittedEndLine = headRegion.split("\n").length;
+  } else if (
+    typeof totalLines === "number" &&
+    typeof outputLines === "number" &&
+    totalLines > outputLines
+  ) {
+    const omittedCount = lastLinePartial
+      ? Math.max(0, totalLines - 1)
+      : Math.max(0, totalLines - outputLines);
+    if (omittedCount === 0) return null;
+    let pos = 0;
+    let linesFound = 0;
+    while (linesFound < omittedCount && pos < fullOutput.length) {
+      const nl = fullOutput.indexOf("\n", pos);
+      if (nl < 0) {
+        pos = fullOutput.length;
+        linesFound += 1;
+        break;
+      }
+      pos = nl + 1;
+      linesFound += 1;
+    }
+    headRegion = fullOutput.slice(
+      0,
+      pos > 0 && fullOutput[pos - 1] === "\n" ? pos - 1 : pos,
+    );
+    omittedEndLine = linesFound;
+  } else {
+    return null;
+  }
+
+  if (!headRegion || omittedEndLine <= 0) return null;
+  const headLines = headRegion.split("\n");
+  const clusters: Array<{ start: number; end: number }> = [];
+
+  for (let i = 0; i < headLines.length; i++) {
+    if (!isHighSignalDiagnosticLine(headLines[i]!)) continue;
+    const cStart = Math.max(0, i - 2);
+    const cEnd = Math.min(headLines.length - 1, i + 6);
+    const prev = clusters.at(-1);
+    if (prev && cStart <= prev.end + 3) {
+      prev.end = Math.max(prev.end, cEnd);
+    } else {
+      clusters.push({ start: cStart, end: cEnd });
+    }
+  }
+
+  if (clusters.length === 0) {
+    if (!isError) return null;
+    // Fallback on failing command without standard error keywords: show first 8 non-empty startup lines.
+    const fallback: string[] = [];
+    for (let i = 0; i < headLines.length && fallback.length < 8; i++) {
+      const line = headLines[i]!.trimEnd();
+      if (!line.trim()) continue;
+      fallback.push(
+        `L${i + 1}: ${line.length > 240 ? `${line.slice(0, 239)}…` : line}`,
+      );
+    }
+    if (fallback.length === 0) return null;
+    const pathHint = fullOutputPath ? `; full log: ${fullOutputPath}` : "";
+    return `${RESCUED_HEAD_MARKER} 1-${omittedEndLine} before 50.0KB tail truncation${pathHint}:]\n${fallback.join("\n")}`;
+  }
+
+  const picked = clusters.slice(0, 2);
+  const rendered: string[] = [];
+  let charsUsed = 0;
+  let linesUsed = 0;
+  for (let cIdx = 0; cIdx < picked.length; cIdx++) {
+    const cluster = picked[cIdx]!;
+    if (cIdx > 0 && linesUsed < MAX_RESCUED_LINES) {
+      rendered.push("  ...");
+    }
+    for (let lineIdx = cluster.start; lineIdx <= cluster.end; lineIdx++) {
+      if (linesUsed >= MAX_RESCUED_LINES) break;
+      const raw = headLines[lineIdx] ?? "";
+      const clipped = raw.length > 260 ? `${raw.slice(0, 259)}…` : raw;
+      const row = `L${lineIdx + 1}: ${clipped}`;
+      if (
+        charsUsed + row.length + 1 > MAX_RESCUED_CHARS &&
+        rendered.length > 0
+      ) {
+        break;
+      }
+      rendered.push(row);
+      charsUsed += row.length + 1;
+      linesUsed += 1;
+    }
+  }
+
+  if (rendered.length === 0) return null;
+  const remaining = Math.max(0, clusters.length - picked.length);
+  const moreHint =
+    remaining > 0
+      ? ` (+${remaining} later diagnostic cluster(s) in omitted head)`
+      : "";
+  const pathHint = fullOutputPath ? `; full log: ${fullOutputPath}` : "";
+  return `${RESCUED_HEAD_MARKER} 1-${omittedEndLine} before 50.0KB tail truncation${moreHint}${pathHint}:]\n${rendered.join("\n")}`;
 }
 
 export interface Turn0ProjectionResult {

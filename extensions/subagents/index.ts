@@ -113,7 +113,11 @@ import {
   roleModelForAgentType,
   selectSubagentModel,
 } from "./src/agent-types.ts";
-import { deriveBtwTitle, isModelVisible } from "./src/by-the-way.ts";
+import {
+  deriveBtwTitle,
+  deriveSubagentTitle,
+  isModelVisible,
+} from "./src/by-the-way.ts";
 import {
   BACKEND_NAMES,
   formatElapsed,
@@ -602,16 +606,57 @@ export default function (
   const persistId = (id: string) =>
     pi.appendEntry(SUBAGENT_ID_WATERMARK_ENTRY_TYPE, subagentIdWatermark(id));
 
+  let branchIdsCache:
+    | {
+        readonly manager: unknown;
+        readonly sessionId: string;
+        readonly leafId: string;
+        readonly ids: ReadonlySet<string>;
+      }
+    | undefined;
+
+  const activeBranchEntryIds = (
+    ctx: ExtensionContext | undefined = sessionContext,
+  ): ReadonlySet<string> | undefined => {
+    const sm = ctx?.sessionManager;
+    const getBranch = sm?.getBranch;
+    if (!sm || typeof getBranch !== "function") return undefined;
+    const branch = getBranch.call(sm);
+    if (!Array.isArray(branch)) return undefined;
+    const leafId = sm.getLeafId?.() ?? null;
+    const sessionId =
+      typeof sm.getSessionId === "function" ? sm.getSessionId() : "";
+    if (leafId && sessionId) {
+      if (
+        branchIdsCache &&
+        branchIdsCache.manager === sm &&
+        branchIdsCache.sessionId === sessionId &&
+        branchIdsCache.leafId === leafId
+      ) {
+        return branchIdsCache.ids;
+      }
+      const ids = new Set<string>();
+      for (const entry of branch) {
+        if (typeof entry?.id === "string") ids.add(entry.id);
+      }
+      branchIdsCache = { manager: sm, sessionId, leafId, ids };
+      return ids;
+    }
+    const ids = new Set<string>();
+    for (const entry of branch) {
+      if (typeof entry?.id === "string") ids.add(entry.id);
+    }
+    return ids;
+  };
+
   const activeOriginEntryId = (
     ctx: ExtensionContext | undefined = sessionContext,
   ) => {
     const leafId = ctx?.sessionManager?.getLeafId?.() ?? null;
     if (!leafId) return null;
-    const getBranch = ctx?.sessionManager?.getBranch;
-    if (typeof getBranch !== "function") return leafId;
-    const branch = getBranch.call(ctx!.sessionManager);
-    if (!Array.isArray(branch)) return leafId;
-    return branch.some((entry) => entry.id === leafId) ? leafId : null;
+    const ids = activeBranchEntryIds(ctx);
+    if (!ids) return leafId;
+    return ids.has(leafId) ? leafId : null;
   };
 
   const isOnActiveBranch = (
@@ -620,11 +665,9 @@ export default function (
   ) => {
     const originEntryId = snap.parentOriginEntryId;
     if (originEntryId === undefined || originEntryId === null) return true;
-    const getBranch = ctx?.sessionManager?.getBranch;
-    if (typeof getBranch !== "function") return true;
-    return getBranch
-      .call(ctx!.sessionManager)
-      .some((entry) => entry.id === originEntryId);
+    const ids = activeBranchEntryIds(ctx);
+    if (!ids) return true;
+    return ids.has(originEntryId);
   };
 
   const isModelVisibleOnBranch = (
@@ -636,11 +679,12 @@ export default function (
   const persistChildSessions = (manager: SubagentManagerShape) => {
     const parent = sessionContext?.sessionManager;
     if (!parent) return;
+    const parentSessionId = parent.getSessionId?.() ?? "";
     for (const snap of manager.view.list()) {
-      if (!isOnActiveBranch(snap, sessionContext)) continue;
       if (!snap.meta.sessionId || !snap.meta.sessionFilePath) continue;
-      const identity = `${parent.getSessionId()}:${snap.meta.sessionId}:${snap.runGeneration ?? 0}:${snap.status}:${snap.outcome ?? ""}`;
+      const identity = `${parentSessionId}:${snap.meta.sessionId}:${snap.runGeneration ?? 0}:${snap.status}:${snap.outcome ?? ""}`;
       if (recordedSessions.get(snap.id) === identity) continue;
+      if (!isOnActiveBranch(snap, sessionContext)) continue;
       try {
         pi.appendEntry("subagent-session", {
           id: snap.id,
@@ -657,11 +701,11 @@ export default function (
           startEntryId: snap.runStartEntryId,
           endEntryId: snap.evidence?.endEntryId,
           createdAt: snap.createdAt,
-          parentSessionId: parent.getSessionId(),
+          parentSessionId,
           parentOriginEntryId:
             snap.parentOriginEntryId !== undefined
               ? snap.parentOriginEntryId
-              : parent.getLeafId(),
+              : (parent.getLeafId?.() ?? null),
         });
         recordedSessions.set(snap.id, identity);
       } catch {
@@ -1137,9 +1181,6 @@ export default function (
         if (!params.prompt || !params.prompt.trim()) {
           throw new Error("agent spawn requires a non-empty prompt.");
         }
-        if (!params.name || !params.name.trim()) {
-          throw new Error("agent spawn requires a non-empty name.");
-        }
         const harness = BACKEND_NAMES[0];
 
         const cwd = path.resolve(ctx.cwd, params.working_dir ?? ".");
@@ -1152,7 +1193,11 @@ export default function (
           ? agentTypes.get(requestedType)
           : undefined;
 
-        const title = normalizeSubagentTitle(params.name);
+        const fallbackName = agentType?.name ?? "subagent";
+        const rawName =
+          params.name?.trim() ||
+          deriveSubagentTitle(params.prompt, fallbackName);
+        const title = normalizeSubagentTitle(rawName, fallbackName);
         const declaredChildTools = effectiveChildToolAllowlist(
           agentType?.tools,
         );
@@ -1617,6 +1662,13 @@ export default function (
         if (preview.truncated) text += "\n[...]";
       } else if (snap.status === "running") {
         text += "\n\n(no text output yet)";
+      }
+
+      if (snap.status !== "running" && resultDelivery.hasPending(snap.id)) {
+        const exitsAfterTurn = ctx.mode === "print" || ctx.mode === "json";
+        text += exitsAfterTurn
+          ? `\n\nNote: 20-line preview only (unconsumed); call agent({ op: "wait", ids: ["${snap.id}"] }) before your final answer.`
+          : `\n\nNote: 20-line preview only (unconsumed); full result auto-delivers when your turn ends unless collected via wait.`;
       }
 
       const completion = subagentCompletion(snap);

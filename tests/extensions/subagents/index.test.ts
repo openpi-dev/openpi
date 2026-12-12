@@ -1668,15 +1668,16 @@ test("session_tree isolates subagents across branches, advances ID watermarks, a
         /Unknown subagent id "sa-1"/,
       );
 
-      // Spawning on Branch B must advance past Branch B's historical sa-9 -> sa-10!
+      // Spawning on Branch B without an explicit `name` must auto-derive title from prompt and advance past sa-9 -> sa-10!
       const branchBSpawn = (await agentTool.execute(
         "spawn-b",
-        { op: "spawn", prompt: "inspect branch B", name: "worker-b" },
+        { op: "spawn", prompt: "inspect branch B token logic" },
         undefined,
         undefined,
         toolCtx,
-      )) as { details: { id: string } };
+      )) as { details: { id: string; title: string } };
       assert.equal(branchBSpawn.details.id, "sa-10");
+      assert.equal(branchBSpawn.details.title, "inspect branch B token logic");
 
       // `/btw` must inherit the parent's narrowed read-only allowlist (NOT writable defaults),
       // and must refuse to spawn on a legacy fail-closed Plan branch!

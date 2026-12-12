@@ -231,11 +231,32 @@ export type DelegationCompletion = ReturnType<
   typeof projectDelegationCompletion
 >;
 
+function formatObservedToolCounts(
+  tools: DelegationCompletion["observed"]["tools"],
+) {
+  if (tools.items.length === 0 && tools.omitted === 0) return undefined;
+  const counts = new Map<string, number>();
+  for (const item of tools.items) {
+    const safeName = item.name.replace(/[^A-Za-z0-9_.-]/gu, "_").slice(0, 32);
+    if (!safeName) continue;
+    counts.set(safeName, (counts.get(safeName) ?? 0) + 1);
+  }
+  const parts = [...counts.entries()].map(([name, count]) =>
+    count > 1 ? `${name}x${count}` : name,
+  );
+  const summary = parts.length > 0 ? parts.join(",") : "recorded";
+  return tools.omitted > 0
+    ? `tools=${summary}(+${tools.omitted})`
+    : `tools=${summary}`;
+}
+
 export function delegationCompletionText(completion: DelegationCompletion) {
   const origin = completion.replay?.origin;
+  const toolSummary = formatObservedToolCounts(completion.observed.tools);
   return [
     `Completion evidence (not acceptance): ${completion.identity.owner}/${completion.identity.executionId}`,
     `observed=${completion.observed.outcome}`,
+    ...(toolSummary ? [toolSummary] : []),
     ...(completion.observed.evidenceRef
       ? [
           `${completion.observed.referenceKind === "fingerprint" ? "evidence-fingerprint" : "evidence"}=${completion.observed.evidenceRef}`,

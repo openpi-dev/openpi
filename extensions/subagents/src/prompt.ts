@@ -15,7 +15,7 @@ export const SUBAGENT_SCHEMA_BUDGETS = Object.freeze({
 });
 
 /** Describes the unified agent tool, including the fixed concurrency cap and synchronous wait boundary. */
-export const AGENT_TOOL_DESCRIPTION = `Delegate/manage subagents (Max ${MAX_RUNNING} running at once). wait blocks only if user explicitly asks to keep this response open or non-interactive.`;
+export const AGENT_TOOL_DESCRIPTION = `Subagents (cold start; Max ${MAX_RUNNING} running at once). wait only if user explicitly asks to keep this response open or non-interactive.`;
 export const SUBAGENT_SPAWN_TOOL_DESCRIPTION = AGENT_TOOL_DESCRIPTION;
 
 /** UTF-8 bounded, whitespace-normalized text for the parent-facing roster. */
@@ -156,11 +156,12 @@ export function createAgentTypeParameterSchema(
 }
 
 /** Adds background subagent delegation to the parent model's available-tools prompt. */
-export const SUBAGENT_SPAWN_PROMPT_SNIPPET = "Delegate standalone work";
+export const SUBAGENT_SPAWN_PROMPT_SNIPPET =
+  "Delegate heavy or blind-review work";
 
 /** Guides the parent model to delegate standalone tasks and avoid unnecessary blocking waits. */
 export const SUBAGENT_SPAWN_PROMPT_GUIDELINES = [
-  "End your turn after spawning if idle; never poll or wait because a later step depends on it.",
+  "Batch small/coupled work; don't redo delegated reads or union unverified claims. In TUI, end your turn after spawning if idle; never poll or wait because a later step depends on it.",
 ];
 
 /** Model-facing schema descriptions for agent task and execution options. */

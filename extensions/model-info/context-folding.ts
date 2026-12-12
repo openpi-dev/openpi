@@ -4,7 +4,12 @@ import {
   type ProjectedSessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import {
+  diagnoseFailedEdit,
+  EDIT_DIAGNOSTIC_MARKER,
+} from "./edit-diagnostics.ts";
+import {
   projectTurn0ShellOutput,
+  RESCUED_HEAD_MARKER,
   type Turn0ShellObservation,
 } from "./output-projection.ts";
 
@@ -317,10 +322,17 @@ function extractSourceEntryPureText(
   }
   if (sourceEntry.type === "message") {
     return extractPureText(
-      (sourceEntry.message as unknown as { content?: unknown }).content,
+      (sourceEntry.message as unknown as { content?: unknown } | undefined)
+        ?.content,
     );
   }
   return null;
+}
+
+export interface Turn0EditFailureObservation {
+  readonly input: Record<string, unknown>;
+  readonly errorText: string;
+  readonly overwrittenInSameTurn?: boolean;
 }
 
 export interface ContextFoldingPlan {
@@ -333,13 +345,20 @@ export function planTurnEndContextFolding(options: {
   readonly contextEntries: readonly ProjectedSessionEntry[];
   readonly currentTurnToolResultIds: ReadonlySet<string>;
   readonly turn0ShellObservations?: ReadonlyMap<string, Turn0ShellObservation>;
+  readonly turn0FailedEdits?: ReadonlyMap<string, Turn0EditFailureObservation>;
+  readonly cwd?: string;
   readonly contextTokens?: number | null;
   readonly contextWindow?: number;
   readonly reserveTokens?: number;
   readonly compactionEnabled?: boolean;
 }): ContextFoldingPlan {
-  const { contextEntries, currentTurnToolResultIds, turn0ShellObservations } =
-    options;
+  const {
+    contextEntries,
+    currentTurnToolResultIds,
+    turn0ShellObservations,
+    turn0FailedEdits,
+    cwd,
+  } = options;
   if (contextEntries.length === 0) {
     return { edits: [], savedChars: 0, savedTokensEstimate: 0 };
   }
@@ -469,7 +488,7 @@ export function planTurnEndContextFolding(options: {
     );
     if (!rawText || rawText.includes(FOLDED_OUTPUT_MARKER)) continue;
 
-    // 3.0 Turn-0 High-SNR Projection for current-turn shell outputs (zero KV-cache invalidation cost).
+    // 3.0 Turn-0 High-SNR Projection & Failure Sensors for current-turn tool outputs (zero KV-cache invalidation cost).
     if (currentTurnToolResultIds.has(entryId)) {
       if (msg.role === "toolResult") {
         const sig = entryCallSignatures[i];
@@ -484,24 +503,58 @@ export function planTurnEndContextFolding(options: {
             entryId,
             observation,
           });
-          if (projectedTurn0) {
+          const rescued =
+            observation.rescuedHeadBlock &&
+            !rawText.includes(RESCUED_HEAD_MARKER)
+              ? observation.rescuedHeadBlock
+              : undefined;
+          if (projectedTurn0 || rescued) {
+            const tailBody = projectedTurn0
+              ? projectedTurn0.projectedText
+              : rawText;
+            const combinedText = rescued
+              ? `${rescued}\n--- [retained tail output below] ---\n${tailBody}`
+              : tailBody;
+            const savedChars = rawText.length - combinedText.length;
             turn0Candidates.push({
               index: i,
               entryId,
               foldedContent: {
-                content: [
-                  { type: "text" as const, text: projectedTurn0.projectedText },
-                ],
+                content: [{ type: "text" as const, text: combinedText }],
               },
-              savedChars: projectedTurn0.savedChars,
-              savedTokens: Math.max(
-                1,
-                Math.floor(
-                  projectedTurn0.savedChars / CHARS_PER_ESTIMATED_TOKEN,
-                ),
-              ),
+              savedChars,
+              savedTokens: Math.trunc(savedChars / CHARS_PER_ESTIMATED_TOKEN),
               superseded: true,
             });
+          }
+        } else if (
+          toolName === "edit" &&
+          msg.isError &&
+          cwd &&
+          !rawText.includes(EDIT_DIAGNOSTIC_MARKER)
+        ) {
+          const failedEdit = turn0FailedEdits?.get(msg.toolCallId);
+          if (failedEdit) {
+            const diagnostic = diagnoseFailedEdit({
+              cwd,
+              input: failedEdit.input,
+              errorText: failedEdit.errorText,
+              overwrittenInSameTurn: failedEdit.overwrittenInSameTurn,
+            });
+            if (diagnostic) {
+              const combinedText = `${rawText}\n\n${diagnostic}`;
+              const savedChars = rawText.length - combinedText.length;
+              turn0Candidates.push({
+                index: i,
+                entryId,
+                foldedContent: {
+                  content: [{ type: "text" as const, text: combinedText }],
+                },
+                savedChars,
+                savedTokens: Math.trunc(savedChars / CHARS_PER_ESTIMATED_TOKEN),
+                superseded: true,
+              });
+            }
           }
         }
       }

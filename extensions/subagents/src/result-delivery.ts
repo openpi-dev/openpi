@@ -84,6 +84,9 @@ export function createSubagentResultDelivery<T extends { id: string }>(
     size() {
       return inbox.size();
     },
+    hasPending(id: string) {
+      return inbox.hasPending(`subagent:${id}`);
+    },
     inspectDeadLetters: inbox.inspectDeadLetters,
   };
   return queue satisfies ConsumableResultDeliveryQueue<T>;

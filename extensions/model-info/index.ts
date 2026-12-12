@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import {
   type ExtensionAPI,
   type ExtensionContext,
@@ -21,8 +22,12 @@ import {
 import {
   DEFAULT_COMPACTION_RESERVE_TOKENS,
   planTurnEndContextFolding,
+  type Turn0EditFailureObservation,
 } from "./context-folding.ts";
-import type { Turn0ShellObservation } from "./output-projection.ts";
+import {
+  rescueTruncatedShellHead,
+  type Turn0ShellObservation,
+} from "./output-projection.ts";
 import {
   createStaleVerificationTracker,
   extractShellExitCode,
@@ -59,6 +64,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   const resourceMeter = createResourceMeterTracker();
   const staleVerification = createStaleVerificationTracker();
   const turn0ShellObservations = new Map<string, Turn0ShellObservation>();
+  const turn0FailedEdits = new Map<string, Turn0EditFailureObservation>();
   let runStartedAt: number | null = null;
   let cacheIdentity: CacheTurnIdentity | undefined;
 
@@ -110,6 +116,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     resourceMeter.reset();
     staleVerification.reset();
     turn0ShellObservations.clear();
+    turn0FailedEdits.clear();
     runStartedAt = null;
     cacheIdentity = undefined;
     syncSessionMetrics(ctx);
@@ -182,6 +189,7 @@ export default function modelInfo(pi: ExtensionAPI) {
 
   pi.on("turn_start", (_event, ctx) => {
     turn0ShellObservations.clear();
+    turn0FailedEdits.clear();
     if (
       typeof ctx.getSystemPrompt !== "function" ||
       typeof pi.getActiveTools !== "function"
@@ -290,16 +298,100 @@ export default function modelInfo(pi: ExtensionAPI) {
     return undefined;
   });
 
-  pi.on("tool_result", (event) => {
+  pi.on("tool_result", (event, ctx) => {
     staleVerification.observeToolResult(event);
-    // Observe shell execution metadata read-only; never mutate tool_result directly
-    // so structuredContent (e.g. codemode) and raw JSONL transcripts remain intact.
+    // Observe shell and failed-edit metadata read-only; never mutate tool_result directly
+    // so structuredContent (e.g. codemode), TUI renderers/edit.js deduplication, and raw JSONL remain intact.
     if (event.toolName === "bash" || event.toolName === "powershell") {
       const exitCode = extractShellExitCode(event);
+      let rescuedHeadBlock: string | undefined;
+      if (event.parentToolCallId === undefined) {
+        const trunc = (
+          event.details as
+            | {
+                truncation?: {
+                  truncated?: boolean;
+                  totalLines?: number;
+                  outputLines?: number;
+                  lastLinePartial?: boolean;
+                };
+                fullOutputPath?: string;
+              }
+            | undefined
+        )?.truncation;
+        const fullOutputPath = (
+          event.details as { fullOutputPath?: string } | undefined
+        )?.fullOutputPath;
+        const structured = event.structuredContent as
+          | { output?: unknown; truncated?: unknown }
+          | undefined;
+        if (
+          trunc?.truncated === true &&
+          typeof structured?.output === "string" &&
+          structured.output.length > 0
+        ) {
+          rescuedHeadBlock =
+            rescueTruncatedShellHead({
+              fullOutput: structured.output,
+              fullTruncated: Boolean(structured.truncated),
+              totalLines: trunc.totalLines,
+              outputLines: trunc.outputLines,
+              lastLinePartial: trunc.lastLinePartial,
+              isError: Boolean(event.isError),
+              fullOutputPath,
+            }) ?? undefined;
+        }
+      }
       turn0ShellObservations.set(event.toolCallId, {
         isError: Boolean(event.isError),
         ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(rescuedHeadBlock ? { rescuedHeadBlock } : {}),
       });
+    } else if (
+      event.parentToolCallId === undefined &&
+      event.toolName === "edit" &&
+      event.isError
+    ) {
+      const errorText = Array.isArray(event.content)
+        ? event.content
+            .filter(
+              (c): c is { type: "text"; text: string } =>
+                c?.type === "text" && typeof c.text === "string",
+            )
+            .map((c) => c.text)
+            .join("\n")
+        : "";
+      if (errorText && event.input && typeof event.input === "object") {
+        turn0FailedEdits.set(event.toolCallId, {
+          input: event.input as Record<string, unknown>,
+          errorText,
+        });
+      }
+    } else if (
+      event.parentToolCallId === undefined &&
+      event.toolName === "write" &&
+      !event.isError &&
+      turn0FailedEdits.size > 0
+    ) {
+      const writtenPath =
+        typeof (event.input as { path?: unknown } | undefined)?.path ===
+        "string"
+          ? path.resolve(ctx.cwd, (event.input as { path: string }).path.trim())
+          : undefined;
+      if (writtenPath) {
+        for (const [callId, failed] of turn0FailedEdits) {
+          const targetPath =
+            typeof failed.input.path === "string"
+              ? path.resolve(ctx.cwd, failed.input.path.trim())
+              : undefined;
+          if (targetPath === writtenPath) {
+            turn0FailedEdits.set(callId, {
+              ...failed,
+              overwrittenInSameTurn: true,
+            });
+          }
+        }
+      }
     }
     return undefined;
   });
@@ -393,6 +485,8 @@ export default function modelInfo(pi: ExtensionAPI) {
               contextEntries: event.context.contextEntries,
               currentTurnToolResultIds: new Set(event.toolResultEntryIds),
               turn0ShellObservations,
+              turn0FailedEdits,
+              cwd: ctx.cwd,
               contextTokens: baselineContextTokens,
               contextWindow: state.contextWindow,
               reserveTokens: effectiveReserveTokens,
@@ -400,6 +494,7 @@ export default function modelInfo(pi: ExtensionAPI) {
             })
           : { edits: [], savedChars: 0, savedTokensEstimate: 0 };
       turn0ShellObservations.clear();
+      turn0FailedEdits.clear();
 
       const adjustedContextTokens =
         baselineContextTokens === null
@@ -495,6 +590,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     resourceMeter.reset();
     staleVerification.reset();
     turn0ShellObservations.clear();
+    turn0FailedEdits.clear();
     runStartedAt = null;
     cacheIdentity = undefined;
   });

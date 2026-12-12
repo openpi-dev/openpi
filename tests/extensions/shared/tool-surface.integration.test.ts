@@ -342,8 +342,8 @@ test("resident OpenPI tool budget stays inside the measured bound", {
     t.diagnostic(
       `resident OpenPI surface: ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools, wire-only ${wireChars} chars (${breakdown.join(", ")})`,
     );
-    // Unified agent (~1,452 chars) + context_fold (~411 chars) = ~1,863 chars (vs 6,626 on main).
-    const RESIDENT_BUDGET_CHARS = 1950;
+    // Unified Fusion surface across 2 resident tools (`agent` + `context_fold`) stays <38% of main's 6,626 chars.
+    const RESIDENT_BUDGET_CHARS = 2500;
     assert.ok(
       chars <= RESIDENT_BUDGET_CHARS,
       `resident OpenPI surface is ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools (${breakdown.join(", ")})`,

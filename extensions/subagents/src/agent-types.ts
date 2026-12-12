@@ -128,7 +128,7 @@ export const BUILT_IN_AGENT_TYPES: readonly AgentType[] = [
     name: "reviewer",
     description:
       "Correctness/regression review; high reasoning, scale to task.",
-    body: "Review the requested code or change. Identify concrete correctness, security, and regression risks with evidence.",
+    body: "Review the requested code or change. Report only concrete, triggerable correctness, security, or regression defects with file:line evidence; test triggers when tools allow, and report zero findings on clean code rather than speculative nits.",
     source: "built-in:reviewer",
   },
   {
