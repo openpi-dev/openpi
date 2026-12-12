@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import {
   type ContextEditEntryDraft,
+  type CustomEntryDraft,
   estimateTokens,
   type ProjectedSessionEntry,
 } from "@earendil-works/pi-coding-agent";
@@ -8,12 +10,79 @@ import {
   EDIT_DIAGNOSTIC_MARKER,
 } from "./edit-diagnostics.ts";
 import {
+  PROJECTED_OUTPUT_MARKER,
   projectTurn0ShellOutput,
   RESCUED_HEAD_MARKER,
   type Turn0ShellObservation,
 } from "./output-projection.ts";
 
 export const FOLDED_OUTPUT_MARKER = "[... folded ";
+export const RESCUED_HEAD_SEPARATOR =
+  "\n--- [retained tail output below] ---\n";
+export const OPENPI_FOLD_PROVENANCE_ENTRY_TYPE = "openpi-fold-provenance";
+
+export interface OpenPiFoldProvenanceData {
+  readonly targetId: string;
+  readonly sha256: string;
+  readonly rescuedHead?: string;
+}
+
+export function sha256Text(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+export function buildFoldProvenanceDraft(
+  targetId: string,
+  replacementText: string,
+  rescuedHead?: string,
+): CustomEntryDraft {
+  return {
+    type: "custom",
+    customType: OPENPI_FOLD_PROVENANCE_ENTRY_TYPE,
+    data: {
+      targetId,
+      sha256: sha256Text(replacementText),
+      ...(rescuedHead ? { rescuedHead } : {}),
+    } satisfies OpenPiFoldProvenanceData,
+  };
+}
+
+/**
+ * Verifies whether a `context_edit` replacement text is an authentic OpenPI
+ * fold/projection for `targetId` (either cryptographically matched against a
+ * persisted `openpi-fold-provenance` SHA-256 record, or matching the exact
+ * entryId-anchored canonical footer format).
+ */
+export function isVerifiedOpenPiFoldReplacement(
+  targetId: string,
+  repText: string,
+  provenanceDigests: ReadonlySet<string> | undefined,
+): boolean {
+  if (provenanceDigests && provenanceDigests.size > 0) {
+    return provenanceDigests.has(sha256Text(repText));
+  }
+  if (/\[redacted\b/iu.test(repText)) {
+    return false;
+  }
+  const lines = repText.trimEnd().split("\n");
+  if (
+    lines.some(
+      (line) =>
+        line.startsWith(FOLDED_OUTPUT_MARKER) &&
+        line.endsWith(`session entry ${targetId} ...]`),
+    )
+  ) {
+    return true;
+  }
+  const lastLine = lines.at(-1) ?? "";
+  if (
+    lastLine.startsWith(PROJECTED_OUTPUT_MARKER) &&
+    lastLine.endsWith(`; raw output in session entry ${targetId}]`)
+  ) {
+    return true;
+  }
+  return false;
+}
 export const MIN_RESOLVED_ERROR_FOLD_CHARS = 8_192; // 8 KiB when error -> success
 export const MIN_SUPERSEDED_FOLD_CHARS = 12_288; // 12 KiB when success -> success or read -> read
 export const MIN_STALE_BATCH_ENTRY_CHARS = 20_480; // 20 KiB for stale or error -> error
@@ -337,6 +406,7 @@ export interface Turn0EditFailureObservation {
 
 export interface ContextFoldingPlan {
   readonly edits: ContextEditEntryDraft[];
+  readonly provenanceDrafts?: CustomEntryDraft[];
   readonly savedChars: number;
   readonly savedTokensEstimate: number;
 }
@@ -344,6 +414,8 @@ export interface ContextFoldingPlan {
 export function planTurnEndContextFolding(options: {
   readonly contextEntries: readonly ProjectedSessionEntry[];
   readonly currentTurnToolResultIds: ReadonlySet<string>;
+  readonly alreadyEditedTargetIds?: ReadonlySet<string>;
+  readonly canReadWorkspaceFiles?: boolean;
   readonly turn0ShellObservations?: ReadonlyMap<string, Turn0ShellObservation>;
   readonly turn0FailedEdits?: ReadonlyMap<string, Turn0EditFailureObservation>;
   readonly cwd?: string;
@@ -355,12 +427,19 @@ export function planTurnEndContextFolding(options: {
   const {
     contextEntries,
     currentTurnToolResultIds,
+    alreadyEditedTargetIds,
+    canReadWorkspaceFiles = true,
     turn0ShellObservations,
     turn0FailedEdits,
     cwd,
   } = options;
   if (contextEntries.length === 0) {
-    return { edits: [], savedChars: 0, savedTokensEstimate: 0 };
+    return {
+      edits: [],
+      provenanceDrafts: [],
+      savedChars: 0,
+      savedTokensEstimate: 0,
+    };
   }
 
   // 1. Bind toolResult entries to their originating assistant turn in transcript order
@@ -470,6 +549,8 @@ export function planTurnEndContextFolding(options: {
     readonly index: number;
     readonly entryId: string;
     readonly foldedContent: ContextEditEntryDraft["replacement"];
+    readonly replacementText: string;
+    readonly rescuedHead?: string;
     readonly savedChars: number;
     readonly savedTokens: number;
     readonly superseded: boolean;
@@ -480,6 +561,7 @@ export function planTurnEndContextFolding(options: {
   for (let i = 0; i < contextEntries.length; i++) {
     const projected = contextEntries[i]!;
     const entryId = projected.sourceEntry.id;
+    if (alreadyEditedTargetIds?.has(entryId)) continue;
     if (projected.messages.length !== 1) continue;
     const msg = projected.messages[0]!;
 
@@ -513,7 +595,7 @@ export function planTurnEndContextFolding(options: {
               ? projectedTurn0.projectedText
               : rawText;
             const combinedText = rescued
-              ? `${rescued}\n--- [retained tail output below] ---\n${tailBody}`
+              ? `${rescued}${RESCUED_HEAD_SEPARATOR}${tailBody}`
               : tailBody;
             const savedChars = rawText.length - combinedText.length;
             turn0Candidates.push({
@@ -522,6 +604,8 @@ export function planTurnEndContextFolding(options: {
               foldedContent: {
                 content: [{ type: "text" as const, text: combinedText }],
               },
+              replacementText: combinedText,
+              ...(rescued ? { rescuedHead: rescued } : {}),
               savedChars,
               savedTokens: Math.trunc(savedChars / CHARS_PER_ESTIMATED_TOKEN),
               superseded: true,
@@ -531,6 +615,7 @@ export function planTurnEndContextFolding(options: {
           toolName === "edit" &&
           msg.isError &&
           cwd &&
+          canReadWorkspaceFiles &&
           !rawText.includes(EDIT_DIAGNOSTIC_MARKER)
         ) {
           const failedEdit = turn0FailedEdits?.get(msg.toolCallId);
@@ -550,6 +635,7 @@ export function planTurnEndContextFolding(options: {
                 foldedContent: {
                   content: [{ type: "text" as const, text: combinedText }],
                 },
+                replacementText: combinedText,
                 savedChars,
                 savedTokens: Math.trunc(savedChars / CHARS_PER_ESTIMATED_TOKEN),
                 superseded: true,
@@ -586,6 +672,7 @@ export function planTurnEndContextFolding(options: {
               ? foldedText
               : [{ type: "text" as const, text: foldedText }],
           },
+          replacementText: foldedText,
           savedChars,
           savedTokens: Math.max(
             1,
@@ -650,6 +737,7 @@ export function planTurnEndContextFolding(options: {
       foldedContent: {
         content: [{ type: "text" as const, text: foldedText }],
       },
+      replacementText: foldedText,
       savedChars,
       savedTokens: Math.max(
         1,
@@ -769,6 +857,7 @@ export function planTurnEndContextFolding(options: {
         if (selectedHistoricalIndices.has(i)) continue;
         const projected = contextEntries[i]!;
         const entryId = projected.sourceEntry.id;
+        if (alreadyEditedTargetIds?.has(entryId)) continue;
         if (currentTurnToolResultIds.has(entryId)) continue;
         if (projected.messages.length !== 1) continue;
         const msg = projected.messages[0]!;
@@ -814,6 +903,7 @@ export function planTurnEndContextFolding(options: {
           foldedContent: {
             content: [{ type: "text" as const, text: foldedText }],
           },
+          replacementText: foldedText,
           savedChars,
           savedTokens,
           superseded: false,
@@ -842,7 +932,12 @@ export function planTurnEndContextFolding(options: {
     ...acceptedPressure,
   ].sort((a, b) => a.index - b.index);
   if (finalCandidates.length === 0) {
-    return { edits: [], savedChars: 0, savedTokensEstimate: 0 };
+    return {
+      edits: [],
+      provenanceDrafts: [],
+      savedChars: 0,
+      savedTokensEstimate: 0,
+    };
   }
 
   const totalSavedChars = finalCandidates.reduce(
@@ -859,9 +954,13 @@ export function planTurnEndContextFolding(options: {
     targetId: c.entryId,
     replacement: c.foldedContent,
   }));
+  const provenanceDrafts: CustomEntryDraft[] = finalCandidates.map((c) =>
+    buildFoldProvenanceDraft(c.entryId, c.replacementText, c.rescuedHead),
+  );
 
   return {
     edits,
+    provenanceDrafts,
     savedChars: totalSavedChars,
     savedTokensEstimate: totalSavedTokens,
   };

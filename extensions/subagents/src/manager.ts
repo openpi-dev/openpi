@@ -151,6 +151,8 @@ interface Entry {
 export interface SubagentReadModel {
   list(): ReadonlyArray<SubagentSnapshot>;
   get(id: string): SubagentSnapshot | undefined;
+  /** True when the subagent is running, restarting, or has uncertain termination. */
+  isBusy?(id: string): boolean;
   /** Native tool projection retained by the live child session, when present. */
   getToolRenderer?(id: string): AgentToolRenderer | undefined;
   size(): number;
@@ -365,6 +367,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
       entry: Entry,
       outcome: RunOutcome,
       releaseAdmission = true,
+      keepLease = false,
     ) => {
       const s = entry.snapshot;
       const wasRestarting = entry.restarting === true;
@@ -418,7 +421,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
       s.liveTools = [];
       s.queued = [];
       entry.admissionAbort = undefined;
-      if (releaseAdmission) {
+      if (releaseAdmission && !keepLease) {
         entry.admissionLease?.release();
         entry.admissionLease = undefined;
       }
@@ -461,7 +464,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
         case "RunSettled":
           if (event.notStarted) s.runGeneration = undefined;
           s.evidence = event.evidence;
-          settle(entry, event.outcome);
+          settle(entry, event.outcome, true, Boolean(event.keepLease));
           return; // settle() already notified
         case "UserMessage":
           appendTranscript(s, {
@@ -1011,6 +1014,15 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
     const view: SubagentReadModel = {
       list: () => [...entries.values()].map((entry) => entry.snapshot),
       get: (id) => entries.get(id)?.snapshot,
+      isBusy: (id) => {
+        const entry = entries.get(id);
+        return (
+          isBusy(entry) ||
+          Boolean(
+            entry?.admissionUncertain || entry?.snapshot.executionUncertain,
+          )
+        );
+      },
       getToolRenderer: (id) => entries.get(id)?.session.toolRenderer,
       size: () => entries.size,
       childExecutionAdmission: () => config.admission?.snapshot(),

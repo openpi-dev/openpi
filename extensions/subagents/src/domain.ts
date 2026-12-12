@@ -202,6 +202,7 @@ export type SubagentEvent =
       readonly outcome: RunOutcome;
       readonly evidence?: DirectEvidenceBinding;
       readonly notStarted?: boolean;
+      readonly keepLease?: boolean;
     }
   // transcript building blocks
   | { readonly _tag: "UserMessage"; readonly text: string }

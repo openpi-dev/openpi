@@ -256,3 +256,83 @@ test("rescueTruncatedShellHead rescues first root-cause diagnostic from >50KiB o
     await fs.rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("R5-C & R5-A: projectTurn0ShellOutput preserves silent interior rare-value and numerical-spike anomalies inside grouped runs, and agent apply invalidates stale green test state", async () => {
+  const { projectTurn0ShellOutput } = await import(
+    "../../../extensions/model-info/output-projection.ts"
+  );
+  const { createStaleVerificationTracker } = await import(
+    "../../../extensions/model-info/verification-guard.ts"
+  );
+
+  const lines: string[] = ["Starting 400-shard migration check..."];
+  for (let i = 1; i <= 400; i++) {
+    const rows = i === 187 ? 0 : 1;
+    const latency = i === 312 ? 9100 : 18;
+    lines.push(`INFO shard=${i} status=200 rows=${rows} p99_ms=${latency}`);
+  }
+  lines.push("Migration check exited 0.");
+
+  const projected = projectTurn0ShellOutput({
+    rawText: lines.join("\n"),
+    toolName: "bash",
+    entryId: "e-anom",
+    observation: { isError: false, exitCode: 0 },
+  });
+  assert.ok(projected, "expected repetitive 400-line shard log to project");
+  assert.match(
+    projected.projectedText,
+    /shard=187 status=200 rows=0/,
+    "must preserve rare-value interior anomaly rows=0",
+  );
+  assert.match(
+    projected.projectedText,
+    /shard=312 status=200 rows=1 p99_ms=9100/,
+    "must preserve numerical spike anomaly p99_ms=9100",
+  );
+
+  // R5-A: agent({ op: "apply" }) after a passing test must trigger stale verification guard!
+  const tracker = createStaleVerificationTracker();
+  tracker.observeToolCall({
+    toolCallId: "tc-1",
+    toolName: "bash",
+    input: { command: "bun test" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "tc-1",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+  });
+  assert.equal(tracker.checkBeforeSettle(), null);
+
+  // dry_run: true does NOT dirty workspace
+  tracker.observeToolCall({
+    toolCallId: "tc-2",
+    toolName: "agent",
+    input: { op: "apply", id: "sa-1", dry_run: true },
+  });
+  tracker.observeToolResult({
+    toolCallId: "tc-2",
+    toolName: "agent",
+    isError: false,
+    details: { op: "apply", applied: false, dryRun: true },
+  });
+  assert.equal(tracker.checkBeforeSettle(), null);
+
+  // Real apply onto parent invalidates green test!
+  tracker.observeToolCall({
+    toolCallId: "tc-3",
+    toolName: "agent",
+    input: { op: "apply", id: "sa-1" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "tc-3",
+    toolName: "agent",
+    isError: false,
+    details: { op: "apply", applied: true, dryRun: false, target: "parent" },
+  });
+  const notice = tracker.checkBeforeSettle();
+  assert.ok(notice);
+  assert.match(notice, /agent\.apply modified after the last passing check/);
+});

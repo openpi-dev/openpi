@@ -74,10 +74,10 @@ function capabilityClass(agentType: AgentType) {
 }
 
 const BUILT_IN_COMPACT_LABELS: Readonly<Record<string, string>> = {
-  explorer: "explorer: trace (moderate reasoning)",
-  implementer: "implementer: patch (medium-high reasoning)",
-  reviewer: "reviewer: risks (high reasoning)",
-  advisor: "advisor: tradeoffs (high reasoning)",
+  explorer: "explorer (moderate reasoning)",
+  implementer: "implementer (medium-high reasoning)",
+  reviewer: "reviewer (high reasoning)",
+  advisor: "advisor (high reasoning)",
 };
 
 function isCanonicalBuiltIn(agentType: AgentType) {
@@ -157,11 +157,11 @@ export function createAgentTypeParameterSchema(
 
 /** Adds background subagent delegation to the parent model's available-tools prompt. */
 export const SUBAGENT_SPAWN_PROMPT_SNIPPET =
-  "Delegate heavy or blind-review work";
+  "Parallel/blind subagents (skip <15 files)";
 
 /** Guides the parent model to delegate standalone tasks and avoid unnecessary blocking waits. */
 export const SUBAGENT_SPAWN_PROMPT_GUIDELINES = [
-  "Batch small/coupled work; don't redo delegated reads or union unverified claims. In TUI, end your turn after spawning if idle; never poll or wait because a later step depends on it.",
+  "Use direct tools for <15-file or coupled work; don't redo delegated work. In TUI, end your turn if idle (never poll or wait because a later step depends on it).",
 ];
 
 /** Model-facing schema descriptions for agent task and execution options. */
@@ -227,9 +227,14 @@ export function createAgentToolSurface(agentTypes: readonly AgentType[]) {
         }),
       ),
       offset: Type.Optional(Type.Integer({ minimum: 0 })),
-      paths: Type.Optional(Type.Array(Type.String(), { maxItems: 64 })),
+      paths: Type.Optional(
+        Type.Array(Type.String(), { minItems: 1, maxItems: 64 }),
+      ),
       hunks: Type.Optional(
-        Type.Array(Type.Integer({ minimum: 1 }), { maxItems: 128 }),
+        Type.Array(Type.Integer({ minimum: 1 }), {
+          minItems: 1,
+          maxItems: 128,
+        }),
       ),
       target: Type.Optional(Type.String()),
       dry_run: Type.Optional(Type.Boolean()),
@@ -277,7 +282,7 @@ export function buildSubagentSpawnResult(options: {
     ? " Must finish with validated structured_output."
     : "";
   const continuation = options.exitsAfterTurn
-    ? `This non-interactive run exits after this turn: call agent({ op: "wait", ids: ["${options.id}"] }) before your final answer.`
+    ? `This non-interactive run exits after this turn: do not redo its delegated task; call agent({ op: "wait", ids: ["${options.id}"] }) when ready before your final answer.`
     : "End your turn if idle; you are automatically re-invoked on completion.";
   return (
     `Spawned subagent ${options.id} "${options.title}" (${options.harness}: ${options.modelLabel}, ${options.cwd}).${typeNote}${toolNote}${worktreeNote}${structuredNote}\n` +

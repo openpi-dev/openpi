@@ -7,24 +7,47 @@ type SessionMetricsManager = {
   getEntry(id: string): SessionEntry | undefined;
 };
 
+interface ChildCumulativeCounter {
+  readonly cacheRead: number;
+  readonly promptTokens: number;
+}
+
 type PrefixMetrics = Readonly<{
   cost: number;
   cacheRead: number;
   promptTokens: number;
-  countedSubagentIds: ReadonlySet<string>;
+  childCumulativeSpends: ReadonlyMap<string, ChildCumulativeCounter>;
 }>;
 
 const EMPTY_PREFIX: PrefixMetrics = Object.freeze({
   cost: 0,
   cacheRead: 0,
   promptTokens: 0,
-  countedSubagentIds: new Set<string>(),
+  childCumulativeSpends: new Map<string, ChildCumulativeCounter>(),
 });
 
 interface SubagentSpendItem {
-  readonly key: string;
+  readonly childKey: string;
   readonly cacheRead: number;
   readonly promptTokens: number;
+}
+
+function resolveStableChildKey(
+  id: unknown,
+  completion: unknown,
+  fallbackEntryId: string,
+): string {
+  const execId = (
+    completion as { identity?: { executionId?: unknown } } | undefined
+  )?.identity?.executionId;
+  if (typeof execId === "string" && execId && execId !== "unknown") {
+    const runSplit = execId.indexOf(":run:");
+    return runSplit > 0 ? execId.slice(0, runSplit) : execId;
+  }
+  if (typeof id === "string" && id) {
+    return id;
+  }
+  return fallbackEntryId;
 }
 
 function extractSubagentSpendItems(entry: SessionEntry): SubagentSpendItem[] {
@@ -53,22 +76,28 @@ function extractSubagentSpendItems(entry: SessionEntry): SubagentSpendItem[] {
         : 0;
     const promptTokens = input + cacheRead + cacheWrite;
     if (promptTokens <= 0) return null;
-    const execId = (
-      completion as { identity?: { executionId?: unknown } } | undefined
-    )?.identity?.executionId;
-    const key =
-      typeof execId === "string" && execId && execId !== "unknown"
-        ? execId
-        : typeof id === "string" && id
-          ? `${id}@${entry.id}`
-          : entry.id;
-    return { key, cacheRead, promptTokens };
+    const childKey = resolveStableChildKey(id, completion, entry.id);
+    return { childKey, cacheRead, promptTokens };
   };
 
   if (entry.type === "custom" && entry.customType === "subagent-result") {
     const details = (
-      entry.data as { details?: Record<string, unknown> } | undefined
+      entry.data as
+        | {
+            details?: Record<string, unknown> & {
+              results?: Array<Record<string, unknown>>;
+            };
+          }
+        | undefined
     )?.details;
+    if (Array.isArray(details?.results)) {
+      const out: SubagentSpendItem[] = [];
+      for (const r of details.results) {
+        const item = extractOne(r?.id, r?.completion, r?.spend);
+        if (item) out.push(item);
+      }
+      return out;
+    }
     const single = extractOne(details?.id, details?.completion, details?.spend);
     return single ? [single] : [];
   }
@@ -116,30 +145,40 @@ function addUsage(prefix: PrefixMetrics, entry: SessionEntry): PrefixMetrics {
   let promptTokens =
     prefix.promptTokens +
     (usage ? usage.input + usage.cacheRead + usage.cacheWrite : 0);
-  let countedSubagentIds = prefix.countedSubagentIds;
+  let childCumulativeSpends = prefix.childCumulativeSpends;
 
   if (childSpends.length > 0) {
-    let nextSet: Set<string> | undefined;
+    let nextMap: Map<string, ChildCumulativeCounter> | undefined;
     for (const item of childSpends) {
-      if (
-        countedSubagentIds.has(item.key) ||
-        (nextSet && nextSet.has(item.key))
-      ) {
+      const activeMap = nextMap ?? childCumulativeSpends;
+      const prev = activeMap.get(item.childKey) ?? {
+        cacheRead: 0,
+        promptTokens: 0,
+      };
+      const deltaCacheRead = Math.max(0, item.cacheRead - prev.cacheRead);
+      const deltaPromptTokens = Math.max(
+        0,
+        item.promptTokens - prev.promptTokens,
+      );
+      if (deltaCacheRead === 0 && deltaPromptTokens === 0) {
         continue;
       }
-      nextSet ??= new Set(countedSubagentIds);
-      nextSet.add(item.key);
-      cacheRead += item.cacheRead;
-      promptTokens += item.promptTokens;
+      nextMap ??= new Map(childCumulativeSpends);
+      nextMap.set(item.childKey, {
+        cacheRead: Math.max(prev.cacheRead, item.cacheRead),
+        promptTokens: Math.max(prev.promptTokens, item.promptTokens),
+      });
+      cacheRead += deltaCacheRead;
+      promptTokens += deltaPromptTokens;
     }
-    if (nextSet) countedSubagentIds = nextSet;
+    if (nextMap) childCumulativeSpends = nextMap;
   }
 
   return Object.freeze({
     cost,
     cacheRead,
     promptTokens,
-    countedSubagentIds,
+    childCumulativeSpends,
   });
 }
 

@@ -184,6 +184,13 @@ export function createStaleVerificationTracker() {
       });
       return;
     }
+    if (event.toolName === "agent" && record?.op === "apply") {
+      pendingCalls.set(event.toolCallId, {
+        toolName: "agent",
+        mutationSeqAtStart: mutationSeq,
+      });
+      return;
+    }
     if (event.toolName === "bash" || event.toolName === "powershell") {
       pendingCalls.set(event.toolCallId, {
         toolName: event.toolName,
@@ -217,6 +224,45 @@ export function createStaleVerificationTracker() {
       mutationSeq += 1;
       const label = targetPath?.trim() || event.toolName;
       mutatedPaths.set(label, mutationSeq);
+      return;
+    }
+
+    if (event.toolName === "agent") {
+      if (event.isError) return;
+      const details = event.details as
+        | {
+            op?: unknown;
+            applied?: unknown;
+            dryRun?: unknown;
+            target?: unknown;
+            touchedPaths?: unknown;
+          }
+        | undefined;
+      if (
+        details?.op === "apply" &&
+        details.applied === true &&
+        details.dryRun !== true &&
+        (details.target === undefined || details.target === "parent")
+      ) {
+        const touched = Array.isArray(details.touchedPaths)
+          ? details.touchedPaths.filter(isCodeOrConfigPath)
+          : [];
+        if (
+          Array.isArray(details.touchedPaths) &&
+          details.touchedPaths.length > 0 &&
+          touched.length === 0
+        ) {
+          return;
+        }
+        mutationSeq += 1;
+        if (touched.length > 0) {
+          for (const p of touched) {
+            mutatedPaths.set(p.trim(), mutationSeq);
+          }
+        } else {
+          mutatedPaths.set("agent.apply", mutationSeq);
+        }
+      }
       return;
     }
 

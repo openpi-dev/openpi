@@ -392,13 +392,16 @@ export default function modelInfo(pi: ExtensionAPI) {
       const writtenPath =
         typeof (event.input as { path?: unknown } | undefined)?.path ===
         "string"
-          ? path.resolve(ctx.cwd, (event.input as { path: string }).path.trim())
+          ? path.resolve(
+              ctx.cwd,
+              (event.input as { path: string }).path.replace(/^@+/u, ""),
+            )
           : undefined;
       if (writtenPath) {
         for (const [callId, failed] of turn0FailedEdits) {
           const targetPath =
             typeof failed.input.path === "string"
-              ? path.resolve(ctx.cwd, failed.input.path.trim())
+              ? path.resolve(ctx.cwd, failed.input.path.replace(/^@+/u, ""))
               : undefined;
           if (targetPath === writtenPath) {
             turn0FailedEdits.set(callId, {
@@ -440,16 +443,13 @@ export default function modelInfo(pi: ExtensionAPI) {
       Array.isArray(event.entries)
     ) {
       // Adjust baseline tokens for any context_edit drafts already emitted by earlier turn_end handlers (e.g. context_fold).
+      const editedIds = new Set(
+        event.entries.flatMap((entry) =>
+          entry.type === "context_edit" ? [entry.targetId] : [],
+        ),
+      );
       let priorDraftSavedTokens = 0;
-      if (
-        Array.isArray(event.context?.contextEntries) &&
-        event.entries.some((entry) => entry.type === "context_edit")
-      ) {
-        const editedIds = new Set(
-          event.entries.flatMap((entry) =>
-            entry.type === "context_edit" ? [entry.targetId] : [],
-          ),
-        );
+      if (Array.isArray(event.context?.contextEntries) && editedIds.size > 0) {
         for (const projected of event.context.contextEntries) {
           if (!editedIds.has(projected.sourceEntry.id)) continue;
           const sourceChars = JSON.stringify(projected.sourceEntry).length;
@@ -494,12 +494,19 @@ export default function modelInfo(pi: ExtensionAPI) {
         DEFAULT_COMPACTION_RESERVE_TOKENS;
       const effectiveCompactionEnabled = compactionSettings?.enabled ?? true;
 
+      const canReadWorkspaceFiles =
+        typeof pi.getActiveTools === "function"
+          ? pi.getActiveTools().includes("read")
+          : true;
+
       const folding =
         Array.isArray(event.context?.contextEntries) &&
         Array.isArray(event.toolResultEntryIds)
           ? planTurnEndContextFolding({
               contextEntries: event.context.contextEntries,
               currentTurnToolResultIds: new Set(event.toolResultEntryIds),
+              alreadyEditedTargetIds: editedIds,
+              canReadWorkspaceFiles,
               turn0ShellObservations,
               turn0FailedEdits,
               cwd: ctx.cwd,
@@ -508,7 +515,12 @@ export default function modelInfo(pi: ExtensionAPI) {
               reserveTokens: effectiveReserveTokens,
               compactionEnabled: effectiveCompactionEnabled,
             })
-          : { edits: [], savedChars: 0, savedTokensEstimate: 0 };
+          : {
+              edits: [],
+              provenanceDrafts: [],
+              savedChars: 0,
+              savedTokensEstimate: 0,
+            };
       turn0ShellObservations.clear();
       turn0FailedEdits.clear();
 
@@ -531,6 +543,7 @@ export default function modelInfo(pi: ExtensionAPI) {
           entries: [
             ...event.entries,
             ...folding.edits,
+            ...(folding.provenanceDrafts ?? []),
             ...(meterLine
               ? [
                   {

@@ -12,9 +12,10 @@ import {
 } from "../../../extensions/shared/worktree.ts";
 import {
   applyWorkspaceHandoff,
+  filterUnifiedDiff,
   formatWorkspaceHandoffHeader,
+  parseWorkspaceHandoffArtifact,
   sealGenerationHandoff,
-  type WorkspaceHandoffArtifact,
 } from "../../../extensions/shared/workspace-handoff.ts";
 
 function git(cwd: string, args: readonly string[]) {
@@ -207,12 +208,12 @@ test("createSnapshotWorktree captures MM + untracked state with zero parent inde
     assert.match(headerText, /\[Workspace Handoff · snapshot/);
     assert.match(headerText, /Changed: 2 files/);
 
-    const artifact1 = JSON.parse(
+    const artifact1 = parseWorkspaceHandoffArtifact(
       fs.readFileSync(handoff1.artifactPath!, "utf8"),
-    ) as WorkspaceHandoffArtifact;
-    const artifact2 = JSON.parse(
+    );
+    const artifact2 = parseWorkspaceHandoffArtifact(
       fs.readFileSync(handoff2.artifactPath!, "utf8"),
-    ) as WorkspaceHandoffArtifact;
+    );
 
     // 4. Cross-child counterfactual test injection: inject Candidate B's adversarial test into Candidate A's worktree!
     const crossInject = await applyWorkspaceHandoff({
@@ -300,6 +301,211 @@ test("createSnapshotWorktree captures MM + untracked state with zero parent inde
     assert.equal(emptyCleanup.branchDeleted, true);
 
     await cleanupSessionSnapshotRefs(repo, "sess-1");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(artifactRoot, { recursive: true, force: true });
+  }
+});
+
+test("hardened handoff v2: zero .env git-object leak, >75KiB multi-page chunked read, diff.noprefix + pathspec magic + CJK/space paths, and symlink/empty-filter guards", async () => {
+  const { createReadTool, SessionManager } = await import(
+    "@earendil-works/pi-coding-agent"
+  );
+  const { resolveVerifiedHandoffArtifact } = await import(
+    "../../../extensions/subagents/src/evidence.ts"
+  );
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-snap-hardened-"));
+  const artifactRoot = fs.mkdtempSync(
+    path.join(os.tmpdir(), "openpi-handoff-v2-"),
+  );
+  try {
+    git(repo, ["init", "-q"]);
+    git(repo, ["config", "user.email", "test@openpi.local"]);
+    git(repo, ["config", "user.name", "OpenPI Test"]);
+    // Adversarial git config: diff.noprefix=true!
+    git(repo, ["config", "diff.noprefix", "true"]);
+
+    fs.writeFileSync(path.join(repo, "base.txt"), "initial\n", "utf8");
+    git(repo, ["add", "base.txt"]);
+    git(repo, ["commit", "-qm", "init"]);
+
+    // Dirty untracked pathspec-magic filename in parent workspace!
+    fs.writeFileSync(path.join(repo, ":(bad)magic.txt"), "magic-ok\n", "utf8");
+    const snap = await createSnapshotWorktree({
+      cwd: repo,
+      label: "hardened",
+      id: "h1",
+      sessionScope: "sess-h2",
+    });
+    assert.equal(snap.ok, true);
+    if (!snap.ok) return;
+    assert.equal(
+      fs.readFileSync(path.join(snap.worktree.path, ":(bad)magic.txt"), "utf8"),
+      "magic-ok\n",
+    );
+
+    // Inside child worktree:
+    // 1. Write an untracked `.env` with a unique sentinel secret -> MUST NEVER enter `.git/objects`!
+    const secretSentinel = "SUPER_SECRET_NEVER_IN_GIT_OBJECT_STORE_987654321";
+    fs.writeFileSync(
+      path.join(snap.worktree.path, ".env"),
+      `SECRET=${secretSentinel}\n`,
+      "utf8",
+    );
+    // 2. Write a >80 KiB file + a CJK/space filename to verify v2 multi-chunk paging (>50 KiB read limit) & C-octal unquoting!
+    const bigLines = Array.from(
+      { length: 1_800 },
+      (_, idx) => `export const ROW_${idx} = "${"payload_".repeat(6)}${idx}";`,
+    ).join("\n");
+    fs.writeFileSync(
+      path.join(snap.worktree.path, "big-module.mjs"),
+      `${bigLines}\n`,
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(snap.worktree.path, "中文 file.txt"),
+      "unicode-space-ok\n",
+      "utf8",
+    );
+
+    const handoff = await sealGenerationHandoff({
+      worktree: { ...snap.worktree, repoCwd: repo },
+      subagentId: "sa-9",
+      childSessionId: "11111111-2222-4333-8444-555555555555",
+      generation: 1,
+      artifactRootDir: artifactRoot,
+      sessionScope: "sess-h2",
+    });
+    assert.ok(handoff?.artifactPath);
+    assert.ok(
+      handoff.patchBytes > 75 * 1024,
+      `expected >75KiB, got ${handoff.patchBytes}`,
+    );
+    assert.ok(
+      handoff.untrackedSkipped?.some((s) => s.includes(".env")),
+      "expected .env in untrackedSkipped",
+    );
+
+    // Verify ZERO git objects in repository contain `secretSentinel`!
+    const allObjs = git(repo, ["rev-list", "--objects", "--all"]);
+    const catCheck = execFileSync(
+      "git",
+      ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+      {
+        cwd: repo,
+        input: execFileSync(
+          "git",
+          ["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"],
+          { cwd: repo },
+        ),
+      },
+    ).toString("utf8");
+    for (const line of catCheck.split("\n").filter(Boolean)) {
+      const [oid, type] = line.split(" ");
+      if (type === "blob" && oid) {
+        const blobContent = git(repo, ["cat-file", "-p", oid]);
+        assert.equal(
+          blobContent.includes(secretSentinel),
+          false,
+          `Leaked untracked .env secret into git blob ${oid}! (${allObjs.length})`,
+        );
+      }
+    }
+
+    // Stream the >80 KiB multi-line chunked artifact through Pi's REAL `createReadTool` (`50 KiB` per page)!
+    const readTool = createReadTool(artifactRoot);
+    const parentSm = SessionManager.inMemory();
+    const originId = parentSm.appendMessage({
+      role: "user",
+      content: "spawn",
+      timestamp: 1,
+    });
+    parentSm.appendCustomEntry("subagent-finished", {
+      id: "sa-9",
+      origin: "model",
+      status: "done",
+      elapsed: "1s",
+      evidence: {
+        generation: 1,
+        sessionId: "11111111-2222-4333-8444-555555555555",
+        startEntryId: null,
+        endEntryId: "e1",
+        parentSessionId: parentSm.getSessionId(),
+        parentOriginEntryId: originId,
+        parentBound: true,
+        sealed: true,
+        structured: { status: "not-run" },
+        handoff,
+      },
+    });
+    const resolved = await resolveVerifiedHandoffArtifact(
+      {
+        sessionManager: parentSm,
+        executeTool: async (_name: string, args: Record<string, unknown>) => {
+          try {
+            const result = await readTool.execute("r1", args as never);
+            return { result, isError: false };
+          } catch (err) {
+            return {
+              result: {
+                content: [{ type: "text", text: String(err) }],
+                details: {},
+              },
+              isError: true,
+            };
+          }
+        },
+      } as never,
+      { id: "sa-9" },
+    );
+    assert.equal(resolved.ok, true);
+    if (!resolved.ok) return;
+
+    // Empty filters fail closed
+    assert.throws(() =>
+      filterUnifiedDiff(resolved.artifact.patch, { paths: [] }),
+    );
+    assert.throws(() =>
+      filterUnifiedDiff(resolved.artifact.patch, { hunks: [] }),
+    );
+
+    // Apply CJK + space filename cleanly even with diff.noprefix=true in repo!
+    const applyUnicode = await applyWorkspaceHandoff({
+      patchText: resolved.artifact.patch,
+      targetCwd: repo,
+      paths: ["中文 file.txt"],
+    });
+    assert.equal(applyUnicode.ok, true);
+    assert.equal(
+      fs.readFileSync(path.join(repo, "中文 file.txt"), "utf8"),
+      "unicode-space-ok\n",
+    );
+
+    // Symlinked directory traversal fails closed!
+    const outsideDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "openpi-outside-"),
+    );
+    try {
+      fs.symlinkSync(outsideDir, path.join(repo, "symdir"));
+      const maliciousPatch = [
+        "diff --git a/symdir/pwn.txt b/symdir/pwn.txt",
+        "new file mode 100644",
+        "index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        "--- /dev/null",
+        "+++ b/symdir/pwn.txt",
+        "@@ -0,0 +1 @@",
+        "+pwned",
+        "",
+      ].join("\n");
+      const symAttempt = await applyWorkspaceHandoff({
+        patchText: maliciousPatch,
+        targetCwd: repo,
+      });
+      assert.equal(symAttempt.ok, false);
+      assert.equal(fs.existsSync(path.join(outsideDir, "pwn.txt")), false);
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(artifactRoot, { recursive: true, force: true });

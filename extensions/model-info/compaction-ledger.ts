@@ -1,7 +1,10 @@
 import * as path from "node:path";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { FOLDED_OUTPUT_MARKER } from "./context-folding.ts";
-import { PROJECTED_OUTPUT_MARKER } from "./output-projection.ts";
+import {
+  isVerifiedOpenPiFoldReplacement,
+  OPENPI_FOLD_PROVENANCE_ENTRY_TYPE,
+  type OpenPiFoldProvenanceData,
+} from "./context-folding.ts";
 import { isVerificationCommand } from "./verification-guard.ts";
 
 export const COMPACTION_LEDGER_ENTRY_TYPE = "openpi-compaction-ledger";
@@ -43,6 +46,7 @@ export function walkActiveBranchEntries(manager: {
 interface RecordedToolCall {
   readonly name: string;
   readonly args: Record<string, unknown>;
+  readonly assistantTurn: number;
 }
 
 interface RecallableFoldedItem {
@@ -95,6 +99,18 @@ function extractTextFromContent(content: unknown): string {
   return parts.join("\n");
 }
 
+const LEADING_ENV_ASSIGNMENTS_RE =
+  /^(?:export\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;|&\n]*)\s+)+/u;
+
+function sanitizeEchoedCommand(raw: string): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  const stripped = collapsed.replace(LEADING_ENV_ASSIGNMENTS_RE, "");
+  if (stripped !== collapsed && stripped.length > 0) {
+    return `[env] ${stripped}`;
+  }
+  return collapsed;
+}
+
 function summarizeToolArg(
   name: string,
   args: Record<string, unknown>,
@@ -104,12 +120,35 @@ function summarizeToolArg(
     return normalizeRelPath(args.path, cwd);
   }
   if (typeof args.command === "string") {
-    return singleLine(args.command, 48);
+    return singleLine(sanitizeEchoedCommand(args.command), 48);
   }
   if (typeof args.pattern === "string") {
     return singleLine(args.pattern, 36);
   }
   return name;
+}
+
+function clampLedgerXmlUtf8(xml: string, maxBytes: number): string {
+  if (Buffer.byteLength(xml, "utf8") <= maxBytes) return xml;
+  const closeTag = "\n</execution-ledger>";
+  const budget = Math.max(64, maxBytes - Buffer.byteLength(closeTag, "utf8"));
+  const points = Array.from(xml);
+  let lo = 0;
+  let hi = points.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (Buffer.byteLength(points.slice(0, mid).join(""), "utf8") <= budget) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const sliced = points.slice(0, lo).join("");
+  const lastNewline = sliced.lastIndexOf("\n");
+  const body = (
+    lastNewline > 0 ? sliced.slice(0, lastNewline) : sliced
+  ).trimEnd();
+  return `${body}${closeTag}`;
 }
 
 /**
@@ -131,34 +170,99 @@ export function buildCompactionLedger(options: {
       : -1;
   const endIdx = cutIndex >= 0 ? cutIndex : branch.length;
 
+  const provenanceByTarget = new Map<string, Set<string>>();
+  for (let i = 0; i < endIdx; i++) {
+    const entry = branch[i]!;
+    if (
+      entry.type === "custom" &&
+      entry.customType === OPENPI_FOLD_PROVENANCE_ENTRY_TYPE &&
+      entry.data &&
+      typeof entry.data === "object"
+    ) {
+      const data = entry.data as Partial<OpenPiFoldProvenanceData>;
+      if (
+        typeof data.targetId === "string" &&
+        typeof data.sha256 === "string"
+      ) {
+        let set = provenanceByTarget.get(data.targetId);
+        if (!set) {
+          set = new Set<string>();
+          provenanceByTarget.set(data.targetId, set);
+        }
+        set.add(data.sha256);
+      }
+    }
+  }
+
+  // Pre-pass: identify omitted or externally redacted entry IDs so their raw
+  // tool arguments / milestone claims are never resurrected in the ledger.
+  const omittedEntryIds = new Set<string>();
+  const externallyRedactedIds = new Set<string>();
+  for (let i = 0; i < endIdx; i++) {
+    const entry = branch[i]!;
+    if (entry.type !== "context_edit") continue;
+    if (entry.replacement === null) {
+      omittedEntryIds.add(entry.targetId);
+      externallyRedactedIds.delete(entry.targetId);
+      continue;
+    }
+    const repText = extractTextFromContent(
+      (entry.replacement as { content?: unknown }).content,
+    );
+    const verifiedOpenPi = isVerifiedOpenPiFoldReplacement(
+      entry.targetId,
+      repText,
+      provenanceByTarget.get(entry.targetId),
+    );
+    if (!verifiedOpenPi) {
+      externallyRedactedIds.add(entry.targetId);
+    }
+  }
+
   const toolCalls = new Map<string, RecordedToolCall>();
   const entryById = new Map<
     string,
     { readonly toolName: string; readonly label: string }
   >();
-  const omittedEntryIds = new Set<string>();
   const foldedMap = new Map<string, RecallableFoldedItem>();
 
   const mutatedFiles: string[] = [];
   const mutatedSeen = new Set<string>();
+  let assistantTurn = 0;
   let stepCounter = 0;
   let lastMutationStep = -1;
+  let lastMutationTurn = -1;
   let lastVerification:
     | {
         readonly command: string;
         readonly ok: boolean;
         readonly step: number;
+        readonly turn: number;
       }
     | undefined;
 
   const subagentRecords = new Map<string, SubagentHandoffRecord>();
   const claimedMilestones: string[] = [];
 
+  const recordMutatedPath = (filePath: string, turn: number) => {
+    if (!filePath) return;
+    if (mutatedSeen.has(filePath)) {
+      const existingIdx = mutatedFiles.indexOf(filePath);
+      if (existingIdx >= 0) mutatedFiles.splice(existingIdx, 1);
+    } else {
+      mutatedSeen.add(filePath);
+    }
+    mutatedFiles.push(filePath);
+    lastMutationStep = stepCounter;
+    lastMutationTurn = turn;
+  };
+
   for (let i = 0; i < endIdx; i++) {
     const entry = branch[i]!;
     if (entry.type === "message") {
       const msg = entry.message;
       if (msg.role === "assistant" && Array.isArray(msg.content)) {
+        assistantTurn += 1;
         for (const part of msg.content) {
           if (
             part &&
@@ -172,6 +276,7 @@ export function buildCompactionLedger(options: {
             toolCalls.set(part.id, {
               name: part.name,
               args: part.arguments as Record<string, unknown>,
+              assistantTurn,
             });
           }
         }
@@ -180,7 +285,12 @@ export function buildCompactionLedger(options: {
         const call = toolCalls.get(msg.toolCallId);
         const toolName = msg.toolName ?? call?.name ?? "tool";
         const args = call?.args ?? {};
-        const label = summarizeToolArg(toolName, args, cwd);
+        const callTurn = call?.assistantTurn ?? assistantTurn;
+        const isSuppressed =
+          omittedEntryIds.has(entry.id) || externallyRedactedIds.has(entry.id);
+        const label = isSuppressed
+          ? "[redacted]"
+          : summarizeToolArg(toolName, args, cwd);
         entryById.set(entry.id, { toolName, label });
 
         if (!msg.isError && (toolName === "edit" || toolName === "write")) {
@@ -188,26 +298,51 @@ export function buildCompactionLedger(options: {
             typeof args.path === "string"
               ? normalizeRelPath(args.path, cwd)
               : "";
-          if (filePath) {
-            if (mutatedSeen.has(filePath)) {
-              const existingIdx = mutatedFiles.indexOf(filePath);
-              if (existingIdx >= 0) mutatedFiles.splice(existingIdx, 1);
-            } else {
-              mutatedSeen.add(filePath);
+          recordMutatedPath(filePath, callTurn);
+        } else if (
+          !msg.isError &&
+          toolName === "agent" &&
+          args.op === "apply" &&
+          args.dry_run !== true &&
+          (args.target === undefined || args.target === "parent")
+        ) {
+          const details = (
+            msg as unknown as {
+              details?: { applied?: unknown; touchedPaths?: unknown };
             }
-            mutatedFiles.push(filePath);
-            lastMutationStep = stepCounter;
+          ).details;
+          if (details?.applied !== false) {
+            const touched = Array.isArray(details?.touchedPaths)
+              ? details.touchedPaths.filter(
+                  (p): p is string => typeof p === "string" && p.length > 0,
+                )
+              : Array.isArray(args.paths)
+                ? args.paths.filter(
+                    (p): p is string => typeof p === "string" && p.length > 0,
+                  )
+                : [];
+            if (touched.length > 0) {
+              for (const p of touched) {
+                recordMutatedPath(normalizeRelPath(p, cwd), callTurn);
+              }
+            } else {
+              recordMutatedPath("(handoff patch applied)", callTurn);
+            }
           }
         } else if (
           (toolName === "bash" || toolName === "powershell") &&
           isVerificationCommand(args.command)
         ) {
           lastVerification = {
-            command: singleLine(args.command, 56),
+            command: isSuppressed
+              ? "verification command"
+              : singleLine(sanitizeEchoedCommand(args.command), 56),
             ok: !msg.isError,
             step: stepCounter,
+            turn: callTurn,
           };
         } else if (
+          !isSuppressed &&
           !msg.isError &&
           toolName === "context_fold" &&
           typeof args.summary === "string" &&
@@ -218,16 +353,20 @@ export function buildCompactionLedger(options: {
       }
     } else if (entry.type === "context_edit") {
       if (entry.replacement === null) {
-        omittedEntryIds.add(entry.targetId);
         foldedMap.delete(entry.targetId);
       } else {
         const repText = extractTextFromContent(
           (entry.replacement as { content?: unknown }).content,
         );
+        const verifiedOpenPi = isVerifiedOpenPiFoldReplacement(
+          entry.targetId,
+          repText,
+          provenanceByTarget.get(entry.targetId),
+        );
         if (
-          (repText.includes(FOLDED_OUTPUT_MARKER) ||
-            repText.includes(PROJECTED_OUTPUT_MARKER)) &&
-          !omittedEntryIds.has(entry.targetId)
+          verifiedOpenPi &&
+          !omittedEntryIds.has(entry.targetId) &&
+          !externallyRedactedIds.has(entry.targetId)
         ) {
           const meta = entryById.get(entry.targetId);
           if (meta) {
@@ -292,10 +431,16 @@ export function buildCompactionLedger(options: {
 
   if (lastVerification) {
     const stale = lastMutationStep > lastVerification.step;
+    const parallelOverlap =
+      !stale &&
+      lastMutationTurn > 0 &&
+      lastMutationTurn === lastVerification.turn;
     const statusLabel = lastVerification.ok ? "PASS" : "FAIL";
     const freshness = stale
       ? "STALE (files edited after this check; re-verify)"
-      : "fresh";
+      : parallelOverlap
+        ? "UNCERTAIN (ran in same parallel batch as file edits; re-verify)"
+        : "fresh";
     observedLines.push(
       `- last_verification: \`${lastVerification.command}\` -> ${statusLabel} [${freshness}]`,
     );
@@ -361,9 +506,7 @@ export function buildCompactionLedger(options: {
     xml = buildXml(observedLines, trimmedClaims);
   }
   if (Buffer.byteLength(xml, "utf8") > MAX_EXECUTION_LEDGER_BYTES) {
-    const hardCapped = xml.slice(0, MAX_EXECUTION_LEDGER_BYTES - 24);
-    const lastNewline = hardCapped.lastIndexOf("\n");
-    xml = `${(lastNewline > 0 ? hardCapped.slice(0, lastNewline) : hardCapped).trimEnd()}\n</execution-ledger>`;
+    xml = clampLedgerXmlUtf8(xml, MAX_EXECUTION_LEDGER_BYTES);
   }
 
   return { xml };

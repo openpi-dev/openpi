@@ -6,6 +6,7 @@ import type {
 import type { DelegationCompletion } from "../../shared/delegation-completion.ts";
 import {
   filterUnifiedDiff,
+  parseWorkspaceHandoffArtifact,
   type WorkspaceHandoffArtifact,
 } from "../../shared/workspace-handoff.ts";
 import type { DirectEvidenceBinding } from "./domain.ts";
@@ -248,7 +249,7 @@ export async function queryDirectEvidence(
     }
     let parsedHandoff: WorkspaceHandoffArtifact;
     try {
-      parsedHandoff = JSON.parse(handoffJson) as WorkspaceHandoffArtifact;
+      parsedHandoff = parseWorkspaceHandoffArtifact(handoffJson);
     } catch {
       return unavailable("invalid-handoff-artifact");
     }
@@ -258,6 +259,8 @@ export async function queryDirectEvidence(
       handoffText = JSON.stringify(summaryOnly, null, 2);
     } else if (parsedHandoff.patchTruncated) {
       return unavailable("oversized");
+    } else if (query.paths !== undefined && query.paths.length === 0) {
+      return unavailable("requested-paths-not-in-patch");
     } else if (!parsedHandoff.patch) {
       handoffText = "";
     } else if (query.paths && query.paths.length > 0) {
@@ -531,7 +534,7 @@ export async function resolveVerifiedHandoffArtifact(
     };
   }
   try {
-    const artifact = JSON.parse(jsonText) as WorkspaceHandoffArtifact;
+    const artifact = parseWorkspaceHandoffArtifact(jsonText);
     return {
       ok: true,
       generation: binding.generation,

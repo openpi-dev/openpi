@@ -63,11 +63,17 @@ function formatLineBlock(
   return rendered.join("\n");
 }
 
+function normalizePiToolPath(rawPath: string): string {
+  // Match Pi's native path-utils (`expandPath` strips a single leading `@`, preserving legitimate whitespace).
+  return rawPath.startsWith("@") ? rawPath.slice(1) : rawPath;
+}
+
 function extractFailedOldText(
   input: Record<string, unknown>,
   errorText: string,
 ): { filePath: string; oldText: string } | null {
-  const rawPath = typeof input.path === "string" ? input.path.trim() : "";
+  const rawPath =
+    typeof input.path === "string" ? normalizePiToolPath(input.path) : "";
   if (!rawPath) return null;
 
   const editsMatch = errorText.match(/edits\[(\d+)\]/u);
@@ -192,7 +198,7 @@ export function diagnoseFailedEdit(options: {
   }
   if (nonTrivialQuery.length === 0) return null;
 
-  // Pick up to 8 informative anchor lines (first, last, and longest lines).
+  // Pick up to 8 informative anchor lines sorted strictly in query order (`relIdx` ascending).
   const anchors =
     nonTrivialQuery.length <= 8
       ? nonTrivialQuery
@@ -202,7 +208,7 @@ export function diagnoseFailedEdit(options: {
           ...[...nonTrivialQuery.slice(1, -1)]
             .sort((a, b) => b.norm.length - a.norm.length)
             .slice(0, 6),
-        ];
+        ].sort((a, b) => a.relIdx - b.relIdx);
 
   // Build inverted index on normalized lines and 6-char tokens for fast candidate window generation.
   const candidateStarts = new Set<number>();
@@ -247,28 +253,38 @@ export function diagnoseFailedEdit(options: {
   let bestStart = -1;
   let bestScore = 0;
 
+  // Monotonic ordered 1-to-1 anchor DP (`j_1 < j_2 < ... < j_k`) so out-of-order
+  // or single-line repeated matches cannot outscore the true ordered block.
   for (const start of candidateStarts) {
     const winEnd = Math.min(
       normFile.length,
       start + Math.ceil(qSpan * 1.25) + 2,
     );
-    if (winEnd <= start) continue;
-    let scoreSum = 0;
+    const winLen = winEnd - start;
+    if (winLen <= 0) continue;
+
+    const dp = new Float64Array(winLen + 1);
     for (const anchor of anchors) {
-      let bestLineSim = 0;
-      for (let j = start; j < winEnd; j++) {
-        const fl = normFile[j]!;
-        if (!fl) continue;
-        if (fl === anchor.norm) {
-          bestLineSim = 1;
-          break;
+      const nextDp = new Float64Array(winLen + 1);
+      let runningMax = 0;
+      for (let offset = 0; offset < winLen; offset++) {
+        const fl = normFile[start + offset]!;
+        let sim = 0;
+        if (fl) {
+          sim =
+            fl === anchor.norm
+              ? 1
+              : diceSimilarity(anchor.bigrams, extractBigrams(fl));
         }
-        const sim = diceSimilarity(anchor.bigrams, extractBigrams(fl));
-        if (sim > bestLineSim) bestLineSim = sim;
+        const gain = sim >= 0.55 ? sim : 0;
+        const candidateScore = dp[offset]! + gain;
+        if (candidateScore > runningMax) runningMax = candidateScore;
+        nextDp[offset + 1] = runningMax;
       }
-      scoreSum += bestLineSim >= 0.55 ? bestLineSim : 0;
+      dp.set(nextDp);
     }
-    const avgScore = scoreSum / anchors.length;
+
+    const avgScore = dp[winLen]! / anchors.length;
     if (avgScore > bestScore) {
       bestScore = avgScore;
       bestStart = start;

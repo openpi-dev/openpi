@@ -63,6 +63,7 @@ import type {
   SubagentSession,
 } from "../backend.ts";
 import type {
+  RunOutcome,
   SpawnTask,
   SubagentEvent,
   SubagentMeta,
@@ -450,6 +451,21 @@ const makePiSession = (
       state.settled = true;
       // Final cumulative spend before the settled snapshot is read.
       emitUsage();
+      const keepLease = Boolean(
+        state.pendingRestart &&
+          !state.pendingRestart.cancelled &&
+          !state.closed,
+      );
+      const emitSettled = (
+        outcome: RunOutcome,
+        evidence = evidenceFor(prompt),
+      ) =>
+        emit({
+          _tag: "RunSettled",
+          evidence,
+          outcome,
+          ...(keepLease ? { keepLease: true } : {}),
+        });
       const last = prompt.lastAssistant;
       const partialText = prompt.liveText || prompt.finalText || undefined;
       const errorText =
@@ -458,48 +474,32 @@ const makePiSession = (
           ? (last.errorMessage ?? "Run failed")
           : undefined);
       if (errorText !== undefined) {
-        emit({
-          _tag: "RunSettled",
-          evidence: evidenceFor(prompt),
-          outcome: {
-            _tag: "Failed",
-            errorText: boundedError(errorText),
-            partialText,
-          },
+        emitSettled({
+          _tag: "Failed",
+          errorText: boundedError(errorText),
+          partialText,
         });
         return;
       }
       if (prompt.lifecycleAborted || last?.stopReason === "aborted") {
-        emit({
-          _tag: "RunSettled",
-          evidence: evidenceFor(prompt),
-          outcome: { _tag: "Interrupted", partialText },
-        });
+        emitSettled({ _tag: "Interrupted", partialText });
         return;
       }
       if (task.outputSchema !== undefined && capturedStructured === undefined) {
-        emit({
-          _tag: "RunSettled",
-          evidence: evidenceFor(prompt),
-          outcome: {
-            _tag: "Failed",
-            errorText:
-              "Agent finished without calling structured_output; no structured result matching output_schema was produced.",
-            partialText,
-          },
+        emitSettled({
+          _tag: "Failed",
+          errorText:
+            "Agent finished without calling structured_output; no structured result matching output_schema was produced.",
+          partialText,
         });
         return;
       }
       if (last?.stopReason === "length" && capturedStructured === undefined) {
-        emit({
-          _tag: "RunSettled",
-          evidence: evidenceFor(prompt),
-          outcome: {
-            _tag: "Failed",
-            errorText:
-              "Agent response was truncated at the model output token limit before completing.",
-            partialText,
-          },
+        emitSettled({
+          _tag: "Failed",
+          errorText:
+            "Agent response was truncated at the model output token limit before completing.",
+          partialText,
         });
         return;
       }
@@ -521,9 +521,13 @@ const makePiSession = (
           structuredPersistence = "failed";
         }
       }
-      emit({
-        _tag: "RunSettled",
-        evidence: evidenceFor(prompt, {
+      emitSettled(
+        {
+          _tag: "Completed",
+          finalText: prompt.finalText,
+          ...(structuredResult ? { structuredResult } : {}),
+        },
+        evidenceFor(prompt, {
           status: structuredPersistence,
           ...(structuredResult
             ? {
@@ -534,12 +538,7 @@ const makePiSession = (
               }
             : {}),
         }),
-        outcome: {
-          _tag: "Completed",
-          finalText: prompt.finalText,
-          ...(structuredResult ? { structuredResult } : {}),
-        },
-      });
+      );
     };
 
     /**
@@ -844,9 +843,15 @@ const makePiSession = (
           },
         )
         .then(async () => {
-          if (!state.closed && task.worktree?.baseSha) {
+          if (
+            !state.closed &&
+            !activePrompt.cancelled &&
+            !activePrompt.lifecycleAborted &&
+            task.worktree?.baseSha
+          ) {
             activePrompt.handoff = await sealGenerationHandoff({
               worktree: task.worktree,
+              childSessionId: session.sessionManager.getSessionId?.(),
               generation: activePrompt.generation,
               artifactRootDir: getAgentDir(),
               sessionScope: task.parent.sessionId,

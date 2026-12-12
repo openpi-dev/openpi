@@ -1242,37 +1242,6 @@ export default function (
           agentType?.tools,
         );
 
-        let worktree: Worktree | undefined;
-        if (
-          params.isolation === "worktree" ||
-          params.isolation === "snapshot"
-        ) {
-          const created =
-            params.isolation === "snapshot"
-              ? await createSnapshotWorktree({
-                  cwd,
-                  label: title,
-                  id: String(++worktreeCounter),
-                  sessionScope: ctx.sessionManager?.getSessionId?.(),
-                })
-              : await createWorktree({
-                  cwd,
-                  label: title,
-                  id: String(++worktreeCounter),
-                });
-          if (!created.ok) {
-            throw new Error(
-              `isolation: "${params.isolation}" requested but could not be created (${created.reason}). Omit isolation to run in ${cwd}.`,
-            );
-          }
-          worktree = created.worktree;
-        }
-        const childCwd = worktree
-          ? worktree.subdir
-            ? path.join(worktree.path, worktree.subdir)
-            : worktree.path
-          : cwd;
-
         const projectTrusted = resolveStandaloneChildProjectTrust({
           parentCwd: ctx.cwd,
           childCwd: cwd,
@@ -1295,6 +1264,52 @@ export default function (
             loadSetupConfig().subagents.roleModels,
           ),
         );
+
+        let worktree: Worktree | undefined;
+        if (
+          params.isolation === "worktree" ||
+          params.isolation === "snapshot"
+        ) {
+          const created =
+            params.isolation === "snapshot"
+              ? await createSnapshotWorktree({
+                  cwd,
+                  label: title,
+                  id: String(++worktreeCounter),
+                  sessionScope: ctx.sessionManager?.getSessionId?.(),
+                  disableHooks: !projectTrusted,
+                })
+              : await createWorktree({
+                  cwd,
+                  label: title,
+                  id: String(++worktreeCounter),
+                  disableHooks: !projectTrusted,
+                });
+          if (!created.ok) {
+            throw new Error(
+              `isolation: "${params.isolation}" requested but could not be created (${created.reason}). Omit isolation to run in ${cwd}.`,
+            );
+          }
+          worktree = created.worktree;
+        }
+        let childCwd = cwd;
+        if (worktree) {
+          childCwd = worktree.subdir
+            ? path.join(worktree.path, worktree.subdir)
+            : worktree.path;
+          try {
+            const realWt = fs.realpathSync.native(worktree.path);
+            const realChild = fs.realpathSync.native(childCwd);
+            if (
+              realChild !== realWt &&
+              !realChild.startsWith(`${realWt}${path.sep}`)
+            ) {
+              childCwd = worktree.path;
+            }
+          } catch {
+            childCwd = worktree.path;
+          }
+        }
 
         const manager = await getManager();
         const spawn = manager.spawn(harness, {
@@ -1669,6 +1684,23 @@ export default function (
             'Provide a source subagent id for op: "apply" (e.g. agent({ op: "apply", id: "sa-1" })).',
           );
         }
+        if (!params.dry_run) {
+          const activeTools =
+            typeof pi.getActiveTools === "function"
+              ? pi.getActiveTools()
+              : ["edit", "write"];
+          if (!activeTools.includes("edit") && !activeTools.includes("write")) {
+            throw new Error(
+              'agent apply requires active workspace write authority ("edit" or "write" tool); pass dry_run: true to preflight read-only.',
+            );
+          }
+        }
+        if (params.paths !== undefined && params.paths.length === 0) {
+          throw new Error("paths filter cannot be empty when provided.");
+        }
+        if (params.hunks !== undefined && params.hunks.length === 0) {
+          throw new Error("hunks filter cannot be empty when provided.");
+        }
         const resolved = await resolveVerifiedHandoffArtifact(
           ctx,
           { id: params.id, generation: params.generation },
@@ -1698,7 +1730,7 @@ export default function (
 
         let targetCwd = ctx.cwd;
         let targetLabel = "parent workspace";
-        if (params.target !== undefined) {
+        if (params.target !== undefined && params.target !== "parent") {
           if (params.target === params.id) {
             throw new Error(
               `Cannot apply subagent "${params.id}" onto itself.`,
@@ -1711,9 +1743,13 @@ export default function (
               `Unknown target subagent id "${params.target}" on active branch.`,
             );
           }
-          if (targetSnap.status === "running") {
+          if (
+            targetSnap.status === "running" ||
+            targetSnap.executionUncertain ||
+            manager.view.isBusy?.(params.target)
+          ) {
             throw new Error(
-              `Target subagent "${params.target}" is currently running; wait or cancel before applying changes into its checkout.`,
+              `Target subagent "${params.target}" is currently active or has uncertain termination; wait until settled before applying changes into its checkout.`,
             );
           }
           if (!targetSnap.worktreePath) {
@@ -1731,29 +1767,15 @@ export default function (
           paths: params.paths,
           hunks: params.hunks,
           dryRun: params.dry_run,
+          signal,
         });
         if (!applied.ok) {
           const conflictDetail = applied.conflicts
             ? `\n\nGit 3-way conflict details:\n${applied.conflicts}`
             : "";
-          return {
-            content: [
-              {
-                type: "text",
-                text: `Could not cleanly fuse ${params.id} (gen ${resolved.generation}) into ${targetLabel}: ${applied.reason}${conflictDetail}`,
-              },
-            ],
-            details: {
-              op: "apply" as const,
-              id: params.id,
-              generation: resolved.generation,
-              target: params.target ?? "parent",
-              applied: false,
-              dryRun: Boolean(params.dry_run),
-              reason: applied.reason,
-              touchedPaths: applied.touchedPaths ?? [],
-            },
-          };
+          throw new Error(
+            `Could not cleanly fuse ${params.id} (gen ${resolved.generation}) into ${targetLabel}: ${applied.reason}${conflictDetail}`,
+          );
         }
 
         const verb = applied.dryRun

@@ -91,31 +91,39 @@ export interface GitResult {
   readonly exception: boolean;
 }
 
-export function runGitWithEnv(
+export interface GitBufferResult {
+  readonly code: number;
+  readonly stdout: Buffer;
+  readonly stderr: string;
+  readonly exception: boolean;
+}
+
+export function runGitBufferWithEnv(
   args: readonly string[],
   cwd: string,
   options: {
     readonly timeoutMs?: number;
     readonly env?: NodeJS.ProcessEnv;
     readonly maxBuffer?: number;
+    readonly input?: Buffer | string;
   } = {},
-): Promise<GitResult> {
+): Promise<GitBufferResult> {
   const timeoutMs = options.timeoutMs ?? WORKTREE_GIT_TIMEOUT_MS;
   if (timeoutMs <= 0) {
     return Promise.resolve({
       code: 1,
-      stdout: "",
+      stdout: Buffer.alloc(0),
       stderr: "git operation deadline exceeded",
       exception: true,
     });
   }
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       "git",
       ["-c", "core.fsmonitor=false", ...args],
       {
         cwd,
-        encoding: "utf8",
+        encoding: "buffer",
         maxBuffer: options.maxBuffer ?? 2 * 1024 * 1024,
         timeout: Math.min(timeoutMs, WORKTREE_GIT_TIMEOUT_MS),
         ...(options.env ? { env: options.env } : {}),
@@ -127,16 +135,43 @@ export function runGitWithEnv(
             : error
               ? 1
               : 0;
+        const stderrStr = Buffer.isBuffer(stderr)
+          ? stderr.toString("utf8")
+          : (stderr ?? "");
         resolve({
           code,
-          stdout: stdout ?? "",
-          stderr: (stderr ?? "") || (error ? error.message : ""),
+          stdout: Buffer.isBuffer(stdout)
+            ? stdout
+            : Buffer.from(stdout ?? "", "utf8"),
+          stderr: stderrStr || (error ? error.message : ""),
           exception:
             !!error && typeof (error as { code?: unknown }).code !== "number",
         });
       },
     );
+    if (options.input !== undefined && child.stdin) {
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(options.input);
+    }
   });
+}
+
+export function runGitWithEnv(
+  args: readonly string[],
+  cwd: string,
+  options: {
+    readonly timeoutMs?: number;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly maxBuffer?: number;
+    readonly input?: Buffer | string;
+  } = {},
+): Promise<GitResult> {
+  return runGitBufferWithEnv(args, cwd, options).then((res) => ({
+    code: res.code,
+    stdout: res.stdout.toString("utf8"),
+    stderr: res.stderr,
+    exception: res.exception,
+  }));
 }
 
 function runGit(
@@ -288,10 +323,16 @@ function validatePathInsideRoot(
  * snapshot. Fails closed on conflicts, hidden index flags, dirty submodules,
  * escaping symlinks, FIFOs, oversized dirty files, or untracked credentials.
  */
-async function checkSnapshotAdmission(repoRoot: string): Promise<{
-  readonly ok: boolean;
-  readonly reason?: string;
-}> {
+async function checkSnapshotAdmission(repoRoot: string): Promise<
+  | {
+      readonly ok: true;
+      readonly untrackedPaths: readonly string[];
+    }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+    }
+> {
   const [indexRes, statusRes] = await Promise.all([
     runGit(["ls-files", "-v", "-z"], repoRoot),
     runGit(
@@ -337,6 +378,7 @@ async function checkSnapshotAdmission(repoRoot: string): Promise<{
   }
 
   const tokens = statusRes.stdout.split("\0");
+  const untrackedPaths: string[] = [];
   let totalDirtyBytes = 0;
   let i = 0;
   while (i < tokens.length - 1) {
@@ -398,6 +440,7 @@ async function checkSnapshotAdmission(repoRoot: string): Promise<{
       );
       if (!checked.ok) return checked;
       totalDirtyBytes += checked.size;
+      untrackedPaths.push(relPath);
     }
     if (totalDirtyBytes > SNAPSHOT_MAX_TOTAL_DIRTY_BYTES) {
       return {
@@ -406,11 +449,27 @@ async function checkSnapshotAdmission(repoRoot: string): Promise<{
       };
     }
   }
-  return { ok: true };
+  return { ok: true, untrackedPaths };
 }
 
 const SNAPSHOT_DEDUPE_CACHE_MAX = 64;
 const snapshotDedupeCache = new Map<string, string>();
+const snapshotInflight = new Map<string, Promise<string>>();
+const sessionRefGitDirs = new Map<string, Set<string>>();
+
+export function recordSessionRefGitDir(
+  sessionScope: string | undefined,
+  gitCommonDir: string,
+) {
+  if (!sessionScope || !gitCommonDir) return;
+  const scopeSlug = worktreeSlug(sessionScope, "s", 36);
+  let set = sessionRefGitDirs.get(scopeSlug);
+  if (!set) {
+    set = new Set<string>();
+    sessionRefGitDirs.set(scopeSlug, set);
+  }
+  set.add(path.resolve(gitCommonDir));
+}
 
 function rememberSnapshotSha(key: string, sha: string) {
   if (snapshotDedupeCache.size >= SNAPSHOT_DEDUPE_CACHE_MAX) {
@@ -431,6 +490,8 @@ export async function createWorktree(options: {
   id: string;
   /** Link the repo's node_modules in, so the child can build and test. */
   linkNodeModules?: boolean;
+  /** Disable repository git hooks (e.g. post-checkout) when untrusted. */
+  disableHooks?: boolean;
 }): Promise<WorktreeResult> {
   const resolvedGitDir = await resolveGitCommonDir(options.cwd);
   const gitDir = resolvedGitDir
@@ -454,8 +515,20 @@ export async function createWorktree(options: {
   ]);
   const baseSha = base.code === 0 ? firstLine(base.stdout) : undefined;
 
+  const hookArgs = options.disableHooks
+    ? ["-c", "core.hooksPath=/dev/null"]
+    : [];
   const added = await runGit(
-    ["worktree", "add", "--quiet", "-b", branch, worktreePath, "HEAD"],
+    [
+      ...hookArgs,
+      "worktree",
+      "add",
+      "--quiet",
+      "-b",
+      branch,
+      worktreePath,
+      baseSha ?? "HEAD",
+    ],
     options.cwd,
   );
   if (added.code !== 0) {
@@ -497,6 +570,7 @@ export async function createSnapshotWorktree(options: {
   id: string;
   sessionScope?: string;
   linkNodeModules?: boolean;
+  disableHooks?: boolean;
 }): Promise<WorktreeResult> {
   const resolvedGitDir = await resolveGitCommonDir(options.cwd);
   const gitDir = resolvedGitDir
@@ -542,6 +616,8 @@ export async function createSnapshotWorktree(options: {
   }
 
   // Phase 2: Private ephemeral GIT_INDEX_FILE seeded from parent index.
+  // Only approved paths are staged (GIT_LITERAL_PATHSPECS=1 + stdin -z), so
+  // unapproved files never touch `.git/objects` and pathspec magic cannot trip.
   const worktreesDir = path.join(gitDir, ...WORKTREE_DIR_SEGMENTS);
   fs.mkdirSync(worktreesDir, { recursive: true });
   const tmpIndexPath = path.join(
@@ -554,16 +630,43 @@ export async function createSnapshotWorktree(options: {
     if (fs.existsSync(parentIndexPath)) {
       fs.copyFileSync(parentIndexPath, tmpIndexPath);
     }
-    const snapEnv = { ...process.env, GIT_INDEX_FILE: tmpIndexPath };
-    const staged = await runGitWithEnv(["add", "-A", "--", "."], repoRoot, {
-      env: snapEnv,
-    });
-    if (staged.code !== 0) {
+    const snapEnv = {
+      ...process.env,
+      GIT_INDEX_FILE: tmpIndexPath,
+      GIT_LITERAL_PATHSPECS: "1",
+    };
+    const trackedUpdate = await runGitWithEnv(
+      ["add", "-u", "--", "."],
+      repoRoot,
+      {
+        env: snapEnv,
+      },
+    );
+    if (trackedUpdate.code !== 0) {
       return {
         ok: false,
         reason:
-          firstLine(staged.stderr) || "git add failed in ephemeral snapshot",
+          firstLine(trackedUpdate.stderr) ||
+          "git add -u failed in ephemeral snapshot",
       };
+    }
+    if (admission.untrackedPaths.length > 0) {
+      const untrackedUpdate = await runGitWithEnv(
+        ["update-index", "--add", "-z", "--stdin"],
+        repoRoot,
+        {
+          env: snapEnv,
+          input: `${admission.untrackedPaths.join("\0")}\0`,
+        },
+      );
+      if (untrackedUpdate.code !== 0) {
+        return {
+          ok: false,
+          reason:
+            firstLine(untrackedUpdate.stderr) ||
+            "git update-index failed in ephemeral snapshot",
+        };
+      }
     }
     const written = await runGitWithEnv(["write-tree"], repoRoot, {
       env: snapEnv,
@@ -583,44 +686,60 @@ export async function createSnapshotWorktree(options: {
     }
   }
 
-  // Phase 3: Deduplicate or synthesize `S = commit-tree <treeSha> -p <headSha>`.
+  // Phase 3: Deduplicate (including concurrent in-flight callers) or synthesize `S = commit-tree <treeSha> -p <headSha>`.
   let snapshotSha = headSha;
   if (treeSha !== headTreeSha) {
     const dedupeKey = `${repoRoot}:${headSha}:${treeSha}`;
-    const cachedSha = snapshotDedupeCache.get(dedupeKey);
-    let reusable = false;
-    if (cachedSha) {
-      const verify = await runGit(
-        ["cat-file", "-e", `${cachedSha}^{commit}`],
-        repoRoot,
-      );
-      reusable = verify.code === 0;
+    let pending = snapshotInflight.get(dedupeKey);
+    if (!pending) {
+      pending = (async () => {
+        const cachedSha = snapshotDedupeCache.get(dedupeKey);
+        if (cachedSha) {
+          const verify = await runGit(
+            ["cat-file", "-e", `${cachedSha}^{commit}`],
+            repoRoot,
+          );
+          if (verify.code === 0) {
+            return cachedSha;
+          }
+        }
+        const committed = await runGit(
+          [
+            "commit-tree",
+            treeSha,
+            "-p",
+            headSha,
+            "-m",
+            "openpi: dirty-workspace snapshot",
+          ],
+          repoRoot,
+        );
+        if (committed.code !== 0 || !firstLine(committed.stdout)) {
+          throw new Error(
+            firstLine(committed.stderr) || "git commit-tree failed",
+          );
+        }
+        const sha = firstLine(committed.stdout);
+        rememberSnapshotSha(dedupeKey, sha);
+        return sha;
+      })();
+      snapshotInflight.set(dedupeKey, pending);
     }
-    if (reusable && cachedSha) {
-      snapshotSha = cachedSha;
-    } else {
-      const committed = await runGit(
-        [
-          "commit-tree",
-          treeSha,
-          "-p",
-          headSha,
-          "-m",
-          "openpi: dirty-workspace snapshot",
-        ],
-        repoRoot,
-      );
-      if (committed.code !== 0 || !firstLine(committed.stdout)) {
-        return {
-          ok: false,
-          reason: firstLine(committed.stderr) || "git commit-tree failed",
-        };
+    try {
+      snapshotSha = await pending;
+    } catch (error) {
+      return {
+        ok: false,
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      if (snapshotInflight.get(dedupeKey) === pending) {
+        snapshotInflight.delete(dedupeKey);
       }
-      snapshotSha = firstLine(committed.stdout);
-      rememberSnapshotSha(dedupeKey, snapshotSha);
     }
 
     const scopeSlug = worktreeSlug(options.sessionScope ?? "session", "s", 36);
+    recordSessionRefGitDir(options.sessionScope, gitDir);
     await runGit(
       [
         "update-ref",
@@ -641,8 +760,20 @@ export async function createSnapshotWorktree(options: {
   const worktreePath = path.join(worktreesDir, name);
   const branch = `${WORKTREE_NAME_PREFIX}${name}`;
 
+  const hookArgs = options.disableHooks
+    ? ["-c", "core.hooksPath=/dev/null"]
+    : [];
   const added = await runGit(
-    ["worktree", "add", "--quiet", "-b", branch, worktreePath, snapshotSha],
+    [
+      ...hookArgs,
+      "worktree",
+      "add",
+      "--quiet",
+      "-b",
+      branch,
+      worktreePath,
+      snapshotSha,
+    ],
     repoRoot,
   );
   if (added.code !== 0) {
@@ -678,17 +809,30 @@ export async function cleanupSessionSnapshotRefs(
 ) {
   if (!sessionScope) return;
   const scopeSlug = worktreeSlug(sessionScope, "s", 36);
-  for (const namespace of ["snapshots", "handoffs"] as const) {
-    const prefix = `refs/openpi/${namespace}/${scopeSlug}/`;
-    const listed = await runGit(
-      ["for-each-ref", "--format=%(refname)", prefix],
-      cwd,
-      3_000,
-    );
-    if (listed.code !== 0 || !listed.stdout.trim()) continue;
-    for (const ref of listed.stdout.split("\n").map((l) => l.trim())) {
-      if (!ref.startsWith(prefix)) continue;
-      await runGit(["update-ref", "-d", ref], cwd, 2_000);
+  const targets = new Set<string>();
+  if (cwd && fs.existsSync(cwd)) {
+    targets.add(cwd);
+  }
+  const recorded = sessionRefGitDirs.get(scopeSlug);
+  if (recorded) {
+    for (const gitDir of recorded) {
+      if (fs.existsSync(gitDir)) targets.add(gitDir);
+    }
+    sessionRefGitDirs.delete(scopeSlug);
+  }
+  for (const target of targets) {
+    for (const namespace of ["snapshots", "handoffs"] as const) {
+      const prefix = `refs/openpi/${namespace}/${scopeSlug}/`;
+      const listed = await runGit(
+        ["for-each-ref", "--format=%(refname)", prefix],
+        target,
+        3_000,
+      );
+      if (listed.code !== 0 || !listed.stdout.trim()) continue;
+      for (const ref of listed.stdout.split("\n").map((l) => l.trim())) {
+        if (!ref.startsWith(prefix)) continue;
+        await runGit(["update-ref", "-d", ref], target, 2_000);
+      }
     }
   }
 }

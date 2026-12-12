@@ -1,9 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { sanitizeTerminalText } from "./terminal-text.ts";
 import {
   isSensitiveUntrackedPath,
+  recordSessionRefGitDir,
   resolveGitCommonDir,
+  runGitBufferWithEnv,
   runGitWithEnv,
   SNAPSHOT_MAX_UNTRACKED_FILE_BYTES,
   WORKTREE_DIR_SEGMENTS,
@@ -11,8 +14,9 @@ import {
   worktreeSlug,
 } from "./worktree.ts";
 
-export const WORKSPACE_HANDOFF_VERSION = 1;
+export const WORKSPACE_HANDOFF_VERSION = 2;
 export const HANDOFF_PATCH_MAX_BYTES = 512 * 1024;
+const HANDOFF_CHUNK_TARGET_BYTES = 12 * 1024;
 const HANDOFF_GIT_TIMEOUT_MS = 6_000;
 
 export interface HunkIndexEntry {
@@ -22,7 +26,7 @@ export interface HunkIndexEntry {
 }
 
 export interface WorkspaceHandoffArtifact {
-  readonly version: typeof WORKSPACE_HANDOFF_VERSION;
+  readonly version: 1 | typeof WORKSPACE_HANDOFF_VERSION;
   readonly mode: "worktree" | "snapshot";
   readonly baseSha: string;
   readonly commitSha: string;
@@ -77,22 +81,126 @@ function firstLine(text: string) {
   return text.trim().split("\n")[0]?.trim() ?? "";
 }
 
-function unquoteGitPath(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    try {
-      return JSON.parse(trimmed) as string;
-    } catch {
-      return trimmed.slice(1, -1);
+function decodeGitQuotedString(quoted: string): string {
+  const inner = quoted.slice(1, -1);
+  const bytes: number[] = [];
+  let i = 0;
+  while (i < inner.length) {
+    const ch = inner[i]!;
+    if (ch !== "\\") {
+      bytes.push(...Buffer.from(ch, "utf8"));
+      i++;
+      continue;
+    }
+    i++;
+    if (i >= inner.length) {
+      bytes.push(0x5c);
+      break;
+    }
+    const next = inner[i]!;
+    if (next >= "0" && next <= "7") {
+      let oct = next;
+      i++;
+      while (
+        oct.length < 3 &&
+        i < inner.length &&
+        inner[i]! >= "0" &&
+        inner[i]! <= "7"
+      ) {
+        oct += inner[i]!;
+        i++;
+      }
+      bytes.push(Number.parseInt(oct, 8) & 0xff);
+      continue;
+    }
+    i++;
+    switch (next) {
+      case "a":
+        bytes.push(0x07);
+        break;
+      case "b":
+        bytes.push(0x08);
+        break;
+      case "f":
+        bytes.push(0x0c);
+        break;
+      case "n":
+        bytes.push(0x0a);
+        break;
+      case "r":
+        bytes.push(0x0d);
+        break;
+      case "t":
+        bytes.push(0x09);
+        break;
+      case "v":
+        bytes.push(0x0b);
+        break;
+      case "\\":
+        bytes.push(0x5c);
+        break;
+      case '"':
+        bytes.push(0x22);
+        break;
+      default:
+        bytes.push(...Buffer.from(next, "utf8"));
+        break;
     }
   }
-  return trimmed;
+  return Buffer.from(bytes).toString("utf8");
+}
+
+function unquoteGitPath(raw: string): string {
+  const cleanEol = raw.replace(/\r$/, "");
+  const leadingTrimmed = cleanEol.replace(/^[ \t]+/, "");
+  if (
+    leadingTrimmed.startsWith('"') &&
+    leadingTrimmed.trimEnd().endsWith('"')
+  ) {
+    const q = leadingTrimmed.trimEnd();
+    return decodeGitQuotedString(q);
+  }
+  return leadingTrimmed;
 }
 
 function stripDiffPrefix(rawPath: string, prefix: "a/" | "b/") {
   const clean = unquoteGitPath(rawPath);
   if (clean === "/dev/null") return clean;
   return clean.startsWith(prefix) ? clean.slice(prefix.length) : clean;
+}
+
+function parseGitDiffHeaderPaths(
+  line: string,
+): { readonly oldPath: string; readonly newPath: string } | null {
+  const rest = line.slice("diff --git ".length).replace(/\r$/, "");
+  if (!rest) return null;
+  if (rest.startsWith('"')) {
+    const m = /^("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*"|.+)$/.exec(rest);
+    if (m) {
+      return {
+        oldPath: stripDiffPrefix(m[1]!, "a/"),
+        newPath: stripDiffPrefix(m[2]!, "b/"),
+      };
+    }
+  }
+  if (rest.startsWith("a/") && rest.length % 2 === 1) {
+    const mid = (rest.length - 1) / 2;
+    if (rest.slice(mid, mid + 3) === " b/") {
+      const left = rest.slice(2, mid);
+      const right = rest.slice(mid + 3);
+      if (left === right) {
+        return { oldPath: left, newPath: right };
+      }
+    }
+  }
+  const m = /^(a\/.+?) (b\/.+)$/.exec(rest);
+  if (m) {
+    return {
+      oldPath: stripDiffPrefix(m[1]!, "a/"),
+      newPath: stripDiffPrefix(m[2]!, "b/"),
+    };
+  }
+  return null;
 }
 
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
@@ -122,12 +230,10 @@ export function parseUnifiedDiff(patch: string): ParsedDiffSection[] {
     let isBinary = false;
 
     // Fallback path extraction from `diff --git a/<p> b/<p>`
-    const gitHeaderMatch = /^diff --git (a\/.+?|".+?") (b\/.+?|".+?")$/.exec(
-      line,
-    );
+    const gitHeaderMatch = parseGitDiffHeaderPaths(line);
     if (gitHeaderMatch) {
-      oldPath = stripDiffPrefix(gitHeaderMatch[1]!, "a/");
-      newPath = stripDiffPrefix(gitHeaderMatch[2]!, "b/");
+      oldPath = gitHeaderMatch.oldPath;
+      newPath = gitHeaderMatch.newPath;
     }
 
     i++;
@@ -138,7 +244,20 @@ export function parseUnifiedDiff(patch: string): ParsedDiffSection[] {
     ) {
       const hLine = rawLines[i]!;
       headerLines.push(hLine);
-      if (hLine.startsWith("--- ")) {
+      if (hLine.startsWith("rename from ") || hLine.startsWith("copy from ")) {
+        const prefixLen = hLine.startsWith("rename from ")
+          ? "rename from ".length
+          : "copy from ".length;
+        oldPath = unquoteGitPath(hLine.slice(prefixLen));
+      } else if (
+        hLine.startsWith("rename to ") ||
+        hLine.startsWith("copy to ")
+      ) {
+        const prefixLen = hLine.startsWith("rename to ")
+          ? "rename to ".length
+          : "copy to ".length;
+        newPath = unquoteGitPath(hLine.slice(prefixLen));
+      } else if (hLine.startsWith("--- ")) {
         oldPath = stripDiffPrefix(hLine.slice(4), "a/");
       } else if (hLine.startsWith("+++ ")) {
         newPath = stripDiffPrefix(hLine.slice(4), "b/");
@@ -203,7 +322,6 @@ export function parseUnifiedDiff(patch: string): ParsedDiffSection[] {
 
 function normalizeFilterPath(p: string) {
   return p
-    .trim()
     .replace(/\\/g, "/")
     .replace(/^\.\/+/, "")
     .replace(/^\/+/, "");
@@ -229,10 +347,20 @@ export function filterUnifiedDiff(
     throw new Error("Handoff patch contains no file changes to apply.");
   }
 
+  if (filter?.paths !== undefined && filter.paths.length === 0) {
+    throw new Error("paths filter cannot be empty when provided.");
+  }
+  if (filter?.hunks !== undefined && filter.hunks.length === 0) {
+    throw new Error("hunks filter cannot be empty when provided.");
+  }
+
   const pathSet =
     filter?.paths && filter.paths.length > 0
       ? new Set(filter.paths.map(normalizeFilterPath).filter(Boolean))
       : undefined;
+  if (filter?.paths !== undefined && (!pathSet || pathSet.size === 0)) {
+    throw new Error("paths filter contained no valid file paths.");
+  }
   const hunkSet =
     filter?.hunks && filter.hunks.length > 0
       ? new Set(filter.hunks)
@@ -348,18 +476,99 @@ export function filterUnifiedDiff(
   };
 }
 
+/**
+ * Serializes a `WorkspaceHandoffArtifact` into multi-line chunked NDJSON (v2)
+ * where every physical line is strictly `< 24 KiB`, so Pi's native `read` tool
+ * (`50 KiB` per-line limit) can stream patches up to `512 KiB` cleanly across pages.
+ */
+export function serializeWorkspaceHandoffArtifact(
+  artifact: WorkspaceHandoffArtifact,
+): string {
+  const { patch, ...meta } = artifact;
+  const chunks: string[] = [];
+  if (patch.length > 0) {
+    let chunk = "";
+    let chunkBytes = 0;
+    for (const cp of patch) {
+      const cpBytes = Buffer.byteLength(cp, "utf8");
+      if (
+        chunkBytes + cpBytes > HANDOFF_CHUNK_TARGET_BYTES &&
+        chunk.length > 0
+      ) {
+        chunks.push(chunk);
+        chunk = cp;
+        chunkBytes = cpBytes;
+      } else {
+        chunk += cp;
+        chunkBytes += cpBytes;
+      }
+    }
+    if (chunk.length > 0) chunks.push(chunk);
+  }
+  const headerLine = JSON.stringify({
+    ...meta,
+    version: WORKSPACE_HANDOFF_VERSION,
+    patchEncoding: "ndjson-chunks-v2",
+    chunkCount: chunks.length,
+  });
+  return [headerLine, ...chunks.map((c) => JSON.stringify(c))].join("\n");
+}
+
+export function parseWorkspaceHandoffArtifact(
+  serialized: string,
+): WorkspaceHandoffArtifact {
+  const lines = serialized.split("\n").filter((l) => l.length > 0);
+  if (lines.length === 0) {
+    throw new Error("Empty handoff artifact.");
+  }
+  const first = JSON.parse(lines[0]!) as Record<string, unknown>;
+  if (
+    first.version === 2 &&
+    first.patchEncoding === "ndjson-chunks-v2" &&
+    typeof first.chunkCount === "number"
+  ) {
+    if (lines.length !== 1 + first.chunkCount) {
+      throw new Error(
+        `Corrupt chunked handoff artifact: expected ${first.chunkCount} chunk lines, got ${lines.length - 1}.`,
+      );
+    }
+    const chunks: string[] = [];
+    for (let i = 1; i < lines.length; i++) {
+      const decoded = JSON.parse(lines[i]!);
+      if (typeof decoded !== "string") {
+        throw new Error("Invalid handoff patch chunk.");
+      }
+      chunks.push(decoded);
+    }
+    const { patchEncoding: _enc, chunkCount: _cnt, ...rest } = first;
+    return {
+      ...(rest as unknown as Omit<WorkspaceHandoffArtifact, "patch">),
+      version: 2,
+      patch: chunks.join(""),
+    };
+  }
+  if (
+    (first.version === 1 || first.version === 2) &&
+    typeof first.patch === "string"
+  ) {
+    return first as unknown as WorkspaceHandoffArtifact;
+  }
+  throw new Error("Unsupported handoff artifact format.");
+}
+
 function persistHandoffArtifact(
   rootDir: string,
-  serialized: string,
+  artifact: WorkspaceHandoffArtifact,
 ): { readonly path: string; readonly digest: string } {
+  const serialized = serializeWorkspaceHandoffArtifact(artifact);
   const digest = createHash("sha256").update(serialized, "utf8").digest("hex");
   const dir = path.join(rootDir, "openpi-handoffs");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const target = path.join(dir, `${digest}.json`);
+  const target = path.join(dir, `${digest}.ndjson`);
   if (!fs.existsSync(target)) {
     const tmp = path.join(
       dir,
-      `.tmp-${digest.slice(0, 12)}-${randomBytes(4).toString("hex")}.json`,
+      `.tmp-${digest.slice(0, 12)}-${randomBytes(4).toString("hex")}.ndjson`,
     );
     fs.writeFileSync(tmp, serialized, { encoding: "utf8", mode: 0o600 });
     fs.renameSync(tmp, target);
@@ -374,6 +583,7 @@ function persistHandoffArtifact(
 export async function sealGenerationHandoff(options: {
   readonly worktree: Worktree & { readonly repoCwd: string };
   readonly subagentId?: string;
+  readonly childSessionId?: string;
   readonly generation: number;
   readonly artifactRootDir: string;
   readonly sessionScope?: string;
@@ -388,10 +598,12 @@ export async function sealGenerationHandoff(options: {
     args: readonly string[],
     cwd = wtPath,
     env?: NodeJS.ProcessEnv,
+    input?: Buffer | string,
   ) =>
     runGitWithEnv(args, cwd, {
       timeoutMs: deadline - Date.now(),
       env,
+      input,
       maxBuffer: HANDOFF_PATCH_MAX_BYTES + 256 * 1024,
     });
 
@@ -413,21 +625,28 @@ export async function sealGenerationHandoff(options: {
       ? path.resolve(wtPath, firstLine(idxRes.stdout))
       : undefined;
 
-  // Filter out unsafe or oversized untracked files before writing objects.
+  // Partition untracked files into approved allowlist vs skipped BEFORE writing
+  // any git blobs, so excluded secrets never enter `.git/objects`.
+  const approvedUntracked: string[] = [];
   const untrackedSkipped: string[] = [];
   if (untrackedRes.code === 0 && untrackedRes.stdout) {
     for (const rel of untrackedRes.stdout.split("\0").filter(Boolean)) {
+      const safeRelDisplay = sanitizeTerminalText(rel);
       if (isSensitiveUntrackedPath(rel)) {
-        untrackedSkipped.push(`${rel} (secret-pattern)`);
+        untrackedSkipped.push(`${safeRelDisplay} (secret-pattern)`);
         continue;
       }
       try {
         const abs = path.resolve(wtPath, rel);
+        if (abs !== wtPath && !abs.startsWith(`${wtPath}${path.sep}`)) {
+          untrackedSkipped.push(`${safeRelDisplay} (outside-root)`);
+          continue;
+        }
         const st = fs.lstatSync(abs);
         if (!st.isFile() && !st.isSymbolicLink()) {
-          untrackedSkipped.push(`${rel} (non-regular)`);
+          untrackedSkipped.push(`${safeRelDisplay} (non-regular)`);
         } else if (st.isFile() && st.size > SNAPSHOT_MAX_UNTRACKED_FILE_BYTES) {
-          untrackedSkipped.push(`${rel} (>2MiB)`);
+          untrackedSkipped.push(`${safeRelDisplay} (>2MiB)`);
         } else if (st.isSymbolicLink()) {
           const linkTarget = path.resolve(
             path.dirname(abs),
@@ -437,11 +656,15 @@ export async function sealGenerationHandoff(options: {
             linkTarget !== wtPath &&
             !linkTarget.startsWith(`${wtPath}${path.sep}`)
           ) {
-            untrackedSkipped.push(`${rel} (escaping-symlink)`);
+            untrackedSkipped.push(`${safeRelDisplay} (escaping-symlink)`);
+          } else {
+            approvedUntracked.push(rel);
           }
+        } else {
+          approvedUntracked.push(rel);
         }
       } catch {
-        untrackedSkipped.push(`${rel} (unreadable)`);
+        untrackedSkipped.push(`${safeRelDisplay} (unreadable)`);
       }
     }
   }
@@ -458,14 +681,21 @@ export async function sealGenerationHandoff(options: {
     if (wtIndexPath && fs.existsSync(wtIndexPath)) {
       fs.copyFileSync(wtIndexPath, tmpIdx);
     }
-    const env = { ...process.env, GIT_INDEX_FILE: tmpIdx };
-    const skippedRawPaths = untrackedSkipped.map((item) =>
-      item.replace(/ \([^)]+\)$/, ""),
-    );
-    const added = await git(["add", "-A", "--", "."], wtPath, env);
-    if (added.code !== 0) return undefined;
-    if (skippedRawPaths.length > 0) {
-      await git(["reset", "-q", "--", ...skippedRawPaths], wtPath, env);
+    const env = {
+      ...process.env,
+      GIT_INDEX_FILE: tmpIdx,
+      GIT_LITERAL_PATHSPECS: "1",
+    };
+    const trackedAdded = await git(["add", "-u", "--", "."], wtPath, env);
+    if (trackedAdded.code !== 0) return undefined;
+    if (approvedUntracked.length > 0) {
+      const untrackedAdded = await git(
+        ["update-index", "--add", "-z", "--stdin"],
+        wtPath,
+        env,
+        `${approvedUntracked.join("\0")}\0`,
+      );
+      if (untrackedAdded.code !== 0) return undefined;
     }
     const treeRes = await git(["write-tree"], wtPath, env);
     if (treeRes.code !== 0 || !firstLine(treeRes.stdout)) return undefined;
@@ -495,10 +725,12 @@ export async function sealGenerationHandoff(options: {
       untrackedSkipped,
       patch: "",
     };
-    const saved = persistHandoffArtifact(
-      options.artifactRootDir,
-      JSON.stringify(emptyArtifact),
-    );
+    let saved: { path: string; digest: string } | undefined;
+    try {
+      saved = persistHandoffArtifact(options.artifactRootDir, emptyArtifact);
+    } catch {
+      // Non-fatal
+    }
     return {
       mode,
       baseSha,
@@ -510,8 +742,9 @@ export async function sealGenerationHandoff(options: {
       files: [],
       ...(untrackedSkipped.length > 0 ? { untrackedSkipped } : {}),
       patchBytes: 0,
-      artifactPath: saved.path,
-      artifactDigest: saved.digest,
+      ...(saved
+        ? { artifactPath: saved.path, artifactDigest: saved.digest }
+        : {}),
     };
   }
 
@@ -523,24 +756,29 @@ export async function sealGenerationHandoff(options: {
     "-m",
     `openpi: handoff gen ${options.generation}`,
   ]);
-  const commitSha =
-    commitRes.code === 0 && firstLine(commitRes.stdout)
-      ? firstLine(commitRes.stdout)
-      : childTreeSha;
+  if (commitRes.code !== 0 || !firstLine(commitRes.stdout)) {
+    return undefined;
+  }
+  const commitSha = firstLine(commitRes.stdout);
 
   const scopeSlug = worktreeSlug(options.sessionScope ?? "session", "s", 36);
-  const idSlug = worktreeSlug(options.subagentId ?? "child", "sa", 24);
+  const rawIdentity =
+    options.childSessionId?.slice(0, 16) || options.subagentId || "child";
+  const idSlug = worktreeSlug(rawIdentity, "sa", 24);
+  recordSessionRefGitDir(options.sessionScope, commonDir);
   await git([
     "update-ref",
     `refs/openpi/handoffs/${scopeSlug}/${idSlug}-g${options.generation}`,
     commitSha,
   ]);
 
-  const [numstatRes, nameStatusRes, patchRes] = await Promise.all([
+  const [numstatRes, nameStatusRes, patchBufRes] = await Promise.all([
     git([
       "diff",
       "--no-ext-diff",
       "--no-textconv",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
       "--numstat",
       baseSha,
       childTreeSha,
@@ -550,22 +788,37 @@ export async function sealGenerationHandoff(options: {
       "diff",
       "--no-ext-diff",
       "--no-textconv",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
       "--name-status",
       baseSha,
       childTreeSha,
       "--",
     ]),
-    git([
-      "diff",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--full-index",
-      "--binary",
-      baseSha,
-      childTreeSha,
-      "--",
-    ]),
+    runGitBufferWithEnv(
+      [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--full-index",
+        "--binary",
+        baseSha,
+        childTreeSha,
+        "--",
+      ],
+      wtPath,
+      {
+        timeoutMs: deadline - Date.now(),
+        maxBuffer: HANDOFF_PATCH_MAX_BYTES + 256 * 1024,
+      },
+    ),
   ]);
+
+  if (numstatRes.code !== 0 || nameStatusRes.code !== 0) {
+    return undefined;
+  }
 
   let insertions = 0;
   let deletions = 0;
@@ -575,7 +828,7 @@ export async function sealGenerationHandoff(options: {
     if (parts.length < 3) continue;
     const ins = Number.parseInt(parts[0]!, 10);
     const del = Number.parseInt(parts[1]!, 10);
-    const filePath = parts.slice(2).join("\t");
+    const filePath = sanitizeTerminalText(parts.slice(2).join("\t"));
     if (Number.isFinite(ins)) insertions += ins;
     if (Number.isFinite(del)) deletions += del;
     numstatByPath.set(
@@ -590,8 +843,8 @@ export async function sealGenerationHandoff(options: {
   const files: string[] = [];
   for (const line of statusLines) {
     const parts = line.split("\t");
-    const status = parts[0] ?? "M";
-    const displayPath = parts[parts.length - 1] ?? "";
+    const status = sanitizeTerminalText(parts[0] ?? "M");
+    const displayPath = sanitizeTerminalText(parts[parts.length - 1] ?? "");
     const delta = numstatByPath.get(displayPath);
     files.push(
       delta
@@ -600,18 +853,31 @@ export async function sealGenerationHandoff(options: {
     );
   }
 
-  const patchTruncated =
-    patchRes.code !== 0 ||
-    Buffer.byteLength(patchRes.stdout, "utf8") > HANDOFF_PATCH_MAX_BYTES;
-  const patchText = patchTruncated ? "" : patchRes.stdout;
+  let patchTruncated =
+    patchBufRes.code !== 0 ||
+    patchBufRes.stdout.byteLength > HANDOFF_PATCH_MAX_BYTES;
+  let patchText = "";
+  if (!patchTruncated) {
+    try {
+      patchText = new TextDecoder("utf-8", { fatal: true }).decode(
+        patchBufRes.stdout,
+      );
+    } catch {
+      patchTruncated = true;
+      patchText = "";
+    }
+  }
+
   const parsedSections = patchTruncated ? [] : parseUnifiedDiff(patchText);
   const hunksIndex: HunkIndexEntry[] = [];
   for (const sec of parsedSections) {
     for (const h of sec.hunks) {
       hunksIndex.push({
         hunk: h.globalIndex,
-        path: sec.canonicalPath,
-        header: `@@ -${formatHunkCount(h.oldStart, h.oldCount)} +${formatHunkCount(h.newStart, h.newCount)} @@${h.trailingHeader.slice(0, 80)}`,
+        path: sanitizeTerminalText(sec.canonicalPath),
+        header: sanitizeTerminalText(
+          `@@ -${formatHunkCount(h.oldStart, h.oldCount)} +${formatHunkCount(h.newStart, h.newCount)} @@${h.trailingHeader.slice(0, 80)}`,
+        ),
       });
     }
   }
@@ -625,8 +891,8 @@ export async function sealGenerationHandoff(options: {
     insertions,
     deletions,
     files: files.slice(0, 32),
-    nameStatus: nameStatusRes.stdout.trim(),
-    numstat: numstatRes.stdout.trim(),
+    nameStatus: sanitizeTerminalText(nameStatusRes.stdout.trim()),
+    numstat: sanitizeTerminalText(numstatRes.stdout.trim()),
     hunksIndex,
     untrackedSkipped,
     ...(patchTruncated ? { patchTruncated: true } : {}),
@@ -635,10 +901,7 @@ export async function sealGenerationHandoff(options: {
 
   let saved: { path: string; digest: string } | undefined;
   try {
-    saved = persistHandoffArtifact(
-      options.artifactRootDir,
-      JSON.stringify(artifact),
-    );
+    saved = persistHandoffArtifact(options.artifactRootDir, artifact);
   } catch {
     // Non-fatal: summary metadata remains available even if disk save failed.
   }
@@ -711,13 +974,97 @@ export type ApplyHandoffResult =
  * - Zero working-tree mutation on conflict or `dryRun: true` (avoids Git 2.50's
  *   `git apply --check --3way` conflict-marker write trap).
  */
+const applyTargetLocks = new Map<string, Promise<void>>();
+
+async function withTargetApplyLock<T>(
+  targetRoot: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const previous = applyTargetLocks.get(targetRoot) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(
+    () => current,
+    () => current,
+  );
+  applyTargetLocks.set(targetRoot, chained);
+  await previous.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (applyTargetLocks.get(targetRoot) === chained) {
+      applyTargetLocks.delete(targetRoot);
+    }
+  }
+}
+
+function validateNoSymlinkTraversal(
+  targetRoot: string,
+  relPath: string,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  const abs = path.resolve(targetRoot, relPath);
+  if (abs !== targetRoot && !abs.startsWith(`${targetRoot}${path.sep}`)) {
+    return {
+      ok: false,
+      reason: `Refusing patch path outside repository root: ${relPath}`,
+    };
+  }
+  const relNormalized = path.relative(targetRoot, abs);
+  const parts = relNormalized.split(path.sep).filter(Boolean);
+  let cursor = targetRoot;
+  for (let i = 0; i < parts.length; i++) {
+    cursor = path.join(cursor, parts[i]!);
+    let st: fs.Stats | undefined;
+    try {
+      st = fs.lstatSync(cursor, { throwIfNoEntry: false });
+    } catch {
+      st = undefined;
+    }
+    if (!st) break;
+    if (st.isSymbolicLink()) {
+      if (i < parts.length - 1) {
+        return {
+          ok: false,
+          reason: `Refusing to apply patch through symlinked directory "${path.relative(targetRoot, cursor)}" (${relPath}).`,
+        };
+      }
+      try {
+        const linkTarget = path.resolve(
+          path.dirname(cursor),
+          fs.readlinkSync(cursor),
+        );
+        if (
+          linkTarget !== targetRoot &&
+          !linkTarget.startsWith(`${targetRoot}${path.sep}`)
+        ) {
+          return {
+            ok: false,
+            reason: `Refusing to overwrite escaping symbolic link: ${relPath}`,
+          };
+        }
+      } catch {
+        return {
+          ok: false,
+          reason: `Refusing unreadable symbolic link target: ${relPath}`,
+        };
+      }
+    }
+  }
+  return { ok: true };
+}
+
 export async function applyWorkspaceHandoff(options: {
   readonly patchText: string;
   readonly targetCwd: string;
   readonly paths?: readonly string[];
   readonly hunks?: readonly number[];
   readonly dryRun?: boolean;
+  readonly signal?: AbortSignal;
 }): Promise<ApplyHandoffResult> {
+  options.signal?.throwIfAborted();
   let filtered: ReturnType<typeof filterUnifiedDiff>;
   try {
     filtered = filterUnifiedDiff(options.patchText, {
@@ -755,116 +1102,196 @@ export async function applyWorkspaceHandoff(options: {
       ? path.resolve(options.targetCwd, firstLine(idxRes.stdout))
       : path.join(commonDir, "index");
 
-  // Validate all touched paths stay strictly inside targetRoot
-  for (const rel of filtered.touchedPaths) {
-    const abs = path.resolve(targetRoot, rel);
-    if (abs !== targetRoot && !abs.startsWith(`${targetRoot}${path.sep}`)) {
-      return {
-        ok: false,
-        reason: `Refusing patch path outside repository root: ${rel}`,
-      };
-    }
-  }
-
-  const scratchDir = path.join(commonDir, ...WORKTREE_DIR_SEGMENTS);
-  fs.mkdirSync(scratchDir, { recursive: true });
-  const token = randomBytes(6).toString("hex");
-  const tmpSeedIdx = path.join(scratchDir, `.tmp-apply-seed-${token}.idx`);
-  const tmpDryIdx = path.join(scratchDir, `.tmp-apply-dry-${token}.idx`);
-  const tmpPatchPath = path.join(scratchDir, `.tmp-apply-${token}.patch`);
-
-  try {
-    if (fs.existsSync(targetIndexPath)) {
-      fs.copyFileSync(targetIndexPath, tmpSeedIdx);
-    }
-    fs.writeFileSync(tmpPatchPath, filtered.patch, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-
-    const seedEnv = { ...process.env, GIT_INDEX_FILE: tmpSeedIdx };
-    if (filtered.touchedPaths.length > 0) {
-      // Stage current working-tree versions of existing touched paths (plus any
-      // working-tree deletions of tracked paths) into the ephemeral seed index
-      // so 3-way merge accounts for all uncommitted edits & untracked collisions!
-      const existingOnDisk = filtered.touchedPaths.filter((rel) =>
-        fs.existsSync(path.resolve(targetRoot, rel)),
-      );
-      if (existingOnDisk.length > 0) {
-        await runGitWithEnv(
-          ["add", "-A", "--", ...existingOnDisk],
-          targetRoot,
-          {
-            env: seedEnv,
-          },
-        );
+  return withTargetApplyLock(targetRoot, async () => {
+    options.signal?.throwIfAborted();
+    for (const rel of filtered.touchedPaths) {
+      const check = validateNoSymlinkTraversal(targetRoot, rel);
+      if (!check.ok) {
+        return {
+          ok: false,
+          reason: check.reason,
+          touchedPaths: filtered.touchedPaths,
+        };
       }
-      await runGitWithEnv(
-        ["add", "-u", "--", ...filtered.touchedPaths],
+    }
+
+    const scratchDir = path.join(commonDir, ...WORKTREE_DIR_SEGMENTS);
+    fs.mkdirSync(scratchDir, { recursive: true });
+    const token = randomBytes(6).toString("hex");
+    const tmpSeedIdx = path.join(scratchDir, `.tmp-apply-seed-${token}.idx`);
+    const tmpDryIdx = path.join(scratchDir, `.tmp-apply-dry-${token}.idx`);
+    const tmpPatchPath = path.join(scratchDir, `.tmp-apply-${token}.patch`);
+
+    try {
+      if (fs.existsSync(targetIndexPath)) {
+        fs.copyFileSync(targetIndexPath, tmpSeedIdx);
+      }
+      fs.writeFileSync(tmpPatchPath, filtered.patch, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+
+      const seedEnv = {
+        ...process.env,
+        GIT_INDEX_FILE: tmpSeedIdx,
+        GIT_LITERAL_PATHSPECS: "1",
+      };
+      if (filtered.touchedPaths.length > 0) {
+        const existingOnDisk: string[] = [];
+        const missingOnDisk: string[] = [];
+        for (const rel of filtered.touchedPaths) {
+          const abs = path.resolve(targetRoot, rel);
+          if (fs.lstatSync(abs, { throwIfNoEntry: false })) {
+            existingOnDisk.push(rel);
+          } else {
+            missingOnDisk.push(rel);
+          }
+        }
+        if (existingOnDisk.length > 0) {
+          const seedAdd = await runGitWithEnv(
+            ["update-index", "--add", "--replace", "-z", "--stdin"],
+            targetRoot,
+            {
+              env: seedEnv,
+              input: `${existingOnDisk.join("\0")}\0`,
+            },
+          );
+          if (seedAdd.code !== 0) {
+            return {
+              ok: false,
+              reason:
+                firstLine(seedAdd.stderr) ||
+                "Could not seed ephemeral index for 3-way merge.",
+              touchedPaths: filtered.touchedPaths,
+            };
+          }
+        }
+        if (missingOnDisk.length > 0) {
+          const seedRm = await runGitWithEnv(
+            ["update-index", "--remove", "-z", "--stdin"],
+            targetRoot,
+            {
+              env: seedEnv,
+              input: `${missingOnDisk.join("\0")}\0`,
+            },
+          );
+          if (seedRm.code !== 0) {
+            return {
+              ok: false,
+              reason:
+                firstLine(seedRm.stderr) ||
+                "Could not update ephemeral index deletions for 3-way merge.",
+              touchedPaths: filtered.touchedPaths,
+            };
+          }
+        }
+      }
+
+      if (fs.existsSync(tmpSeedIdx)) {
+        fs.copyFileSync(tmpSeedIdx, tmpDryIdx);
+      }
+      const dryEnv = {
+        ...process.env,
+        GIT_INDEX_FILE: tmpDryIdx,
+        GIT_LITERAL_PATHSPECS: "1",
+      };
+
+      // Phase 1: Pure index-only 3-way merge preflight (NEVER touches target working tree!)
+      const preflight = await runGitWithEnv(
+        ["apply", "-p1", "--cached", "--3way", tmpPatchPath],
+        targetRoot,
+        { env: dryEnv },
+      );
+      if (preflight.code !== 0) {
+        return {
+          ok: false,
+          reason:
+            "3-way patch preflight detected a merge conflict (0 files modified).",
+          conflicts: (preflight.stderr || preflight.stdout)
+            .trim()
+            .slice(0, 2048),
+          touchedPaths: filtered.touchedPaths,
+        };
+      }
+
+      if (options.dryRun) {
+        return {
+          ok: true,
+          dryRun: true,
+          touchedPaths: filtered.touchedPaths,
+          selectedHunks: filtered.selectedHunks,
+        };
+      }
+
+      options.signal?.throwIfAborted();
+
+      // Snapshot in-memory preimages so any unexpected Phase 2 failure rolls back cleanly.
+      const preimages = new Map<
+        string,
+        | { readonly kind: "absent" }
+        | {
+            readonly kind: "file";
+            readonly data: Buffer;
+            readonly mode: number;
+          }
+      >();
+      for (const rel of filtered.touchedPaths) {
+        const abs = path.resolve(targetRoot, rel);
+        const st = fs.lstatSync(abs, { throwIfNoEntry: false });
+        if (st?.isFile()) {
+          preimages.set(abs, {
+            kind: "file",
+            data: fs.readFileSync(abs),
+            mode: st.mode & 0o777,
+          });
+        } else if (!st) {
+          preimages.set(abs, { kind: "absent" });
+        }
+      }
+
+      // Phase 2: Apply 3-way merge to target working tree using ephemeral seed index
+      // (preserving targetRoot's real `.git/index` byte-for-byte!).
+      const applied = await runGitWithEnv(
+        ["apply", "-p1", "--3way", tmpPatchPath],
         targetRoot,
         { env: seedEnv },
       );
-    }
+      if (applied.code !== 0) {
+        for (const [abs, pre] of preimages) {
+          try {
+            if (pre.kind === "absent") {
+              fs.rmSync(abs, { force: true });
+            } else {
+              fs.mkdirSync(path.dirname(abs), { recursive: true });
+              fs.writeFileSync(abs, pre.data, { mode: pre.mode });
+            }
+          } catch {
+            // Best-effort rollback
+          }
+        }
+        return {
+          ok: false,
+          reason:
+            "git apply --3way failed unexpectedly after clean preflight (changes rolled back).",
+          conflicts: (applied.stderr || applied.stdout).trim().slice(0, 2048),
+          touchedPaths: filtered.touchedPaths,
+        };
+      }
 
-    if (fs.existsSync(tmpSeedIdx)) {
-      fs.copyFileSync(tmpSeedIdx, tmpDryIdx);
-    }
-    const dryEnv = { ...process.env, GIT_INDEX_FILE: tmpDryIdx };
-
-    // Phase 1: Pure index-only 3-way merge preflight (NEVER touches target working tree!)
-    const preflight = await runGitWithEnv(
-      ["apply", "--cached", "--3way", tmpPatchPath],
-      targetRoot,
-      { env: dryEnv },
-    );
-    if (preflight.code !== 0) {
-      return {
-        ok: false,
-        reason:
-          "3-way patch preflight detected a merge conflict (0 files modified).",
-        conflicts: (preflight.stderr || preflight.stdout).trim().slice(0, 2048),
-        touchedPaths: filtered.touchedPaths,
-      };
-    }
-
-    if (options.dryRun) {
       return {
         ok: true,
-        dryRun: true,
+        dryRun: false,
         touchedPaths: filtered.touchedPaths,
         selectedHunks: filtered.selectedHunks,
       };
-    }
-
-    // Phase 2: Apply 3-way merge to target working tree using ephemeral seed index
-    // (preserving targetRoot's real `.git/index` byte-for-byte!).
-    const applied = await runGitWithEnv(
-      ["apply", "--3way", tmpPatchPath],
-      targetRoot,
-      { env: seedEnv },
-    );
-    if (applied.code !== 0) {
-      return {
-        ok: false,
-        reason: "git apply --3way failed unexpectedly after clean preflight.",
-        conflicts: (applied.stderr || applied.stdout).trim().slice(0, 2048),
-        touchedPaths: filtered.touchedPaths,
-      };
-    }
-
-    return {
-      ok: true,
-      dryRun: false,
-      touchedPaths: filtered.touchedPaths,
-      selectedHunks: filtered.selectedHunks,
-    };
-  } finally {
-    for (const p of [tmpSeedIdx, tmpDryIdx, tmpPatchPath]) {
-      try {
-        fs.rmSync(p, { force: true });
-      } catch {
-        // Best effort
+    } finally {
+      for (const p of [tmpSeedIdx, tmpDryIdx, tmpPatchPath]) {
+        try {
+          fs.rmSync(p, { force: true });
+        } catch {
+          // Best effort
+        }
       }
     }
-  }
+  });
 }

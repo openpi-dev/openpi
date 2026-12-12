@@ -200,6 +200,165 @@ export function rescueTruncatedShellHead(options: {
   return `${RESCUED_HEAD_MARKER} 1-${omittedEndLine} before 50.0KB tail truncation${moreHint}${pathHint}:]\n${rendered.join("\n")}`;
 }
 
+const KV_PAIR_RE = /\b([A-Za-z_][A-Za-z0-9_.-]{0,31})=([^\s,;\]]+)/gu;
+
+/**
+ * Selects up to 2 interior lines in `[interiorStart, interiorEnd)` that expose a
+ * low-cardinality rare value (e.g. `rows=0` amidst 999 `rows=1`) or a non-monotonic
+ * numerical spike (`>= 5x` median, e.g. `p99_ms=9100` amidst `p99_ms=18`), while
+ * ignoring high-cardinality counters/timestamps.
+ */
+function selectRunAnomalyIndices(
+  lines: readonly string[],
+  runStart: number,
+  runEnd: number,
+  interiorStart: number,
+  interiorEnd: number,
+): number[] {
+  const runLength = runEnd - runStart;
+  if (interiorEnd <= interiorStart || runLength < MIN_RUN_LINES_TO_GROUP) {
+    return [];
+  }
+
+  interface KeySlotStats {
+    total: number;
+    distinct: Map<
+      string,
+      { count: number; firstInteriorIdx: number; seenInKeptEdge: boolean }
+    >;
+    numericValues: number[];
+    monotonicIncreasing: boolean;
+    prevNumeric: number | null;
+    maxInteriorVal: number;
+    maxInteriorIdx: number;
+    maxEdgeVal: number;
+  }
+
+  const keyStats = new Map<string, KeySlotStats>();
+  for (let idx = runStart; idx < runEnd; idx++) {
+    const line = lines[idx]!;
+    if (!line || line.length > 1024) continue;
+    const isEdge = idx < interiorStart || idx >= interiorEnd;
+    KV_PAIR_RE.lastIndex = 0;
+    let pairsSeen = 0;
+    let m = KV_PAIR_RE.exec(line);
+    while (m !== null && pairsSeen < 16) {
+      pairsSeen += 1;
+      const key = m[1]!;
+      const val = m[2]!;
+      let st = keyStats.get(key);
+      if (!st) {
+        if (keyStats.size >= 24) {
+          m = KV_PAIR_RE.exec(line);
+          continue;
+        }
+        st = {
+          total: 0,
+          distinct: new Map(),
+          numericValues: [],
+          monotonicIncreasing: true,
+          prevNumeric: null,
+          maxInteriorVal: Number.NEGATIVE_INFINITY,
+          maxInteriorIdx: -1,
+          maxEdgeVal: Number.NEGATIVE_INFINITY,
+        };
+        keyStats.set(key, st);
+      }
+      st.total += 1;
+
+      if (st.distinct.size <= 7) {
+        let entry = st.distinct.get(val);
+        if (!entry) {
+          entry = {
+            count: 0,
+            firstInteriorIdx: isEdge ? -1 : idx,
+            seenInKeptEdge: isEdge,
+          };
+          st.distinct.set(val, entry);
+        }
+        entry.count += 1;
+        if (isEdge) entry.seenInKeptEdge = true;
+        else if (entry.firstInteriorIdx < 0) entry.firstInteriorIdx = idx;
+      }
+
+      const num = Number(val);
+      if (Number.isFinite(num) && val.length <= 20) {
+        if (st.prevNumeric !== null && num < st.prevNumeric) {
+          st.monotonicIncreasing = false;
+        }
+        st.prevNumeric = num;
+        if (st.numericValues.length < 256 || idx % 4 === 0) {
+          st.numericValues.push(num);
+        }
+        if (isEdge) {
+          if (num > st.maxEdgeVal) st.maxEdgeVal = num;
+        } else if (num > st.maxInteriorVal) {
+          st.maxInteriorVal = num;
+          st.maxInteriorIdx = idx;
+        }
+      }
+
+      m = KV_PAIR_RE.exec(line);
+    }
+  }
+
+  const minPresence = Math.ceil(runLength * 0.8);
+  const maxRareCount = Math.max(2, Math.floor(runLength * 0.02));
+  const candidates: Array<{ idx: number; score: number }> = [];
+
+  for (const st of keyStats.values()) {
+    if (st.total < minPresence) continue;
+
+    // 1. Low-cardinality rare categorical/discrete state (`2..6` distinct values)
+    if (st.distinct.size >= 2 && st.distinct.size <= 6) {
+      for (const entry of st.distinct.values()) {
+        if (
+          !entry.seenInKeptEdge &&
+          entry.firstInteriorIdx >= interiorStart &&
+          entry.count <= maxRareCount
+        ) {
+          candidates.push({
+            idx: entry.firstInteriorIdx,
+            score: 1000 - entry.count,
+          });
+        }
+      }
+    }
+
+    // 2. Non-monotonic numerical spike outlier (`>= 5x` median)
+    if (
+      !st.monotonicIncreasing &&
+      st.numericValues.length >= 8 &&
+      st.maxInteriorIdx >= interiorStart
+    ) {
+      const sorted = [...st.numericValues].sort((a, b) => a - b);
+      const median = sorted[Math.floor(sorted.length / 2)]!;
+      if (
+        median >= 0 &&
+        st.maxInteriorVal - median > 10 &&
+        st.maxInteriorVal >= Math.max(1, median) * 5 &&
+        st.maxEdgeVal < st.maxInteriorVal * 0.5
+      ) {
+        candidates.push({
+          idx: st.maxInteriorIdx,
+          score: 500 + Math.min(400, st.maxInteriorVal / Math.max(1, median)),
+        });
+      }
+    }
+  }
+
+  if (candidates.length === 0) return [];
+  candidates.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  const chosen: number[] = [];
+  for (const c of candidates) {
+    if (!chosen.includes(c.idx)) {
+      chosen.push(c.idx);
+      if (chosen.length >= 2) break;
+    }
+  }
+  return chosen.sort((a, b) => a - b);
+}
+
 export interface Turn0ProjectionResult {
   readonly projectedText: string;
   readonly savedChars: number;
@@ -321,9 +480,6 @@ export function projectTurn0ShellOutput(options: {
     for (let j = 0; j < RUN_KEEP_HEAD_EXAMPLES; j++) {
       outputLines.push(lines[i + j]!);
     }
-    const omitted = runLength - RUN_KEEP_HEAD_EXAMPLES - RUN_KEEP_TAIL_EXAMPLES;
-    groupedLineCount += omitted;
-
     let sample = "";
     for (let j = i; j < runEnd; j++) {
       const candidate = lines[j]!.trim();
@@ -332,10 +488,40 @@ export function projectTurn0ShellOutput(options: {
         break;
       }
     }
-    outputLines.push(
-      `${GROUPED_LINES_MARKER}${omitted} repetitive lines${sample ? ` matching "${sample}"` : ""} ...]`,
+
+    const interiorStart = i + RUN_KEEP_HEAD_EXAMPLES;
+    const interiorEnd = runEnd - RUN_KEEP_TAIL_EXAMPLES;
+    const anomalyIndices = selectRunAnomalyIndices(
+      lines,
+      i,
+      runEnd,
+      interiorStart,
+      interiorEnd,
     );
-    for (let j = runEnd - RUN_KEEP_TAIL_EXAMPLES; j < runEnd; j++) {
+
+    let cursor = interiorStart;
+    let sampleAttached = false;
+    for (const anomalyIdx of anomalyIndices) {
+      const gap = anomalyIdx - cursor;
+      if (gap > 0) {
+        groupedLineCount += gap;
+        outputLines.push(
+          `${GROUPED_LINES_MARKER}${gap} repetitive lines${!sampleAttached && sample ? ` matching "${sample}"` : ""} ...]`,
+        );
+        sampleAttached = true;
+      }
+      outputLines.push(lines[anomalyIdx]!);
+      cursor = anomalyIdx + 1;
+    }
+    const tailGap = interiorEnd - cursor;
+    if (tailGap > 0) {
+      groupedLineCount += tailGap;
+      outputLines.push(
+        `${GROUPED_LINES_MARKER}${tailGap} repetitive lines${!sampleAttached && sample ? ` matching "${sample}"` : ""} ...]`,
+      );
+    }
+
+    for (let j = interiorEnd; j < runEnd; j++) {
       outputLines.push(lines[j]!);
     }
     i = runEnd;

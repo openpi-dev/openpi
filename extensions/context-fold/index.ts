@@ -1,6 +1,7 @@
 import {
   buildSessionProjection,
   type ContextEditEntryDraft,
+  type CustomEntryDraft,
   defineTool,
   type ExtensionAPI,
   type ProjectedSessionEntry,
@@ -8,7 +9,15 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { FOLDED_OUTPUT_MARKER } from "../model-info/context-folding.ts";
+import {
+  buildFoldProvenanceDraft,
+  FOLDED_OUTPUT_MARKER,
+  isVerifiedOpenPiFoldReplacement,
+  OPENPI_FOLD_PROVENANCE_ENTRY_TYPE,
+  type OpenPiFoldProvenanceData,
+  RESCUED_HEAD_SEPARATOR,
+  sha256Text,
+} from "../model-info/context-folding.ts";
 import {
   PROJECTED_OUTPUT_MARKER,
   RESCUED_HEAD_MARKER,
@@ -64,6 +73,7 @@ function buildMilestoneFoldStub(
 
 export interface PlannedMilestoneEdit {
   readonly draft: ContextEditEntryDraft;
+  readonly stubText: string;
   readonly savedChars: number;
 }
 
@@ -197,6 +207,7 @@ export function planMilestoneContextFold(options: {
           content: [{ type: "text", text: stub }],
         },
       },
+      stubText: stub,
       savedChars: netSaved,
     });
     savedChars += netSaved;
@@ -212,11 +223,47 @@ export function planMilestoneContextFold(options: {
 
 function extractRescuedHeadBlock(repText: string): string | undefined {
   if (!repText.startsWith(RESCUED_HEAD_MARKER)) return undefined;
+  const sepIdx = repText.indexOf(RESCUED_HEAD_SEPARATOR);
+  if (sepIdx > 0) return repText.slice(0, sepIdx);
   const projIdx = repText.indexOf(`\n\n${PROJECTED_OUTPUT_MARKER}`);
   if (projIdx > 0) return repText.slice(0, projIdx);
   const foldIdx = repText.indexOf(`\n\n${FOLDED_OUTPUT_MARKER}`);
   if (foldIdx > 0) return repText.slice(0, foldIdx);
   return undefined;
+}
+
+function clampUtf8Bytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const points = Array.from(text);
+  let lo = 0;
+  let hi = points.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (Buffer.byteLength(points.slice(0, mid).join(""), "utf8") <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return points.slice(0, lo).join("");
+}
+
+function formatQuerySnippetLine(
+  rawLine: string,
+  needleLower: string,
+  maxChars = 1_800,
+): string {
+  if (rawLine.length <= maxChars) return rawLine;
+  const matchPos = rawLine.toLowerCase().indexOf(needleLower);
+  if (matchPos < 0 || matchPos < Math.floor(maxChars * 0.6)) {
+    return `${rawLine.slice(0, maxChars)}…`;
+  }
+  const half = Math.floor(maxChars / 2);
+  const start = Math.max(0, matchPos - Math.floor(half * 0.6));
+  const end = Math.min(rawLine.length, start + maxChars);
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < rawLine.length ? "…" : "";
+  return `${prefix}${rawLine.slice(start, end)}${suffix}`;
 }
 
 export interface RecallBranchEntryResult {
@@ -282,6 +329,25 @@ export function recallBranchEntry(options: {
     );
   }
 
+  const provenanceDigests = new Set<string>();
+  const provenanceRescuedHeads = new Map<string, string>();
+  for (const entry of branch) {
+    if (
+      entry.type === "custom" &&
+      entry.customType === OPENPI_FOLD_PROVENANCE_ENTRY_TYPE &&
+      entry.data &&
+      typeof entry.data === "object"
+    ) {
+      const data = entry.data as Partial<OpenPiFoldProvenanceData>;
+      if (data.targetId === recallEntryId && typeof data.sha256 === "string") {
+        provenanceDigests.add(data.sha256);
+        if (typeof data.rescuedHead === "string" && data.rescuedHead) {
+          provenanceRescuedHeads.set(data.sha256, data.rescuedHead);
+        }
+      }
+    }
+  }
+
   let effectiveText = baseText;
   let rescuedHead: string | undefined;
 
@@ -302,15 +368,19 @@ export function recallBranchEntry(options: {
         `Entry "${recallEntryId}" was replaced with non-text content and cannot be recalled.`,
       );
     }
-    const head = extractRescuedHeadBlock(repText);
-    if (head) {
-      rescuedHead = head;
-    }
-    const isOpenPiFoldOrProjection =
-      repText.includes(FOLDED_OUTPUT_MARKER) ||
-      repText.includes(PROJECTED_OUTPUT_MARKER) ||
-      Boolean(head);
-    if (!isOpenPiFoldOrProjection) {
+    const digest = sha256Text(repText);
+    const verifiedOpenPiEdit = isVerifiedOpenPiFoldReplacement(
+      recallEntryId,
+      repText,
+      provenanceDigests,
+    );
+    if (verifiedOpenPiEdit) {
+      const head =
+        provenanceRescuedHeads.get(digest) ?? extractRescuedHeadBlock(repText);
+      if (head) {
+        rescuedHead = head;
+      }
+    } else {
       // External redaction/rewrite takes precedence over raw disk text!
       effectiveText = repText;
       rescuedHead = undefined;
@@ -326,6 +396,8 @@ export function recallBranchEntry(options: {
   const needle = options.query?.trim();
 
   if (needle) {
+    const needleDisplay =
+      needle.length > 80 ? `${needle.slice(0, 77)}...` : needle;
     const needleLower = needle.toLowerCase();
     const startSearchIdx = Math.max(0, (options.offset ?? 1) - 1);
     const matchIndices: number[] = [];
@@ -335,7 +407,10 @@ export function recallBranchEntry(options: {
       }
     }
     if (matchIndices.length === 0) {
-      const header = `[Recalled ${sourceKindLabel} entry ${recallEntryId} · ${totalLines} lines] 0 literal matches for ${JSON.stringify(needle)}${startSearchIdx > 0 ? ` from line ${startSearchIdx + 1}` : ""}.`;
+      const header = clampUtf8Bytes(
+        `[Recalled ${sourceKindLabel} entry ${recallEntryId} · ${totalLines} lines] 0 literal matches for ${JSON.stringify(needleDisplay)}${startSearchIdx > 0 ? ` from line ${startSearchIdx + 1}` : ""}.`,
+        RECALL_MAX_BYTES,
+      );
       return {
         text: header,
         entryId: recallEntryId,
@@ -352,8 +427,18 @@ export function recallBranchEntry(options: {
     }
     const sorted = [...includedLines].sort((a, b) => a - b);
 
+    const header = `[Recalled ${sourceKindLabel} entry ${recallEntryId} · ${matchIndices.length} match(es) for ${JSON.stringify(needleDisplay)} across ${totalLines} lines]`;
+    const sampleFooter = `\n[Truncated at 8 KiB cap; continue with context_fold({ recall_entry_id: "${recallEntryId}", query: ${JSON.stringify(needleDisplay)}, offset: ${totalLines} })]`;
+    const bodyMaxBytes = Math.max(
+      256,
+      RECALL_MAX_BYTES -
+        Buffer.byteLength(header, "utf8") -
+        Buffer.byteLength(sampleFooter, "utf8") -
+        4,
+    );
+
     const outBody: string[] = [];
-    let usedBytes = 256; // Reserve header/footer headroom
+    let usedBytes = 0;
     let lastIncluded = -1;
     let nextOffset: number | undefined;
     let returnedLines = 0;
@@ -361,10 +446,17 @@ export function recallBranchEntry(options: {
     for (const idx of sorted) {
       const gap = lastIncluded >= 0 && idx > lastIncluded + 1 ? "  ..." : null;
       const rawLine = allLines[idx]!;
-      const formatted = `L${idx + 1}: ${rawLine.length > 2000 ? `${rawLine.slice(0, 2000)}…` : rawLine}`;
+      const snippet = formatQuerySnippetLine(rawLine, needleLower, 1_800);
+      let formatted = `L${idx + 1}: ${snippet}`;
+      if (
+        returnedLines === 0 &&
+        Buffer.byteLength(formatted, "utf8") > bodyMaxBytes - 16
+      ) {
+        formatted = clampUtf8Bytes(formatted, bodyMaxBytes - 20) + "…";
+      }
       const chunk = gap ? `${gap}\n${formatted}` : formatted;
       const chunkBytes = Buffer.byteLength(chunk, "utf8") + 1;
-      if (usedBytes + chunkBytes > RECALL_MAX_BYTES && returnedLines > 0) {
+      if (usedBytes + chunkBytes > bodyMaxBytes && returnedLines > 0) {
         nextOffset = idx + 1;
         break;
       }
@@ -375,13 +467,15 @@ export function recallBranchEntry(options: {
       returnedLines += 1;
     }
 
-    const header = `[Recalled ${sourceKindLabel} entry ${recallEntryId} · ${matchIndices.length} match(es) for ${JSON.stringify(needle)} across ${totalLines} lines]`;
     const footer =
       nextOffset !== undefined
-        ? `\n[Truncated at 8 KiB cap; continue with context_fold({ recall_entry_id: "${recallEntryId}", query: ${JSON.stringify(needle)}, offset: ${nextOffset} })]`
+        ? `\n[Truncated at 8 KiB cap; continue with context_fold({ recall_entry_id: "${recallEntryId}", query: ${JSON.stringify(needleDisplay)}, offset: ${nextOffset} })]`
         : "";
     return {
-      text: `${header}\n${outBody.join("\n")}${footer}`,
+      text: clampUtf8Bytes(
+        `${header}\n${outBody.join("\n")}${footer}`,
+        RECALL_MAX_BYTES,
+      ),
       entryId: recallEntryId,
       totalLines,
       returnedLines,
@@ -446,7 +540,10 @@ export function recallBranchEntry(options: {
           ? `\n[Continue next line with context_fold({ recall_entry_id: "${recallEntryId}", offset: ${nextOffset} })]`
           : "";
     return {
-      text: `${header}\nL${startLine}: ${slice}${footer}`,
+      text: clampUtf8Bytes(
+        `${header}\nL${startLine}: ${slice}${footer}`,
+        RECALL_MAX_BYTES,
+      ),
       entryId: recallEntryId,
       totalLines,
       returnedLines: 1,
@@ -456,15 +553,24 @@ export function recallBranchEntry(options: {
   }
 
   const endLineLimit = Math.min(totalLines, startLine - 1 + lineLimit);
+  const sampleHeader = `[Recalled ${sourceKindLabel} entry ${recallEntryId} · lines ${startLine}-${totalLines} of ${totalLines}]`;
+  const sampleFooter = `\n[More lines available: context_fold({ recall_entry_id: "${recallEntryId}", offset: ${totalLines} })]`;
+  const maxBodyBytes = Math.max(
+    256,
+    RECALL_MAX_BYTES -
+      Buffer.byteLength(sampleHeader, "utf8") -
+      Buffer.byteLength(sampleFooter, "utf8") -
+      4,
+  );
   const outLines: string[] = [];
-  let usedBytes = 256;
+  let usedBytes = 0;
   let nextOffset: number | undefined;
   let lastLineShown = startLine - 1;
 
   for (let idx = startLine - 1; idx < endLineLimit; idx++) {
     const formatted = `L${idx + 1}: ${allLines[idx]!}`;
     const lineBytes = Buffer.byteLength(formatted, "utf8") + 1;
-    if (usedBytes + lineBytes > RECALL_MAX_BYTES && outLines.length > 0) {
+    if (usedBytes + lineBytes > maxBodyBytes && outLines.length > 0) {
       nextOffset = idx + 1;
       break;
     }
@@ -483,7 +589,10 @@ export function recallBranchEntry(options: {
       : "";
 
   return {
-    text: `${header}\n${outLines.join("\n")}${footer}`,
+    text: clampUtf8Bytes(
+      `${header}\n${outLines.join("\n")}${footer}`,
+      RECALL_MAX_BYTES,
+    ),
     entryId: recallEntryId,
     totalLines,
     returnedLines: outLines.length,
@@ -492,10 +601,9 @@ export function recallBranchEntry(options: {
 }
 
 export const CONTEXT_FOLD_TOOL_DESCRIPTION =
-  "Fold obsolete earlier tool outputs (summary), or recall a folded entry (recall_entry_id).";
+  "Fold earlier tool outputs (summary) or recall a folded entry (recall_entry_id).";
 
-export const CONTEXT_FOLD_PROMPT_SNIPPET =
-  "Fold or recall earlier tool outputs";
+export const CONTEXT_FOLD_PROMPT_SNIPPET = "Fold/recall earlier tool outputs";
 
 const ContextFoldParams = Type.Object({
   summary: Type.Optional(Type.String()),
@@ -549,11 +657,14 @@ export default function contextFold(pi: ExtensionAPI) {
         entry.type === "context_edit" ? [entry.targetId] : [],
       ),
     );
-    const deduped: ContextEditEntryDraft[] = [];
+    const deduped: Array<ContextEditEntryDraft | CustomEntryDraft> = [];
     for (const item of queued) {
       if (alreadyEdited.has(item.draft.targetId)) continue;
       alreadyEdited.add(item.draft.targetId);
       deduped.push(item.draft);
+      deduped.push(
+        buildFoldProvenanceDraft(item.draft.targetId, item.stubText),
+      );
     }
     if (deduped.length === 0) return undefined;
     return {

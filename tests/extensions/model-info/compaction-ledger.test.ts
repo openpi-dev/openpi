@@ -112,7 +112,7 @@ test("compaction execution ledger separates observed facts from claimed mileston
     content: [
       {
         type: "text",
-        text: `${FOLDED_OUTPUT_MARKER}read output (1.0 KiB) at milestone ...]`,
+        text: `${FOLDED_OUTPUT_MARKER}read output (1.0 KiB) at milestone; raw output preserved in session entry ${specEntryId} ...]`,
       },
     ],
   });
@@ -304,4 +304,103 @@ test("compaction execution ledger separates observed facts from claimed mileston
     /- last_verification: `bun run test` -> PASS \[fresh\]/,
   );
   assert.match(afterC3.messages[2]!.summary!, /\[branch-state-notice\]/);
+});
+
+test("buildCompactionLedger tracks agent apply mutations, strips inline env secrets, flags same-turn overlap UNCERTAIN, and clamps multibyte UTF-8 <= 1800 bytes", async () => {
+  const { buildCompactionLedger, MAX_EXECUTION_LEDGER_BYTES } = await import(
+    "../../../extensions/model-info/compaction-ledger.ts"
+  );
+  const manager = SessionManager.inMemory();
+  manager.appendMessage({ role: "user", content: "Fuse & test", timestamp: 1 });
+  // Turn 1: agent apply + inline-secret verification in SAME parallel assistant turn -> UNCERTAIN!
+  manager.appendMessage({
+    role: "assistant",
+    content: [
+      {
+        type: "toolCall",
+        id: "tc-apply",
+        name: "agent",
+        arguments: { op: "apply", id: "sa-1", paths: ["src/fused.ts"] },
+      },
+      {
+        type: "toolCall",
+        id: "tc-env-test",
+        name: "bash",
+        arguments: {
+          command: "OPENAI_API_KEY=sk-secret-123456 bun test",
+        },
+      },
+      {
+        type: "toolCall",
+        id: "tc-cjk-fold",
+        name: "context_fold",
+        arguments: { summary: "完成多模块融合架构验证".repeat(40) },
+      },
+    ],
+    api: "openai-responses",
+    provider: "openai",
+    model: "fixture",
+    usage: ZERO_USAGE,
+    stopReason: "toolUse",
+    timestamp: 2,
+  });
+  manager.appendMessage({
+    role: "toolResult",
+    toolCallId: "tc-apply",
+    toolName: "agent",
+    content: [{ type: "text", text: "Applied 3-way fused changes" }],
+    details: { op: "apply", applied: true, touchedPaths: ["src/fused.ts"] },
+    isError: false,
+    timestamp: 3,
+  } as Parameters<typeof manager.appendMessage>[0]);
+  manager.appendMessage({
+    role: "toolResult",
+    toolCallId: "tc-env-test",
+    toolName: "bash",
+    content: [{ type: "text", text: "pass" }],
+    isError: false,
+    timestamp: 4,
+  });
+  for (let k = 0; k < 12; k++) {
+    manager.appendMessage({
+      role: "assistant",
+      content: [
+        {
+          type: "toolCall",
+          id: `tc-m-${k}`,
+          name: "context_fold",
+          arguments: {
+            summary: `里程碑记录-${k}-` + "高保真上下文压缩验证".repeat(18),
+          },
+        },
+      ],
+      api: "openai-responses",
+      provider: "openai",
+      model: "fixture",
+      usage: ZERO_USAGE,
+      stopReason: "toolUse",
+      timestamp: 10 + k * 2,
+    });
+    manager.appendMessage({
+      role: "toolResult",
+      toolCallId: `tc-m-${k}`,
+      toolName: "context_fold",
+      content: [{ type: "text", text: "Milestone recorded" }],
+      isError: false,
+      timestamp: 11 + k * 2,
+    });
+  }
+
+  const ledger = buildCompactionLedger({
+    branch: manager.getBranch(),
+    cwd: "/repo",
+  });
+  assert.match(ledger.xml, /mutated_files: src\/fused\.ts/);
+  assert.doesNotMatch(ledger.xml, /sk-secret-123456/);
+  assert.match(ledger.xml, /\[env\] bun test/);
+  assert.match(ledger.xml, /UNCERTAIN/);
+  assert.ok(
+    Buffer.byteLength(ledger.xml, "utf8") <= MAX_EXECUTION_LEDGER_BYTES,
+  );
+  assert.ok(ledger.xml.endsWith("</execution-ledger>"));
 });

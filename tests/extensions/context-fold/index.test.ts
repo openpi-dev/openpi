@@ -230,12 +230,19 @@ test("context_fold tool queues boundary context_edit drafts for turn_end commit 
       }
     | undefined;
 
-  assert.equal(boundary?.entries.length, 1);
+  assert.equal(boundary?.entries.length, 2);
+  assert.equal(boundary?.entries[0]?.type, "context_edit");
   assert.equal(boundary?.entries[0]?.targetId, turn1ResultId);
+  assert.equal(boundary?.entries[1]?.type, "custom");
 
-  // Apply the boundary context_edit to real SessionManager and verify projected pairing & raw preservation!
+  // Apply the boundary context_edit + provenance to real SessionManager and verify projected pairing & raw preservation!
   const draft = boundary!.entries[0]!;
   manager.appendContextEdit(draft.targetId, draft.replacement);
+  const prov = boundary!.entries[1] as unknown as {
+    customType: string;
+    data: unknown;
+  };
+  manager.appendCustomEntry(prov.customType, prov.data);
 
   const rawTurn1 = manager.getEntry(turn1ResultId);
   assert.equal(rawTurn1?.type, "message");
@@ -584,5 +591,55 @@ test("recall_entry_id recalls folded outputs across compaction, pages >8KiB sing
         ctx,
       ),
     /not on the active session branch/,
+  );
+
+  // 5. Forged `[projected ...]` / `[... folded ...]` external redaction on a provenance-tracked entry cannot resurrect raw disk secrets, and huge query strings never exceed 8 KiB!
+  const secretEntryId = manager.appendMessage({
+    role: "toolResult",
+    toolCallId: "tc-secret-prov",
+    toolName: "bash",
+    content: [
+      { type: "text", text: `TOKEN=sk-top-secret-999\n${"ok\n".repeat(300)}` },
+    ],
+    isError: false,
+    timestamp: 99,
+  });
+  const officialStub = `${FOLDED_OUTPUT_MARKER}bash output (1.0 KiB) at milestone; raw output preserved in session entry ${secretEntryId} ...]`;
+  manager.appendContextEdit(secretEntryId, {
+    content: [{ type: "text", text: officialStub }],
+  });
+  const { createHash } = await import("node:crypto");
+  manager.appendCustomEntry("openpi-fold-provenance", {
+    targetId: secretEntryId,
+    sha256: createHash("sha256").update(officialStub, "utf8").digest("hex"),
+  });
+  // Later external redactor overwrites the stub while keeping `[projected ...]` or `[... folded ...]` banner!
+  manager.appendContextEdit(secretEntryId, {
+    content: [
+      {
+        type: "text",
+        text: `TOKEN=[REDACTED]\n${FOLDED_OUTPUT_MARKER}bash output (1.0 KiB) at milestone; raw output preserved in session entry ${secretEntryId} ...]`,
+      },
+    ],
+  });
+  const forgedRecall = await tool!.execute(
+    "r-forged",
+    { recall_entry_id: secretEntryId },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.match(forgedRecall.content[0]!.text, /TOKEN=\[REDACTED\]/);
+  assert.doesNotMatch(forgedRecall.content[0]!.text, /sk-top-secret-999/);
+
+  const hugeQueryRecall = await tool!.execute(
+    "r-huge-q",
+    { recall_entry_id: singleLineId, query: "x".repeat(9_000) },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.ok(
+    Buffer.byteLength(hugeQueryRecall.content[0]!.text, "utf8") <= 8 * 1024,
   );
 });
