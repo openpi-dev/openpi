@@ -1753,13 +1753,17 @@ export class PiWebRuntime implements WebRuntimeController {
                 },
               );
             }
-            resolveRequest({
+            const reportQueue = () => resolveRequest({
               pendingFollowUps: session.getFollowUpMessages().length,
               ...(options?.streamingBehavior || (session.getSteeringMessages?.().length ?? 0) > 0 ? {
                 pendingSteering: session.getSteeringMessages?.().length ?? 0,
                 delivery,
               } : {}),
             });
+            // Pi can enqueue a follow-up from an input hook in the next
+            // microtask. Keep admission independent of turn settlement.
+            if (disposition === "handled") queueMicrotask(reportQueue);
+            else reportQueue();
           };
         if (options?.retryEntryId) {
           // Pi owns custom-message preparation, provider retry, compaction and

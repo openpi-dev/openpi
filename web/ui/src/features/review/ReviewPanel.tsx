@@ -224,7 +224,7 @@ export function ReviewPanel({
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
   }, []);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const scopeChanged = previousScope.current !== scope;
     const nextNav = JSON.stringify([
       scope,
@@ -432,7 +432,9 @@ export function ReviewPanel({
               : t("gitReviewWorkingTree")
       : null;
 
-  useEffect(() => {
+  // Establish the initial reading focus before the dock records the focus
+  // owner for its next frame. Later user focus changes still take priority.
+  useLayoutEffect(() => {
     // Check on each commit. A new navigation can request the already selected
     // path, while a snapshot refresh can change it without a focus request.
     const activated = active && !wasActive.current;

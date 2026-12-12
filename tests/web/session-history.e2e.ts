@@ -1,4 +1,3 @@
-import { expectPrompt } from "./composer-browser.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +11,7 @@ import type {
 } from "../../web/protocol/types.ts";
 import { projectWebModelSearch } from "../../web/runtime/model-discovery.ts";
 import type { WebRuntimeController } from "../../web/runtime/types.ts";
+import { expectPrompt } from "./composer-browser.ts";
 
 const usage = {
   input: 0,
@@ -342,6 +342,9 @@ test("refresh restores a persisted native reading anchor outside the latest page
 test("prefetched native history loads on upward reading without moving the visible anchor", async ({
   browser,
 }, testInfo) => {
+  // This round trip renders 130 native tool calls twice, streams new output
+  // and refreshes the host. Keep the individual assertion deadlines unchanged.
+  test.setTimeout(90_000);
   const fixture = await historyFixture();
   const context = await browser.newContext({
     viewport: { width: 1440, height: 900 },
@@ -453,7 +456,9 @@ test("prefetched native history loads on upward reading without moving the visib
     ).toBeLessThanOrEqual(2);
 
     // Enter follow mode explicitly before checking that new output stays pinned.
-    await page.getByRole("button", { name: "跳至最新" }).click();
+    const jump = page.locator("button.jump-to-latest");
+    await expect(jump).toHaveAccessibleName("跳至最新");
+    await jump.click();
     await expect
       .poll(async () => {
         const measured = await measureReading();
@@ -495,7 +500,8 @@ test("prefetched native history loads on upward reading without moving the visib
         exact: true,
       }),
     ).toHaveCount(1);
-    await expect(page.getByRole("button", { name: "跳至最新" })).toBeVisible();
+    await expect(jump).toBeVisible();
+    await expect(jump).toHaveAccessibleName("跳至最新");
     await expect
       .poll(async () => {
         const measured = await measureReading();
