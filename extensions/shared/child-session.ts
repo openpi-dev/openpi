@@ -35,21 +35,16 @@ export const CHILD_SHUTDOWN_TIMEOUT_MS = 5_000;
  * `registerTool(createEditToolDefinition(...))`); an unrecognized factory
  * registration fails the guard rather than escaping it.
  */
-export const CHILD_SAFE_PACKAGE_TOOL_NAMES = [
-  "git_show",
-  "git_diff",
-  "git_log",
-] as const;
+export const CHILD_SAFE_PACKAGE_TOOL_NAMES: readonly string[] = [];
 
 /**
  * Read-only inspection tools a role allowlist may grant a child even when the
  * parent session does not have them active. Pi's default parent surface is
- * only read/bash/edit/write, and OpenPI's git_* tools sit behind the /plan
- * boundary, so without this derivation an explicit role list (or the
- * plan-mode child list) would collapse to `read` alone. Deriving is safe
- * because every name here is read-only inspection already inside the
- * parent's `read` authority — the parent must have `read` active, and each
- * name still passes the provenance and blocked-package checks.
+ * only read/bash/edit/write, so without this derivation an explicit role list
+ * would collapse to `read` alone. Deriving is safe because every name here is
+ * read-only inspection already inside the parent's `read` authority — the
+ * parent must have `read` active, and each name still passes the provenance
+ * and blocked-package checks.
  */
 export const CHILD_READ_DERIVED_TOOL_NAMES = [
   "grep",
@@ -66,6 +61,10 @@ export const CHILD_READ_DERIVED_TOOL_NAMES = [
 export const RETIRED_OPENPI_TOOL_NAMES = new Set<string>([
   "fd",
   "rg",
+  "git_show",
+  "git_diff",
+  "git_log",
+  "plan_ready",
   "runtime_snapshot",
   "tasks_add",
   "tasks_update",
@@ -615,8 +614,6 @@ export const CHILD_EXCLUDED_TOOL_NAMES = [
   // ask-user — headless children have no user to ask or handoff to
   "ask_user",
   "human_handoff",
-  // plan-mode — completion controls the parent session's write gate and UI
-  "plan_ready",
   // setup — configuration is a package-owned, parent-only choice
   "configure_my_pi_setup",
 ] as const;

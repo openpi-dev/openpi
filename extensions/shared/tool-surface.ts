@@ -6,9 +6,9 @@ import { fileURLToPath } from "node:url";
  * the whole session: model actions and runtime state (background
  * processes, context size, prompt content) never change the model-visible
  * tool list or the rebuilt system prompt. `boundary` tools are visible only
- * while a user-explicit boundary is active — plan mode, an `/openpi-setup`
- * episode, or the browser permission granted through setup — and leave when
- * that boundary ends.
+ * while a user-explicit boundary is active — an `/openpi-setup` episode,
+ * opt-in workflows, or the browser permission granted through setup — and
+ * leave when that boundary ends.
  */
 export const OPENPI_TOOL_SURFACE = {
   subagents: {
@@ -25,17 +25,9 @@ export const OPENPI_TOOL_SURFACE = {
     resident: [],
     boundary: ["workflow", "workflow_stop", "workflow_status"],
   },
-  gitRead: {
-    resident: [],
-    boundary: ["git_show", "git_diff", "git_log"],
-  },
   interaction: {
     resident: [],
     boundary: ["ask_user", "human_handoff"],
-  },
-  plan: {
-    resident: [],
-    boundary: ["plan_ready"],
   },
   setup: {
     resident: [],
@@ -70,11 +62,9 @@ interface ToolSurfaceState {
 }
 
 export const OPENPI_OWNER_SOURCE_PATHS = {
-  gitRead: fileURLToPath(new URL("../git-read/index.ts", import.meta.url)),
   subagents: fileURLToPath(new URL("../subagents/index.ts", import.meta.url)),
   workflows: fileURLToPath(new URL("../workflows/index.ts", import.meta.url)),
   interaction: fileURLToPath(new URL("../ask-user/index.ts", import.meta.url)),
-  plan: fileURLToPath(new URL("../plan-mode/index.ts", import.meta.url)),
   setup: fileURLToPath(new URL("../setup/index.ts", import.meta.url)),
   browser: fileURLToPath(new URL("../browser/index.ts", import.meta.url)),
 } as const satisfies Record<OpenPiToolOwner, string>;

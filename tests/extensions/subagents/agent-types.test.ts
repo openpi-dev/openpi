@@ -99,12 +99,6 @@ test("built-in roles inherit the parent tool surface and no fixed model or effor
       },
     ],
   );
-  assert.deepEqual(
-    BUILT_IN_AGENT_TYPES.filter((role) => role.planningCompatible).map(
-      (role) => role.name,
-    ),
-    ["explorer", "reviewer", "advisor"],
-  );
   assert.match(
     BUILT_IN_AGENT_TYPES[0]?.description ?? "",
     /moderate reasoning/,
@@ -308,7 +302,6 @@ test("a project agent type overrides the global one of the same name", async () 
 
     assert.equal(agentTypes.size, 4);
     assert.deepEqual(agentTypes.get("explorer")?.tools, ["read"]);
-    assert.equal(agentTypes.get("explorer")?.planningCompatible, undefined);
     // Report the final project override, not the superseded global definition.
     assert.equal(diagnostics.length, 1);
     assert.match(

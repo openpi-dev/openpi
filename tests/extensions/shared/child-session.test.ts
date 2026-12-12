@@ -81,6 +81,7 @@ test("effective child allowlists never advertise parent-only tools", () => {
       "git_show",
       "git_diff",
       "git_log",
+      "plan_ready",
       "fd",
       "rg",
       "runtime_snapshot",
@@ -90,7 +91,7 @@ test("effective child allowlists never advertise parent-only tools", () => {
       "context_pivot",
       "openpi_load_tools",
     ]),
-    ["read", "grep", "find", "git_show", "git_diff", "git_log"],
+    ["read", "grep", "find"],
   );
   assert.equal(effectiveChildToolAllowlist(undefined), undefined);
   assert.deepEqual(childToolPolicy(["read", "subagent_spawn"]), {
@@ -416,11 +417,7 @@ test("child binding restores only requested child-safe package tools after paren
   });
 });
 
-test("real git-read tools stay active in children despite the plan boundary", async () => {
-  // git-read's session_start reconcile disables its tools outside plan mode.
-  // A child never arms plan mode, so the child allowlist — not the boundary —
-  // must be authoritative: preflight and activation happen after extension
-  // startup, restoring the child-safe git tools the reconcile just disabled.
+test("retired git-read and plan_ready names in child allowlists drop cleanly without failing preflight", async () => {
   await withTempDir(async (directory) => {
     const cwd = path.join(directory, "project");
     const agentDir = path.join(directory, "agent");
@@ -451,8 +448,6 @@ test("real git-read tools stay active in children despite the plan boundary", as
       return session;
     };
 
-    // Explorer-style allowlist including retired names; preflight must not
-    // fail on them and the git tools must be active after binding.
     const explicit = await create([
       "read",
       "grep",
@@ -461,19 +456,21 @@ test("real git-read tools stay active in children despite the plan boundary", as
       "git_show",
       "git_diff",
       "git_log",
+      "plan_ready",
       "fd",
       "rg",
     ]);
-    for (const name of ["git_show", "git_diff", "git_log"]) {
+    for (const name of ["read", "grep", "find", "ls"]) {
       assert.equal(explicit.getActiveToolNames().includes(name), true, name);
     }
-    await shutdownAndDisposeChildSession(explicit);
-
-    const defaults = await create();
-    for (const name of ["git_show", "git_diff", "git_log"]) {
-      assert.equal(defaults.getActiveToolNames().includes(name), true, name);
+    for (const retired of ["git_show", "git_diff", "git_log", "plan_ready"]) {
+      assert.equal(
+        explicit.getActiveToolNames().includes(retired),
+        false,
+        retired,
+      );
     }
-    await shutdownAndDisposeChildSession(defaults);
+    await shutdownAndDisposeChildSession(explicit);
   });
 });
 
@@ -663,17 +660,7 @@ test("child resources remove only verified parent-only OpenPI extensions", async
     assert.equal(
       extensions.some((extension) => extension.tools.has("plan_ready")),
       false,
-      "parent-only OpenPI extension should not reach the child runtime",
-    );
-    assert.equal(
-      extensions.some((extension) => extension.tools.has("git_diff")),
-      true,
-      "child-safe OpenPI git-read extension should remain",
-    );
-    assert.equal(
-      extensions.some((extension) => extension.tools.has("git_show")),
-      true,
-      "child-safe OpenPI git-read extension should remain",
+      "retired plan_ready tool should never exist in the child runtime",
     );
     assert.equal(
       extensions.some((extension) => extension.tools.has("subagent_spawn")),
@@ -1393,9 +1380,9 @@ test("headless child resources exclude OpenPI git polling and orchestration skil
         new URL("../../../extensions/git-info/index.ts", import.meta.url),
       ),
     );
-    const gitReadPath = await realpath(
+    const modelInfoPath = await realpath(
       fileURLToPath(
-        new URL("../../../extensions/git-read/index.ts", import.meta.url),
+        new URL("../../../extensions/model-info/index.ts", import.meta.url),
       ),
     );
     const orchestrationSkillNames = ["subagents", "workflows"] as const;
@@ -1415,7 +1402,7 @@ test("headless child resources exclude OpenPI git polling and orchestration skil
         packages: [
           {
             source: repoRoot,
-            extensions: [`+${gitInfoPath}`, "extensions/git-read/index.ts"],
+            extensions: [`+${gitInfoPath}`, "extensions/model-info/index.ts"],
           },
         ],
       }),
@@ -1489,7 +1476,7 @@ test("headless child resources exclude OpenPI git polling and orchestration skil
       "the child package filter must disable git-info before import",
     );
     assert.equal(
-      childPaths.includes(gitReadPath),
+      childPaths.includes(modelInfoPath),
       true,
       "ordinary child-safe OpenPI extensions must remain loaded",
     );
@@ -1967,6 +1954,47 @@ test("shutdown helper bounds abort and surfaces cleanup failure", async () => {
  * blocks. This is intentionally source-based, not runtime-based: it must catch a
  * newly-added tool even before any wiring exists, so the boundary cannot drift.
  */
+function scanToolRegistrationsFromSource(
+  entryName: string,
+  source: string,
+  names: Set<string>,
+  factoryRegistrations: string[],
+) {
+  // Matches `registerTool(` then the first `name:` string literal after it.
+  // The optional `<...>` skips a generic type-argument list, because tools can
+  // register as `pi.registerTool<Params, Details>({ ... })`. `[^(]*` safely
+  // spans nested generics like `<ReturnType<...>, D>` since a type-argument
+  // list contains no `(`.
+  const registerToolRe =
+    /registerTool\s*(?:<[^(]*>)?\s*\(\s*(?:defineTool\s*\(\s*)?\{?/g;
+  const nameRe = /name\s*:\s*["'`]([a-z0-9_]+)["'`]/i;
+  const namedToolRe = /defineTool\s*\(\s*\{/g;
+  const factoryHeadRe = /registerTool\s*\(\s*([A-Za-z_$][\w$]*)\s*\(/g;
+  const defFactoryRe = /(create[A-Za-z]*ToolDefinition)\s*\(/;
+  let match: RegExpExecArray | null;
+  while ((match = registerToolRe.exec(source))) {
+    const after = source.slice(match.index, match.index + 400);
+    const nameMatch = nameRe.exec(after);
+    if (nameMatch) names.add(nameMatch[1]);
+  }
+  let namedToolMatch: RegExpExecArray | null;
+  while ((namedToolMatch = namedToolRe.exec(source))) {
+    const nameMatch = nameRe.exec(
+      source.slice(namedToolMatch.index, namedToolMatch.index + 400),
+    );
+    if (nameMatch) names.add(nameMatch[1]);
+  }
+  let factoryMatch: RegExpExecArray | null;
+  while ((factoryMatch = factoryHeadRe.exec(source))) {
+    if (factoryMatch[1] === "defineTool") continue;
+    const region = source.slice(factoryMatch.index, factoryMatch.index + 200);
+    const def = defFactoryRe.exec(region);
+    factoryRegistrations.push(
+      `${entryName}: ${def ? def[1] : factoryMatch[1]}(...)`,
+    );
+  }
+}
+
 async function discoverRegisteredToolNames() {
   const extensionsDir = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
@@ -1975,26 +2003,6 @@ async function discoverRegisteredToolNames() {
   const entries = await readdir(extensionsDir, { withFileTypes: true });
   const names = new Set<string>();
   const factoryRegistrations: string[] = [];
-  // Matches `registerTool(` then the first `name:` string literal after it.
-  // The optional `<...>` skips a generic type-argument list, because some tools
-  // register as `pi.registerTool<Params, Details>({ ... })` (e.g. git-read's
-  // git_show). `[^(]*` safely spans nested generics like `<ReturnType<...>, D>`
-  // since a type-argument list contains no `(`. Missing this style silently
-  // drops those tools from the scan and defeats the fail-closed guard below.
-  const registerToolRe =
-    /registerTool\s*(?:<[^(]*>)?\s*\(\s*(?:defineTool\s*\(\s*)?\{?/g;
-  const nameRe = /name\s*:\s*["'`]([a-z0-9_]+)["'`]/i;
-  const namedToolRe = /defineTool\s*\(\s*\{/g;
-  // Factory style: `registerTool(createEditToolDefinition(...))` /
-  // `registerTool(withActivityRenderer(createWriteToolDefinition(...)))`.
-  // The tool name is not a literal here, so an inline-name scan is blind to it.
-  // A factory registration is `registerTool(` whose first argument is a call
-  // expression, not an object/generic literal. Reach through any renderer
-  // wrapper to the innermost `create<Tool>Definition(` that actually names the
-  // tool, so the classifier below fails closed on an UNKNOWN factory tool
-  // rather than silently ignoring it.
-  const factoryHeadRe = /registerTool\s*\(\s*([A-Za-z_$][\w$]*)\s*\(/g;
-  const defFactoryRe = /(create[A-Za-z]*ToolDefinition)\s*\(/;
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name === "shared") continue;
     const indexPath = path.join(extensionsDir, entry.name, "index.ts");
@@ -2004,32 +2012,12 @@ async function discoverRegisteredToolNames() {
     } catch {
       continue; // not every extension registers tools
     }
-    let match: RegExpExecArray | null;
-    while ((match = registerToolRe.exec(source))) {
-      const after = source.slice(match.index, match.index + 400);
-      const nameMatch = nameRe.exec(after);
-      if (nameMatch) names.add(nameMatch[1]);
-    }
-    let namedToolMatch: RegExpExecArray | null;
-    while ((namedToolMatch = namedToolRe.exec(source))) {
-      const nameMatch = nameRe.exec(
-        source.slice(namedToolMatch.index, namedToolMatch.index + 400),
-      );
-      if (nameMatch) names.add(nameMatch[1]);
-    }
-    let factoryMatch: RegExpExecArray | null;
-    while ((factoryMatch = factoryHeadRe.exec(source))) {
-      // defineTool preserves an inline literal name, which registerToolRe
-      // already found above; it is not an opaque factory registration.
-      if (factoryMatch[1] === "defineTool") continue;
-      // Look at the registerTool(...) argument region and prefer the innermost
-      // create<Tool>Definition; fall back to the outer callee name if none.
-      const region = source.slice(factoryMatch.index, factoryMatch.index + 200);
-      const def = defFactoryRe.exec(region);
-      factoryRegistrations.push(
-        `${entry.name}: ${def ? def[1] : factoryMatch[1]}(...)`,
-      );
-    }
+    scanToolRegistrationsFromSource(
+      entry.name,
+      source,
+      names,
+      factoryRegistrations,
+    );
   }
   return { names, factoryRegistrations };
 }
@@ -2084,24 +2072,19 @@ test("every registered package tool is classified child-safe or excluded (fail-c
     await discoverRegisteredToolNames();
   // Sanity: the scan must actually find tools, or the guard is vacuous.
   assert.ok(
-    registered.size >= 15,
+    registered.size >= 7,
     `expected to discover the package tools, found ${registered.size}`,
   );
-  assert.ok(
-    registered.has("subagent_spawn"),
-    "scan should find subagent_spawn",
+  // Keep generic-typed `pi.registerTool<A, B>({ name: ... })` covered directly
+  // so future generic registrations cannot slip past the fail-closed scan.
+  const genericProbe = new Set<string>();
+  scanToolRegistrationsFromSource(
+    "probe",
+    'pi.registerTool<ReturnType<typeof schema>, Details>({ name: "generic_typed_tool" });',
+    genericProbe,
+    [],
   );
-  // git-read tools register with a generic type argument; the scan must find
-  // them too, otherwise the CHILD_SAFE classification is never exercised and a
-  // future parent-only tool in that same style would slip through the guard.
-  assert.ok(
-    registered.has("git_show"),
-    "scan should find generic-typed git_show",
-  );
-  assert.ok(
-    registered.has("git_log"),
-    "scan should find generic-typed git_log",
-  );
+  assert.equal(genericProbe.has("generic_typed_tool"), true);
 
   // Factory-registered tools carry no inline name literal, so the inline scan
   // is blind to them. Fail closed: every factory registration must be a KNOWN
@@ -2281,18 +2264,7 @@ test("child delegation inherits active tools and custom restrictions only narrow
 });
 
 test("role lists derive read-only search tools within the parent's read authority", () => {
-  const names = [
-    "read",
-    "bash",
-    "edit",
-    "write",
-    "grep",
-    "find",
-    "ls",
-    "git_show",
-    "git_diff",
-    "git_log",
-  ];
+  const names = ["read", "bash", "edit", "write", "grep", "find", "ls"];
   const options = {
     cwd: process.cwd(),
     availableTools: names.map((name) => ({
@@ -2301,15 +2273,7 @@ test("role lists derive read-only search tools within the parent's read authorit
     })),
   };
   const parent = ["read", "bash", "edit", "write"];
-  const role = [
-    "read",
-    "grep",
-    "find",
-    "ls",
-    "git_show",
-    "git_diff",
-    "git_log",
-  ];
+  const role = ["read", "grep", "find", "ls"];
   // Parent-active names keep parent order; derived names append in role order.
   assert.deepEqual(
     inheritedChildToolAllowlist(parent, role, options).tools,

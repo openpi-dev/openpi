@@ -94,8 +94,6 @@ export interface AgentType {
   readonly description: string;
   /** Omitted = the child keeps the normal tool set. Present = allowlist. */
   readonly tools?: readonly string[];
-  /** Only built-in investigator definitions carry this planning compatibility. */
-  readonly planningCompatible?: boolean;
   /** "provider/model-id" or a bare id; resolved by the pi backend. */
   readonly model?: string;
   readonly reasoningEffort?: ReasoningEffort;
@@ -105,15 +103,7 @@ export interface AgentType {
   readonly source: string;
 }
 
-export const READ_ONLY_AGENT_TOOLS = [
-  "read",
-  "grep",
-  "find",
-  "ls",
-  "git_show",
-  "git_diff",
-  "git_log",
-];
+export const READ_ONLY_AGENT_TOOLS = ["read", "grep", "find", "ls"];
 
 /**
  * Built-in role definitions are deliberately provider-free: model selection is
@@ -123,7 +113,6 @@ export const READ_ONLY_AGENT_TOOLS = [
 export const BUILT_IN_AGENT_TYPES: readonly AgentType[] = [
   {
     name: "explorer",
-    planningCompatible: true,
     description: "Code exploration; moderate reasoning, scale to task.",
     body: "Explore the codebase. Trace the real flow, inspect related callers, and report concise evidence with file paths and line references.",
     source: "built-in:explorer",
@@ -137,7 +126,6 @@ export const BUILT_IN_AGENT_TYPES: readonly AgentType[] = [
   },
   {
     name: "reviewer",
-    planningCompatible: true,
     description:
       "Correctness/regression review; high reasoning, scale to task.",
     body: "Review the requested code or change. Identify concrete correctness, security, and regression risks with evidence.",
@@ -145,7 +133,6 @@ export const BUILT_IN_AGENT_TYPES: readonly AgentType[] = [
   },
   {
     name: "advisor",
-    planningCompatible: true,
     description: "Tradeoff analysis; high reasoning, scale to task.",
     body: "Analyze the problem deeply. Explain the relevant tradeoffs, risks, and recommended next step using repository evidence.",
     source: "built-in:advisor",

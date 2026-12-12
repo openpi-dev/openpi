@@ -24,15 +24,11 @@ import {
   buildAskUserResultMessage,
 } from "../../../extensions/ask-user/prompt.ts";
 import {
-  PLAN_MODE_CHANNEL,
-  type PlanModeState,
-} from "../../../extensions/shared/plan-mode-state.ts";
-import {
   OPENPI_SETUP_EPISODE_CHANNEL,
   type OpenPiSetupEpisodeState,
 } from "../../../extensions/shared/setup-episode-state.ts";
 
-test("interaction tools follow overlapping Plan and Setup modes", () => {
+test("interaction tools follow Setup episode boundary", () => {
   let active = ["read", "third_party_tool"];
   const channelHandlers = new Map<string, (state: unknown) => void>();
   let sessionStart: (() => void) | undefined;
@@ -59,18 +55,9 @@ test("interaction tools follow overlapping Plan and Setup modes", () => {
   sessionStart();
   assert.deepEqual(active, ["read", "third_party_tool"]);
 
-  channelHandlers.get(PLAN_MODE_CHANNEL)?.({
-    planning: true,
-  } satisfies PlanModeState);
-  assert.deepEqual(active, ["read", "third_party_tool", "ask_user"]);
-
   channelHandlers.get(OPENPI_SETUP_EPISODE_CHANNEL)?.({
     active: true,
   } satisfies OpenPiSetupEpisodeState);
-  assert.deepEqual(active, ["read", "third_party_tool", "ask_user"]);
-  channelHandlers.get(PLAN_MODE_CHANNEL)?.({
-    planning: false,
-  } satisfies PlanModeState);
   assert.deepEqual(active, [
     "read",
     "third_party_tool",

@@ -81,12 +81,6 @@ import {
   removeEditorLayer,
 } from "../shared/editor-layers.ts";
 import {
-  PLAN_MODE_CHANNEL,
-  type PlanModeState,
-  planModeAllowsDeclaredTools,
-  planModeChildTools,
-} from "../shared/plan-mode-state.ts";
-import {
   allocateResultBudgets,
   type ParentContextUsage,
 } from "../shared/result-budget.ts";
@@ -1016,18 +1010,6 @@ export default function (
   let worktreeCounter = 0;
 
   /**
-   * Mirror of the session's `/plan` stance, published by plan-mode. Kept here
-   * rather than queried because spawning must not depend on that extension
-   * being loaded: absent it, this stays false and behaviour is unchanged.
-   */
-  let planning = false;
-  pi.events.on(PLAN_MODE_CHANNEL, (state: unknown) => {
-    planning =
-      typeof state === "object" &&
-      state !== null &&
-      (state as PlanModeState).planning === true;
-  });
-  /**
    * Session trust is not just persisted trust: Pi may grant it for this
    * session only. Re-registering refreshes both the agent_type enum and its
    * model-facing roster before the parent can call subagent_spawn.
@@ -1074,24 +1056,6 @@ export default function (
       const title = normalizeSubagentTitle(params.name);
       const declaredChildTools = effectiveChildToolAllowlist(agentType?.tools);
 
-      // A worktree creation mutates git metadata, so reject before attempting
-      // it. Plan-mode children are investigation-only and never need one.
-      if (planning && params.isolation === "worktree") {
-        throw new Error(
-          'Plan mode is active: isolation: "worktree" creates a checkout and is unavailable while planning. Omit isolation and use an explorer, reviewer, advisor, or no incompatible agent type for read-only investigation.',
-        );
-      }
-      if (
-        planning &&
-        agentType &&
-        !agentType.planningCompatible &&
-        !planModeAllowsDeclaredTools(declaredChildTools)
-      ) {
-        throw new Error(
-          `Plan mode is active: agent type "${agentType.name}" would be narrowed to capabilities that contradict its unchanged prompt. Use explorer, reviewer, advisor, or omit agent_type for read-only investigation.`,
-        );
-      }
-
       /**
        * Isolation is requested, not best-effort: a caller asks for a worktree
        * precisely because a shared checkout would let this child collide with
@@ -1126,16 +1090,9 @@ export default function (
         parentTrusted: ctx.isProjectTrusted(),
       });
 
-      // Planning narrows the child to investigation tools. This is what makes
-      // delegation safe during `/plan`: the allowlist is enforced by the
-      // harness, so the child has no write/edit/bash to call, where a
-      // tool_call handler in this session could never have reached it.
-      const requestedChildTools = planning
-        ? planModeChildTools(declaredChildTools)
-        : declaredChildTools;
       const { tools: childTools, toolSources } = inheritedChildToolAllowlist(
         pi.getActiveTools(),
-        requestedChildTools,
+        declaredChildTools,
         {
           availableTools: pi.getAllTools(),
           cwd: ctx.cwd,

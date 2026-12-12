@@ -93,13 +93,6 @@ writeFileSync(
   join(agentDir, "agents", "explicit-parent-fixture.md"),
   "---\nname: explicit-parent-fixture\ndescription: Requires a parent fixture\ntools: [read, parent_fixture]\n---\nUse parent_fixture to verify the result.\n",
 );
-for (const tool of ["git_log", "git_diff"]) {
-  const role = tool.replace("_", "-") + "-reviewer";
-  writeFileSync(
-    join(agentDir, "agents", `${role}.md`),
-    `---\nname: ${role}\ndescription: Git inspection fixture\ntools: [${tool}]\n---\nInspect Git state.\n`,
-  );
-}
 
 const {
   default: workflows,
@@ -296,17 +289,7 @@ function fakeAgentSession(
   const listeners = new Set<AgentSessionEventListener>();
   // The reviewer agent type requests the read-only tool surface; the child
   // preflight in bindChildSessionExtensions requires all of them active.
-  const toolNames = [
-    "read",
-    "grep",
-    "find",
-    "ls",
-    "fd",
-    "rg",
-    "git_show",
-    "git_diff",
-    "git_log",
-  ];
+  const toolNames = ["read", "grep", "find", "ls", "fd", "rg"];
   const messages = [
     { role: "user", content: "fixture prompt", timestamp: 1 },
     {
@@ -2265,140 +2248,6 @@ test("Workflow entry tolerates inherited misses but rejects a missing explicit r
     __setWorkflowTestAgentSessionFactory(undefined);
   }
 });
-
-for (const name of ["git_log", "git_diff"]) {
-  test(`Workflow read-only role executes ${name} against live Git state`, async () => {
-    const cwd = join(agentDir, `live-${name}`);
-    execFileSync("git", ["clone", "--quiet", repoDir, cwd]);
-    const settingsPath = join(agentDir, "settings.json");
-    const role = name.replace("_", "-") + "-reviewer";
-    const previousSettings = existsSync(settingsPath)
-      ? readFileSync(settingsPath)
-      : undefined;
-    const previousGetAllTools = pi.getAllTools;
-    let executions = 0;
-    try {
-      writeFileSync(
-        settingsPath,
-        JSON.stringify({
-          packages: [
-            {
-              source: fileURLToPath(new URL("../../../", import.meta.url)),
-              extensions: ["extensions/git-read/index.ts"],
-              skills: [],
-              prompts: [],
-              themes: [],
-            },
-          ],
-        }),
-      );
-      const { loader } = await createChildResources({
-        cwd,
-        agentDir,
-        projectTrusted: false,
-      });
-      const registered = loader
-        .getExtensions()
-        .extensions.flatMap((entry) => [...entry.tools.values()]);
-      const tool = registered.find(
-        ({ definition }) => definition.name === name,
-      );
-      assert.ok(tool);
-      pi.getAllTools = () => [
-        ...previousGetAllTools(),
-        {
-          ...tool.definition,
-          exposure: "direct",
-          sourceInfo: tool.sourceInfo,
-        },
-      ];
-
-      const provider = fauxProvider({
-        api: `openpi-workflow-${name}`,
-        provider: `workflow-${name}`,
-        models: [{ id: "fixture", name: "Fixture", reasoning: false }],
-      });
-      const modelRuntime = await ModelRuntime.create({
-        authPath: join(agentDir, "auth.json"),
-        modelsPath: join(agentDir, "models.json"),
-      });
-      modelRuntime.registerNativeProvider(provider.provider);
-      await modelRuntime.setRuntimeApiKey(provider.provider.id, "fixture-key");
-      __setWorkflowTestAgentSessionFactory(async (options) => {
-        executions++;
-        provider.setResponses([
-          () =>
-            fauxAssistantMessage(
-              [
-                fauxToolCall(
-                  name,
-                  name === "git_log"
-                    ? { file: "fixture.txt" }
-                    : { staged: true, path: "fixture.txt" },
-                ),
-              ],
-              { stopReason: "toolUse" },
-            ),
-          (context) => {
-            const result = context.messages.at(-1);
-            assert.ok(result?.role === "toolResult");
-            return fauxAssistantMessage(
-              result.content
-                .flatMap((part) => (part.type === "text" ? [part.text] : []))
-                .join("\n"),
-            );
-          },
-        ]);
-        return createAgentSession({
-          ...options,
-          modelRuntime,
-          model: provider.getModel(),
-        });
-      });
-      const script = `return await agent("inspect Git", { agent_type: "${role}", working_dir: ${JSON.stringify(cwd)} });`;
-      const execute = async (resume?: string) => {
-        const result = (await workflow.execute(
-          name,
-          {
-            script,
-            wait: true,
-            ...(resume ? { resume_from_run_id: resume } : {}),
-          },
-          undefined,
-          undefined,
-          ctx,
-        )) as { details: { runId: string } };
-        return result.details.runId;
-      };
-      if (name === "git_diff")
-        writeFileSync(join(cwd, "fixture.txt"), "staged change\n");
-      const first = await execute();
-      const [initial] = readWorkflowJson(first)
-        .agents as WorkflowDetails["agents"];
-      assert.equal(initial?.state, "done", initial?.error ?? "");
-      if (name === "git_log") {
-        assert.match(initial?.preview ?? "", /\bfixture\b/);
-        assert.doesNotMatch(
-          initial?.preview ?? "",
-          /Replay filesystem boundary/,
-        );
-      } else {
-        assert.doesNotMatch(initial?.preview ?? "", /staged change/);
-        execFileSync("git", ["add", "fixture.txt"], { cwd });
-        const resumed = await execute(first);
-        const [agent] = readWorkflowJson(resumed)
-          .agents as WorkflowDetails["agents"];
-        assert.equal(executions, 2);
-        assert.match(agent?.preview ?? "", /\+staged change/);
-      }
-    } finally {
-      pi.getAllTools = previousGetAllTools;
-      if (previousSettings) writeFileSync(settingsPath, previousSettings);
-      else rmSync(settingsPath, { force: true });
-      __setWorkflowTestAgentSessionFactory(undefined);
-    }
-  });
-}
 
 for (const dirty of [false, true])
   test(`cancellation during worktree creation ${dirty ? "preserves dirty work" : "reclaims the checkout"}`, {

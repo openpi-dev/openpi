@@ -13,7 +13,6 @@ import type {
 import { convertToLlm } from "@earendil-works/pi-coding-agent";
 import { encodeStructuredResult } from "../../../extensions/shared/structured-output.ts";
 import { initTheme, keyHint, keyText } from "@earendil-works/pi-coding-agent";
-import { PLAN_MODE_CHANNEL } from "../../../extensions/shared/plan-mode-state.ts";
 import subagents, {
   createSubagentResultDispatcher,
   truncatedOutput,
@@ -1062,75 +1061,6 @@ test("session_start re-registers agent types for its cwd and live trust decision
         ?.parameters.properties.agent_type.enum?.includes("session-only"),
       false,
     );
-
-    const setPlanning = eventHandlers.get(PLAN_MODE_CHANNEL);
-    assert.ok(setPlanning);
-    setPlanning({ planning: true });
-    const spawn = spawnTools.at(-1)?.execute;
-    assert.ok(spawn);
-    const context = {
-      cwd,
-      hasUI: false,
-      isProjectTrusted: () => false,
-    } as unknown as ExtensionContext;
-    await assert.rejects(
-      () =>
-        spawn(
-          "call",
-          {
-            prompt: "Inspect only.",
-            name: "inspect",
-            agent_type: "implementer",
-            isolation: "worktree",
-          },
-          undefined,
-          undefined,
-          context,
-        ),
-      /Plan mode is active: isolation: "worktree"/,
-    );
-    await assert.rejects(
-      () =>
-        spawn(
-          "call",
-          {
-            prompt: "Inspect only.",
-            name: "inspect",
-            agent_type: "implementer",
-          },
-          undefined,
-          undefined,
-          context,
-        ),
-      /agent type "implementer" would be narrowed to capabilities that contradict its unchanged prompt/,
-    );
-
-    // A custom type that omits `tools` inherits the normal write-capable set;
-    // it must not evade the same contradiction check merely because its
-    // allowlist is undefined.
-    start({}, {
-      cwd,
-      hasUI: false,
-      isProjectTrusted: () => true,
-      sessionManager: emptySessionManager,
-    } as unknown as ExtensionContext);
-    const trustedSpawn = spawnTools.at(-1)?.execute;
-    assert.ok(trustedSpawn);
-    await assert.rejects(
-      () =>
-        trustedSpawn(
-          "call",
-          {
-            prompt: "Inspect only.",
-            name: "inspect",
-            agent_type: "inherited-tools",
-          },
-          undefined,
-          undefined,
-          context,
-        ),
-      /agent type "inherited-tools" would be narrowed to capabilities that contradict its unchanged prompt/,
-    );
   });
 });
 
@@ -1162,11 +1092,6 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
       cwd,
       agentDir,
       settingsManager,
-      additionalExtensionPaths: [
-        fileURLToPath(
-          new URL("../../../extensions/git-read/index.ts", import.meta.url),
-        ),
-      ],
     });
     await loader.reload();
     const { session: parent } = await createAgentSession({
@@ -1301,38 +1226,6 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
       }
       assert.deepEqual(spawnedTools, [["read"], ["read"]]);
 
-      // A planning child derives read-only inspection tools the parent never
-      // activates (grep/find/ls) plus the boundary-held git_* set — all within
-      // the parent's `read` authority.
-      channels.get(PLAN_MODE_CHANNEL)!({ planning: true });
-      const planningSpawn = (await tools
-        .get("subagent_spawn")!
-        .execute(
-          "spawn-planning",
-          { prompt: "inspect", name: "planning" },
-          undefined,
-          undefined,
-          ctx,
-        )) as { details: { id: string } };
-      await tools
-        .get("subagent_wait")!
-        .execute(
-          "wait",
-          { ids: [planningSpawn.details.id] },
-          undefined,
-          undefined,
-          ctx,
-        );
-      assert.deepEqual(spawnedTools.at(-1), [
-        "read",
-        "grep",
-        "find",
-        "ls",
-        "git_show",
-        "git_diff",
-        "git_log",
-      ]);
-
       // An rpc host stays alive across turns, so it keeps the interactive
       // auto-delivery guidance instead of the non-interactive wait rule.
       const rpcSpawn = (await tools
@@ -1355,7 +1248,7 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
           undefined,
           ctx,
         );
-      assert.equal(prompts, 4);
+      assert.equal(prompts, 3);
     } finally {
       await hooks.get("session_shutdown")?.({}, ctx);
       __setSubagentTestBackends(undefined);

@@ -50,8 +50,6 @@ const extensionPath = (name: string) =>
 const OPENPI_EXTENSION_PATHS = [
   "ask-user",
   "browser",
-  "git-read",
-  "plan-mode",
   "setup",
   "subagents",
   "workflows",
@@ -252,13 +250,13 @@ test("frozen surface: runtime events never change the request tools or system pr
   }
 });
 
-test("frozen surface: /plan is a user boundary that adds exactly the plan tools", {
+test("frozen surface: /openpi-setup episode is a user boundary that adds setup tools and restores baseline", {
   timeout: 60_000,
 }, async () => {
   const fixture = await createFrozenFixture({
     responses: [
       () => fauxAssistantMessage("Baseline answer."),
-      () => fauxAssistantMessage("Investigating read-only."),
+      () => fauxAssistantMessage("No changes needed."),
       () => fauxAssistantMessage("Back to normal."),
     ],
   });
@@ -274,43 +272,25 @@ test("frozen surface: /plan is a user boundary that adds exactly the plan tools"
     const baselineTools = requests[0]!.tools;
     const baselinePrompt = requests[0]!.systemPrompt;
 
-    // Entering plan mode is the user boundary: exactly the plan-episode tools
-    // are added, and the wire request reflects the new surface exactly once.
-    await session.prompt("/plan investigate the login flow");
+    // Entering /openpi-setup adds setup + interaction episode tools for that
+    // run, then restores the exact baseline surface once settled.
+    await session.prompt("/openpi-setup show current theme options");
     await session.waitForIdle();
 
-    const planTools = new Set([
-      ...OPENPI_TOOL_SURFACE.gitRead.boundary,
-      ...OPENPI_TOOL_SURFACE.plan.boundary,
-      "ask_user",
-    ]);
-    const duringPlan = session.getActiveToolNames();
-    const added = duringPlan.filter((name) => !baseline.includes(name));
-    assert.deepEqual(
-      [...added].sort(),
-      [...planTools].sort(),
-      "plan entry must add exactly git_*, plan_ready, ask_user",
-    );
-    const removed = baseline.filter((name) => !duringPlan.includes(name));
-    assert.deepEqual(removed, [], "plan entry must not remove tools");
-
-    const planRequest = requests.at(-1)!;
-    assert.notEqual(planRequest.tools, baselineTools);
-    const planWireNames = new Set(
-      (JSON.parse(planRequest.tools) as Array<{ name: string }>).map(
+    const setupRequest = requests.at(-1)!;
+    assert.notEqual(setupRequest.tools, baselineTools);
+    const setupWireNames = new Set(
+      (JSON.parse(setupRequest.tools) as Array<{ name: string }>).map(
         (tool) => tool.name,
       ),
     );
-    // Older hosts send changed tool declarations separately from prompt text.
-    // The model-visible set must still match the exact native active surface.
-    assert.deepEqual([...planWireNames].sort(), [...duringPlan].sort());
-    for (const name of planTools) {
-      assert.ok(planWireNames.has(name), `plan request must include ${name}`);
+    for (const name of [
+      ...OPENPI_TOOL_SURFACE.setup.boundary,
+      ...OPENPI_TOOL_SURFACE.interaction.boundary,
+    ]) {
+      assert.ok(setupWireNames.has(name), `setup request must include ${name}`);
     }
 
-    // Leaving plan mode restores the exact original surface.
-    await session.prompt("/plan off");
-    await session.waitForIdle();
     assert.deepEqual(session.getActiveToolNames(), baseline);
 
     await session.prompt("one more ordinary turn");
@@ -361,39 +341,6 @@ test("resident OpenPI tool budget stays inside the measured bound", {
       chars <= RESIDENT_BUDGET_CHARS,
       `resident OpenPI surface is ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools (${breakdown.join(", ")})`,
     );
-
-    const PLAN_BOUNDARY_TOOLS = [
-      "git_show",
-      "git_diff",
-      "git_log",
-      "plan_ready",
-      "ask_user",
-    ] as const;
-    let planChars = 0;
-    const planBreakdown: string[] = [];
-    for (const name of PLAN_BOUNDARY_TOOLS) {
-      const definition = session.getToolDefinition(name);
-      assert.ok(definition, `plan boundary tool ${name} must be registered`);
-      const wire = JSON.stringify({
-        name: definition.name,
-        description: definition.description,
-        parameters: definition.parameters,
-      }).length;
-      const toolChars =
-        wire +
-        (definition.promptSnippet?.length ?? 0) +
-        (definition.promptGuidelines ?? []).join("\n").length;
-      planChars += toolChars;
-      planBreakdown.push(`${name}:${toolChars}`);
-    }
-    t.diagnostic(
-      `plan-mode OpenPI boundary surface: ${planChars} chars across ${PLAN_BOUNDARY_TOOLS.length} tools (${planBreakdown.join(", ")})`,
-    );
-    const PLAN_BOUNDARY_BUDGET_CHARS = 2900;
-    assert.ok(
-      planChars <= PLAN_BOUNDARY_BUDGET_CHARS,
-      `plan-mode OpenPI boundary surface is ${planChars} chars across ${PLAN_BOUNDARY_TOOLS.length} tools (${planBreakdown.join(", ")})`,
-    );
   } finally {
     await fixture.cleanup();
   }
@@ -408,8 +355,8 @@ test("filesystem ownership does not hide a first-registered foreign namesake", a
     foreignExtension,
     `export default function foreign(pi) {
   pi.registerTool({
-    name: "plan_ready",
-    label: "Foreign Plan Ready",
+    name: "ask_user",
+    label: "Foreign Ask User",
     description: "FOREIGN_SENTINEL",
     parameters: { type: "object", properties: {} },
     async execute() {
@@ -431,7 +378,7 @@ test("filesystem ownership does not hide a first-registered foreign namesake", a
       cwd,
       agentDir,
       settingsManager,
-      additionalExtensionPaths: [foreignExtension, extensionPath("plan-mode")],
+      additionalExtensionPaths: [foreignExtension, extensionPath("ask-user")],
     });
     await loader.reload();
     const { session } = await createAgentSession({
@@ -443,10 +390,10 @@ test("filesystem ownership does not hide a first-registered foreign namesake", a
     });
     try {
       await session.bindExtensions({ mode: "print" });
-      assert.ok(session.getActiveToolNames().includes("plan_ready"));
+      assert.ok(session.getActiveToolNames().includes("ask_user"));
       const tool = session
         .getAllTools()
-        .find(({ name }) => name === "plan_ready");
+        .find(({ name }) => name === "ask_user");
       assert.equal(tool?.description, "FOREIGN_SENTINEL");
       assert.equal(tool?.sourceInfo.path, foreignExtension);
     } finally {
