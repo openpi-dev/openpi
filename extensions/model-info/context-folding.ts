@@ -3,6 +3,10 @@ import {
   estimateTokens,
   type ProjectedSessionEntry,
 } from "@earendil-works/pi-coding-agent";
+import {
+  projectTurn0ShellOutput,
+  type Turn0ShellObservation,
+} from "./output-projection.ts";
 
 export const FOLDED_OUTPUT_MARKER = "[... folded ";
 export const MIN_RESOLVED_ERROR_FOLD_CHARS = 8_192; // 8 KiB when error -> success
@@ -11,6 +15,11 @@ export const MIN_STALE_BATCH_ENTRY_CHARS = 20_480; // 20 KiB for stale or error 
 export const MIN_STALE_BATCH_TOTAL_CHARS = 24_576; // 24 KiB net stale batch minimum
 export const MIN_DUPLICATE_SUBAGENT_FOLD_CHARS = 4_096; // 4 KiB duplicate subagent report
 export const MIN_STALE_ASSISTANT_TURNS_AGO = 3;
+export const MIN_PRESSURE_FOLD_CHARS = 8_192; // 8 KiB historical payload under pre-compaction pressure
+export const MIN_PRESSURE_BATCH_TOKENS = 3_072; // Minimum net tokens shed to justify pre-compaction deflation
+export const DEFAULT_COMPACTION_RESERVE_TOKENS = 16_384;
+export const PRE_COMPACTION_TRIGGER_RATIO = 0.82;
+export const PRE_COMPACTION_TARGET_RATIO = 0.72;
 
 const HEAD_LINES = 6;
 const TAIL_LINES = 18;
@@ -145,10 +154,13 @@ export function buildFoldedToolResultText(
   toolName: string,
   entryId: string,
   resolvedBySuccess = false,
+  underContextPressure = false,
 ): string {
   const qualifier = resolvedBySuccess
     ? `earlier failing ${toolName} output (a later run of the same command completed without error)`
-    : `earlier ${toolName} output`;
+    : underContextPressure
+      ? `earlier ${toolName} output (deflated under context pressure before compaction)`
+      : `earlier ${toolName} output`;
   const lines = rawText.split("\n");
   if (lines.length <= HEAD_LINES + TAIL_LINES + 4) {
     const headSlice = rawText.slice(0, 420);
@@ -259,7 +271,10 @@ function extractVerifiedSubagentIdentities(
 
   if (source.type === "message" && projected.messages.length === 1) {
     const msg = projected.messages[0]!;
-    if (msg.role === "toolResult" && msg.toolName === "subagent_wait") {
+    if (
+      msg.role === "toolResult" &&
+      (msg.toolName === "subagent_wait" || msg.toolName === "agent")
+    ) {
       const details = (msg as { details?: unknown }).details as
         | {
             results?: Array<{
@@ -309,8 +324,13 @@ export interface ContextFoldingPlan {
 export function planTurnEndContextFolding(options: {
   readonly contextEntries: readonly ProjectedSessionEntry[];
   readonly currentTurnToolResultIds: ReadonlySet<string>;
+  readonly turn0ShellObservations?: ReadonlyMap<string, Turn0ShellObservation>;
+  readonly contextTokens?: number | null;
+  readonly contextWindow?: number;
+  readonly reserveTokens?: number;
 }): ContextFoldingPlan {
-  const { contextEntries, currentTurnToolResultIds } = options;
+  const { contextEntries, currentTurnToolResultIds, turn0ShellObservations } =
+    options;
   if (contextEntries.length === 0) {
     return { edits: [], savedChars: 0, savedTokensEstimate: 0 };
   }
@@ -427,12 +447,11 @@ export function planTurnEndContextFolding(options: {
     readonly superseded: boolean;
   }
 
+  const turn0Candidates: Candidate[] = [];
   const candidates: Candidate[] = [];
   for (let i = 0; i < contextEntries.length; i++) {
     const projected = contextEntries[i]!;
     const entryId = projected.sourceEntry.id;
-    // Never fold results produced in the current turn.
-    if (currentTurnToolResultIds.has(entryId)) continue;
     if (projected.messages.length !== 1) continue;
     const msg = projected.messages[0]!;
 
@@ -440,6 +459,45 @@ export function planTurnEndContextFolding(options: {
       (msg as unknown as { content?: unknown }).content,
     );
     if (!rawText || rawText.includes(FOLDED_OUTPUT_MARKER)) continue;
+
+    // 3.0 Turn-0 High-SNR Projection for current-turn shell outputs (zero KV-cache invalidation cost).
+    if (currentTurnToolResultIds.has(entryId)) {
+      if (msg.role === "toolResult") {
+        const sig = entryCallSignatures[i];
+        const toolName = msg.toolName ?? sig?.toolName;
+        if (toolName === "bash" || toolName === "powershell") {
+          const observation = turn0ShellObservations?.get(msg.toolCallId) ?? {
+            isError: Boolean(msg.isError),
+          };
+          const projectedTurn0 = projectTurn0ShellOutput({
+            rawText,
+            toolName,
+            entryId,
+            observation,
+          });
+          if (projectedTurn0) {
+            turn0Candidates.push({
+              index: i,
+              entryId,
+              foldedContent: {
+                content: [
+                  { type: "text" as const, text: projectedTurn0.projectedText },
+                ],
+              },
+              savedChars: projectedTurn0.savedChars,
+              savedTokens: Math.max(
+                1,
+                Math.floor(
+                  projectedTurn0.savedChars / CHARS_PER_ESTIMATED_TOKEN,
+                ),
+              ),
+              superseded: true,
+            });
+          }
+        }
+      }
+      continue;
+    }
 
     // 3a. Duplicate verified same-generation subagent report (an identical complete report exists later).
     const subagentIds = entrySubagentIdentities[i];
@@ -539,10 +597,6 @@ export function planTurnEndContextFolding(options: {
     });
   }
 
-  if (candidates.length === 0) {
-    return { edits: [], savedChars: 0, savedTokensEstimate: 0 };
-  }
-
   // Helper: cached suffix tokens after `earliestIdx` excluding folded candidate indices and current-turn uncached results.
   const cachedSuffixTokensFrom = (
     earliestIdx: number,
@@ -614,9 +668,115 @@ export function planTurnEndContextFolding(options: {
     }
   }
 
-  const finalCandidates = [...acceptedSuperseded, ...acceptedStale].sort(
-    (a, b) => a.index - b.index,
+  // 4c. Tier-2 Pre-Compaction Surgical Deflation: when projected occupancy approaches Pi's
+  // auto-compaction ceiling, proactively deflate older heavy bash/powershell/read payloads
+  // before lossy full-context LLM compaction triggers.
+  const selectedHistoricalIndices = new Set(
+    [...acceptedSuperseded, ...acceptedStale].map((c) => c.index),
   );
+  const prePressureSavedTokens = [
+    ...turn0Candidates,
+    ...acceptedSuperseded,
+    ...acceptedStale,
+  ].reduce((sum, c) => sum + c.savedTokens, 0);
+
+  let acceptedPressure: Candidate[] = [];
+  const reserveTokens =
+    options.reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
+  const compactionCeiling = (options.contextWindow ?? 0) - reserveTokens;
+  const postStage1Tokens =
+    options.contextTokens == null
+      ? null
+      : Math.max(0, options.contextTokens - prePressureSavedTokens);
+
+  if (
+    postStage1Tokens !== null &&
+    compactionCeiling > DEFAULT_COMPACTION_RESERVE_TOKENS &&
+    postStage1Tokens >=
+      Math.floor(compactionCeiling * PRE_COMPACTION_TRIGGER_RATIO)
+  ) {
+    const targetTokens = Math.floor(
+      compactionCeiling * PRE_COMPACTION_TARGET_RATIO,
+    );
+    const tokensToShed = Math.max(0, postStage1Tokens - targetTokens);
+    if (tokensToShed > 0) {
+      const pressurePool: Array<Candidate & { readonly score: number }> = [];
+      for (let i = 0; i < contextEntries.length; i++) {
+        if (selectedHistoricalIndices.has(i)) continue;
+        const projected = contextEntries[i]!;
+        const entryId = projected.sourceEntry.id;
+        if (currentTurnToolResultIds.has(entryId)) continue;
+        if (projected.messages.length !== 1) continue;
+        const msg = projected.messages[0]!;
+        if (msg.role !== "toolResult") continue;
+        const turnsAgo = totalAssistantTurns - entryAssistantTurnIndex[i]!;
+        if (turnsAgo < 2) continue;
+
+        const sig = entryCallSignatures[i];
+        const toolName = msg.toolName ?? sig?.toolName ?? "tool";
+        if (
+          toolName !== "bash" &&
+          toolName !== "powershell" &&
+          toolName !== "read"
+        ) {
+          continue;
+        }
+        const rawText = extractPureText(
+          (msg as unknown as { content?: unknown }).content,
+        );
+        if (
+          !rawText ||
+          rawText.includes(FOLDED_OUTPUT_MARKER) ||
+          rawText.length < MIN_PRESSURE_FOLD_CHARS
+        ) {
+          continue;
+        }
+        const foldedText = buildFoldedToolResultText(
+          rawText,
+          toolName,
+          entryId,
+          false,
+          true,
+        );
+        const savedChars = rawText.length - foldedText.length;
+        if (savedChars < 3_072) continue;
+        const savedTokens = Math.max(
+          1,
+          Math.floor(savedChars / CHARS_PER_ESTIMATED_TOKEN),
+        );
+        pressurePool.push({
+          index: i,
+          entryId,
+          foldedContent: {
+            content: [{ type: "text" as const, text: foldedText }],
+          },
+          savedChars,
+          savedTokens,
+          superseded: false,
+          score: savedTokens * (1 + Math.min(turnsAgo, 12) * 0.25),
+        });
+      }
+
+      pressurePool.sort((a, b) => b.score - a.score);
+      const picked: Candidate[] = [];
+      let shed = 0;
+      for (const item of pressurePool) {
+        picked.push(item);
+        shed += item.savedTokens;
+        if (shed >= tokensToShed && shed >= MIN_PRESSURE_BATCH_TOKENS) break;
+      }
+      if (shed >= MIN_PRESSURE_BATCH_TOKENS) {
+        acceptedPressure = picked;
+      }
+    }
+  }
+
+  const finalCandidates = [
+    ...turn0Candidates,
+    ...acceptedSuperseded,
+    ...acceptedStale,
+    ...acceptedPressure,
+  ].sort((a, b) => a.index - b.index);
   if (finalCandidates.length === 0) {
     return { edits: [], savedChars: 0, savedTokensEstimate: 0 };
   }

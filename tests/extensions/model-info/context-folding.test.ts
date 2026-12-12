@@ -10,6 +10,10 @@ import {
   normalizeCommandKey,
   planTurnEndContextFolding,
 } from "../../../extensions/model-info/context-folding.ts";
+import {
+  GROUPED_LINES_MARKER,
+  PROJECTED_OUTPUT_MARKER,
+} from "../../../extensions/model-info/output-projection.ts";
 
 function assistantToolCallEntry(
   entryId: string,
@@ -98,7 +102,7 @@ function noisyLog(linesCount: number, marker: string) {
   return lines.join("\n");
 }
 
-test("folds earlier large bash output when superseded by a fresh run of the same command, keeping current turn intact", () => {
+test("folds superseded historical bash output and Turn-0 projects current-turn repetitive flood", () => {
   const firstRunLog = noisyLog(450, "FIRST_FAILURE");
   const secondRunLog = noisyLog(450, "SECOND_FAILURE");
   assert.ok(firstRunLog.length > 20_000);
@@ -126,15 +130,24 @@ test("folds earlier large bash output when superseded by a fresh run of the same
     currentTurnToolResultIds: new Set(["e6"]),
   });
 
-  assert.equal(plan.edits.length, 1);
-  assert.equal(plan.edits[0]?.targetId, "e2");
-  assert.ok(plan.savedChars > 18_000);
-  const replacementText = (
+  assert.deepEqual(
+    plan.edits.map((edit) => edit.targetId),
+    ["e2", "e6"],
+  );
+  assert.ok(plan.savedChars > 40_000);
+  const historicalFoldedText = (
     plan.edits[0]?.replacement?.content as Array<{ text: string }>
   )[0]!.text;
-  assert.ok(replacementText.includes(FOLDED_OUTPUT_MARKER));
-  assert.ok(replacementText.includes("FIRST_FAILURE"));
-  assert.ok(replacementText.includes("[chunk-0]"));
+  assert.ok(historicalFoldedText.includes(FOLDED_OUTPUT_MARKER));
+  assert.ok(historicalFoldedText.includes("FIRST_FAILURE"));
+  assert.ok(historicalFoldedText.includes("[chunk-0]"));
+
+  const currentProjectedText = (
+    plan.edits[1]?.replacement?.content as Array<{ text: string }>
+  )[0]!.text;
+  assert.ok(currentProjectedText.includes(PROJECTED_OUTPUT_MARKER));
+  assert.ok(currentProjectedText.includes(GROUPED_LINES_MARKER));
+  assert.ok(currentProjectedText.includes("SECOND_FAILURE"));
   assert.equal(
     normalizeCommandKey("node scripts/build-and-test.mjs"),
     normalizeCommandKey(
@@ -143,7 +156,7 @@ test("folds earlier large bash output when superseded by a fresh run of the same
   );
 });
 
-test("refuses to fold when cached suffix makes cache invalidation unprofitable or when output includes images", () => {
+test("refuses to fold historical output when cached suffix makes cache invalidation unprofitable or when output includes images", () => {
   const firstRunLog = noisyLog(320, "EARLY_RUN"); // ~19KB
   const hugeCachedConversation = "cached reasoning ".repeat(3_500); // ~59KB suffix
 
@@ -153,7 +166,7 @@ test("refuses to fold when cached suffix makes cache invalidation unprofitable o
     assistantToolCallEntry("e3", "tc-2", "read", { path: "big.md" }),
     toolResultEntry("e4", "tc-2", "read", hugeCachedConversation),
     assistantToolCallEntry("e5", "tc-3", "bash", { command: "npm test" }),
-    toolResultEntry("e6", "tc-3", "bash", firstRunLog),
+    toolResultEntry("e6", "tc-3", "bash", "All 42 tests passed"),
   ];
 
   assert.equal(
@@ -428,4 +441,145 @@ test("folds earlier duplicate verified subagent report only when an identical sa
     }).edits.length,
     0,
   );
+});
+
+test("Turn-0 High-SNR projection preserves mid-flood diagnostics and halos while ignoring unique or read outputs", () => {
+  const beforeFlood = Array.from(
+    { length: 450 },
+    (_, i) => `[test-runner] PASS suite_${i}.test.ts (${(i % 9) + 1}ms)`,
+  );
+  const embeddedFailure = [
+    "--- context before failure ---",
+    "FAIL packages/auth/token.test.ts",
+    "  AssertionError [ERR_ASSERTION]: token expiry mismatch",
+    "    Expected: 3600",
+    "    Actual:   0",
+    "    at verifyToken (packages/auth/token.ts:88:11)",
+    "--- context after failure ---",
+  ];
+  const afterFlood = Array.from(
+    { length: 450 },
+    (_, i) => `[test-runner] PASS suite_${i + 450}.test.ts (${(i % 7) + 1}ms)`,
+  );
+  const floodWithMidError = [
+    ...beforeFlood,
+    ...embeddedFailure,
+    ...afterFlood,
+  ].join("\n");
+  assert.ok(floodWithMidError.length > 35_000);
+
+  const observations = new Map([["tc-flood", { isError: true, exitCode: 1 }]]);
+  const projectedPlan = planTurnEndContextFolding({
+    contextEntries: [
+      assistantToolCallEntry("t1", "tc-flood", "bash", { command: "bun test" }),
+      toolResultEntry("t2", "tc-flood", "bash", floodWithMidError, false, true),
+    ],
+    currentTurnToolResultIds: new Set(["t2"]),
+    turn0ShellObservations: observations,
+  });
+
+  assert.equal(projectedPlan.edits.length, 1);
+  const text = (
+    projectedPlan.edits[0]?.replacement?.content as Array<{ text: string }>
+  )[0]!.text;
+  assert.ok(text.length < floodWithMidError.length * 0.25);
+  assert.match(text, /\[projected bash output · exit 1 ·/);
+  for (const needle of embeddedFailure) {
+    assert.ok(
+      text.includes(needle),
+      `projected output must preserve diagnostic line: ${needle}`,
+    );
+  }
+
+  // Unique non-repetitive bash output and read source code must never be truncated on Turn 0.
+  const uniqueWords = [
+    "alpha",
+    "bravo",
+    "charlie",
+    "delta",
+    "echo",
+    "foxtrot",
+    "golf",
+    "hotel",
+    "india",
+    "juliet",
+    "kilo",
+    "lima",
+  ];
+  const uniqueBash = Array.from({ length: 420 }, (_, i) => {
+    const w1 = uniqueWords[i % uniqueWords.length]!;
+    const w2 = uniqueWords[(i * 5 + 3) % uniqueWords.length]!;
+    const punctuation = "!".repeat((i % 7) + 1);
+    return `${w1}_${"x".repeat((i % 19) + 1)} -> ${w2}${punctuation} ${"y".repeat((i * 3) % 23)}`;
+  }).join("\n");
+  assert.ok(uniqueBash.length > 15_000);
+
+  assert.equal(
+    planTurnEndContextFolding({
+      contextEntries: [
+        assistantToolCallEntry("u1", "tc-u", "bash", {
+          command: "node dump.mjs",
+        }),
+        toolResultEntry("u2", "tc-u", "bash", uniqueBash),
+        assistantToolCallEntry("r1", "tc-r", "read", {
+          path: "src/large.ts",
+        }),
+        toolResultEntry("r2", "tc-r", "read", floodWithMidError),
+      ],
+      currentTurnToolResultIds: new Set(["u2", "r2"]),
+    }).edits.length,
+    0,
+  );
+});
+
+test("pre-compaction surgical deflation folds older heavy read and bash payloads only under context pressure", () => {
+  const heavyReadA = Array.from(
+    { length: 340 },
+    (_, i) => `export const symbol_${i} = "payload_${"x".repeat(28)}_${i}";`,
+  ).join("\n"); // ~22 KiB
+  const heavyReadB = Array.from(
+    { length: 320 },
+    (_, i) => `export function handler_${i}() { return "${"y".repeat(26)}"; }`,
+  ).join("\n"); // ~20 KiB
+
+  const entries: ProjectedSessionEntry[] = [
+    assistantToolCallEntry("a1", "tc-1", "read", { path: "src/module-a.ts" }),
+    toolResultEntry("a2", "tc-1", "read", heavyReadA),
+    assistantToolCallEntry("b1", "tc-2", "read", { path: "src/module-b.ts" }),
+    toolResultEntry("b2", "tc-2", "read", heavyReadB),
+    assistantToolCallEntry("c1", "tc-3", "read", { path: "src/recent.ts" }),
+    toolResultEntry("c2", "tc-3", "read", "const recent = 1;"),
+    assistantToolCallEntry("d1", "tc-4", "bash", { command: "echo ok" }),
+    toolResultEntry("d2", "tc-4", "bash", "ok"),
+  ];
+
+  // Low occupancy (30k / 128k): non-superseded read payloads stay cached intact.
+  assert.equal(
+    planTurnEndContextFolding({
+      contextEntries: entries,
+      currentTurnToolResultIds: new Set(["d2"]),
+      contextTokens: 30_000,
+      contextWindow: 128_000,
+    }).edits.length,
+    0,
+  );
+
+  // High occupancy approaching compaction (96k / 128k, ceiling = 111,616, 82% trigger = 91,525):
+  // older heavy read payloads deflate surgically before Pi triggers lossy full compaction.
+  const deflated = planTurnEndContextFolding({
+    contextEntries: entries,
+    currentTurnToolResultIds: new Set(["d2"]),
+    contextTokens: 96_000,
+    contextWindow: 128_000,
+  });
+
+  assert.deepEqual(
+    deflated.edits.map((edit) => edit.targetId),
+    ["a2", "b2"],
+  );
+  assert.ok(deflated.savedTokensEstimate >= 8_000);
+  const foldedReadText = (
+    deflated.edits[0]?.replacement?.content as Array<{ text: string }>
+  )[0]!.text;
+  assert.match(foldedReadText, /deflated under context pressure/);
 });

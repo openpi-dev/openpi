@@ -18,6 +18,7 @@ import {
   RESOURCE_METER_CUSTOM_TYPE,
 } from "./resource-meter.ts";
 import { planTurnEndContextFolding } from "./context-folding.ts";
+import type { Turn0ShellObservation } from "./output-projection.ts";
 import {
   CACHE_DIAGNOSTICS_CHANNEL,
   createCacheDiagnosticsTracker,
@@ -47,6 +48,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   const sessionMetrics = createSessionMetricsTracker();
   const cacheDiagnostics = createCacheDiagnosticsTracker();
   const resourceMeter = createResourceMeterTracker();
+  const turn0ShellObservations = new Map<string, Turn0ShellObservation>();
   let runStartedAt: number | null = null;
   let cacheIdentity: CacheTurnIdentity | undefined;
 
@@ -96,6 +98,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     sessionMetrics.reset();
     cacheDiagnostics.reset();
     resourceMeter.reset();
+    turn0ShellObservations.clear();
     runStartedAt = null;
     cacheIdentity = undefined;
     syncSessionMetrics(ctx);
@@ -152,6 +155,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("turn_start", (_event, ctx) => {
+    turn0ShellObservations.clear();
     if (
       typeof ctx.getSystemPrompt !== "function" ||
       typeof pi.getActiveTools !== "function"
@@ -255,6 +259,24 @@ export default function modelInfo(pi: ExtensionAPI) {
     refresh(ctx);
   });
 
+  pi.on("tool_result", (event) => {
+    // Observe shell execution metadata read-only; never mutate tool_result directly
+    // so structuredContent (e.g. codemode) and raw JSONL transcripts remain intact.
+    if (event.toolName === "bash" || event.toolName === "powershell") {
+      const details = event.details as { exitCode?: unknown } | undefined;
+      const exitCode =
+        typeof details?.exitCode === "number" &&
+        Number.isFinite(details.exitCode)
+          ? details.exitCode
+          : undefined;
+      turn0ShellObservations.set(event.toolCallId, {
+        isError: Boolean(event.isError),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+      });
+    }
+    return undefined;
+  });
+
   pi.on("turn_end", (event, ctx) => {
     syncSessionMetrics(ctx);
     refresh(ctx);
@@ -288,8 +310,12 @@ export default function modelInfo(pi: ExtensionAPI) {
           ? planTurnEndContextFolding({
               contextEntries: event.context.contextEntries,
               currentTurnToolResultIds: new Set(event.toolResultEntryIds),
+              turn0ShellObservations,
+              contextTokens: state.contextTokens,
+              contextWindow: state.contextWindow,
             })
           : { edits: [], savedChars: 0, savedTokensEstimate: 0 };
+      turn0ShellObservations.clear();
 
       const adjustedContextTokens =
         state.contextTokens === null
@@ -357,6 +383,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     sessionMetrics.reset();
     cacheDiagnostics.reset();
     resourceMeter.reset();
+    turn0ShellObservations.clear();
     runStartedAt = null;
     cacheIdentity = undefined;
   });

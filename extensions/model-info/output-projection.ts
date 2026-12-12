@@ -1,0 +1,216 @@
+export const PROJECTED_OUTPUT_MARKER = "[projected ";
+export const GROUPED_LINES_MARKER = "[... grouped ";
+export const MIN_TURN0_PROJECTION_CHARS = 12_288; // 12 KiB
+export const MIN_TURN0_SAVED_CHARS = 6_144; // 6 KiB minimum savings
+export const MAX_TURN0_PROJECTED_RATIO = 0.65;
+
+const HEAD_PROTECTED_LINES = 16;
+const TAIL_PROTECTED_LINES = 24;
+const DIAGNOSTIC_HALO_LINES = 3;
+const MIN_TEMPLATE_TOTAL_OCCURRENCES = 12;
+const MIN_RUN_LINES_TO_GROUP = 8;
+const RUN_KEEP_HEAD_EXAMPLES = 2;
+const RUN_KEEP_TAIL_EXAMPLES = 1;
+
+const HIGH_SIGNAL_LINE_RE =
+  /\b(?:error|err!|fail|failed|failure|fatal|panic|exception|assert|assertionerror|typeerror|referenceerror|syntaxerror|rangeerror|uncaught|segfault|enoent|eacces|eperm|econnrefused|timed?\s*out|expected|actual|caused\s+by)\b|^(?:npm\s+ERR!|error\[E\d+\]|FAIL\s|✖\s|✗\s|<{7}\s|={7}$|>{7}\s|@@\s)/iu;
+
+function formatKiB(chars: number) {
+  return `${(chars / 1024).toFixed(1)} KiB`;
+}
+
+export function normalizeLineTemplate(line: string): string {
+  const trimmed = line.trim();
+  if (!trimmed) return "";
+  return trimmed
+    .replace(/\b0x[0-9a-f]+\b/giu, "#")
+    .replace(
+      /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/giu,
+      "#",
+    )
+    .replace(/\b[0-9a-f]{7,40}\b/giu, "#")
+    .replace(/\d+(?:\.\d+)?/gu, "#")
+    .replace(/\s+/gu, " ")
+    .slice(0, 120);
+}
+
+export function isHighSignalDiagnosticLine(line: string): boolean {
+  return HIGH_SIGNAL_LINE_RE.test(line.trim());
+}
+
+export interface Turn0ShellObservation {
+  readonly isError: boolean;
+  readonly exitCode?: number;
+}
+
+export interface Turn0ProjectionResult {
+  readonly projectedText: string;
+  readonly savedChars: number;
+  readonly groupedLineCount: number;
+}
+
+/**
+ * Projects a current-turn heavy shell (`bash`/`powershell`) output into a
+ * high-SNR representation before it is ever sent to the provider (zero KV-cache
+ * invalidation cost).
+ *
+ * Invariants:
+ * - Preserves head context, tail context, and every diagnostic/error/assertion
+ *   line together with a +/-3 line halo.
+ * - Collapses only contiguous runs of unprotected lines belonging to templates
+ *   that repeat >= 12 times in the output.
+ * - Returns `null` when the output is < 12 KiB, non-repetitive, or does not
+ *   save at least 6 KiB and 35% of total size — never blindly truncating unique
+ *   evidence.
+ */
+export function projectTurn0ShellOutput(options: {
+  readonly rawText: string;
+  readonly toolName: "bash" | "powershell";
+  readonly entryId: string;
+  readonly observation?: Turn0ShellObservation;
+}): Turn0ProjectionResult | null {
+  const { rawText, toolName, entryId, observation } = options;
+  if (
+    rawText.length < MIN_TURN0_PROJECTION_CHARS ||
+    rawText.includes(PROJECTED_OUTPUT_MARKER) ||
+    rawText.includes("[... folded ")
+  ) {
+    return null;
+  }
+
+  const lines = rawText.split("\n");
+  const totalLines = lines.length;
+  if (
+    totalLines <
+    HEAD_PROTECTED_LINES + TAIL_PROTECTED_LINES + MIN_RUN_LINES_TO_GROUP
+  ) {
+    return null;
+  }
+
+  const protectedLine = new Uint8Array(totalLines);
+  for (let i = 0; i < Math.min(HEAD_PROTECTED_LINES, totalLines); i++) {
+    protectedLine[i] = 1;
+  }
+  for (
+    let i = Math.max(0, totalLines - TAIL_PROTECTED_LINES);
+    i < totalLines;
+    i++
+  ) {
+    protectedLine[i] = 1;
+  }
+
+  for (let i = 0; i < totalLines; i++) {
+    if (!isHighSignalDiagnosticLine(lines[i]!)) continue;
+    const start = Math.max(0, i - DIAGNOSTIC_HALO_LINES);
+    const end = Math.min(totalLines - 1, i + DIAGNOSTIC_HALO_LINES);
+    for (let j = start; j <= end; j++) {
+      protectedLine[j] = 1;
+    }
+  }
+
+  const templates = new Array<string>(totalLines);
+  const templateCounts = new Map<string, number>();
+  for (let i = 0; i < totalLines; i++) {
+    const tpl = normalizeLineTemplate(lines[i]!);
+    templates[i] = tpl;
+    if (tpl.length > 0) {
+      templateCounts.set(tpl, (templateCounts.get(tpl) ?? 0) + 1);
+    }
+  }
+
+  const isRepetitiveLine = (index: number) => {
+    if (protectedLine[index] === 1) return false;
+    const tpl = templates[index]!;
+    if (tpl.length === 0) {
+      // Allow blank separator lines inside a repetitive run when surrounded by repetitive lines.
+      return (
+        index > 0 &&
+        index + 1 < totalLines &&
+        protectedLine[index - 1] === 0 &&
+        protectedLine[index + 1] === 0 &&
+        (templateCounts.get(templates[index - 1]!) ?? 0) >=
+          MIN_TEMPLATE_TOTAL_OCCURRENCES &&
+        (templateCounts.get(templates[index + 1]!) ?? 0) >=
+          MIN_TEMPLATE_TOTAL_OCCURRENCES
+      );
+    }
+    return (templateCounts.get(tpl) ?? 0) >= MIN_TEMPLATE_TOTAL_OCCURRENCES;
+  };
+
+  const outputLines: string[] = [];
+  let groupedLineCount = 0;
+  let i = 0;
+  while (i < totalLines) {
+    if (!isRepetitiveLine(i)) {
+      outputLines.push(lines[i]!);
+      i += 1;
+      continue;
+    }
+    let runEnd = i + 1;
+    while (runEnd < totalLines && isRepetitiveLine(runEnd)) {
+      runEnd += 1;
+    }
+    const runLength = runEnd - i;
+    if (runLength < MIN_RUN_LINES_TO_GROUP) {
+      for (let j = i; j < runEnd; j++) {
+        outputLines.push(lines[j]!);
+      }
+      i = runEnd;
+      continue;
+    }
+
+    for (let j = 0; j < RUN_KEEP_HEAD_EXAMPLES; j++) {
+      outputLines.push(lines[i + j]!);
+    }
+    const omitted = runLength - RUN_KEEP_HEAD_EXAMPLES - RUN_KEEP_TAIL_EXAMPLES;
+    groupedLineCount += omitted;
+
+    let sample = "";
+    for (let j = i; j < runEnd; j++) {
+      const candidate = lines[j]!.trim();
+      if (candidate.length > 0) {
+        sample = candidate.slice(0, 96);
+        break;
+      }
+    }
+    outputLines.push(
+      `${GROUPED_LINES_MARKER}${omitted} repetitive lines${sample ? ` matching "${sample}"` : ""} ...]`,
+    );
+    for (let j = runEnd - RUN_KEEP_TAIL_EXAMPLES; j < runEnd; j++) {
+      outputLines.push(lines[j]!);
+    }
+    i = runEnd;
+  }
+
+  if (groupedLineCount === 0) return null;
+
+  const statusTag =
+    typeof observation?.exitCode === "number" &&
+    Number.isFinite(observation.exitCode)
+      ? `exit ${observation.exitCode}`
+      : observation?.isError
+        ? "error"
+        : "ok";
+
+  const body = outputLines.join("\n");
+  // Reserve footer length estimate first, then format exact projected size.
+  const provisionalFooter = `\n${PROJECTED_OUTPUT_MARKER}${toolName} output · ${statusTag} · ${groupedLineCount} repetitive lines grouped (${formatKiB(rawText.length)} -> 0.0 KiB); all diagnostic lines preserved; raw output in session entry ${entryId}]`;
+  const projectedApproxBytes = body.length + provisionalFooter.length;
+  const footer = `${PROJECTED_OUTPUT_MARKER}${toolName} output · ${statusTag} · ${groupedLineCount} repetitive lines grouped (${formatKiB(rawText.length)} -> ${formatKiB(projectedApproxBytes)}); all diagnostic lines preserved; raw output in session entry ${entryId}]`;
+  const projectedText = `${body}\n${footer}`;
+
+  const savedChars = rawText.length - projectedText.length;
+  if (
+    savedChars < MIN_TURN0_SAVED_CHARS ||
+    projectedText.length >
+      Math.floor(rawText.length * MAX_TURN0_PROJECTED_RATIO)
+  ) {
+    return null;
+  }
+
+  return {
+    projectedText,
+    savedChars,
+    groupedLineCount,
+  };
+}
