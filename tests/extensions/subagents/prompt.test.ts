@@ -437,4 +437,17 @@ test("overridden built-in role recomputes capability class and compact spawn/bat
     1,
     "batched automatic delivery should append transport instruction once",
   );
+
+  const heteroDesc = buildAgentTypeParameterDescription(BUILT_IN_AGENT_TYPES, {
+    reviewer: { provider: "openai-codex", model: "gpt-6.3-astra" },
+    advisor: { provider: "openai-codex", model: "gpt-6.3-astra" },
+  });
+  assert.match(
+    heteroDesc,
+    /reviewer \(high reasoning · openai-codex\/gpt-6\.3-astra\)/,
+  );
+  assert.match(
+    heteroDesc,
+    /advisor \(high reasoning · openai-codex\/gpt-6\.3-astra\)/,
+  );
 });

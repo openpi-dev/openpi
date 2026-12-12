@@ -1194,7 +1194,10 @@ export default function (
     agentTypes = loaded.agentTypes;
     agentTypeDiagnostics = loaded.diagnostics;
     agentTypeList = [...agentTypes.values()];
-    const surface = createAgentToolSurface(agentTypeList);
+    const surface = createAgentToolSurface(
+      agentTypeList,
+      loadSetupConfig().subagents.roleModels,
+    );
     agentTool.description = surface.description;
     agentTool.parameters = surface.parameters;
     registerAgentTool();

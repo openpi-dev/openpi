@@ -2,7 +2,11 @@
 
 import { Type } from "typebox";
 import { effectiveChildToolAllowlist } from "../../shared/child-session.ts";
-import { SUBAGENT_ROLE_NAMES } from "../../shared/subagent-roles.ts";
+import {
+  isSubagentRoleName,
+  SUBAGENT_ROLE_NAMES,
+  type SubagentRoleModels,
+} from "../../shared/subagent-roles.ts";
 import { type AgentType, READ_ONLY_AGENT_TOOLS } from "./agent-types.ts";
 import { REASONING_EFFORTS } from "./domain.ts";
 import { MAX_RUNNING } from "./manager.ts";
@@ -99,6 +103,7 @@ function agentTypeSummary(agentType: AgentType) {
 /** A deterministic, bounded selection index; execution details stay in Skill. */
 export function buildAgentTypeParameterDescription(
   agentTypes: readonly AgentType[],
+  roleModels?: SubagentRoleModels,
 ) {
   const ordered = orderedAgentTypes(agentTypes);
   const intro = "Role: ";
@@ -106,7 +111,15 @@ export function buildAgentTypeParameterDescription(
   const customAgents: AgentType[] = [];
   for (const agentType of ordered) {
     if (isCanonicalBuiltIn(agentType)) {
-      builtIns.push(BUILT_IN_COMPACT_LABELS[agentType.name]!);
+      const baseLabel = BUILT_IN_COMPACT_LABELS[agentType.name]!;
+      const rm =
+        roleModels && isSubagentRoleName(agentType.name)
+          ? roleModels[agentType.name]
+          : undefined;
+      const annotated = rm
+        ? baseLabel.replace(/\)$/, ` · ${rm.provider}/${rm.model})`)
+        : baseLabel;
+      builtIns.push(annotated);
     } else {
       customAgents.push(agentType);
     }
@@ -142,6 +155,7 @@ export function buildAgentTypeParameterDescription(
 /** Generated schema for the dynamic agent-type roster. */
 export function createAgentTypeParameterSchema(
   agentTypes: readonly AgentType[],
+  roleModels?: SubagentRoleModels,
 ) {
   const ordered = orderedAgentTypes(agentTypes);
   return Type.Optional(
@@ -149,7 +163,7 @@ export function createAgentTypeParameterSchema(
       ordered.map((agentType) => agentType.name) as [string, ...string[]],
       {
         type: "string",
-        description: buildAgentTypeParameterDescription(ordered),
+        description: buildAgentTypeParameterDescription(ordered, roleModels),
       },
     ),
   );
@@ -157,11 +171,11 @@ export function createAgentTypeParameterSchema(
 
 /** Adds background subagent delegation to the parent model's available-tools prompt. */
 export const SUBAGENT_SPAWN_PROMPT_SNIPPET =
-  "Parallel/blind subagents (skip <15 files)";
+  "Parallel (>15 files) or blind-review subagents";
 
 /** Guides the parent model to delegate standalone tasks and avoid unnecessary blocking waits. */
 export const SUBAGENT_SPAWN_PROMPT_GUIDELINES = [
-  "Use direct tools for <15-file or coupled work; don't redo delegated work. In TUI, end your turn if idle (never poll or wait because a later step depends on it).",
+  "Use direct tools for <15-file work (except snapshot trials or cross-model reviewer); don't redo delegated work. In TUI, end your turn if idle (never poll or wait because a later step depends on it).",
 ];
 
 /** Model-facing schema descriptions for agent task and execution options. */
@@ -184,12 +198,15 @@ export const AGENT_OPERATIONS = [
 ] as const;
 
 /** The exact name/description/wire-schema source used by registration/tests. */
-export function createAgentToolSurface(agentTypes: readonly AgentType[]) {
+export function createAgentToolSurface(
+  agentTypes: readonly AgentType[],
+  roleModels?: SubagentRoleModels,
+) {
   return {
     description: AGENT_TOOL_DESCRIPTION,
     parameters: Type.Object({
       op: Type.Enum(AGENT_OPERATIONS, { type: "string" }),
-      agent_type: createAgentTypeParameterSchema(agentTypes),
+      agent_type: createAgentTypeParameterSchema(agentTypes, roleModels),
       prompt: Type.Optional(Type.String()),
       name: Type.Optional(Type.String()),
       working_dir: Type.Optional(Type.String()),
