@@ -67,19 +67,15 @@ export default function gitInfo(pi: ExtensionAPI, options?: GitInfoOptions) {
 
   const getRuntime = () => (runtime ??= createRuntime());
   const publish = () => pi.events.emit(GIT_INFO_CHANNEL, { ...state });
-  const run = (
-    command: string,
-    args: string[],
-    ctx: ExtensionContext,
-    timeout: number,
-  ) => runCommand(command, args, ctx.cwd, timeout);
+  const run = (command: string, args: string[], cwd: string, timeout: number) =>
+    runCommand(command, args, cwd, timeout);
 
-  const lookupPullRequest = (ctx: ExtensionContext, branch: string) =>
+  const lookupPullRequest = (cwd: string, branch: string) =>
     Effect.gen(function* () {
       const result = yield* run(
         "gh",
         ["pr", "view", branch, "--json", "number,url,state,isDraft"],
-        ctx,
+        cwd,
         GH_TIMEOUT_MS,
       );
       if (result.code !== 0) return null;
@@ -93,13 +89,15 @@ export default function gitInfo(pi: ExtensionAPI, options?: GitInfoOptions) {
   ) =>
     Effect.suspend(() => {
       if (refreshGeneration !== generation) return Effect.void;
+      // Validate context liveness once per refresh pass before spawning git subprocesses.
+      const cwd = ctx.cwd;
       currentContext = ctx;
 
       return Effect.gen(function* () {
         const repo = yield* run(
           "git",
           ["rev-parse", "--is-inside-work-tree"],
-          ctx,
+          cwd,
           GIT_TIMEOUT_MS,
         );
         if (refreshGeneration !== generation) return;
@@ -113,12 +111,12 @@ export default function gitInfo(pi: ExtensionAPI, options?: GitInfoOptions) {
 
         const [branchResult, headResult, statusResult] = yield* Effect.all(
           [
-            run("git", ["branch", "--show-current"], ctx, GIT_TIMEOUT_MS),
-            run("git", ["rev-parse", "--short", "HEAD"], ctx, GIT_TIMEOUT_MS),
+            run("git", ["branch", "--show-current"], cwd, GIT_TIMEOUT_MS),
+            run("git", ["rev-parse", "--short", "HEAD"], cwd, GIT_TIMEOUT_MS),
             run(
               "git",
               ["status", "--porcelain=v1", "--untracked-files=all"],
-              ctx,
+              cwd,
               GIT_TIMEOUT_MS,
             ),
           ],
@@ -152,7 +150,7 @@ export default function gitInfo(pi: ExtensionAPI, options?: GitInfoOptions) {
 
         if (forcePullRequest) {
           queriedPrBranch = branchName;
-          const pullRequest = yield* lookupPullRequest(ctx, branchName);
+          const pullRequest = yield* lookupPullRequest(cwd, branchName);
           if (refreshGeneration !== generation) return;
           state = { ...state, pullRequest };
           publish();

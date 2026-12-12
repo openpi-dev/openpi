@@ -280,13 +280,22 @@ test("rapid session starts do not leave a stale polling context", async () => {
 });
 
 test("invalidated context without session_shutdown terminates polling instead of looping forever", async () => {
-  const root = process.cwd();
+  const root = tmpdir();
   const hooks = new Map<
     string,
     (event: unknown, ctx: ExtensionContext) => unknown
   >();
   let invalidated = false;
+  let healthyReads = 0;
   let staleThrows = 0;
+  let onHealthyRead: (() => void) | undefined;
+  let onStaleThrow: (() => void) | undefined;
+  const sawHealthyPoll = new Promise<void>((resolve) => {
+    onHealthyRead = resolve;
+  });
+  const sawStalePoll = new Promise<void>((resolve) => {
+    onStaleThrow = resolve;
+  });
 
   const api = {
     events: {
@@ -311,10 +320,13 @@ test("invalidated context without session_shutdown terminates polling instead of
     get: () => {
       if (invalidated) {
         staleThrows += 1;
+        onStaleThrow?.();
         throw new Error(
           "This extension ctx is stale after session replacement or reload.",
         );
       }
+      healthyReads += 1;
+      if (healthyReads >= 2) onHealthyRead?.();
       return root;
     },
   });
@@ -322,14 +334,17 @@ test("invalidated context without session_shutdown terminates polling instead of
   gitInfo(api, { pollIntervalMs: 25 });
   try {
     await hooks.get("session_start")?.({}, ctx as unknown as ExtensionContext);
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    // Synchronize on at least two healthy refreshes (initial + first scheduled poll) before invalidating.
+    await sawHealthyPoll;
     invalidated = true;
+    // Synchronize on actually hitting the invalidated poll defect (never passing vacuously on 0).
+    await sawStalePoll;
+    assert.equal(staleThrows, 1);
     await new Promise((resolve) => setTimeout(resolve, 160));
-    // Must observe at most one post-invalidation poll defect and then terminate the polling fiber.
     assert.equal(
-      staleThrows <= 1,
-      true,
-      `expected <= 1 stale poll throw, got ${staleThrows}`,
+      staleThrows,
+      1,
+      `expected polling to stop permanently after first stale throw, got ${staleThrows}`,
     );
   } finally {
     await hooks.get("session_shutdown")?.({}, {

@@ -180,14 +180,38 @@ test("refuses to fold when cached suffix makes cache invalidation unprofitable o
 });
 
 test("preserves distinct compound commands and shells while folding medium resolved error->success outputs", () => {
-  // 1. Compound `;` commands and distinct shells must never collide.
+  // 1. Compound `;` commands, pipelines (`| tail`), quoted spaces, and distinct shells must never collide.
   assert.notEqual(
     normalizeCommandKey("cd repo; bun test a", "bash"),
     normalizeCommandKey("cd repo; bun test b", "bash"),
   );
   assert.notEqual(
+    normalizeCommandKey("npm test", "bash"),
+    normalizeCommandKey("npm test | tail -20", "bash"),
+  );
+  assert.notEqual(
+    normalizeCommandKey('node run.mjs "a   b"', "bash"),
+    normalizeCommandKey('node run.mjs "a b"', "bash"),
+  );
+  assert.notEqual(
     normalizeCommandKey("bun test", "bash"),
     normalizeCommandKey("bun test", "powershell"),
+  );
+
+  // Reused toolCallId across turns must not misclassify an earlier git_diff result as bash!
+  const bigGitDiff = noisyLog(300, "GIT_DIFF_PATCH");
+  const reusedCallIdEntries: ProjectedSessionEntry[] = [
+    assistantToolCallEntry("g1", "tc-reused", "git_diff", { from: "main" }),
+    toolResultEntry("g2", "tc-reused", "git_diff", bigGitDiff),
+    assistantToolCallEntry("g3", "tc-reused", "bash", { command: "npm test" }),
+    toolResultEntry("g4", "tc-reused", "bash", "PASS"),
+  ];
+  assert.equal(
+    planTurnEndContextFolding({
+      contextEntries: reusedCallIdEntries,
+      currentTurnToolResultIds: new Set(["g4"]),
+    }).edits.length,
+    0,
   );
 
   const distinctCompoundLog = noisyLog(260, "SUITE_A_FAIL"); // ~15.5 KiB
@@ -375,6 +399,32 @@ test("folds earlier duplicate verified subagent report only when an identical sa
         nextGenWaitResult,
       ],
       currentTurnToolResultIds: new Set(["sa-wait-gen2"]),
+    }).edits.length,
+    0,
+  );
+
+  // If the later entry was already modified by a prior context_edit (`[result omitted]`),
+  // it no longer holds the complete report and must NOT fold the earlier unedited report!
+  const contextEditedLaterWait: ProjectedSessionEntry = {
+    sourceEntry: duplicateWaitResult.sourceEntry,
+    messages: [
+      {
+        ...(duplicateWaitResult.messages[0] as unknown as Record<
+          string,
+          unknown
+        >),
+        content: [{ type: "text" as const, text: "[result omitted]" }],
+      } as ProjectedSessionEntry["messages"][number],
+    ],
+  };
+  assert.equal(
+    planTurnEndContextFolding({
+      contextEntries: [
+        autoDeliveredEntry,
+        duplicateWaitCall,
+        contextEditedLaterWait,
+      ],
+      currentTurnToolResultIds: new Set(),
     }).edits.length,
     0,
   );

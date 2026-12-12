@@ -20,10 +20,15 @@ test("session start hides workflow tools by default and exposes them when enable
   let sessionStart:
     | ((event: unknown, ctx: ExtensionContext) => unknown)
     | undefined;
+  let sessionTree:
+    | ((event: unknown, ctx: ExtensionContext) => unknown)
+    | undefined;
   const pi = {
     on(event: string, handler: unknown) {
       if (event === "session_start") {
         sessionStart = handler as typeof sessionStart;
+      } else if (event === "session_tree") {
+        sessionTree = handler as typeof sessionTree;
       }
     },
     registerTool(tool: { name: string }) {
@@ -75,6 +80,22 @@ test("session start hides workflow tools by default and exposes them when enable
   assert.deepEqual(active, [
     "read",
     "third_party_tool",
+    "workflow",
+    "workflow_stop",
+    "workflow_status",
+  ]);
+
+  assert.ok(sessionTree);
+  // Simulate navigateTree restoring an old branch loadout contrary to current config.
+  enabled = false;
+  sessionTree({}, ctx);
+  assert.deepEqual(active, ["read", "third_party_tool"]);
+
+  enabled = true;
+  active = ["read"];
+  sessionTree({}, ctx);
+  assert.deepEqual(active, [
+    "read",
     "workflow",
     "workflow_stop",
     "workflow_status",

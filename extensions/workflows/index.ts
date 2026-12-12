@@ -1266,6 +1266,10 @@ export default function workflows(
     void resultDelivery.parentSettled();
   });
 
+  pi.on("session_tree", () => {
+    syncWorkflowToolFamily();
+  });
+
   pi.on("input", (event) => {
     if (event.source === "extension") return;
     turnStartedAt = Date.now();

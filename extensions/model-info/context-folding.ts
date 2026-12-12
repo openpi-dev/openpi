@@ -25,8 +25,41 @@ interface ToolCallSignature {
 const LOG_CAPTURE_WRAPPER_RE =
   /^(.+?)\s*(?:>\s*\S+(?:\s+2>&1)?|2>&1\s*>\s*\S+)\s*;\s*(?:status|rc|code)=\$\?\s*;[\s\S]*?\bexit\s+["']?\$(?:status|rc|code)["']?\s*$/u;
 
-const TRAILING_VIEW_PIPE_RE = /\s*\|\s*(?:tail|head|tee)\b[^;&|]*$/u;
 const TRAILING_REDIRECTS_RE = /(?:\s+(?:2>&1|\d*>>?\s*\S+|\d*>&\d+))+\s*$/u;
+
+function collapseUnquotedWhitespace(input: string) {
+  let out = "";
+  let quote: "'" | '"' | null = null;
+  let inSpace = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && i + 1 < input.length) {
+        out += ch + input[++i]!;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      out += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      inSpace = false;
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (/\s/u.test(ch)) {
+      if (!inSpace) {
+        out += " ";
+        inSpace = true;
+      }
+      continue;
+    }
+    inSpace = false;
+    out += ch;
+  }
+  return out.trim();
+}
 
 export function normalizeCommandKey(
   command: unknown,
@@ -37,16 +70,15 @@ export function normalizeCommandKey(
   if (!body) return null;
 
   // Unwrap only a verified status-preserving log capture wrapper, never arbitrary `;` clauses
-  // (so `cd repo; bun test a` and `cd repo; bun test b` remain distinct identities).
+  // or trailing pipelines (`npm test | tail -20` returns tail's exit status 0 even when tests fail!).
   const captured = body.match(LOG_CAPTURE_WRAPPER_RE);
   if (captured?.[1]) {
     body = captured[1].trim();
-  } else {
-    body = body.replace(TRAILING_VIEW_PIPE_RE, "").trim();
+  } else if (!body.includes("|")) {
     body = body.replace(TRAILING_REDIRECTS_RE, "").trim();
   }
 
-  const normalized = body.replace(/\s+/gu, " ");
+  const normalized = collapseUnquotedWhitespace(body);
   return normalized.length > 0 ? `${shellToolName}:${normalized}` : null;
 }
 
@@ -254,6 +286,20 @@ function extractVerifiedSubagentIdentities(
   return null;
 }
 
+function extractSourceEntryPureText(
+  sourceEntry: ProjectedSessionEntry["sourceEntry"],
+): string | null {
+  if (sourceEntry.type === "custom_message") {
+    return extractPureText(sourceEntry.content);
+  }
+  if (sourceEntry.type === "message") {
+    return extractPureText(
+      (sourceEntry.message as unknown as { content?: unknown }).content,
+    );
+  }
+  return null;
+}
+
 export interface ContextFoldingPlan {
   readonly edits: ContextEditEntryDraft[];
   readonly savedChars: number;
@@ -269,8 +315,12 @@ export function planTurnEndContextFolding(options: {
     return { edits: [], savedChars: 0, savedTokensEstimate: 0 };
   }
 
-  // 1. Index every assistant toolCall -> signature, count assistant turns, and measure tokens via Pi.
-  const callSignatures = new Map<string, ToolCallSignature>();
+  // 1. Bind toolResult entries to their originating assistant turn in transcript order
+  // (never overwriting earlier signatures when a later turn reuses a toolCallId), and measure tokens via Pi.
+  const entryCallSignatures = new Array<ToolCallSignature | null>(
+    contextEntries.length,
+  ).fill(null);
+  let activeTurnCalls = new Map<string, ToolCallSignature | null>();
   let totalAssistantTurns = 0;
   const entryAssistantTurnIndex = new Array<number>(contextEntries.length).fill(
     0,
@@ -283,6 +333,7 @@ export function planTurnEndContextFolding(options: {
     for (const msg of projected.messages) {
       if (msg.role === "assistant") {
         totalAssistantTurns += 1;
+        activeTurnCalls = new Map();
         if (Array.isArray(msg.content)) {
           for (const block of msg.content) {
             if (
@@ -299,14 +350,18 @@ export function planTurnEndContextFolding(options: {
                 typeof call.id === "string" &&
                 typeof call.name === "string"
               ) {
-                callSignatures.set(
+                activeTurnCalls.set(
                   call.id,
-                  extractToolCallSignature(call.name, call.arguments),
+                  activeTurnCalls.has(call.id)
+                    ? null
+                    : extractToolCallSignature(call.name, call.arguments),
                 );
               }
             }
           }
         }
+      } else if (msg.role === "toolResult" && projected.messages.length === 1) {
+        entryCallSignatures[i] = activeTurnCalls.get(msg.toolCallId) ?? null;
       }
     }
     entryAssistantTurnIndex[i] = totalAssistantTurns;
@@ -315,21 +370,22 @@ export function planTurnEndContextFolding(options: {
   // 2. Separate current-turn successful keys from current-turn failing shell keys.
   const currentSuccessKeys = new Set<string>();
   const currentErrorShellKeys = new Set<string>();
-  for (const projected of contextEntries) {
+  for (let i = 0; i < contextEntries.length; i++) {
+    const projected = contextEntries[i]!;
     if (!currentTurnToolResultIds.has(projected.sourceEntry.id)) continue;
-    for (const msg of projected.messages) {
-      if (msg.role !== "toolResult") continue;
-      const sig = callSignatures.get(msg.toolCallId);
-      if (!sig?.key) continue;
-      if (!msg.isError) {
-        currentSuccessKeys.add(sig.key);
-      } else if (sig.toolName === "bash" || sig.toolName === "powershell") {
-        currentErrorShellKeys.add(sig.key);
-      }
+    if (projected.messages.length !== 1) continue;
+    const msg = projected.messages[0]!;
+    if (msg.role !== "toolResult") continue;
+    const sig = entryCallSignatures[i];
+    if (!sig?.key) continue;
+    if (!msg.isError) {
+      currentSuccessKeys.add(sig.key);
+    } else if (sig.toolName === "bash" || sig.toolName === "powershell") {
+      currentErrorShellKeys.add(sig.key);
     }
   }
 
-  // 3. Track latest surviving complete subagent report occurrence for each verified (evidenceRef|claimRef).
+  // 3. Track latest surviving complete, unedited subagent report occurrence for each verified (evidenceRef|claimRef).
   const latestSubagentKeyIndex = new Map<string, number>();
   const entrySubagentIdentities = new Array<VerifiedSubagentIdentity[] | null>(
     contextEntries.length,
@@ -340,8 +396,13 @@ export function planTurnEndContextFolding(options: {
     const rawText = extractPureText(
       (projected.messages[0] as unknown as { content?: unknown }).content,
     );
+    const originalSourceText = extractSourceEntryPureText(
+      projected.sourceEntry,
+    );
+    // Reject any entry whose projected content was modified by an earlier context_edit or truncated!
     if (
       !rawText ||
+      originalSourceText !== rawText ||
       rawText.includes(FOLDED_OUTPUT_MARKER) ||
       rawText.includes("[Output truncated:") ||
       rawText.includes("[wait output truncated") ||
@@ -418,8 +479,8 @@ export function planTurnEndContextFolding(options: {
 
     if (msg.role !== "toolResult") continue;
 
-    const sig = callSignatures.get(msg.toolCallId);
-    const toolName = sig?.toolName ?? msg.toolName ?? "tool";
+    const sig = entryCallSignatures[i];
+    const toolName = msg.toolName ?? sig?.toolName ?? "tool";
     if (
       toolName !== "bash" &&
       toolName !== "powershell" &&
