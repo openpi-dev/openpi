@@ -1704,3 +1704,181 @@ test("session_tree isolates subagents across branches, advances ID watermarks, a
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("check view=models projects credential-free compute palette and spawn rejects unsupported explicit reasoning_effort", async () => {
+  await withTempDir(async (cwd) => {
+    const fastSidekick = {
+      provider: "alpha",
+      id: "fast-sidekick",
+      name: "Fast Sidekick",
+      api: "openai-responses",
+      baseUrl: "https://secret-internal-proxy.invalid/v1",
+      headers: { Authorization: "Bearer TOP_SECRET_TOKEN" },
+      reasoning: true,
+      thinkingLevelMap: {
+        off: null,
+        minimal: null,
+        low: "low",
+        medium: "medium",
+        high: "high",
+      },
+      input: ["text"],
+      cost: { input: 0.4, output: 1.6, cacheRead: 0.04, cacheWrite: 0 },
+      contextWindow: 200_000,
+      maxTokens: 32_000,
+    } as unknown as NonNullable<AgentSession["model"]>;
+    const strictReasoningModel = {
+      provider: "beta",
+      id: "deep-critic",
+      name: "Deep Critic",
+      api: "openai-responses",
+      baseUrl: "https://secret-beta.invalid/v1",
+      headers: { "x-api-key": "BETA_SECRET" },
+      reasoning: true,
+      thinkingLevelMap: {
+        off: null,
+        minimal: null,
+        low: null,
+        medium: "medium",
+        high: "high",
+        xhigh: "xhigh",
+      },
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 400_000,
+      maxTokens: 64_000,
+    } as unknown as NonNullable<AgentSession["model"]>;
+
+    let backendSpawns = 0;
+    __setSubagentTestBackends([
+      makePiBackend({
+        sessionFactory: async (options) => {
+          backendSpawns++;
+          const harness = createPiAgentSessionHarness({
+            model: options?.model ?? fastSidekick,
+            activeTools: ["read"],
+            prompt: async (_text, child) => {
+              child.emit({ type: "agent_start" });
+              const msg = child.emitAssistant("done");
+              child.emit({
+                type: "agent_end",
+                messages: [msg],
+                willRetry: false,
+              });
+              child.emit({ type: "agent_settled", ...{ aborted: false } });
+            },
+          });
+          return { session: harness.session };
+        },
+      }),
+    ]);
+
+    const tools = new Map<string, ToolDefinition>();
+    const hooks = new Map<string, (...args: unknown[]) => unknown>();
+    const pi = {
+      events: { on() {}, emit() {} },
+      on(name: string, handler: (...args: unknown[]) => unknown) {
+        hooks.set(name, handler);
+      },
+      registerTool(tool: ToolDefinition) {
+        tools.set(tool.name, tool);
+      },
+      registerCommand() {},
+      registerMessageRenderer() {},
+      registerEntryRenderer() {},
+      appendEntry() {},
+      sendMessage() {},
+      setActiveTools() {},
+      getActiveTools: () => ["read"],
+      getAllTools: () => [
+        {
+          name: "read",
+          sourceInfo: createSyntheticSourceInfo("builtin:read", {
+            source: "builtin",
+          }),
+        },
+      ],
+      getThinkingLevel: () => "high",
+    } as unknown as ExtensionAPI;
+
+    const allModels = [strictReasoningModel, fastSidekick];
+    const ctx = {
+      cwd,
+      hasUI: false,
+      mode: "print",
+      isProjectTrusted: () => false,
+      model: fastSidekick,
+      getContextUsage: () => undefined,
+      modelRegistry: {
+        find: (p: string, id: string) =>
+          allModels.find((m) => m.provider === p && m.id === id),
+        getAll: () => allModels,
+        getAvailable: () => allModels,
+      },
+      sessionManager: SessionManager.inMemory(cwd),
+    } as unknown as ExtensionContext;
+    const toolCtx = toolExecutionContext(ctx);
+
+    try {
+      subagents(pi);
+      await hooks.get("session_start")?.({}, ctx);
+      const agentTool = tools.get("agent")!;
+
+      const paletteRes = await agentTool.execute(
+        "palette",
+        { op: "check", view: "models" },
+        undefined,
+        undefined,
+        toolCtx,
+      );
+      const serialized = JSON.stringify(paletteRes);
+      assert.doesNotMatch(serialized, /TOP_SECRET_TOKEN|BETA_SECRET|invalid/);
+      const text = (paletteRes.content[0] as { text: string }).text;
+      // Active parent provider ("alpha") appears first, followed by "beta" with $unverified/virtual disclosure.
+      assert.ok(
+        text.indexOf("alpha/fast-sidekick") < text.indexOf("beta/deep-critic"),
+      );
+      assert.match(text, /alpha\/fast-sidekick \| levels=\[low,medium,high\]/);
+      assert.match(
+        text,
+        /beta\/deep-critic \| levels=\[medium,high,xhigh\].*\$unverified\/virtual/,
+      );
+      assert.equal(backendSpawns, 0);
+
+      await assert.rejects(
+        () =>
+          agentTool.execute(
+            "bad-view",
+            { op: "check", view: "models", id: "sa-1" },
+            undefined,
+            undefined,
+            toolCtx,
+          ),
+        /cannot be combined/,
+      );
+
+      // Explicit reasoning_effort="low" on beta/deep-critic (which supports only medium..xhigh)
+      // must fail fast rather than silently clamping low -> medium/high!
+      await assert.rejects(
+        () =>
+          agentTool.execute(
+            "bad-effort",
+            {
+              op: "spawn",
+              prompt: "audit diff",
+              model: "beta/deep-critic",
+              reasoning_effort: "low",
+            },
+            undefined,
+            undefined,
+            toolCtx,
+          ),
+        /does not support reasoning_effort "low"\. Supported levels: medium, high, xhigh/,
+      );
+      assert.equal(backendSpawns, 0);
+    } finally {
+      await hooks.get("session_shutdown")?.({}, ctx);
+      __setSubagentTestBackends(undefined);
+    }
+  });
+});

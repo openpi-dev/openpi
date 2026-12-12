@@ -61,6 +61,8 @@ export interface SpawnTask {
   readonly model?: string;
   /** Thinking level for the child; omitted inherits the parent level. */
   readonly reasoningEffort?: ReasoningEffort;
+  /** True when `reasoning_effort` was explicitly supplied on the spawn call. */
+  readonly explicitReasoningEffort?: boolean;
   /**
    * Agent-type fields, resolved by the tool layer. The backend applies them
    * verbatim; it does not know where they came from.
@@ -100,8 +102,12 @@ export interface SpawnTask {
 
 export interface SubagentMeta {
   readonly backend: BackendName;
+  /** Requested model hint when explicitly supplied or configured by role. */
+  readonly requestedModel?: string;
   /** Display label, e.g. "seal/kimi-k3". */
   readonly modelLabel?: string;
+  /** Effective thinking level applied to the child session. */
+  readonly thinkingLevel?: string;
   /** Context window capacity for utilization display, when known. */
   readonly contextWindow?: number;
   /** Native child identity and file, retained for read-only history. */

@@ -8,7 +8,9 @@ import type { DirectEvidenceBinding } from "./domain.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const DIRECT_EVIDENCE_MAX_BYTES = 16 * 1024;
-const SOURCE_MAX_BYTES = 50 * 1024;
+const SINGLE_PAGE_MAX_BYTES = 64 * 1024;
+export const PAGED_SOURCE_MAX_PAGES = 80;
+export const PAGED_SOURCE_MAX_BYTES = 4 * 1024 * 1024;
 
 export function directEvidenceRef(binding: DirectEvidenceBinding | undefined) {
   return binding?.sealed &&
@@ -89,6 +91,88 @@ function isEvidenceEntry(value: unknown): value is SessionEntry {
   );
 }
 
+interface ReadTruncationMeta {
+  readonly truncated?: boolean;
+  readonly firstLineExceedsLimit?: boolean;
+  readonly outputLines?: number;
+}
+
+async function readPagedLines(options: {
+  readonly ctx: ExtensionToolContext;
+  readonly path: string;
+  readonly signal?: AbortSignal;
+  readonly maxPages?: number;
+  readonly maxBytes?: number;
+  readonly validateFirstLine?: (firstLine: string) => string | undefined;
+}) {
+  const maxPages = options.maxPages ?? PAGED_SOURCE_MAX_PAGES;
+  const maxBytes = options.maxBytes ?? PAGED_SOURCE_MAX_BYTES;
+  const collected: string[] = [];
+  let nextLine = 1;
+  let totalBytes = 0;
+
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+    options.signal?.throwIfAborted();
+    const args =
+      pageIndex === 0
+        ? { path: options.path }
+        : { path: options.path, offset: nextLine };
+    const outcome = await options.ctx.executeTool("read", args, {
+      signal: options.signal,
+    });
+    options.signal?.throwIfAborted();
+    if (outcome.isError) return unavailable("read-denied-or-missing");
+    const details = outcome.result.details as
+      | { truncation?: ReadTruncationMeta }
+      | undefined;
+    const trunc = details?.truncation;
+    const rawText = outcome.result.content
+      .filter((part) => part.type === "text")
+      .map((part) => part.text)
+      .join("\n");
+
+    if (trunc?.firstLineExceedsLimit) {
+      return unavailable("oversized");
+    }
+    let pageLines: string[];
+    if (trunc?.truncated) {
+      if (
+        !Number.isSafeInteger(trunc.outputLines) ||
+        (trunc.outputLines ?? 0) < 1
+      ) {
+        return unavailable("oversized");
+      }
+      pageLines = rawText.split("\n").slice(0, trunc.outputLines);
+    } else {
+      if (Buffer.byteLength(rawText, "utf8") > SINGLE_PAGE_MAX_BYTES) {
+        return unavailable("oversized");
+      }
+      pageLines = rawText.split("\n");
+    }
+
+    const pageJoined = pageLines.join("\n");
+    totalBytes += Buffer.byteLength(pageJoined, "utf8");
+    if (totalBytes > maxBytes) {
+      return unavailable("oversized");
+    }
+
+    if (pageIndex === 0 && options.validateFirstLine) {
+      const firstNonEmpty =
+        pageLines.find((line) => line.trim().length > 0) ?? "";
+      const firstError = options.validateFirstLine(firstNonEmpty);
+      if (firstError) return unavailable(firstError);
+    }
+
+    collected.push(...pageLines);
+    if (!trunc?.truncated) {
+      return { status: "available" as const, lines: collected };
+    }
+    nextLine += trunc.outputLines!;
+  }
+
+  return unavailable("oversized");
+}
+
 /** Resolve only owner records on the active parent branch; never open a Session bypassing tools. */
 export async function queryDirectEvidence(
   ctx: ExtensionToolContext,
@@ -134,42 +218,39 @@ export async function queryDirectEvidence(
       completion: data.completion,
     };
 
-  // The native host records nested read arguments (including paths). Explicit
-  // evidence queries have that disclosure contract; ordinary receipts do not.
-  const read = async (path: string) => {
-    signal?.throwIfAborted();
-    const outcome = await ctx.executeTool("read", { path }, { signal });
-    signal?.throwIfAborted();
-    if (outcome.isError) return unavailable("read-denied-or-missing");
-    const details = outcome.result.details as
-      | {
-          truncation?: { truncated?: boolean; firstLineExceedsLimit?: boolean };
-        }
-      | undefined;
-    const text = outcome.result.content
-      .filter((part) => part.type === "text")
-      .map((part) => part.text)
-      .join("\n");
-    if (
-      details?.truncation?.truncated ||
-      details?.truncation?.firstLineExceedsLimit ||
-      Buffer.byteLength(text) > SOURCE_MAX_BYTES
-    )
-      return unavailable("oversized");
-    return { status: "available" as const, text };
-  };
   if (!binding.sessionPath) return unavailable("missing-session-binding");
-  const source = await read(binding.sessionPath);
+  const source = await readPagedLines({
+    ctx,
+    path: binding.sessionPath,
+    signal,
+    validateFirstLine: (firstLine) => {
+      if (!firstLine) return "invalid-or-oversized-session";
+      try {
+        const header = JSON.parse(firstLine) as {
+          type?: unknown;
+          id?: unknown;
+        };
+        if (header?.type !== "session" || header.id !== binding.sessionId) {
+          return "session-identity-mismatch";
+        }
+        return undefined;
+      } catch {
+        return "invalid-or-oversized-session";
+      }
+    },
+  });
   if (source.status !== "available") return source;
+
   let entries: SessionEntry[];
   try {
-    const lines = source.text
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line));
-    if (lines[0]?.type !== "session" || lines[0].id !== binding.sessionId)
+    const nonEmpty = source.lines.filter((line) => line.trim().length > 0);
+    const parsedLines = nonEmpty.map((line) => JSON.parse(line));
+    if (
+      parsedLines[0]?.type !== "session" ||
+      parsedLines[0].id !== binding.sessionId
+    )
       return unavailable("session-identity-mismatch");
-    const parsed: unknown[] = lines.slice(1);
+    const parsed: unknown[] = parsedLines.slice(1);
     if (!parsed.every(isEvidenceEntry)) return unavailable("invalid-session");
     entries = parsed;
   } catch {
@@ -208,15 +289,20 @@ export async function queryDirectEvidence(
           ? "failed-persistence"
           : "not-run",
       );
-    const artifact = await read(binding.structured.path);
+    const artifact = await readPagedLines({
+      ctx,
+      path: binding.structured.path,
+      signal,
+    });
     if (artifact.status !== "available") return artifact;
+    const artifactText = artifact.lines.join("\n");
     // Native read may remove the trailing newline; the artifact writer stores JSON exactly.
     if (
-      createHash("sha256").update(artifact.text).digest("hex") !==
+      createHash("sha256").update(artifactText).digest("hex") !==
       binding.structured.digest
     )
       return unavailable("artifact-identity-mismatch");
-    text = artifact.text;
+    text = artifactText;
   } else if (query.evidence === "final") {
     const final = run.find((entry) => entry.id === binding.finalEntryId);
     if (

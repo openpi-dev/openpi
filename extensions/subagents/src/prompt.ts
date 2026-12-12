@@ -216,6 +216,11 @@ export function createAgentToolSurface(agentTypes: readonly AgentType[]) {
           type: "string",
         }),
       ),
+      view: Type.Optional(
+        Type.Enum(["models"] as const, {
+          type: "string",
+        }),
+      ),
       offset: Type.Optional(Type.Integer({ minimum: 0 })),
     }),
   };

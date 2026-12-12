@@ -13,7 +13,13 @@
  */
 
 import { createHash } from "node:crypto";
-import type { AssistantMessage, Message, Model } from "@earendil-works/pi-ai";
+import {
+  type AssistantMessage,
+  clampThinkingLevel,
+  getSupportedThinkingLevels,
+  type Message,
+  type Model,
+} from "@earendil-works/pi-ai";
 import type {
   AgentSession,
   AgentSessionEvent,
@@ -177,6 +183,14 @@ const makePiSession = (
         resolveAgentModel(registry, task.model, task.parent.inheritedModel),
       catch: (error) => new SpawnError({ message: boundedError(error) }),
     });
+    if (task.explicitReasoningEffort && task.reasoningEffort && model) {
+      const supported = getSupportedThinkingLevels(model);
+      if (!supported.includes(task.reasoningEffort)) {
+        return yield* new SpawnError({
+          message: `Model "${model.provider}/${model.id}" does not support reasoning_effort "${task.reasoningEffort}". Supported levels: ${supported.join(", ")}.`,
+        });
+      }
+    }
     // pi's thinking levels ARE the shared reasoning-effort scale.
     const thinkingLevel = (task.reasoningEffort ??
       task.parent.inheritedThinkingLevel) as ThinkingLevel | undefined;
@@ -342,9 +356,26 @@ const makePiSession = (
 
     const currentMeta = (): SubagentMeta => {
       const m = activeModel();
+      const last = lastAssistantMessage(session);
+      const observedLabel =
+        last &&
+        (!session.model ||
+          (last.provider === session.model.provider &&
+            last.model === session.model.id))
+          ? `${last.provider}/${last.responseModel ?? last.model}`
+          : m
+            ? `${m.provider}/${m.id}`
+            : undefined;
+      const effectiveThinking =
+        (session as { thinkingLevel?: string }).thinkingLevel ??
+        (m && thinkingLevel
+          ? clampThinkingLevel(m, thinkingLevel)
+          : thinkingLevel);
       return {
         backend: "pi",
-        modelLabel: m ? `${m.provider}/${m.id}` : undefined,
+        ...(task.model ? { requestedModel: task.model } : {}),
+        modelLabel: observedLabel,
+        ...(effectiveThinking ? { thinkingLevel: effectiveThinking } : {}),
         contextWindow: m?.contextWindow,
         sessionId: session.sessionManager.getSessionId?.(),
         sessionFilePath: session.sessionFile,

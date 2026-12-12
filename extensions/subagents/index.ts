@@ -54,6 +54,10 @@ import {
   delegationCompletionText,
   type DelegationCompletion,
 } from "../shared/delegation-completion.ts";
+import {
+  buildModelPalette,
+  formatModelPalette,
+} from "../shared/model-palette.ts";
 import { subagentCompletion } from "./src/completion.ts";
 import { queryDirectEvidence } from "./src/evidence.ts";
 import {
@@ -240,8 +244,13 @@ interface BtwResultData {
 }
 
 function describeSubagent(snap: SubagentSnapshot) {
+  const modelDisplay = snap.meta.modelLabel
+    ? snap.meta.thinkingLevel && snap.meta.thinkingLevel !== "off"
+      ? `${snap.meta.modelLabel} · ${snap.meta.thinkingLevel}`
+      : snap.meta.modelLabel
+    : "?";
   const details = [
-    `${snap.backend}: ${snap.meta.modelLabel ?? "?"}`,
+    `${snap.backend}: ${modelDisplay}`,
     formatContextUtilization(snap.usage),
     formatSubagentSpend(snap.spend),
     formatElapsed(snap),
@@ -1177,6 +1186,12 @@ export default function (
     promptSnippet: SUBAGENT_SPAWN_PROMPT_SNIPPET,
     promptGuidelines: SUBAGENT_SPAWN_PROMPT_GUIDELINES,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      if (params.view !== undefined && params.op !== "check") {
+        throw new Error(
+          'view is only supported with op: "check" (e.g. agent({ op: "check", view: "models" })).',
+        );
+      }
+
       if (params.op === "spawn") {
         if (!params.prompt || !params.prompt.trim()) {
           throw new Error("agent spawn requires a non-empty prompt.");
@@ -1249,6 +1264,9 @@ export default function (
           model,
           reasoningEffort:
             params.reasoning_effort ?? agentType?.reasoningEffort,
+          ...(params.reasoning_effort !== undefined
+            ? { explicitReasoningEffort: true }
+            : {}),
           ...(agentType?.body ? { appendSystemPrompt: [agentType.body] } : {}),
           tools: childTools,
           toolSources,
@@ -1594,6 +1612,35 @@ export default function (
       }
 
       // op === "check"
+      if (params.view === "models") {
+        if (
+          params.id !== undefined ||
+          params.generation !== undefined ||
+          params.evidence !== undefined
+        ) {
+          throw new Error(
+            'view: "models" cannot be combined with id, generation, or evidence; pass optional offset only.',
+          );
+        }
+        const availableModels = ctx.modelRegistry?.getAvailable?.() ?? [];
+        const palette = buildModelPalette({
+          availableModels,
+          currentModel: ctx.model
+            ? { provider: ctx.model.provider, id: ctx.model.id }
+            : undefined,
+          currentThinkingLevel: pi.getThinkingLevel(),
+          roleModels: loadSetupConfig().subagents.roleModels,
+          offset: params.offset,
+        });
+        return {
+          content: [{ type: "text", text: formatModelPalette(palette) }],
+          details: {
+            op: "check" as const,
+            view: "models" as const,
+            ...palette,
+          },
+        };
+      }
       if (params.id === undefined) {
         if (
           params.generation !== undefined ||

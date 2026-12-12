@@ -1084,7 +1084,24 @@ export default function openPiSetup(pi: ExtensionAPI) {
             roleModels: applySubagentRoleModelUpdates(
               current.subagents.roleModels,
               params.subagent_role_models,
-              (provider, modelId) => ctx.modelRegistry.find(provider, modelId),
+              (provider, modelId) => {
+                const found = ctx.modelRegistry.find(provider, modelId);
+                if (!found) return undefined;
+                const available = ctx.modelRegistry.getAvailable?.();
+                if (
+                  Array.isArray(available) &&
+                  !available.some(
+                    (candidate) =>
+                      candidate.provider === found.provider &&
+                      candidate.id === found.id,
+                  )
+                ) {
+                  throw new Error(
+                    `Unavailable configured subagent role model: ${found.provider}/${found.id} (provider credentials are not configured).`,
+                  );
+                }
+                return found;
+              },
             ),
           },
         };
