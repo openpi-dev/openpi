@@ -4,9 +4,11 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_SETUP_CONFIG } from "../../../extensions/shared/setup-config.ts";
 import workflows from "../../../extensions/workflows/index.ts";
 
-test("session start keeps the complete workflow capability group stable", () => {
+test("session start hides workflow tools by default and exposes them when enabled in setup", () => {
+  let enabled = false;
   let active = ["read", "third_party_tool"];
   const registered: string[] = [];
   let sessionStart:
@@ -30,9 +32,14 @@ test("session start keeps the complete workflow capability group stable", () => 
     registerMessageRenderer() {},
   } as unknown as ExtensionAPI;
 
-  workflows(pi);
+  workflows(pi, {
+    loadConfig: () => ({
+      ...DEFAULT_SETUP_CONFIG,
+      workflows: { ...DEFAULT_SETUP_CONFIG.workflows, enabled },
+    }),
+  });
   assert.ok(sessionStart);
-  sessionStart({}, {
+  const ctx = {
     cwd: process.cwd(),
     hasUI: false,
     mode: "print",
@@ -46,13 +53,19 @@ test("session start keeps the complete workflow capability group stable", () => 
       setStatus() {},
       setWidget() {},
     },
-  } as unknown as ExtensionContext);
+  } as unknown as ExtensionContext;
+
+  sessionStart({}, ctx);
 
   assert.deepEqual(registered, [
     "workflow",
     "workflow_stop",
     "workflow_status",
   ]);
+  assert.deepEqual(active, ["read", "third_party_tool"]);
+
+  enabled = true;
+  sessionStart({}, ctx);
   assert.deepEqual(active, [
     "read",
     "third_party_tool",

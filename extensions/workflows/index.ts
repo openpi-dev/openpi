@@ -815,6 +815,8 @@ function runDetailText(
 export interface WorkflowExtensionOptions {
   /** Test/configuration seam for the settled session-memory projection. */
   readonly settledRetention?: WorkflowSettledRunRetentionOptions;
+  /** Test/configuration seam for reading setup preferences. */
+  readonly loadConfig?: typeof loadSetupConfig;
 }
 
 const WORKFLOW_DELIVERY_DETAILS_MAX_BYTES = 128 * 1024;
@@ -823,6 +825,7 @@ export default function workflows(
   pi: ExtensionAPI,
   options: WorkflowExtensionOptions = {},
 ) {
+  const readConfig = options.loadConfig ?? loadSetupConfig;
   /** Live background runs, for /workflows and shutdown cleanup. */
   const activeRuns = new Map<string, ActiveWorkflowRunLifecycle>();
   let unregisterWebCapability: (() => void) | undefined;
@@ -832,10 +835,20 @@ export default function workflows(
     new Map(
       [...activeRuns].map(([runId, run]) => [runId, run.details] as const),
     );
+  const syncWorkflowToolFamily = () =>
+    patchOwnedTools(
+      pi,
+      "workflows",
+      readConfig().workflows.enabled
+        ? { enable: OPENPI_TOOL_SURFACE.workflows.boundary }
+        : { disable: OPENPI_TOOL_SURFACE.workflows.boundary },
+    );
   if (pi.events) {
     onSetupApply(pi, () => {
+      const config = readConfig();
+      syncWorkflowToolFamily();
       admission?.configure({
-        maxActive: loadSetupConfig().childExecutions.maxActive,
+        maxActive: config.childExecutions.maxActive,
       });
     });
   }
@@ -846,10 +859,6 @@ export default function workflows(
   const dashboardDetails = () => activeDetails();
   const dashboardRetainedDetails = () =>
     new Map<string, WorkflowDetails>(settledRuns.entriesArray());
-  const registerStableToolFamily = () =>
-    patchOwnedTools(pi, "workflows", {
-      enable: OPENPI_TOOL_SURFACE.workflows.resident,
-    });
   const stripState = new WorkflowStripState();
   const statusWriter = createStatusWriter("workflows");
   const widgetKey = "workflow-navigation";
@@ -1179,7 +1188,7 @@ export default function workflows(
         return undefined;
       },
     });
-    registerStableToolFamily();
+    syncWorkflowToolFamily();
     if (ctx.hasUI) lastContext = ctx;
     agentTypes = loadAgentTypes({
       agentDir: getAgentDir(),

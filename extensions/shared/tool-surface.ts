@@ -22,8 +22,8 @@ export const OPENPI_TOOL_SURFACE = {
     boundary: [],
   },
   workflows: {
-    resident: ["workflow", "workflow_stop", "workflow_status"],
-    boundary: [],
+    resident: [],
+    boundary: ["workflow", "workflow_stop", "workflow_status"],
   },
   gitRead: {
     resident: [],

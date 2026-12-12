@@ -159,19 +159,13 @@ test("frozen surface: runtime events never change the request tools or system pr
     responses: [
       // Turn 1: baseline plain turn.
       () => fauxAssistantMessage("Baseline answer."),
-      // Turn 2: model calls workflow_status (a resident tool result).
+      // Turn 2: model calls subagent_check with an unknown id (a resident tool result).
       () =>
         fauxAssistantMessage(
-          [
-            fauxToolCall(
-              "workflow_status",
-              { runId: "wf_none" },
-              { id: "wf-1" },
-            ),
-          ],
+          [fauxToolCall("subagent_check", { id: "sa-none" }, { id: "sa-1" })],
           { stopReason: "toolUse" },
         ),
-      () => fauxAssistantMessage("No workflows are running."),
+      () => fauxAssistantMessage("No such subagent is running."),
       // Turn 3: model calls subagent_check without an id (the list path); a
       // tool result must not churn tools either.
       () =>
@@ -207,7 +201,7 @@ test("frozen surface: runtime events never change the request tools or system pr
     await session.waitForIdle();
 
     // Non-boundary event 2: a turn that invokes a resident tool.
-    await session.prompt("check the status of workflow wf_none");
+    await session.prompt("check the status of subagent sa-none");
     await session.waitForIdle();
 
     // Non-boundary event 3: a turn whose tool call returns a result.
@@ -362,7 +356,7 @@ test("resident OpenPI tool budget stays inside the measured bound", {
       `resident OpenPI surface: ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools, wire-only ${wireChars} chars (${breakdown.join(", ")})`,
     );
     // Measured budget; ceiling keeps ~10% headroom for schema text drift.
-    const RESIDENT_BUDGET_CHARS = 7300;
+    const RESIDENT_BUDGET_CHARS = 5100;
     assert.ok(
       chars <= RESIDENT_BUDGET_CHARS,
       `resident OpenPI surface is ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools (${breakdown.join(", ")})`,
