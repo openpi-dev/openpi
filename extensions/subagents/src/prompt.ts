@@ -175,7 +175,7 @@ export const SUBAGENT_SPAWN_PROMPT_SNIPPET =
 
 /** Guides the parent model to delegate standalone tasks and avoid unnecessary blocking waits. */
 export const SUBAGENT_SPAWN_PROMPT_GUIDELINES = [
-  "Use direct tools for <15-file work (except snapshot trials or cross-model reviewer); don't redo delegated work. In TUI, end your turn if idle (never poll or wait because a later step depends on it).",
+  "Use direct tools for <15-file work (except snapshot trials or cross-model reviewer); reuse settled subagents via send to keep warm cache, and don't redo delegated work. In TUI, end your turn if idle (never poll or wait because a later step depends on it).",
 ];
 
 /** Model-facing schema descriptions for agent task and execution options. */

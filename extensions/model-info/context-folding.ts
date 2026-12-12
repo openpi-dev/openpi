@@ -10,6 +10,7 @@ import {
   EDIT_DIAGNOSTIC_MARKER,
 } from "./edit-diagnostics.ts";
 import {
+  persistOffloadedToolOutput,
   PROJECTED_OUTPUT_MARKER,
   projectTurn0ShellOutput,
   RESCUED_HEAD_MARKER,
@@ -154,7 +155,7 @@ function collapseUnquotedWhitespace(input: string) {
 
 export function normalizeCommandKey(
   command: unknown,
-  shellToolName: "bash" | "powershell" = "bash",
+  shellToolName: "bash" | "powershell" | "codemode" = "bash",
 ) {
   if (typeof command !== "string") return null;
   let body = command.trim();
@@ -193,6 +194,12 @@ function extractToolCallSignature(
     return {
       toolName,
       key: normalizeCommandKey(record.command, toolName),
+    };
+  }
+  if (toolName === "codemode") {
+    return {
+      toolName,
+      key: normalizeCommandKey(record.code, "codemode"),
     };
   }
   if (toolName === "read") {
@@ -237,7 +244,11 @@ export function buildFoldedToolResultText(
   entryId: string,
   resolvedBySuccess = false,
   underContextPressure = false,
+  fullOutputPath?: string,
 ): string {
+  const pathNote = fullOutputPath
+    ? `; full output: ${fullOutputPath} (inspect via read/grep)`
+    : "";
   const qualifier = resolvedBySuccess
     ? `earlier failing ${toolName} output (a later run of the same command completed without error)`
     : underContextPressure
@@ -251,13 +262,13 @@ export function buildFoldedToolResultText(
       0,
       rawText.length - headSlice.length - tailSlice.length,
     );
-    return `${headSlice}\n${FOLDED_OUTPUT_MARKER}${formatKiB(omittedChars)} of ${qualifier}; raw output preserved in session entry ${entryId} ...]\n${tailSlice}`;
+    return `${headSlice}\n${FOLDED_OUTPUT_MARKER}${formatKiB(omittedChars)} of ${qualifier}${pathNote}; raw output preserved in session entry ${entryId} ...]\n${tailSlice}`;
   }
 
   const head = lines.slice(0, HEAD_LINES).join("\n").slice(0, 480);
   const tail = lines.slice(-TAIL_LINES).join("\n").slice(-880);
   const omittedLines = Math.max(1, lines.length - HEAD_LINES - TAIL_LINES);
-  const banner = `${FOLDED_OUTPUT_MARKER}${omittedLines} lines (${formatKiB(rawText.length)}) of ${qualifier}; raw output preserved in session entry ${entryId} ...]`;
+  const banner = `${FOLDED_OUTPUT_MARKER}${omittedLines} lines (${formatKiB(rawText.length)}) of ${qualifier}${pathNote}; raw output preserved in session entry ${entryId} ...]`;
   const combined = `${head}\n${banner}\n${tail}`;
   return combined.length <= MAX_FOLDED_CHARS
     ? combined
@@ -419,6 +430,8 @@ export function planTurnEndContextFolding(options: {
   readonly turn0ShellObservations?: ReadonlyMap<string, Turn0ShellObservation>;
   readonly turn0FailedEdits?: ReadonlyMap<string, Turn0EditFailureObservation>;
   readonly cwd?: string;
+  readonly offloadRootDir?: string;
+  readonly sessionScope?: string;
   readonly contextTokens?: number | null;
   readonly contextWindow?: number;
   readonly reserveTokens?: number;
@@ -432,6 +445,8 @@ export function planTurnEndContextFolding(options: {
     turn0ShellObservations,
     turn0FailedEdits,
     cwd,
+    offloadRootDir,
+    sessionScope,
   } = options;
   if (contextEntries.length === 0) {
     return {
@@ -507,7 +522,11 @@ export function planTurnEndContextFolding(options: {
     if (!sig?.key) continue;
     if (!msg.isError) {
       currentSuccessKeys.add(sig.key);
-    } else if (sig.toolName === "bash" || sig.toolName === "powershell") {
+    } else if (
+      sig.toolName === "bash" ||
+      sig.toolName === "powershell" ||
+      sig.toolName === "codemode"
+    ) {
       currentErrorShellKeys.add(sig.key);
     }
   }
@@ -575,16 +594,39 @@ export function planTurnEndContextFolding(options: {
       if (msg.role === "toolResult") {
         const sig = entryCallSignatures[i];
         const toolName = msg.toolName ?? sig?.toolName;
-        if (toolName === "bash" || toolName === "powershell") {
+        if (
+          toolName === "bash" ||
+          toolName === "powershell" ||
+          toolName === "codemode"
+        ) {
           const observation = turn0ShellObservations?.get(msg.toolCallId) ?? {
             isError: Boolean(msg.isError),
           };
-          const projectedTurn0 = projectTurn0ShellOutput({
+          const probe = projectTurn0ShellOutput({
             rawText,
             toolName,
             entryId,
             observation,
           });
+          const offloadPath =
+            probe && !observation.fullOutputPath && offloadRootDir
+              ? persistOffloadedToolOutput({
+                  rootDir: offloadRootDir,
+                  sessionScope,
+                  entryId,
+                  rawText,
+                })
+              : observation.fullOutputPath;
+          const projectedTurn0 =
+            probe && offloadPath && offloadPath !== observation.fullOutputPath
+              ? projectTurn0ShellOutput({
+                  rawText,
+                  toolName,
+                  entryId,
+                  observation,
+                  fullOutputPath: offloadPath,
+                })
+              : probe;
           const rescued =
             observation.rescuedHeadBlock &&
             !rawText.includes(RESCUED_HEAD_MARKER)
@@ -691,6 +733,7 @@ export function planTurnEndContextFolding(options: {
     if (
       toolName !== "bash" &&
       toolName !== "powershell" &&
+      toolName !== "codemode" &&
       toolName !== "read"
     ) {
       continue;
@@ -716,17 +759,30 @@ export function planTurnEndContextFolding(options: {
     const turnsAgo = totalAssistantTurns - entryAssistantTurnIndex[i]!;
     const staleHeavy =
       !superseded &&
-      (toolName === "bash" || toolName === "powershell") &&
+      (toolName === "bash" ||
+        toolName === "powershell" ||
+        toolName === "codemode") &&
       turnsAgo >= MIN_STALE_ASSISTANT_TURNS_AGO &&
       rawText.length >= MIN_STALE_BATCH_ENTRY_CHARS;
 
     if (!superseded && !staleHeavy) continue;
 
+    const histOffloadPath =
+      toolName !== "read" && offloadRootDir
+        ? persistOffloadedToolOutput({
+            rootDir: offloadRootDir,
+            sessionScope,
+            entryId,
+            rawText,
+          })
+        : undefined;
     const foldedText = buildFoldedToolResultText(
       rawText,
       toolName,
       entryId,
       resolvedErrorToSuccess,
+      false,
+      histOffloadPath,
     );
     const savedChars = rawText.length - foldedText.length;
     if (savedChars < 4_096) continue;
@@ -870,6 +926,7 @@ export function planTurnEndContextFolding(options: {
         if (
           toolName !== "bash" &&
           toolName !== "powershell" &&
+          toolName !== "codemode" &&
           toolName !== "read"
         ) {
           continue;
@@ -884,12 +941,22 @@ export function planTurnEndContextFolding(options: {
         ) {
           continue;
         }
+        const pressOffloadPath =
+          toolName !== "read" && offloadRootDir
+            ? persistOffloadedToolOutput({
+                rootDir: offloadRootDir,
+                sessionScope,
+                entryId,
+                rawText,
+              })
+            : undefined;
         const foldedText = buildFoldedToolResultText(
           rawText,
           toolName,
           entryId,
           false,
           true,
+          pressOffloadPath,
         );
         const savedChars = rawText.length - foldedText.length;
         if (savedChars < 3_072) continue;

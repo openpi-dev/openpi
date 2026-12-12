@@ -85,6 +85,7 @@ export const RETIRED_OPENPI_TOOL_NAMES = new Set<string>([
   "get_goal",
   "create_goal",
   "update_goal",
+  "context_fold",
 ]);
 
 /**
@@ -608,8 +609,6 @@ export const CHILD_EXCLUDED_TOOL_NAMES = [
   "openpi_browser",
   // subagents — children cannot spawn/observe more agents
   "agent",
-  // context-fold — parent-owned milestone context management
-  "context_fold",
   // workflows — children cannot recursively orchestrate or manage runs
   "workflow",
   "workflow_stop",

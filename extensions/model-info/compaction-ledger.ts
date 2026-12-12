@@ -53,7 +53,10 @@ interface RecallableFoldedItem {
   readonly entryId: string;
   readonly toolName: string;
   readonly label: string;
+  readonly offloadPath?: string;
 }
+
+const OFFLOAD_PATH_RE = /; full output: ([^\n;]+?) \(inspect via read\/grep\)/u;
 
 interface SubagentHandoffRecord {
   readonly id: string;
@@ -370,10 +373,14 @@ export function buildCompactionLedger(options: {
         ) {
           const meta = entryById.get(entry.targetId);
           if (meta) {
+            const offloadMatch = OFFLOAD_PATH_RE.exec(repText);
             foldedMap.set(entry.targetId, {
               entryId: entry.targetId,
               toolName: meta.toolName,
               label: meta.label,
+              ...(offloadMatch?.[1]
+                ? { offloadPath: offloadMatch[1].trim() }
+                : {}),
             });
           }
         } else {
@@ -466,11 +473,13 @@ export function buildCompactionLedger(options: {
 
   const recallable = [...foldedMap.values()].slice(-8);
   if (recallable.length > 0) {
-    const refs = recallable.map(
-      (item) => `${item.entryId}(${item.toolName}:${item.label})`,
+    const refs = recallable.map((item) =>
+      item.offloadPath
+        ? `${item.entryId}(${item.toolName}:${item.label} -> ${item.offloadPath})`
+        : `${item.entryId}(${item.toolName}:${item.label})`,
     );
     observedLines.push(
-      `- recallable_entries: ${refs.join(", ")} (use \`context_fold({ recall_entry_id })\`)`,
+      `- folded_outputs: ${refs.join(", ")} (inspect workspace files or offloaded logs via \`read\`/\`grep\`)`,
     );
   }
 

@@ -1,3 +1,7 @@
+import { randomBytes } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+
 export const PROJECTED_OUTPUT_MARKER = "[projected ";
 export const GROUPED_LINES_MARKER = "[... grouped ";
 export const RESCUED_HEAD_MARKER =
@@ -5,6 +9,70 @@ export const RESCUED_HEAD_MARKER =
 export const MIN_TURN0_PROJECTION_CHARS = 12_288; // 12 KiB
 export const MIN_TURN0_SAVED_CHARS = 6_144; // 6 KiB minimum savings
 export const MAX_TURN0_PROJECTED_RATIO = 0.65;
+
+const MAX_OFFLOADED_LOG_FILES = 64;
+const MAX_OFFLOADED_LOG_BYTES = 2 * 1024 * 1024;
+
+export function persistOffloadedToolOutput(options: {
+  readonly rootDir: string;
+  readonly sessionScope?: string;
+  readonly entryId: string;
+  readonly rawText: string;
+}): string | undefined {
+  try {
+    const dir = path.join(options.rootDir, "cache", "openpi", "offloaded-logs");
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const safeScope = (options.sessionScope ?? "session")
+      .replace(/[^A-Za-z0-9_-]+/g, "")
+      .slice(0, 16);
+    const safeEntry = options.entryId
+      .replace(/[^A-Za-z0-9_-]+/g, "")
+      .slice(0, 24);
+    const target = path.join(
+      dir,
+      `${safeScope || "s"}-${safeEntry || "e"}.log`,
+    );
+    if (!fs.existsSync(target)) {
+      const payload =
+        Buffer.byteLength(options.rawText, "utf8") > MAX_OFFLOADED_LOG_BYTES
+          ? options.rawText.slice(0, MAX_OFFLOADED_LOG_BYTES)
+          : options.rawText;
+      const tmp = `${target}.tmp-${randomBytes(4).toString("hex")}`;
+      fs.writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600 });
+      fs.renameSync(tmp, target);
+
+      const entries = fs
+        .readdirSync(dir)
+        .filter((f) => f.endsWith(".log") && !f.includes(".tmp-"));
+      if (entries.length > MAX_OFFLOADED_LOG_FILES) {
+        const withMtime = entries
+          .map((name) => {
+            const full = path.join(dir, name);
+            try {
+              return { full, mtimeMs: fs.statSync(full).mtimeMs };
+            } catch {
+              return { full, mtimeMs: 0 };
+            }
+          })
+          .sort((a, b) => a.mtimeMs - b.mtimeMs);
+        const toDelete = withMtime.slice(
+          0,
+          entries.length - MAX_OFFLOADED_LOG_FILES,
+        );
+        for (const item of toDelete) {
+          try {
+            fs.rmSync(item.full, { force: true });
+          } catch {
+            // Best-effort cache eviction
+          }
+        }
+      }
+    }
+    return target;
+  } catch {
+    return undefined;
+  }
+}
 
 const HEAD_PROTECTED_LINES = 16;
 const TAIL_PROTECTED_LINES = 24;
@@ -62,6 +130,7 @@ export interface Turn0ShellObservation {
   readonly isError: boolean;
   readonly exitCode?: number;
   readonly rescuedHeadBlock?: string;
+  readonly fullOutputPath?: string;
 }
 
 const MAX_RESCUED_LINES = 24;
@@ -380,9 +449,10 @@ export interface Turn0ProjectionResult {
  */
 export function projectTurn0ShellOutput(options: {
   readonly rawText: string;
-  readonly toolName: "bash" | "powershell";
+  readonly toolName: "bash" | "powershell" | "codemode";
   readonly entryId: string;
   readonly observation?: Turn0ShellObservation;
+  readonly fullOutputPath?: string;
 }): Turn0ProjectionResult | null {
   const { rawText, toolName, entryId, observation } = options;
   if (
@@ -537,10 +607,14 @@ export function projectTurn0ShellOutput(options: {
         ? "error"
         : "ok";
 
+  const offloadPath = options.fullOutputPath ?? observation?.fullOutputPath;
+  const pathNote = offloadPath
+    ? `; full output: ${offloadPath} (inspect via read/grep)`
+    : "";
   const body = outputLines.join("\n");
-  const provisionalFooter = `\n${PROJECTED_OUTPUT_MARKER}${toolName} output · ${statusTag} · ${groupedLineCount} repetitive lines grouped (${formatKiB(rawText.length)} -> 0.0 KiB); raw output in session entry ${entryId}]`;
+  const provisionalFooter = `\n${PROJECTED_OUTPUT_MARKER}${toolName} output · ${statusTag} · ${groupedLineCount} repetitive lines grouped (${formatKiB(rawText.length)} -> 0.0 KiB)${pathNote}; raw output in session entry ${entryId}]`;
   const projectedApproxBytes = body.length + provisionalFooter.length;
-  const footer = `${PROJECTED_OUTPUT_MARKER}${toolName} output · ${statusTag} · ${groupedLineCount} repetitive lines grouped (${formatKiB(rawText.length)} -> ${formatKiB(projectedApproxBytes)}); raw output in session entry ${entryId}]`;
+  const footer = `${PROJECTED_OUTPUT_MARKER}${toolName} output · ${statusTag} · ${groupedLineCount} repetitive lines grouped (${formatKiB(rawText.length)} -> ${formatKiB(projectedApproxBytes)})${pathNote}; raw output in session entry ${entryId}]`;
   const projectedText = `${body}\n${footer}`;
 
   const savedChars = rawText.length - projectedText.length;

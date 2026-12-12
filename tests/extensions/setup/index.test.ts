@@ -46,6 +46,7 @@ const {
   buildSetupSuccessText,
   CONFIGURE_MY_PI_SETUP_TOOL_NAME,
   SUBAGENT_ROLE_MODELS_SCHEMA,
+  summarizeAvailableFusionPairings,
 } = await import("../../../extensions/setup/index.ts");
 const { SETUP_CONFIG_PATH, loadSetupConfig } = await import(
   "../../../extensions/shared/setup-config.ts"
@@ -1622,6 +1623,47 @@ test("builds a focused review prompt when configuration already exists", () => {
   assert.match(message, /available only for this setup run/i);
   assert.match(message, /\/openpi-setup <request>/);
   assert.doesNotMatch(message, /This is the first setup/);
+});
+
+test("summarizeAvailableFusionPairings detects fast explorer and cross-provider blind-review candidates from user's own models without hardcoding defaults", () => {
+  const summary = summarizeAvailableFusionPairings({
+    currentModel: { provider: "openai-codex", id: "gpt-6.1-terra" },
+    availableModels: [
+      {
+        provider: "openai-codex",
+        id: "gpt-6.1-terra",
+        reasoning: true,
+        cost: { input: 2, output: 10 },
+      },
+      {
+        provider: "openai-codex",
+        id: "gpt-6.1-mini",
+        reasoning: true,
+        cost: { input: 0.25, output: 1.5 },
+      },
+      {
+        provider: "anthropic",
+        id: "claude-opus-4-6",
+        reasoning: true,
+        cost: { input: 5, output: 25 },
+      },
+    ],
+  });
+  assert.match(summary, /Available authenticated models \(3\)/);
+  assert.match(summary, /fast explorer -> openai-codex\/gpt-6\.1-mini/);
+  assert.match(
+    summary,
+    /cross-provider blind reviewer\/advisor -> anthropic\/claude-opus-4-6/,
+  );
+
+  const guided = buildInteractiveSetupPrompt({
+    currentConfiguration: "Agent role models: inherit",
+    currentModel: "openai-codex/gpt-6.1-terra",
+    currentThinking: "high",
+    savedConfigExists: false,
+    availableFusionSummary: summary,
+  }).join("\n");
+  assert.match(guided, /Detected Fusion pairing candidates/);
 });
 
 function assertBoundedConfigurationPath(message: string, detail: string) {

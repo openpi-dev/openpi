@@ -50,7 +50,6 @@ const extensionPath = (name: string) =>
 const OPENPI_EXTENSION_PATHS = [
   "ask-user",
   "browser",
-  "context-fold",
   "setup",
   "subagents",
   "workflows",
@@ -342,8 +341,9 @@ test("resident OpenPI tool budget stays inside the measured bound", {
     t.diagnostic(
       `resident OpenPI surface: ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools, wire-only ${wireChars} chars (${breakdown.join(", ")})`,
     );
-    // Unified Fusion surface across 2 resident tools (`agent` + `context_fold`) stays <38% of main's 6,626 chars.
-    const RESIDENT_BUDGET_CHARS = 2500;
+    // Single-Tool OpenPI surface (`agent` ONLY!) stays <= 1,950 chars (-71% vs main's 6,626 chars).
+    assert.deepEqual(RESIDENT_OPENPI_TOOLS, ["agent"]);
+    const RESIDENT_BUDGET_CHARS = 1950;
     assert.ok(
       chars <= RESIDENT_BUDGET_CHARS,
       `resident OpenPI surface is ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools (${breakdown.join(", ")})`,

@@ -2,6 +2,7 @@ import * as path from "node:path";
 import {
   type ExtensionAPI,
   type ExtensionContext,
+  getAgentDir,
   getPackageDir,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -14,6 +15,7 @@ import {
   MODEL_INFO_CHANNEL,
   REFRESH_CHANNEL,
 } from "../shared/dashboard-state.ts";
+import { loadSetupConfig } from "../shared/setup-config.ts";
 import { createSessionMetricsTracker } from "./session-metrics.ts";
 import {
   createResourceMeterTracker,
@@ -33,6 +35,10 @@ import {
   extractShellExitCode,
   STALE_VERIFICATION_CUSTOM_TYPE,
 } from "./verification-guard.ts";
+import {
+  createThrashSensorTracker,
+  THRASH_SENSOR_CUSTOM_TYPE,
+} from "./thrash-sensor.ts";
 import {
   CACHE_DIAGNOSTICS_CHANNEL,
   createCacheDiagnosticsTracker,
@@ -71,6 +77,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   const cacheDiagnostics = createCacheDiagnosticsTracker();
   const resourceMeter = createResourceMeterTracker();
   const staleVerification = createStaleVerificationTracker();
+  const thrashSensor = createThrashSensorTracker();
   const turn0ShellObservations = new Map<string, Turn0ShellObservation>();
   const turn0FailedEdits = new Map<string, Turn0EditFailureObservation>();
   let runStartedAt: number | null = null;
@@ -130,6 +137,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     cacheDiagnostics.reset();
     resourceMeter.reset();
     staleVerification.reset();
+    thrashSensor.reset();
     turn0ShellObservations.clear();
     turn0FailedEdits.clear();
     runStartedAt = null;
@@ -169,6 +177,7 @@ export default function modelInfo(pi: ExtensionAPI) {
 
   pi.on("before_agent_start", (event, ctx) => {
     staleVerification.reset();
+    thrashSensor.reset();
     if (
       isBoundChildSessionManager(ctx.sessionManager) &&
       event.systemPromptOptions &&
@@ -309,18 +318,27 @@ export default function modelInfo(pi: ExtensionAPI) {
     refresh(ctx);
   });
 
-  pi.on("tool_call", (event) => {
+  pi.on("tool_call", (event, ctx) => {
     staleVerification.observeToolCall(event);
+    thrashSensor.observeToolCall(event, ctx?.cwd);
     return undefined;
   });
 
   pi.on("tool_result", (event, ctx) => {
     staleVerification.observeToolResult(event);
-    // Observe shell and failed-edit metadata read-only; never mutate tool_result directly
+    thrashSensor.observeToolResult(event);
+    // Observe shell/codemode and failed-edit metadata read-only; never mutate tool_result directly
     // so structuredContent (e.g. codemode), TUI renderers/edit.js deduplication, and raw JSONL remain intact.
-    if (event.toolName === "bash" || event.toolName === "powershell") {
+    if (
+      event.toolName === "bash" ||
+      event.toolName === "powershell" ||
+      event.toolName === "codemode"
+    ) {
       const exitCode = extractShellExitCode(event);
       let rescuedHeadBlock: string | undefined;
+      const fullOutputPath = (
+        event.details as { fullOutputPath?: string } | undefined
+      )?.fullOutputPath;
       if (event.parentToolCallId === undefined) {
         const trunc = (
           event.details as
@@ -335,9 +353,6 @@ export default function modelInfo(pi: ExtensionAPI) {
               }
             | undefined
         )?.truncation;
-        const fullOutputPath = (
-          event.details as { fullOutputPath?: string } | undefined
-        )?.fullOutputPath;
         const structured = event.structuredContent as
           | { output?: unknown; truncated?: unknown }
           | undefined;
@@ -362,6 +377,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         isError: Boolean(event.isError),
         ...(exitCode !== undefined ? { exitCode } : {}),
         ...(rescuedHeadBlock ? { rescuedHeadBlock } : {}),
+        ...(fullOutputPath ? { fullOutputPath } : {}),
       });
     } else if (
       event.parentToolCallId === undefined &&
@@ -494,10 +510,14 @@ export default function modelInfo(pi: ExtensionAPI) {
         DEFAULT_COMPACTION_RESERVE_TOKENS;
       const effectiveCompactionEnabled = compactionSettings?.enabled ?? true;
 
-      const canReadWorkspaceFiles =
+      const activeTools =
         typeof pi.getActiveTools === "function"
-          ? pi.getActiveTools().includes("read")
-          : true;
+          ? pi.getActiveTools()
+          : ["read"];
+      const canReadWorkspaceFiles = activeTools.includes("read");
+      const canUseAgentTool =
+        !isBoundChildSessionManager(ctx.sessionManager) &&
+        activeTools.includes("agent");
 
       const folding =
         Array.isArray(event.context?.contextEntries) &&
@@ -510,6 +530,8 @@ export default function modelInfo(pi: ExtensionAPI) {
               turn0ShellObservations,
               turn0FailedEdits,
               cwd: ctx.cwd,
+              offloadRootDir: canReadWorkspaceFiles ? getAgentDir() : undefined,
+              sessionScope: ctx.sessionManager?.getSessionId?.(),
               contextTokens: baselineContextTokens,
               contextWindow: state.contextWindow,
               reserveTokens: effectiveReserveTokens,
@@ -538,7 +560,16 @@ export default function modelInfo(pi: ExtensionAPI) {
         elapsedMs: runStartedAt === null ? null : Date.now() - runStartedAt,
       });
 
-      if (folding.edits.length > 0 || meterLine) {
+      const thrashLine = thrashSensor.evaluateAtTurnEnd({
+        turnIndex: event.turnIndex,
+        canUseAgentTool,
+        currentModelKey: modelKey,
+        roleModels: canUseAgentTool
+          ? loadSetupConfig().subagents.roleModels
+          : undefined,
+      });
+
+      if (folding.edits.length > 0 || meterLine || thrashLine) {
         return {
           entries: [
             ...event.entries,
@@ -550,6 +581,16 @@ export default function modelInfo(pi: ExtensionAPI) {
                     type: "custom_message" as const,
                     customType: RESOURCE_METER_CUSTOM_TYPE,
                     content: meterLine,
+                    display: false,
+                  },
+                ]
+              : []),
+            ...(thrashLine
+              ? [
+                  {
+                    type: "custom_message" as const,
+                    customType: THRASH_SENSOR_CUSTOM_TYPE,
+                    content: thrashLine,
                     display: false,
                   },
                 ]
@@ -601,6 +642,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     cacheDiagnostics.mark("branch-change");
     resourceMeter.reset();
     staleVerification.reset();
+    thrashSensor.reset();
     cachedLedger = undefined;
     syncSessionMetrics(ctx);
     refresh(ctx);
@@ -713,6 +755,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   pi.on("agent_settled", (_event, ctx) => {
     runStartedAt = null;
     staleVerification.reset();
+    thrashSensor.reset();
     state = { ...state, generating: false };
     refresh(ctx);
   });
@@ -725,6 +768,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     cacheDiagnostics.reset();
     resourceMeter.reset();
     staleVerification.reset();
+    thrashSensor.reset();
     turn0ShellObservations.clear();
     turn0FailedEdits.clear();
     runStartedAt = null;

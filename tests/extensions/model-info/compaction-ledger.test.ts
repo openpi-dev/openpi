@@ -31,14 +31,7 @@ test("compaction execution ledger separates observed facts from claimed mileston
       return manager.appendCustomEntry(customType, data);
     },
     getThinkingLevel: () => "high",
-    getActiveTools: () => [
-      "read",
-      "bash",
-      "edit",
-      "write",
-      "agent",
-      "context_fold",
-    ],
+    getActiveTools: () => ["read", "bash", "edit", "write", "agent"],
   } as unknown as ExtensionAPI;
 
   const ctx = {
@@ -112,7 +105,7 @@ test("compaction execution ledger separates observed facts from claimed mileston
     content: [
       {
         type: "text",
-        text: `${FOLDED_OUTPUT_MARKER}read output (1.0 KiB) at milestone; raw output preserved in session entry ${specEntryId} ...]`,
+        text: `${FOLDED_OUTPUT_MARKER}read output (1.0 KiB) at milestone; full output: /tmp/openpi-offload-spec.log (inspect via read/grep); raw output preserved in session entry ${specEntryId} ...]`,
       },
     ],
   });
@@ -216,7 +209,12 @@ test("compaction execution ledger separates observed facts from claimed mileston
     grafted1,
     /- subagents: sa-1:g1\[done\] \(snapshot 2f @deadbeef\)/,
   );
-  assert.match(grafted1, new RegExp(`${specEntryId}\\(read:docs/spec\\.md\\)`));
+  assert.match(
+    grafted1,
+    new RegExp(
+      `folded_outputs:.*${specEntryId}\\(read:docs/spec\\.md -> /tmp/openpi-offload-spec\\.log\\)`,
+    ),
+  );
   assert.match(
     grafted1,
     /\[claimed milestones\]\n- Spec requires epoch monotonic check in b\.ts/,

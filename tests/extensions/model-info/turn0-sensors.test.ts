@@ -336,3 +336,157 @@ test("R5-C & R5-A: projectTurn0ShellOutput preserves silent interior rare-value 
   assert.ok(notice);
   assert.match(notice, /agent\.apply modified after the last passing check/);
 });
+
+test("Turn-0 file-backed lossless offloading & ThrashSensor: persists >12KiB bash/codemode logs for native read/grep recall and emits bounded append-only spin nudges", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { planTurnEndContextFolding } = await import(
+    "../../../extensions/model-info/context-folding.ts"
+  );
+  const { createThrashSensorTracker } = await import(
+    "../../../extensions/model-info/thrash-sensor.ts"
+  );
+
+  const offloadRoot = await fs.mkdtemp(
+    path.join(os.tmpdir(), "openpi-offload-"),
+  );
+  try {
+    const rawLines = [
+      "Starting codemode batch scan across 30 modules...",
+      ...Array.from(
+        { length: 350 },
+        (_, idx) => `SCAN module_${idx}.ts exports=4 warnings=0 status=200`,
+      ),
+      "UNIQUE_DEEP_NEEDLE_LINE_199: invariant_token=0xCAFEBABE",
+      ...Array.from(
+        { length: 150 },
+        (_, idx) =>
+          `SCAN module_${350 + idx}.ts exports=4 warnings=0 status=200`,
+      ),
+      "Batch scan finished.",
+    ];
+    const rawText = rawLines.join("\n");
+    const entryId = "cm-entry-42";
+
+    const plan = planTurnEndContextFolding({
+      contextEntries: [
+        {
+          sourceEntry: {
+            type: "message",
+            id: entryId,
+            parentId: null,
+            timestamp: "2026-12-13T00:00:00Z",
+            message: {
+              role: "toolResult",
+              toolCallId: "tc-cm-1",
+              toolName: "codemode",
+              content: [{ type: "text", text: rawText }],
+              isError: false,
+              timestamp: 1,
+            },
+          },
+          messages: [
+            {
+              role: "toolResult",
+              toolCallId: "tc-cm-1",
+              toolName: "codemode",
+              content: [{ type: "text", text: rawText }],
+              isError: false,
+              timestamp: 1,
+            },
+          ],
+        },
+      ],
+      currentTurnToolResultIds: new Set([entryId]),
+      offloadRootDir: offloadRoot,
+      sessionScope: "sess-offload-1",
+    });
+
+    assert.equal(plan.edits.length, 1);
+    const projectedJson = JSON.stringify(plan.edits[0]!.replacement);
+    const pathMatch =
+      /full output: ([^\n;]+?\.log) \(inspect via read\/grep\)/.exec(
+        projectedJson,
+      );
+    assert.ok(
+      pathMatch?.[1],
+      `expected offloaded .log path in ${projectedJson}`,
+    );
+    const savedDiskLog = readFileSync(pathMatch[1], "utf8");
+    assert.equal(savedDiskLog, rawText);
+    assert.match(savedDiskLog, /0xCAFEBABE/);
+
+    // ThrashSensor: 0 output on 1 failure, fires on 2nd consecutive verification failure with configured cross-model critic, respects 3-turn cooldown, and resets on pass!
+    const thrash = createThrashSensorTracker();
+    const failOnce = (callId: string) => {
+      thrash.observeToolCall({
+        toolCallId: callId,
+        toolName: "bash",
+        input: { command: "node --test" },
+      });
+      thrash.observeToolResult({
+        toolCallId: callId,
+        toolName: "bash",
+        isError: true,
+        details: { exitCode: 1 },
+      });
+    };
+
+    failOnce("f1");
+    assert.equal(
+      thrash.evaluateAtTurnEnd({
+        turnIndex: 1,
+        canUseAgentTool: true,
+        currentModelKey: "openai-codex/gpt-6.1-terra",
+      }),
+      null,
+    );
+
+    failOnce("f2");
+    const nudge = thrash.evaluateAtTurnEnd({
+      turnIndex: 2,
+      canUseAgentTool: true,
+      currentModelKey: "openai-codex/gpt-6.1-terra",
+      roleModels: {
+        reviewer: { provider: "openai-codex", model: "gpt-6.2-astra" },
+      },
+    });
+    assert.ok(nudge);
+    assert.match(nudge, /2 consecutive verification failures/);
+    assert.match(nudge, /isolation: "snapshot"/);
+    assert.match(nudge, /openai-codex\/gpt-6\.2-astra/);
+
+    // Cooldown prevents spamming on turn 3
+    failOnce("f3");
+    assert.equal(
+      thrash.evaluateAtTurnEnd({
+        turnIndex: 3,
+        canUseAgentTool: true,
+        currentModelKey: "openai-codex/gpt-6.1-terra",
+      }),
+      null,
+    );
+
+    // Passing test resets counter completely
+    thrash.observeToolCall({
+      toolCallId: "p1",
+      toolName: "bash",
+      input: { command: "node --test" },
+    });
+    thrash.observeToolResult({
+      toolCallId: "p1",
+      toolName: "bash",
+      isError: false,
+      details: { exitCode: 0 },
+    });
+    assert.equal(
+      thrash.evaluateAtTurnEnd({
+        turnIndex: 6,
+        canUseAgentTool: true,
+        currentModelKey: "openai-codex/gpt-6.1-terra",
+      }),
+      null,
+    );
+  } finally {
+    await fs.rm(offloadRoot, { recursive: true, force: true });
+  }
+});

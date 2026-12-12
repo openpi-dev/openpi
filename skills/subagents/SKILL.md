@@ -7,7 +7,8 @@ description: Reference for custom subagent role files (agents/*.md), multi-write
 
 The tool definitions are canonical for parameters, limits, model syntax, isolation, and lifecycle commands. This skill governs delegation decisions only.
 
-- Delegate substantial independent work, not a lookup or edit the parent can do directly.
+- Delegate substantial independent work, not a lookup or edit the parent can do directly. When `codemode` is active in the parent session, prefer a single `codemode` script for multi-file read-only batch probing before spawning cold subagents.
+- Reuse a settled `explorer` or `advisor` via `agent({ op: "send", id, text })` for related follow-up probes so its warm KV-cache is preserved without paying a second cold-start prompt tax.
 - Give the child a standalone prompt with paths, constraints, relevant context, and the expected report; it cannot see the parent conversation or ask the user.
 - Inherit the parent model by default. When choosing the child's reasoning effort, honor an explicit user requirement first; otherwise use the selected role's relative guidance and the task's difficulty, choosing from levels supported by the resolved child model.
 - Prefer a matching agent type when one exists; built-ins inherit active parent tools, while an explicit custom tool list is enforced as a narrowing restriction. Model precedence is explicit spawn override, selected type-file model, configured built-in role model, then parent model. Reasoning precedence is explicit spawn override, selected type default, then parent effort. Types live in `~/.pi/agent/agents/*.md` and, for trusted projects, `.pi/agents/*.md`; see [Agent types](REFERENCE.md).

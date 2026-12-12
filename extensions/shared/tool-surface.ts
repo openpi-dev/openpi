@@ -15,10 +15,6 @@ export const OPENPI_TOOL_SURFACE = {
     resident: ["agent"],
     boundary: [],
   },
-  contextFold: {
-    resident: ["context_fold"],
-    boundary: [],
-  },
   workflows: {
     resident: [],
     boundary: ["workflow", "workflow_stop", "workflow_status"],
@@ -61,9 +57,6 @@ interface ToolSurfaceState {
 
 export const OPENPI_OWNER_SOURCE_PATHS = {
   subagents: fileURLToPath(new URL("../subagents/index.ts", import.meta.url)),
-  contextFold: fileURLToPath(
-    new URL("../context-fold/index.ts", import.meta.url),
-  ),
   workflows: fileURLToPath(new URL("../workflows/index.ts", import.meta.url)),
   interaction: fileURLToPath(new URL("../ask-user/index.ts", import.meta.url)),
   setup: fileURLToPath(new URL("../setup/index.ts", import.meta.url)),
