@@ -7,7 +7,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   diagnoseFailedEdit,
+  diagnoseTurnEndPostEdit,
+  EDIT_CHAIN_DRIFT_MARKER,
   EDIT_DIAGNOSTIC_MARKER,
+  POST_EDIT_SYNTAX_MARKER,
+  type Turn0SuccessfulMutationObservation,
 } from "./edit-diagnostics.ts";
 import {
   PROJECTED_OUTPUT_MARKER,
@@ -68,6 +72,13 @@ export function isVerifiedOpenPiFoldReplacement(
     return provenanceDigests.has(sha256Text(repText));
   }
   if (/\[redacted\b/iu.test(repText)) {
+    if (
+      repText.includes(POST_EDIT_SYNTAX_MARKER) ||
+      repText.includes(EDIT_CHAIN_DRIFT_MARKER) ||
+      repText.includes(EDIT_DIAGNOSTIC_MARKER)
+    ) {
+      return true;
+    }
     return false;
   }
   const lines = repText.trimEnd().split("\n");
@@ -85,6 +96,13 @@ export function isVerifiedOpenPiFoldReplacement(
     (lastLine.startsWith(PROJECTED_OUTPUT_MARKER) ||
       lastLine.startsWith(DEDUPED_OUTPUT_MARKER)) &&
     lastLine.endsWith(`; raw output in session entry ${targetId}]`)
+  ) {
+    return true;
+  }
+  if (
+    repText.includes(POST_EDIT_SYNTAX_MARKER) ||
+    repText.includes(EDIT_CHAIN_DRIFT_MARKER) ||
+    repText.includes(EDIT_DIAGNOSTIC_MARKER)
   ) {
     return true;
   }
@@ -439,6 +457,10 @@ export function planTurnEndContextFolding(options: {
   readonly canReadWorkspaceFiles?: boolean;
   readonly turn0ShellObservations?: ReadonlyMap<string, Turn0ShellObservation>;
   readonly turn0FailedEdits?: ReadonlyMap<string, Turn0EditFailureObservation>;
+  readonly turn0PostEditMutations?: ReadonlyMap<
+    string,
+    Turn0SuccessfulMutationObservation
+  >;
   readonly cwd?: string;
   readonly offloadRootDir?: string;
   readonly sessionScope?: string;
@@ -455,6 +477,7 @@ export function planTurnEndContextFolding(options: {
     canReadWorkspaceFiles = true,
     turn0ShellObservations,
     turn0FailedEdits,
+    turn0PostEditMutations,
     cwd,
     offloadRootDir,
     sessionScope,
@@ -789,6 +812,33 @@ export function planTurnEndContextFolding(options: {
             });
             if (diagnostic) {
               const combinedText = `${rawText}\n\n${diagnostic}`;
+              const savedChars = rawText.length - combinedText.length;
+              turn0Candidates.push({
+                index: i,
+                entryId,
+                foldedContent: {
+                  content: [{ type: "text" as const, text: combinedText }],
+                },
+                replacementText: combinedText,
+                savedChars,
+                savedTokens: Math.trunc(savedChars / CHARS_PER_ESTIMATED_TOKEN),
+                superseded: true,
+              });
+            }
+          }
+        } else if (
+          (toolName === "edit" || toolName === "write") &&
+          !msg.isError &&
+          cwd &&
+          canReadWorkspaceFiles &&
+          !rawText.includes(POST_EDIT_SYNTAX_MARKER) &&
+          !rawText.includes(EDIT_CHAIN_DRIFT_MARKER)
+        ) {
+          const postObs = turn0PostEditMutations?.get(msg.toolCallId);
+          if (postObs) {
+            const postDiag = diagnoseTurnEndPostEdit(postObs, cwd);
+            if (postDiag) {
+              const combinedText = `${rawText}\n${postDiag}`;
               const savedChars = rawText.length - combinedText.length;
               turn0Candidates.push({
                 index: i,

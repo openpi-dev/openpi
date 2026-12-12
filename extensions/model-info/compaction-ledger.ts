@@ -16,13 +16,30 @@ import {
 } from "./verification-guard.ts";
 
 export const COMPACTION_LEDGER_ENTRY_TYPE = "openpi-compaction-ledger";
+export const BRANCH_LESSONS_ENTRY_TYPE = "openpi-branch-lessons";
 export const MAX_EXECUTION_LEDGER_BYTES = 1_800;
+export const MAX_BRANCH_LESSONS_BYTES = 1_400;
 export const EXECUTION_LEDGER_OPEN_TAG = "<execution-ledger>";
+export const BRANCH_LESSONS_OPEN_TAG = "<branch-lessons>";
 export const BRANCH_STATE_NOTICE =
   "\n\n[branch-state-notice] Tree navigation rewound conversation history only; check working-tree files (`git status` / `read`) before assuming abandoned-branch disk edits were reverted.";
 
 export interface PersistedCompactionLedger {
   readonly compactionId: string;
+  readonly xml: string;
+}
+
+export interface PersistedBranchLessons {
+  readonly summaryEntryId: string;
+  readonly fromId: string;
+  readonly commonAncestorId: string | null;
+  readonly xml: string;
+}
+
+export interface PendingBranchLessons {
+  readonly oldLeafId: string | null;
+  readonly targetId: string;
+  readonly commonAncestorId: string | null;
   readonly xml: string;
 }
 
@@ -139,9 +156,8 @@ function summarizeToolArg(
   return name;
 }
 
-function clampLedgerXmlUtf8(xml: string, maxBytes: number): string {
+function clampXmlUtf8(xml: string, maxBytes: number, closeTag: string): string {
   if (Buffer.byteLength(xml, "utf8") <= maxBytes) return xml;
-  const closeTag = "\n</execution-ledger>";
   const budget = Math.max(64, maxBytes - Buffer.byteLength(closeTag, "utf8"));
   const points = Array.from(xml);
   let lo = 0;
@@ -160,6 +176,10 @@ function clampLedgerXmlUtf8(xml: string, maxBytes: number): string {
     lastNewline > 0 ? sliced.slice(0, lastNewline) : sliced
   ).trimEnd();
   return `${body}${closeTag}`;
+}
+
+function clampLedgerXmlUtf8(xml: string, maxBytes: number): string {
+  return clampXmlUtf8(xml, maxBytes, "\n</execution-ledger>");
 }
 
 /**
@@ -694,4 +714,339 @@ export function resolveActiveCompactionLedgerXml(options: {
     cwd,
   });
   return { compactionId: latestCompactionId, xml: computed.xml };
+}
+
+function extractFirstFailureDiagnosticLine(rawOutput: string): string {
+  const lines = rawOutput.split("\n");
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (
+      /\b(?:error|fail|failed|assertionerror|typeerror|referenceerror|syntaxerror|not\s+ok|panic)\b/iu.test(
+        trimmed,
+      )
+    ) {
+      return singleLine(trimmed, 110);
+    }
+  }
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (trimmed) return singleLine(trimmed, 110);
+  }
+  return "";
+}
+
+/**
+ * Extracts bounded, deterministic, redaction-safe `<branch-lessons>` facts from
+ * an abandoned `/tree` branch slice (`entriesToSummarize`).
+ *
+ * Pi's default branch summarizer skips `toolResult` messages, losing test failures
+ * and disk mutation facts. This pure builder captures ONLY observed execution
+ * facts (0 LLM prose) and returns `{ xml: "" }` when the abandoned branch only
+ * performed clean read-only exploration.
+ */
+export function buildBranchLessons(options: {
+  readonly abandonedEntries: readonly SessionEntry[];
+  readonly fullAbandonedBranch?: readonly SessionEntry[];
+  readonly activeBranch?: readonly SessionEntry[];
+  readonly cwd?: string;
+}): { readonly xml: string } {
+  const { abandonedEntries, fullAbandonedBranch, activeBranch, cwd } = options;
+  if (abandonedEntries.length === 0) return { xml: "" };
+
+  const scanPool: SessionEntry[] = [
+    ...(fullAbandonedBranch ?? abandonedEntries),
+    ...(activeBranch ?? []),
+  ];
+  const provenanceByTarget = new Map<string, Set<string>>();
+  for (const entry of scanPool) {
+    if (
+      entry.type === "custom" &&
+      entry.customType === OPENPI_FOLD_PROVENANCE_ENTRY_TYPE &&
+      entry.data &&
+      typeof entry.data === "object"
+    ) {
+      const data = entry.data as Partial<OpenPiFoldProvenanceData>;
+      if (
+        typeof data.targetId === "string" &&
+        typeof data.sha256 === "string"
+      ) {
+        let set = provenanceByTarget.get(data.targetId);
+        if (!set) {
+          set = new Set();
+          provenanceByTarget.set(data.targetId, set);
+        }
+        set.add(data.sha256);
+      }
+    }
+  }
+
+  const omittedEntryIds = new Set<string>();
+  const externallyRedactedIds = new Set<string>();
+  for (const entry of scanPool) {
+    if (entry.type !== "context_edit") continue;
+    if (entry.replacement === null) {
+      omittedEntryIds.add(entry.targetId);
+      externallyRedactedIds.delete(entry.targetId);
+      continue;
+    }
+    const repText = extractTextFromContent(
+      (entry.replacement as { content?: unknown }).content,
+    );
+    if (
+      !isVerifiedOpenPiFoldReplacement(
+        entry.targetId,
+        repText,
+        provenanceByTarget.get(entry.targetId),
+      )
+    ) {
+      externallyRedactedIds.add(entry.targetId);
+    }
+  }
+
+  const toolCalls = new Map<
+    string,
+    { name: string; args: Record<string, unknown> }
+  >();
+  for (const entry of fullAbandonedBranch ?? abandonedEntries) {
+    if (
+      entry.type === "message" &&
+      entry.message.role === "assistant" &&
+      Array.isArray(entry.message.content)
+    ) {
+      for (const part of entry.message.content) {
+        if (
+          part &&
+          typeof part === "object" &&
+          part.type === "toolCall" &&
+          typeof part.id === "string" &&
+          typeof part.name === "string" &&
+          part.arguments &&
+          typeof part.arguments === "object"
+        ) {
+          toolCalls.set(part.id, {
+            name: part.name,
+            args: part.arguments as Record<string, unknown>,
+          });
+        }
+      }
+    }
+  }
+
+  const mutatedCounts = new Map<string, number>();
+  const failedVerifications: string[] = [];
+  const unresolvedToolFailures = new Map<string, string>();
+  let lastVerifySummary: string | undefined;
+
+  for (const entry of abandonedEntries) {
+    if (entry.type !== "message" || entry.message.role !== "toolResult") {
+      continue;
+    }
+    const msg = entry.message;
+    const call = toolCalls.get(msg.toolCallId);
+    const toolName = msg.toolName ?? call?.name ?? "tool";
+    const args = call?.args ?? {};
+    const isSuppressed =
+      omittedEntryIds.has(entry.id) || externallyRedactedIds.has(entry.id);
+
+    if (toolName === "edit" || toolName === "write") {
+      const pathKey = isSuppressed
+        ? "[redacted]"
+        : typeof args.path === "string"
+          ? normalizeRelPath(args.path, cwd)
+          : toolName;
+      if (!msg.isError) {
+        if (!pathKey || isCodeOrConfigPath(pathKey)) {
+          mutatedCounts.set(pathKey, (mutatedCounts.get(pathKey) ?? 0) + 1);
+        }
+        unresolvedToolFailures.delete(`${toolName}:${pathKey}`);
+      } else {
+        const errLine = isSuppressed
+          ? "[redacted]"
+          : extractFirstFailureDiagnosticLine(
+              extractTextFromContent(msg.content),
+            );
+        unresolvedToolFailures.set(
+          `${toolName}:${pathKey}`,
+          `${toolName}(${pathKey}) failed${errLine ? `: ${errLine}` : ""}`,
+        );
+      }
+      continue;
+    }
+
+    if (
+      !msg.isError &&
+      toolName === "agent" &&
+      args.op === "apply" &&
+      args.dry_run !== true &&
+      (args.target === undefined || args.target === "parent")
+    ) {
+      if (isSuppressed) {
+        mutatedCounts.set(
+          "[redacted]",
+          (mutatedCounts.get("[redacted]") ?? 0) + 1,
+        );
+      } else {
+        const details = (
+          msg as unknown as {
+            details?: { applied?: unknown; touchedPaths?: unknown };
+          }
+        ).details;
+        if (details?.applied !== false) {
+          const touched = Array.isArray(details?.touchedPaths)
+            ? details.touchedPaths.filter(
+                (p): p is string => typeof p === "string" && p.length > 0,
+              )
+            : [];
+          for (const p of touched) {
+            const norm = normalizeRelPath(p, cwd);
+            if (isCodeOrConfigPath(norm)) {
+              mutatedCounts.set(norm, (mutatedCounts.get(norm) ?? 0) + 1);
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (
+      (toolName === "bash" || toolName === "powershell") &&
+      isVerificationCommand(args.command)
+    ) {
+      const rawText = isSuppressed
+        ? undefined
+        : extractTextFromContent(msg.content) || undefined;
+      const exitCode = extractShellExitCode(
+        msg as unknown as { details?: unknown; structuredContent?: unknown },
+      );
+      const evidence = analyzeVerificationExecution({
+        command: args.command,
+        scopeKey: `${toolName}:${args.command.trim()}`,
+        isError: Boolean(msg.isError),
+        exitCode,
+        rawOutput: rawText,
+      });
+      const cmdLabel = isSuppressed
+        ? "verification command"
+        : singleLine(sanitizeEchoedCommand(args.command), 48);
+      if (evidence.outcome === "passed") {
+        lastVerifySummary = `\`${cmdLabel}\` -> PASS`;
+      } else {
+        const diag =
+          isSuppressed || !rawText
+            ? ""
+            : extractFirstFailureDiagnosticLine(rawText);
+        const tag =
+          evidence.outcome === "failed"
+            ? "FAIL"
+            : evidence.outcome.toUpperCase();
+        const item = `\`${cmdLabel}\` -> ${tag}${diag ? ` (${diag})` : ""}`;
+        failedVerifications.push(item);
+        lastVerifySummary = `\`${cmdLabel}\` -> ${tag}`;
+      }
+      continue;
+    }
+
+    if (msg.isError) {
+      const argSummary = isSuppressed
+        ? "[redacted]"
+        : summarizeToolArg(toolName, args, cwd);
+      const errLine = isSuppressed
+        ? "[redacted]"
+        : extractFirstFailureDiagnosticLine(
+            extractTextFromContent(msg.content),
+          );
+      unresolvedToolFailures.set(
+        `${toolName}:${argSummary}`,
+        `${toolName}(${argSummary}) error${errLine ? `: ${errLine}` : ""}`,
+      );
+    }
+  }
+
+  if (
+    mutatedCounts.size === 0 &&
+    failedVerifications.length === 0 &&
+    unresolvedToolFailures.size === 0
+  ) {
+    return { xml: "" };
+  }
+
+  const lines: string[] = [
+    BRANCH_LESSONS_OPEN_TAG,
+    "[observed on abandoned branch]",
+  ];
+  if (mutatedCounts.size > 0) {
+    const files = [...mutatedCounts.entries()]
+      .slice(-10)
+      .map(([p, c]) => (c > 1 ? `${p} (x${c})` : p));
+    lines.push(`- disk_edits_still_on_worktree: ${files.join(", ")}`);
+  }
+  if (failedVerifications.length > 0) {
+    for (const fv of failedVerifications.slice(-3)) {
+      lines.push(`- failed_check: ${fv}`);
+    }
+  }
+  if (unresolvedToolFailures.size > 0) {
+    for (const tf of [...unresolvedToolFailures.values()].slice(-2)) {
+      lines.push(`- tool_error: ${tf}`);
+    }
+  }
+  if (lastVerifySummary) {
+    lines.push(`- exit_verification_state: ${lastVerifySummary}`);
+  }
+  lines.push("</branch-lessons>");
+
+  return {
+    xml: clampXmlUtf8(
+      lines.join("\n"),
+      MAX_BRANCH_LESSONS_BYTES,
+      "\n</branch-lessons>",
+    ),
+  };
+}
+
+export function resolveBranchLessonsXmlForSummary(options: {
+  readonly fromId: string;
+  readonly activeBranch: readonly SessionEntry[];
+  readonly getBranchByLeaf?: (leafId: string) => SessionEntry[];
+  readonly cwd?: string;
+}): string {
+  const { fromId, activeBranch, getBranchByLeaf, cwd } = options;
+  if (!fromId) return "";
+
+  const hasExternalRedactionOnActive = activeBranch.some(
+    (entry) => entry.type === "context_edit" && entry.replacement === null,
+  );
+  if (!hasExternalRedactionOnActive) {
+    for (let i = activeBranch.length - 1; i >= 0; i--) {
+      const entry = activeBranch[i]!;
+      if (
+        entry.type === "custom" &&
+        entry.customType === BRANCH_LESSONS_ENTRY_TYPE &&
+        entry.data &&
+        typeof entry.data === "object"
+      ) {
+        const data = entry.data as Partial<PersistedBranchLessons>;
+        if (data.fromId === fromId && typeof data.xml === "string") {
+          return data.xml;
+        }
+      }
+    }
+  }
+
+  if (typeof getBranchByLeaf !== "function") return "";
+  try {
+    const abandonedFull = getBranchByLeaf(fromId);
+    if (!Array.isArray(abandonedFull) || abandonedFull.length === 0) return "";
+    const activeIds = new Set(activeBranch.map((e) => e.id));
+    const slice = abandonedFull.filter((e) => !activeIds.has(e.id));
+    return buildBranchLessons({
+      abandonedEntries: slice,
+      fullAbandonedBranch: abandonedFull,
+      activeBranch,
+      cwd,
+    }).xml;
+  } catch {
+    return "";
+  }
 }

@@ -42,7 +42,7 @@ const LINT_OR_TYPECHECK_NO_FILES_RE =
 
 const DURATION_SUFFIX_RE = /\s*\(\s*\d+(?:\.\d+)?\s*(?:ms|s|m|sec)\s*\)\s*$/iu;
 
-const NODE_EMPTY_TAP_PLAN_RE = /^TAP version \d+\s*\n1\.\.0\s*$/imu;
+const NODE_EMPTY_TAP_PLAN_RE = /^\s*1\.\.0\s*(?:#.*)?$/imu;
 
 const TEST_FILE_ONLY_CASE_RE =
   /\.(?:test|spec)\.(?:m?js|cjs|m?ts|cts|jsx|tsx)$/iu;

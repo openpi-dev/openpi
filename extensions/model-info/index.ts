@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 import {
   type ExtensionAPI,
@@ -23,11 +24,17 @@ import {
   fingerprintCacheSurface,
 } from "./cache-diagnostics.ts";
 import {
+  BRANCH_LESSONS_ENTRY_TYPE,
+  BRANCH_LESSONS_OPEN_TAG,
   BRANCH_STATE_NOTICE,
+  buildBranchLessons,
   buildCompactionLedger,
   COMPACTION_LEDGER_ENTRY_TYPE,
   EXECUTION_LEDGER_OPEN_TAG,
+  type PendingBranchLessons,
+  type PersistedBranchLessons,
   resolveActiveCompactionLedgerXml,
+  resolveBranchLessonsXmlForSummary,
   walkActiveBranchEntries,
 } from "./compaction-ledger.ts";
 import {
@@ -36,6 +43,12 @@ import {
   planTurnEndContextFolding,
   type Turn0EditFailureObservation,
 } from "./context-folding.ts";
+import {
+  classifySourceSyntax,
+  parseUnifiedPatchHunks,
+  type SyntaxCheckResult,
+  type Turn0SuccessfulMutationObservation,
+} from "./edit-diagnostics.ts";
 import {
   rescueTruncatedShellHead,
   type Turn0ShellObservation,
@@ -90,6 +103,30 @@ export default function modelInfo(pi: ExtensionAPI) {
   const pendingShellCommands = new Map<string, string>();
   const turn0ShellObservations = new Map<string, Turn0ShellObservation>();
   const turn0FailedEdits = new Map<string, Turn0EditFailureObservation>();
+  const fileDriftByAbsPath = new Map<
+    string,
+    { editsSinceFullRead: number; cumulativeLineDelta: number }
+  >();
+  const pendingPreEditSnapshots = new Map<
+    string,
+    {
+      rawPath: string;
+      absPath: string;
+      preSyntax: SyntaxCheckResult["kind"];
+      preLineCount: number | null;
+    }
+  >();
+  const turnPreEditSampledByPath = new Map<
+    string,
+    { preSyntax: SyntaxCheckResult["kind"]; preLineCount: number | null }
+  >();
+  const turnEditCountByPath = new Map<string, number>();
+  const turn0LatestMutationByPath = new Map<
+    string,
+    Turn0SuccessfulMutationObservation
+  >();
+  let pendingBranchLessons: PendingBranchLessons | undefined;
+  const cachedBranchLessons = new Map<string, string>();
   let runStartedAt: number | null = null;
   let cacheIdentity: CacheTurnIdentity | undefined;
   let cachedLedger:
@@ -152,6 +189,13 @@ export default function modelInfo(pi: ExtensionAPI) {
     pendingShellCommands.clear();
     turn0ShellObservations.clear();
     turn0FailedEdits.clear();
+    fileDriftByAbsPath.clear();
+    pendingPreEditSnapshots.clear();
+    turnPreEditSampledByPath.clear();
+    turnEditCountByPath.clear();
+    turn0LatestMutationByPath.clear();
+    pendingBranchLessons = undefined;
+    cachedBranchLessons.clear();
     runStartedAt = null;
     cacheIdentity = undefined;
     cachedLedger = undefined;
@@ -227,6 +271,10 @@ export default function modelInfo(pi: ExtensionAPI) {
   pi.on("turn_start", (_event, ctx) => {
     turn0ShellObservations.clear();
     turn0FailedEdits.clear();
+    pendingPreEditSnapshots.clear();
+    turnPreEditSampledByPath.clear();
+    turnEditCountByPath.clear();
+    turn0LatestMutationByPath.clear();
     if (
       typeof ctx.getSystemPrompt !== "function" ||
       typeof pi.getActiveTools !== "function"
@@ -343,6 +391,43 @@ export default function modelInfo(pi: ExtensionAPI) {
         event.toolCallId,
         (event.input as { command: string }).command,
       );
+    } else if (
+      event.parentToolCallId === undefined &&
+      (event.toolName === "edit" || event.toolName === "write") &&
+      ctx?.cwd &&
+      event.input &&
+      typeof event.input === "object" &&
+      typeof (event.input as { path?: unknown }).path === "string"
+    ) {
+      const rawPath = (event.input as { path: string }).path;
+      const absPath = path.resolve(ctx.cwd, rawPath.replace(/^@+/u, ""));
+      let sampled = turnPreEditSampledByPath.get(absPath);
+      if (!sampled) {
+        try {
+          const st = fs.statSync(absPath);
+          if (st.isFile() && st.size <= 512 * 1024) {
+            const raw = fs.readFileSync(absPath, "utf8");
+            sampled = {
+              preSyntax: classifySourceSyntax(rawPath, raw).kind,
+              preLineCount: raw
+                .replace(/^\uFEFF/u, "")
+                .replace(/\r\n/gu, "\n")
+                .split("\n").length,
+            };
+          } else {
+            sampled = { preSyntax: "unsupported", preLineCount: null };
+          }
+        } catch {
+          sampled = { preSyntax: "unsupported", preLineCount: null };
+        }
+        turnPreEditSampledByPath.set(absPath, sampled);
+      }
+      pendingPreEditSnapshots.set(event.toolCallId, {
+        rawPath,
+        absPath,
+        preSyntax: sampled.preSyntax,
+        preLineCount: sampled.preLineCount,
+      });
     }
     return undefined;
   });
@@ -350,6 +435,75 @@ export default function modelInfo(pi: ExtensionAPI) {
   pi.on("tool_result", (event, ctx) => {
     const shellCmd = pendingShellCommands.get(event.toolCallId);
     pendingShellCommands.delete(event.toolCallId);
+    const preEditSnap = pendingPreEditSnapshots.get(event.toolCallId);
+    pendingPreEditSnapshots.delete(event.toolCallId);
+
+    if (
+      event.parentToolCallId === undefined &&
+      event.toolName === "read" &&
+      !event.isError &&
+      ctx?.cwd &&
+      event.input &&
+      typeof event.input === "object"
+    ) {
+      const inp = event.input as {
+        path?: unknown;
+        offset?: unknown;
+        limit?: unknown;
+      };
+      if (
+        typeof inp.path === "string" &&
+        inp.offset == null &&
+        inp.limit == null
+      ) {
+        const abs = path.resolve(ctx.cwd, inp.path.replace(/^@+/u, ""));
+        fileDriftByAbsPath.delete(abs);
+      }
+    } else if (
+      event.parentToolCallId === undefined &&
+      (event.toolName === "edit" || event.toolName === "write") &&
+      !event.isError &&
+      preEditSnap
+    ) {
+      const patchText = (event.details as { patch?: unknown } | undefined)
+        ?.patch;
+      const hunks = parseUnifiedPatchHunks(patchText);
+      const callLineDelta =
+        event.toolName === "edit"
+          ? hunks.reduce((s, h) => s + (h.newCount - h.oldCount), 0)
+          : 0;
+      const prevDrift =
+        event.toolName === "write"
+          ? { editsSinceFullRead: 0, cumulativeLineDelta: 0 }
+          : (fileDriftByAbsPath.get(preEditSnap.absPath) ?? {
+              editsSinceFullRead: 0,
+              cumulativeLineDelta: 0,
+            });
+      const nextDrift =
+        event.toolName === "write"
+          ? { editsSinceFullRead: 0, cumulativeLineDelta: 0 }
+          : {
+              editsSinceFullRead: prevDrift.editsSinceFullRead + 1,
+              cumulativeLineDelta:
+                prevDrift.cumulativeLineDelta + callLineDelta,
+            };
+      fileDriftByAbsPath.set(preEditSnap.absPath, nextDrift);
+      const nextTurnCount =
+        (turnEditCountByPath.get(preEditSnap.absPath) ?? 0) + 1;
+      turnEditCountByPath.set(preEditSnap.absPath, nextTurnCount);
+      turn0LatestMutationByPath.set(preEditSnap.absPath, {
+        toolCallId: event.toolCallId,
+        toolName: event.toolName,
+        rawPath: preEditSnap.rawPath,
+        absPath: preEditSnap.absPath,
+        preSyntax: preEditSnap.preSyntax,
+        preLineCount: preEditSnap.preLineCount,
+        turnEditCountOnFile: nextTurnCount,
+        runEditCountSinceFullRead: nextDrift.editsSinceFullRead,
+        cumulativeLineDeltaSinceRead: nextDrift.cumulativeLineDelta,
+        hunks,
+      });
+    }
 
     let verificationEvidence: VerificationEvidence | undefined;
     let verificationNotice: string | undefined;
@@ -607,6 +761,14 @@ export default function modelInfo(pi: ExtensionAPI) {
           ? modelCost.cacheRead / modelCost.input
           : undefined;
 
+      const turn0PostEditMutations = new Map<
+        string,
+        Turn0SuccessfulMutationObservation
+      >();
+      for (const obs of turn0LatestMutationByPath.values()) {
+        turn0PostEditMutations.set(obs.toolCallId, obs);
+      }
+
       const folding =
         Array.isArray(event.context?.contextEntries) &&
         Array.isArray(event.toolResultEntryIds)
@@ -617,6 +779,7 @@ export default function modelInfo(pi: ExtensionAPI) {
               canReadWorkspaceFiles,
               turn0ShellObservations,
               turn0FailedEdits,
+              turn0PostEditMutations,
               cwd: ctx.cwd,
               offloadRootDir: canReadWorkspaceFiles ? getAgentDir() : undefined,
               sessionScope: ctx.sessionManager?.getSessionId?.(),
@@ -636,6 +799,9 @@ export default function modelInfo(pi: ExtensionAPI) {
             };
       turn0ShellObservations.clear();
       turn0FailedEdits.clear();
+      turnPreEditSampledByPath.clear();
+      turnEditCountByPath.clear();
+      turn0LatestMutationByPath.clear();
 
       const adjustedContextTokens =
         baselineContextTokens === null
@@ -729,14 +895,86 @@ export default function modelInfo(pi: ExtensionAPI) {
     refresh(ctx);
   });
 
-  pi.on("session_tree", (_event, ctx) => {
+  pi.on("session_before_tree", (event, ctx) => {
+    pendingBranchLessons = undefined;
+    const prep = event?.preparation;
+    if (
+      !prep?.userWantsSummary ||
+      !Array.isArray(prep.entriesToSummarize) ||
+      prep.entriesToSummarize.length === 0 ||
+      event.signal?.aborted
+    ) {
+      return undefined;
+    }
+    try {
+      const getBranchFn = ctx.sessionManager?.getBranch;
+      const fullAbandonedBranch =
+        prep.oldLeafId && typeof getBranchFn === "function"
+          ? getBranchFn.call(ctx.sessionManager, prep.oldLeafId)
+          : prep.entriesToSummarize;
+      const lessons = buildBranchLessons({
+        abandonedEntries: prep.entriesToSummarize,
+        fullAbandonedBranch,
+        cwd: ctx.cwd,
+      });
+      if (lessons.xml.length > 0) {
+        pendingBranchLessons = {
+          oldLeafId: prep.oldLeafId,
+          targetId: prep.targetId,
+          commonAncestorId: prep.commonAncestorId,
+          xml: lessons.xml,
+        };
+        event.signal?.addEventListener(
+          "abort",
+          () => {
+            pendingBranchLessons = undefined;
+          },
+          { once: true },
+        );
+      }
+    } catch {
+      pendingBranchLessons = undefined;
+    }
+    return undefined;
+  });
+
+  pi.on("session_tree", (event, ctx) => {
+    const pending = pendingBranchLessons;
+    pendingBranchLessons = undefined;
     cacheDiagnostics.mark("branch-change");
     resourceMeter.reset();
     staleVerification.reset();
     thrashSensor.reset();
     verificationDelta.reset();
     pendingShellCommands.clear();
+    fileDriftByAbsPath.clear();
     cachedLedger = undefined;
+    cachedBranchLessons.clear();
+    try {
+      const summaryEntry = event?.summaryEntry;
+      if (
+        summaryEntry &&
+        summaryEntry.type === "branch_summary" &&
+        pending &&
+        pending.oldLeafId === event.oldLeafId &&
+        pending.xml.length > 0 &&
+        typeof pi.appendEntry === "function"
+      ) {
+        pi.appendEntry(BRANCH_LESSONS_ENTRY_TYPE, {
+          summaryEntryId: summaryEntry.id,
+          fromId: summaryEntry.fromId,
+          commonAncestorId: pending.commonAncestorId,
+          xml: pending.xml,
+        } satisfies PersistedBranchLessons);
+        const sessionId = ctx.sessionManager?.getSessionId?.() ?? "";
+        cachedBranchLessons.set(
+          `${sessionId}:${summaryEntry.fromId}`,
+          pending.xml,
+        );
+      }
+    } catch {
+      // Never disrupt tree navigation if optional session metadata is stubbed.
+    }
     syncSessionMetrics(ctx);
     refresh(ctx);
   });
@@ -807,12 +1045,39 @@ export default function modelInfo(pi: ExtensionAPI) {
       if (
         msg.role === "branchSummary" &&
         typeof msg.summary === "string" &&
-        !msg.summary.includes("[branch-state-notice]")
+        !msg.summary.includes("[branch-state-notice]") &&
+        !msg.summary.includes(BRANCH_LESSONS_OPEN_TAG)
       ) {
+        const fromId = (msg as { fromId?: unknown }).fromId;
+        let lessonsXml = "";
+        if (typeof fromId === "string" && fromId.length > 0) {
+          const sessionId = ctx.sessionManager?.getSessionId?.() ?? "";
+          const cacheKey = `${sessionId}:${fromId}`;
+          const hasExternalOmission = branch.some(
+            (e) => e.type === "context_edit" && e.replacement === null,
+          );
+          if (!hasExternalOmission && cachedBranchLessons.has(cacheKey)) {
+            lessonsXml = cachedBranchLessons.get(cacheKey)!;
+          } else {
+            lessonsXml = resolveBranchLessonsXmlForSummary({
+              fromId,
+              activeBranch: branch,
+              getBranchByLeaf:
+                ctx.sessionManager &&
+                typeof ctx.sessionManager.getBranch === "function"
+                  ? (leafId: string) => ctx.sessionManager.getBranch(leafId)
+                  : undefined,
+              cwd: ctx.cwd,
+            });
+            if (!hasExternalOmission) {
+              cachedBranchLessons.set(cacheKey, lessonsXml);
+            }
+          }
+        }
         changed = true;
         return {
           ...msg,
-          summary: `${msg.summary}${BRANCH_STATE_NOTICE}`,
+          summary: `${msg.summary}${lessonsXml ? `\n\n${lessonsXml}` : ""}${BRANCH_STATE_NOTICE}`,
         };
       }
       return msg;
@@ -866,6 +1131,13 @@ export default function modelInfo(pi: ExtensionAPI) {
     pendingShellCommands.clear();
     turn0ShellObservations.clear();
     turn0FailedEdits.clear();
+    fileDriftByAbsPath.clear();
+    pendingPreEditSnapshots.clear();
+    turnPreEditSampledByPath.clear();
+    turnEditCountByPath.clear();
+    turn0LatestMutationByPath.clear();
+    pendingBranchLessons = undefined;
+    cachedBranchLessons.clear();
     runStartedAt = null;
     cacheIdentity = undefined;
     cachedLedger = undefined;

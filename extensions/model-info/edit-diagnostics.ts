@@ -1,7 +1,12 @@
 import * as fs from "node:fs";
+import * as nodeModule from "node:module";
 import * as path from "node:path";
+import * as acorn from "acorn";
 
 export const EDIT_DIAGNOSTIC_MARKER = "[edit diagnostic";
+export const POST_EDIT_SYNTAX_MARKER = "[edit diagnostic: syntax regression";
+export const EDIT_CHAIN_DRIFT_MARKER = "[edit-chain drift:";
+const MAX_SYNTAX_CHECK_BYTES = 512 * 1024;
 const MAX_DIAGNOSTIC_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB
 const MAX_DIAGNOSTIC_FILE_LINES = 25_000;
 const MAX_DIAGNOSTIC_OUTPUT_CHARS = 1_600;
@@ -351,4 +356,355 @@ export function diagnoseFailedEdit(options: {
     MAX_DIAGNOSTIC_OUTPUT_CHARS - 160,
   );
   return `${EDIT_DIAGNOSTIC_MARKER}: closest current block in ${target.filePath} (lines ${haloStart + 1}-${haloEnd + 1})${indentHint}]\n${block}`;
+}
+
+export type SyntaxCheckResult =
+  | { readonly kind: "valid" }
+  | { readonly kind: "unsupported" }
+  | {
+      readonly kind: "syntax_error";
+      readonly line?: number;
+      readonly column?: number;
+      readonly message: string;
+    };
+
+export interface UnifiedHunkSpan {
+  readonly oldStart: number;
+  readonly oldCount: number;
+  readonly newStart: number;
+  readonly newCount: number;
+}
+
+export interface Turn0SuccessfulMutationObservation {
+  readonly toolCallId: string;
+  readonly toolName: "edit" | "write";
+  readonly rawPath: string;
+  readonly absPath: string;
+  readonly preSyntax: SyntaxCheckResult["kind"];
+  readonly preLineCount: number | null;
+  readonly turnEditCountOnFile: number;
+  readonly runEditCountSinceFullRead: number;
+  readonly cumulativeLineDeltaSinceRead: number;
+  readonly hunks: readonly UnifiedHunkSpan[];
+}
+
+function callStripTypeScriptTypesQuiet(
+  source: string,
+  options: {
+    readonly mode: "strip" | "transform";
+    readonly sourceUrl?: string;
+  },
+): string {
+  const fn = (
+    nodeModule as unknown as {
+      stripTypeScriptTypes?: (
+        code: string,
+        opts?: { mode?: "strip" | "transform"; sourceUrl?: string },
+      ) => string;
+    }
+  ).stripTypeScriptTypes;
+  if (typeof fn !== "function") {
+    const err = new Error("stripTypeScriptTypes unavailable") as Error & {
+      code?: string;
+    };
+    err.code = "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX";
+    throw err;
+  }
+  const origEmitWarning = process.emitWarning;
+  process.emitWarning = ((warning: string | Error, ...rest: unknown[]) => {
+    const msg =
+      typeof warning === "string" ? warning : (warning?.message ?? "");
+    if (msg.includes("stripTypeScriptTypes")) return;
+    return (origEmitWarning as (...args: unknown[]) => void).call(
+      process,
+      warning,
+      ...rest,
+    );
+  }) as typeof process.emitWarning;
+  try {
+    return fn(source, options);
+  } finally {
+    process.emitWarning = origEmitWarning;
+  }
+}
+
+function parseAcornJs(
+  code: string,
+  allowScriptFallback: boolean,
+): SyntaxCheckResult {
+  try {
+    acorn.parse(code, {
+      ecmaVersion: "latest",
+      sourceType: "module",
+      allowHashBang: true,
+    });
+    return { kind: "valid" };
+  } catch (modErr) {
+    if (allowScriptFallback) {
+      try {
+        acorn.parse(code, {
+          ecmaVersion: "latest",
+          sourceType: "script",
+          allowHashBang: true,
+          allowReturnOutsideFunction: true,
+        });
+        return { kind: "valid" };
+      } catch {
+        // Report original error below
+      }
+    }
+    const loc = (
+      modErr as { loc?: { line?: number; column?: number }; message?: string }
+    ).loc;
+    const rawMsg =
+      modErr instanceof Error
+        ? modErr.message
+        : String(modErr ?? "SyntaxError");
+    const cleanMsg = rawMsg.replace(/\s*\(\d+:\d+\)\s*$/u, "").trim();
+    return {
+      kind: "syntax_error",
+      ...(typeof loc?.line === "number" ? { line: loc.line } : {}),
+      ...(typeof loc?.column === "number" ? { column: loc.column + 1 } : {}),
+      message: cleanMsg || "Invalid JavaScript syntax",
+    };
+  }
+}
+
+export function classifySourceSyntax(
+  filePath: string,
+  rawContent: string,
+): SyntaxCheckResult {
+  if (
+    Buffer.byteLength(rawContent, "utf8") > MAX_SYNTAX_CHECK_BYTES ||
+    rawContent.includes("\0")
+  ) {
+    return { kind: "unsupported" };
+  }
+  const text = rawContent.replace(/^\uFEFF/u, "");
+  const lower = filePath.toLowerCase();
+  const base = path.posix.basename(lower.replace(/\\/g, "/"));
+
+  if (
+    lower.endsWith(".tsx") ||
+    lower.endsWith(".jsx") ||
+    lower.endsWith(".d.ts")
+  ) {
+    return { kind: "unsupported" };
+  }
+
+  if (lower.endsWith(".json")) {
+    if (
+      base.startsWith("tsconfig") ||
+      base.startsWith("jsconfig") ||
+      lower.includes(".vscode/")
+    ) {
+      return { kind: "unsupported" };
+    }
+    try {
+      JSON.parse(text);
+      return { kind: "valid" };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid JSON";
+      const posMatch = /\bposition\s+(\d+)\b/iu.exec(msg);
+      let line: number | undefined;
+      let column: number | undefined;
+      if (posMatch) {
+        const offset = Math.min(text.length, Number(posMatch[1]));
+        line = 1;
+        let lastNl = -1;
+        for (let i = 0; i < offset; i++) {
+          if (text[i] === "\n") {
+            line += 1;
+            lastNl = i;
+          }
+        }
+        column = offset - lastNl;
+      }
+      return {
+        kind: "syntax_error",
+        ...(line !== undefined ? { line } : {}),
+        ...(column !== undefined ? { column } : {}),
+        message: msg.slice(0, 140),
+      };
+    }
+  }
+
+  if (lower.endsWith(".mjs")) {
+    return parseAcornJs(text, false);
+  }
+  if (lower.endsWith(".js") || lower.endsWith(".cjs")) {
+    return parseAcornJs(text, true);
+  }
+
+  if (
+    lower.endsWith(".ts") ||
+    lower.endsWith(".mts") ||
+    lower.endsWith(".cts")
+  ) {
+    const sourceUrl = base || "file.ts";
+    try {
+      const stripped = callStripTypeScriptTypesQuiet(text, {
+        mode: "strip",
+        sourceUrl,
+      });
+      return parseAcornJs(stripped, lower.endsWith(".cts"));
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") {
+        try {
+          callStripTypeScriptTypesQuiet(text, {
+            mode: "transform",
+            sourceUrl,
+          });
+          return { kind: "valid" };
+        } catch (txErr) {
+          const txCode = (txErr as { code?: string }).code;
+          if (txCode !== "ERR_INVALID_TYPESCRIPT_SYNTAX") {
+            return { kind: "unsupported" };
+          }
+          const stackFirst =
+            String((txErr as Error).stack ?? "").split("\n")[0] ?? "";
+          const lineMatch = /:(\d+)(?::\d+)?$/u.exec(stackFirst.trim());
+          return {
+            kind: "syntax_error",
+            ...(lineMatch ? { line: Number(lineMatch[1]) } : {}),
+            message: (
+              (txErr as Error).message || "Invalid TypeScript syntax"
+            ).slice(0, 140),
+          };
+        }
+      }
+      if (code === "ERR_INVALID_TYPESCRIPT_SYNTAX") {
+        const stackFirst =
+          String((err as Error).stack ?? "").split("\n")[0] ?? "";
+        const lineMatch = /:(\d+)(?::\d+)?$/u.exec(stackFirst.trim());
+        return {
+          kind: "syntax_error",
+          ...(lineMatch ? { line: Number(lineMatch[1]) } : {}),
+          message: (
+            (err as Error).message || "Invalid TypeScript syntax"
+          ).slice(0, 140),
+        };
+      }
+      return { kind: "unsupported" };
+    }
+  }
+
+  return { kind: "unsupported" };
+}
+
+const UNIFIED_HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gmu;
+
+export function parseUnifiedPatchHunks(patch: unknown): UnifiedHunkSpan[] {
+  if (typeof patch !== "string" || !patch.includes("@@")) return [];
+  const out: UnifiedHunkSpan[] = [];
+  UNIFIED_HUNK_RE.lastIndex = 0;
+  let m = UNIFIED_HUNK_RE.exec(patch);
+  while (m !== null) {
+    out.push({
+      oldStart: Number(m[1]),
+      oldCount: m[2] !== undefined ? Number(m[2]) : 1,
+      newStart: Number(m[3]),
+      newCount: m[4] !== undefined ? Number(m[4]) : 1,
+    });
+    m = UNIFIED_HUNK_RE.exec(patch);
+  }
+  return out;
+}
+
+export function diagnoseTurnEndPostEdit(
+  obs: Turn0SuccessfulMutationObservation,
+  cwd: string,
+): string | null {
+  try {
+    const realCwd = fs.realpathSync.native(cwd);
+    const realTarget = fs.realpathSync.native(obs.absPath);
+    if (
+      realTarget !== realCwd &&
+      !realTarget.startsWith(`${realCwd}${path.sep}`)
+    ) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  let stat: fs.Stats;
+  let rawText: string;
+  try {
+    stat = fs.statSync(obs.absPath);
+    if (!stat.isFile() || stat.size > MAX_SYNTAX_CHECK_BYTES) return null;
+    rawText = fs.readFileSync(obs.absPath, "utf8");
+  } catch {
+    return null;
+  }
+
+  const relDisplay =
+    obs.rawPath.replace(/^@+/u, "").trim() || path.basename(obs.absPath);
+  const postLines = rawText
+    .replace(/^\uFEFF/u, "")
+    .replace(/\r\n/gu, "\n")
+    .split("\n");
+  const postSyntax = classifySourceSyntax(relDisplay, rawText);
+
+  // Priority 1: Syntax regression (`valid` -> `syntax_error` ONLY!).
+  if (obs.preSyntax === "valid" && postSyntax.kind === "syntax_error") {
+    const locLabel = postSyntax.line
+      ? ` at L${postSyntax.line}${postSyntax.column ? `:${postSyntax.column}` : ""}`
+      : "";
+    if (
+      postSyntax.line &&
+      postSyntax.line >= 1 &&
+      postSyntax.line <= postLines.length
+    ) {
+      const snippet = formatLineBlock(
+        postLines,
+        postSyntax.line - 3,
+        postSyntax.line + 1,
+        320,
+      );
+      return `${POST_EDIT_SYNTAX_MARKER} in ${relDisplay}${locLabel} — ${postSyntax.message}]\n${snippet}`;
+    }
+    return `${POST_EDIT_SYNTAX_MARKER} in ${relDisplay}${locLabel} — ${postSyntax.message}]`;
+  }
+
+  if (postSyntax.kind === "syntax_error") return null;
+
+  // Priority 2: Edit-chain line-number drift sensor (0 tokens on small single edits!).
+  const turnNetDelta =
+    obs.preLineCount !== null
+      ? postLines.length - obs.preLineCount
+      : obs.hunks.reduce((sum, h) => sum + (h.newCount - h.oldCount), 0);
+  const lastHunk = obs.hunks.at(-1);
+  const anchorNewLine = lastHunk
+    ? lastHunk.newStart + Math.max(0, lastHunk.newCount - 1)
+    : 0;
+  const trailingLines = postLines.length - anchorNewLine;
+
+  if (trailingLines < 5) return null;
+
+  const multiHunkShiftInTurn =
+    (obs.hunks.length >= 2 &&
+      lastHunk !== undefined &&
+      lastHunk.newStart !== lastHunk.oldStart) ||
+    (obs.turnEditCountOnFile >= 2 && turnNetDelta !== 0);
+  const cumulativeChainShift =
+    obs.runEditCountSinceFullRead >= 2 &&
+    Math.abs(obs.cumulativeLineDeltaSinceRead) >= 4;
+  const largeSingleBlockShift = Math.abs(turnNetDelta) >= 12;
+
+  if (
+    !multiHunkShiftInTurn &&
+    !cumulativeChainShift &&
+    !largeSingleBlockShift
+  ) {
+    return null;
+  }
+
+  const fmtSigned = (n: number) => (n >= 0 ? `+${n}` : `${n}`);
+  const belowNote =
+    anchorNewLine > 0 && turnNetDelta !== 0
+      ? `; lines below L${anchorNewLine} shifted by ${fmtSigned(turnNetDelta)}`
+      : "";
+  return `${EDIT_CHAIN_DRIFT_MARKER} ${relDisplay} now ${postLines.length} lines (net ${fmtSigned(obs.cumulativeLineDeltaSinceRead)} across ${obs.runEditCountSinceFullRead} edit(s) since last full read${belowNote} — re-anchor line numbers before offset reads)]`;
 }
