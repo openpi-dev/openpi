@@ -28,7 +28,13 @@ export function estimateToolResultsTokens(
 
 export interface ResourceMeterObservationInput {
   readonly contextTokens: number | null;
-  readonly toolResultsTokens: number;
+  /**
+   * Optional extra tokens not yet reflected in `contextTokens`.
+   * At Pi's `turn_end`, `ctx.getContextUsage()` already includes trailing tool
+   * results, so callers using `getContextUsage()` should omit this (defaults to 0)
+   * to avoid double-counting.
+   */
+  readonly toolResultsTokens?: number;
   readonly contextWindow: number;
   readonly turnIndex: number;
   readonly cachePercent: number | null;
@@ -98,7 +104,7 @@ export function createResourceMeterTracker() {
       return null;
     }
     const estimatedTokens =
-      input.contextTokens + Math.max(0, input.toolResultsTokens);
+      input.contextTokens + Math.max(0, input.toolResultsTokens ?? 0);
     let triggered = false;
 
     if (input.contextWindow > 0) {

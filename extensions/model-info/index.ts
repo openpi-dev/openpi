@@ -15,7 +15,6 @@ import {
 import { createSessionMetricsTracker } from "./session-metrics.ts";
 import {
   createResourceMeterTracker,
-  estimateToolResultsTokens,
   RESOURCE_METER_CUSTOM_TYPE,
 } from "./resource-meter.ts";
 import { planTurnEndContextFolding } from "./context-folding.ts";
@@ -299,7 +298,6 @@ export default function modelInfo(pi: ExtensionAPI) {
 
       const meterLine = resourceMeter.observe({
         contextTokens: adjustedContextTokens,
-        toolResultsTokens: estimateToolResultsTokens(event.toolResults),
         contextWindow: state.contextWindow,
         turnIndex: event.turnIndex,
         cachePercent: state.cachePercent,

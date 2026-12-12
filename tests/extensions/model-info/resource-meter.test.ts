@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ToolResultMessage } from "@earendil-works/pi-ai";
+import type {
+  AssistantMessage,
+  ToolResultMessage,
+} from "@earendil-works/pi-ai";
+import {
+  calculateContextTokens,
+  estimateTokens,
+} from "@earendil-works/pi-coding-agent";
+import modelInfo from "../../../extensions/model-info/index.ts";
 import {
   createResourceMeterTracker,
   estimateToolResultsTokens,
+  RESOURCE_METER_CUSTOM_TYPE,
 } from "../../../extensions/model-info/resource-meter.ts";
 
 function textToolResult(chars: number): ToolResultMessage {
@@ -76,7 +85,6 @@ test("crossing a token or window threshold emits once per cycle and resets on co
   tracker.reset();
   const afterCompact = tracker.observe({
     contextTokens: 33_000,
-    toolResultsTokens: 0,
     contextWindow: 500_000,
     turnIndex: 8,
     cachePercent: 75,
@@ -84,4 +92,92 @@ test("crossing a token or window threshold emits once per cycle and resets on co
     elapsedMs: 42_000,
   });
   assert.ok(afterCompact?.includes("context ~33k/500k"));
+});
+
+test("model-info turn_end does not double-count trailing toolResult tokens already included by Pi getContextUsage", async () => {
+  const assistantMsg: AssistantMessage = {
+    role: "assistant",
+    content: [{ type: "text", text: "running test" }],
+    api: "openai-responses",
+    provider: "openai",
+    model: "test",
+    usage: {
+      input: 29_000,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 29_000,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "toolUse",
+    timestamp: 0,
+  };
+  const trailingResult = textToolResult(8_000); // ~2,000 tokens -> Pi reports 31,000 total (< 32k!)
+  const piReportedTokens =
+    calculateContextTokens(assistantMsg.usage) + estimateTokens(trailingResult);
+  assert.equal(piReportedTokens, 31_000);
+
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  modelInfo({
+    events: { on: () => () => undefined, emit: () => undefined },
+    on(event: string, handler: (event: unknown, ctx: unknown) => unknown) {
+      handlers.set(event, handler);
+    },
+    getThinkingLevel: () => "high",
+  } as never);
+
+  let reportedTokens: number | null = piReportedTokens;
+  const ctx = {
+    model: {
+      provider: "openai",
+      id: "test",
+      name: "Test",
+      contextWindow: 500_000,
+      reasoning: true,
+    },
+    sessionManager: {
+      getSessionId: () => "s1",
+      getLeafId: () => null,
+      getEntry: () => undefined,
+    },
+    getContextUsage: () => ({
+      tokens: reportedTokens,
+      contextWindow: 500_000,
+      percent: ((reportedTokens ?? 0) / 500_000) * 100,
+    }),
+  };
+
+  await handlers.get("session_start")?.({}, ctx);
+  const subThreshold = (await handlers.get("turn_end")?.(
+    {
+      outcome: "completed",
+      turnIndex: 1,
+      message: assistantMsg,
+      toolResults: [trailingResult],
+      entries: [],
+    },
+    ctx,
+  )) as { entries?: Array<{ customType?: string }> } | undefined;
+
+  // 31,000 < 32,000: must NOT prematurely fire or consume the 32k alert!
+  assert.equal(subThreshold, undefined);
+
+  // Next turn genuinely crosses 32,500 -> now the 32k threshold fires once.
+  reportedTokens = 32_500;
+  const crossed = (await handlers.get("turn_end")?.(
+    {
+      outcome: "completed",
+      turnIndex: 2,
+      message: assistantMsg,
+      toolResults: [trailingResult],
+      entries: [],
+    },
+    ctx,
+  )) as
+    | { entries?: Array<{ customType?: string; content?: string }> }
+    | undefined;
+
+  assert.equal(crossed?.entries?.length, 1);
+  assert.equal(crossed?.entries?.[0]?.customType, RESOURCE_METER_CUSTOM_TYPE);
+  assert.match(crossed?.entries?.[0]?.content ?? "", /context ~33k\/500k/);
 });

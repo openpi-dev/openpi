@@ -1,12 +1,15 @@
-import type {
-  ContextEditEntryDraft,
-  ProjectedSessionEntry,
+import {
+  type ContextEditEntryDraft,
+  estimateTokens,
+  type ProjectedSessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
 export const FOLDED_OUTPUT_MARKER = "[... folded ";
-export const MIN_SUPERSEDED_FOLD_CHARS = 12_288; // 12 KiB
-export const MIN_STALE_BATCH_ENTRY_CHARS = 20_480; // 20 KiB
-export const MIN_STALE_BATCH_TOTAL_CHARS = 24_576; // 24 KiB
+export const MIN_RESOLVED_ERROR_FOLD_CHARS = 8_192; // 8 KiB when error -> success
+export const MIN_SUPERSEDED_FOLD_CHARS = 12_288; // 12 KiB when success -> success or read -> read
+export const MIN_STALE_BATCH_ENTRY_CHARS = 20_480; // 20 KiB for stale or error -> error
+export const MIN_STALE_BATCH_TOTAL_CHARS = 24_576; // 24 KiB net stale batch minimum
+export const MIN_DUPLICATE_SUBAGENT_FOLD_CHARS = 4_096; // 4 KiB duplicate subagent report
 export const MIN_STALE_ASSISTANT_TURNS_AGO = 3;
 
 const HEAD_LINES = 6;
@@ -19,17 +22,32 @@ interface ToolCallSignature {
   readonly key: string | null;
 }
 
-export function normalizeCommandKey(command: unknown) {
+const LOG_CAPTURE_WRAPPER_RE =
+  /^(.+?)\s*(?:>\s*\S+(?:\s+2>&1)?|2>&1\s*>\s*\S+)\s*;\s*(?:status|rc|code)=\$\?\s*;[\s\S]*?\bexit\s+["']?\$(?:status|rc|code)["']?\s*$/u;
+
+const TRAILING_VIEW_PIPE_RE = /\s*\|\s*(?:tail|head|tee)\b[^;&|]*$/u;
+const TRAILING_REDIRECTS_RE = /(?:\s+(?:2>&1|\d*>>?\s*\S+|\d*>&\d+))+\s*$/u;
+
+export function normalizeCommandKey(
+  command: unknown,
+  shellToolName: "bash" | "powershell" = "bash",
+) {
   if (typeof command !== "string") return null;
-  // Strip trailing log redirection / status capture / head|tail filters models often add on re-runs
-  // (e.g. `node scripts/build.mjs > /tmp/out.log 2>&1; status=$?; tail -5 /tmp/out.log; exit "$status"`).
-  const firstClause =
-    command.split(/\s*(?:;|\|\s*(?:tail|head|tee)\b)/u)[0] ?? "";
-  const strippedRedirects = firstClause
-    .replace(/\s+(?:\d*>>?|\d*>&\d+)\s*\S+/gu, "")
-    .trim()
-    .replace(/\s+/gu, " ");
-  return strippedRedirects.length > 0 ? `bash:${strippedRedirects}` : null;
+  let body = command.trim();
+  if (!body) return null;
+
+  // Unwrap only a verified status-preserving log capture wrapper, never arbitrary `;` clauses
+  // (so `cd repo; bun test a` and `cd repo; bun test b` remain distinct identities).
+  const captured = body.match(LOG_CAPTURE_WRAPPER_RE);
+  if (captured?.[1]) {
+    body = captured[1].trim();
+  } else {
+    body = body.replace(TRAILING_VIEW_PIPE_RE, "").trim();
+    body = body.replace(TRAILING_REDIRECTS_RE, "").trim();
+  }
+
+  const normalized = body.replace(/\s+/gu, " ");
+  return normalized.length > 0 ? `${shellToolName}:${normalized}` : null;
 }
 
 function normalizeFullReadKey(args: Record<string, unknown>) {
@@ -49,7 +67,10 @@ function extractToolCallSignature(
   }
   const record = args as Record<string, unknown>;
   if (toolName === "bash" || toolName === "powershell") {
-    return { toolName, key: normalizeCommandKey(record.command) };
+    return {
+      toolName,
+      key: normalizeCommandKey(record.command, toolName),
+    };
   }
   if (toolName === "read") {
     return { toolName, key: normalizeFullReadKey(record) };
@@ -73,22 +94,14 @@ function extractPureText(content: unknown): string | null {
   return chunks.join("\n");
 }
 
-function estimateMessageChars(messages: ProjectedSessionEntry["messages"]) {
-  let chars = 0;
+function estimateProjectedEntryTokens(
+  messages: ProjectedSessionEntry["messages"],
+) {
+  let tokens = 0;
   for (const msg of messages) {
-    const record = msg as unknown as { content?: unknown };
-    if (typeof record.content === "string") {
-      chars += record.content.length;
-    } else if (Array.isArray(record.content)) {
-      for (const part of record.content) {
-        if (part && typeof part === "object") {
-          const text = (part as { text?: unknown }).text;
-          if (typeof text === "string") chars += text.length;
-        }
-      }
-    }
+    tokens += estimateTokens(msg);
   }
-  return chars;
+  return tokens;
 }
 
 function formatKiB(chars: number) {
@@ -99,7 +112,11 @@ export function buildFoldedToolResultText(
   rawText: string,
   toolName: string,
   entryId: string,
+  resolvedBySuccess = false,
 ): string {
+  const qualifier = resolvedBySuccess
+    ? `earlier failing ${toolName} output (a later run of the same command completed without error)`
+    : `earlier ${toolName} output`;
   const lines = rawText.split("\n");
   if (lines.length <= HEAD_LINES + TAIL_LINES + 4) {
     const headSlice = rawText.slice(0, 420);
@@ -108,17 +125,133 @@ export function buildFoldedToolResultText(
       0,
       rawText.length - headSlice.length - tailSlice.length,
     );
-    return `${headSlice}\n${FOLDED_OUTPUT_MARKER}${formatKiB(omittedChars)} of earlier ${toolName} output; raw output preserved in session entry ${entryId} ...]\n${tailSlice}`;
+    return `${headSlice}\n${FOLDED_OUTPUT_MARKER}${formatKiB(omittedChars)} of ${qualifier}; raw output preserved in session entry ${entryId} ...]\n${tailSlice}`;
   }
 
   const head = lines.slice(0, HEAD_LINES).join("\n").slice(0, 480);
   const tail = lines.slice(-TAIL_LINES).join("\n").slice(-880);
   const omittedLines = Math.max(1, lines.length - HEAD_LINES - TAIL_LINES);
-  const banner = `${FOLDED_OUTPUT_MARKER}${omittedLines} lines (${formatKiB(rawText.length)}) of earlier ${toolName} output; raw output preserved in session entry ${entryId} ...]`;
+  const banner = `${FOLDED_OUTPUT_MARKER}${omittedLines} lines (${formatKiB(rawText.length)}) of ${qualifier}; raw output preserved in session entry ${entryId} ...]`;
   const combined = `${head}\n${banner}\n${tail}`;
   return combined.length <= MAX_FOLDED_CHARS
     ? combined
     : `${head.slice(0, 360)}\n${banner}\n${tail.slice(-760)}`;
+}
+
+interface VerifiedSubagentIdentity {
+  readonly key: string;
+  readonly executionId: string;
+  readonly evidenceRef: string;
+}
+
+function parseCompletionIdentity(
+  completion: unknown,
+  artifactSaveFailed = false,
+): VerifiedSubagentIdentity | null {
+  if (artifactSaveFailed || !completion || typeof completion !== "object") {
+    return null;
+  }
+  const record = completion as {
+    identity?: { owner?: unknown; executionId?: unknown };
+    observed?: { outcome?: unknown; evidenceRef?: unknown };
+    modelClaimed?: { textRef?: unknown; structuredRef?: unknown };
+    persistence?: { status?: unknown };
+  };
+  const owner = record.identity?.owner;
+  const executionId = record.identity?.executionId;
+  const outcome = record.observed?.outcome;
+  const evidenceRef = record.observed?.evidenceRef;
+  const claimRef =
+    record.modelClaimed?.structuredRef ?? record.modelClaimed?.textRef;
+  const persistence = record.persistence?.status;
+
+  if (
+    owner !== "direct" ||
+    typeof executionId !== "string" ||
+    !executionId ||
+    outcome !== "success" ||
+    typeof evidenceRef !== "string" ||
+    !evidenceRef.startsWith("direct:") ||
+    typeof claimRef !== "string" ||
+    !claimRef ||
+    claimRef === "unknown" ||
+    persistence !== "saved"
+  ) {
+    return null;
+  }
+  return {
+    key: `${evidenceRef}|${claimRef}`,
+    executionId,
+    evidenceRef,
+  };
+}
+
+function extractVerifiedSubagentIdentities(
+  projected: ProjectedSessionEntry,
+): VerifiedSubagentIdentity[] | null {
+  const source = projected.sourceEntry;
+  if (
+    source.type === "custom_message" &&
+    source.customType === "subagent-result"
+  ) {
+    const details = source.details as
+      | {
+          completion?: unknown;
+          artifactSaveFailed?: boolean;
+          results?: Array<{
+            completion?: unknown;
+            artifactSaveFailed?: boolean;
+          }>;
+        }
+      | undefined;
+    if (!details) return null;
+    if (Array.isArray(details.results)) {
+      if (details.results.length === 0) return null;
+      const parsed: VerifiedSubagentIdentity[] = [];
+      for (const item of details.results) {
+        const id = parseCompletionIdentity(
+          item?.completion,
+          Boolean(item?.artifactSaveFailed),
+        );
+        if (!id) return null;
+        parsed.push(id);
+      }
+      return parsed;
+    }
+    const single = parseCompletionIdentity(
+      details.completion,
+      Boolean(details.artifactSaveFailed),
+    );
+    return single ? [single] : null;
+  }
+
+  if (source.type === "message" && projected.messages.length === 1) {
+    const msg = projected.messages[0]!;
+    if (msg.role === "toolResult" && msg.toolName === "subagent_wait") {
+      const details = (msg as { details?: unknown }).details as
+        | {
+            results?: Array<{
+              completion?: unknown;
+              artifactSaveFailed?: boolean;
+            }>;
+          }
+        | undefined;
+      if (!Array.isArray(details?.results) || details.results.length === 0) {
+        return null;
+      }
+      const parsed: VerifiedSubagentIdentity[] = [];
+      for (const item of details.results) {
+        const id = parseCompletionIdentity(
+          item?.completion,
+          Boolean(item?.artifactSaveFailed),
+        );
+        if (!id) return null;
+        parsed.push(id);
+      }
+      return parsed;
+    }
+  }
+  return null;
 }
 
 export interface ContextFoldingPlan {
@@ -136,17 +269,17 @@ export function planTurnEndContextFolding(options: {
     return { edits: [], savedChars: 0, savedTokensEstimate: 0 };
   }
 
-  // 1. Index every assistant toolCall -> signature, and count assistant turns.
+  // 1. Index every assistant toolCall -> signature, count assistant turns, and measure tokens via Pi.
   const callSignatures = new Map<string, ToolCallSignature>();
   let totalAssistantTurns = 0;
   const entryAssistantTurnIndex = new Array<number>(contextEntries.length).fill(
     0,
   );
-  const entryChars = new Array<number>(contextEntries.length).fill(0);
+  const entryTokens = new Array<number>(contextEntries.length).fill(0);
 
   for (let i = 0; i < contextEntries.length; i++) {
     const projected = contextEntries[i]!;
-    entryChars[i] = estimateMessageChars(projected.messages);
+    entryTokens[i] = estimateProjectedEntryTokens(projected.messages);
     for (const msg of projected.messages) {
       if (msg.role === "assistant") {
         totalAssistantTurns += 1;
@@ -179,40 +312,57 @@ export function planTurnEndContextFolding(options: {
     entryAssistantTurnIndex[i] = totalAssistantTurns;
   }
 
-  // 2. Collect repeat-keys executed in the CURRENT turn (only successful results supersede prior ones).
-  const currentTurnKeys = new Set<string>();
+  // 2. Separate current-turn successful keys from current-turn failing shell keys.
+  const currentSuccessKeys = new Set<string>();
+  const currentErrorShellKeys = new Set<string>();
   for (const projected of contextEntries) {
     if (!currentTurnToolResultIds.has(projected.sourceEntry.id)) continue;
     for (const msg of projected.messages) {
       if (msg.role !== "toolResult") continue;
-      if (msg.isError) continue;
       const sig = callSignatures.get(msg.toolCallId);
-      if (sig?.key) currentTurnKeys.add(sig.key);
+      if (!sig?.key) continue;
+      if (!msg.isError) {
+        currentSuccessKeys.add(sig.key);
+      } else if (sig.toolName === "bash" || sig.toolName === "powershell") {
+        currentErrorShellKeys.add(sig.key);
+      }
     }
   }
-  // Also allow an erroring re-run of the exact same bash command to supersede an older giant run
-  // because the fresh run already carries the current failure output.
-  for (const projected of contextEntries) {
-    if (!currentTurnToolResultIds.has(projected.sourceEntry.id)) continue;
-    for (const msg of projected.messages) {
-      if (msg.role !== "toolResult") continue;
-      const sig = callSignatures.get(msg.toolCallId);
-      if (
-        sig?.key &&
-        (sig.toolName === "bash" || sig.toolName === "powershell")
-      ) {
-        currentTurnKeys.add(sig.key);
-      }
+
+  // 3. Track latest surviving complete subagent report occurrence for each verified (evidenceRef|claimRef).
+  const latestSubagentKeyIndex = new Map<string, number>();
+  const entrySubagentIdentities = new Array<VerifiedSubagentIdentity[] | null>(
+    contextEntries.length,
+  ).fill(null);
+  for (let i = 0; i < contextEntries.length; i++) {
+    const projected = contextEntries[i]!;
+    if (projected.messages.length !== 1) continue;
+    const rawText = extractPureText(
+      (projected.messages[0] as unknown as { content?: unknown }).content,
+    );
+    if (
+      !rawText ||
+      rawText.includes(FOLDED_OUTPUT_MARKER) ||
+      rawText.includes("[Output truncated:") ||
+      rawText.includes("[wait output truncated") ||
+      rawText.includes("[Automatic subagent result batch truncated")
+    ) {
+      continue;
+    }
+    const ids = extractVerifiedSubagentIdentities(projected);
+    if (!ids) continue;
+    entrySubagentIdentities[i] = ids;
+    for (const item of ids) {
+      latestSubagentKeyIndex.set(item.key, i);
     }
   }
 
   interface Candidate {
     readonly index: number;
     readonly entryId: string;
-    readonly toolName: string;
-    readonly rawText: string;
-    readonly foldedText: string;
+    readonly foldedContent: ContextEditEntryDraft["replacement"];
     readonly savedChars: number;
+    readonly savedTokens: number;
     readonly superseded: boolean;
   }
 
@@ -224,11 +374,49 @@ export function planTurnEndContextFolding(options: {
     if (currentTurnToolResultIds.has(entryId)) continue;
     if (projected.messages.length !== 1) continue;
     const msg = projected.messages[0]!;
-    if (msg.role !== "toolResult") continue;
 
-    const rawText = extractPureText(msg.content);
+    const rawText = extractPureText(
+      (msg as unknown as { content?: unknown }).content,
+    );
     if (!rawText || rawText.includes(FOLDED_OUTPUT_MARKER)) continue;
-    if (rawText.length < MIN_SUPERSEDED_FOLD_CHARS) continue;
+
+    // 3a. Duplicate verified same-generation subagent report (an identical complete report exists later).
+    const subagentIds = entrySubagentIdentities[i];
+    if (
+      subagentIds &&
+      rawText.length >= MIN_DUPLICATE_SUBAGENT_FOLD_CHARS &&
+      subagentIds.every(
+        (item) => (latestSubagentKeyIndex.get(item.key) ?? -1) > i,
+      )
+    ) {
+      const summaryIds = subagentIds
+        .map((item) => `${item.executionId} (${item.evidenceRef})`)
+        .join(", ");
+      const foldedText = `${FOLDED_OUTPUT_MARKER}duplicate subagent report for ${summaryIds}; identical complete report remains in later context and raw session entry ${entryId} ...]`;
+      const savedChars = rawText.length - foldedText.length;
+      if (savedChars >= 2_048) {
+        const isStringContent =
+          typeof (msg as unknown as { content?: unknown }).content === "string";
+        candidates.push({
+          index: i,
+          entryId,
+          foldedContent: {
+            content: isStringContent
+              ? foldedText
+              : [{ type: "text" as const, text: foldedText }],
+          },
+          savedChars,
+          savedTokens: Math.max(
+            1,
+            Math.floor(savedChars / CHARS_PER_ESTIMATED_TOKEN),
+          ),
+          superseded: true,
+        });
+        continue;
+      }
+    }
+
+    if (msg.role !== "toolResult") continue;
 
     const sig = callSignatures.get(msg.toolCallId);
     const toolName = sig?.toolName ?? msg.toolName ?? "tool";
@@ -240,26 +428,52 @@ export function planTurnEndContextFolding(options: {
       continue;
     }
 
-    const superseded = Boolean(sig?.key && currentTurnKeys.has(sig.key));
+    const key = sig?.key ?? null;
+    const supersededBySuccess = Boolean(key && currentSuccessKeys.has(key));
+    const supersededByError = Boolean(
+      key && !supersededBySuccess && currentErrorShellKeys.has(key),
+    );
+    const resolvedErrorToSuccess = Boolean(msg.isError && supersededBySuccess);
+
+    const minSupersededChars = resolvedErrorToSuccess
+      ? MIN_RESOLVED_ERROR_FOLD_CHARS
+      : supersededByError
+        ? MIN_STALE_BATCH_ENTRY_CHARS
+        : MIN_SUPERSEDED_FOLD_CHARS;
+
+    const superseded =
+      (supersededBySuccess || supersededByError) &&
+      rawText.length >= minSupersededChars;
+
     const turnsAgo = totalAssistantTurns - entryAssistantTurnIndex[i]!;
     const staleHeavy =
+      !superseded &&
       (toolName === "bash" || toolName === "powershell") &&
       turnsAgo >= MIN_STALE_ASSISTANT_TURNS_AGO &&
       rawText.length >= MIN_STALE_BATCH_ENTRY_CHARS;
 
     if (!superseded && !staleHeavy) continue;
 
-    const foldedText = buildFoldedToolResultText(rawText, toolName, entryId);
+    const foldedText = buildFoldedToolResultText(
+      rawText,
+      toolName,
+      entryId,
+      resolvedErrorToSuccess,
+    );
     const savedChars = rawText.length - foldedText.length;
     if (savedChars < 4_096) continue;
 
     candidates.push({
       index: i,
       entryId,
-      toolName,
-      rawText,
-      foldedText,
+      foldedContent: {
+        content: [{ type: "text" as const, text: foldedText }],
+      },
       savedChars,
+      savedTokens: Math.max(
+        1,
+        Math.floor(savedChars / CHARS_PER_ESTIMATED_TOKEN),
+      ),
       superseded,
     });
   }
@@ -268,48 +482,102 @@ export function planTurnEndContextFolding(options: {
     return { edits: [], savedChars: 0, savedTokensEstimate: 0 };
   }
 
-  // Decide whether to fold:
-  // - Superseded candidates are folded when total savedChars >= 0.5 * suffixCharsBeforeCurrentTurn
-  //   (break-even in ~4-5 turns even under strict prefix cache, and immediate win when suffix is small).
-  // - Non-superseded stale batch candidates require total savedChars >= MIN_STALE_BATCH_TOTAL_CHARS
-  //   AND total savedChars >= 1.5 * suffixCharsBeforeCurrentTurn.
-  const hasSuperseded = candidates.some((c) => c.superseded);
-  const activeCandidates = hasSuperseded
-    ? candidates
-    : candidates.filter((c) => !c.superseded);
-  const totalSaved = activeCandidates.reduce((sum, c) => sum + c.savedChars, 0);
+  // Helper: cached suffix tokens after `earliestIdx` excluding folded candidate indices and current-turn uncached results.
+  const cachedSuffixTokensFrom = (
+    earliestIdx: number,
+    selectedIndices: ReadonlySet<number>,
+  ) => {
+    let suffixTokens = 0;
+    for (let i = earliestIdx + 1; i < contextEntries.length; i++) {
+      const entryId = contextEntries[i]!.sourceEntry.id;
+      if (currentTurnToolResultIds.has(entryId)) continue;
+      if (selectedIndices.has(i)) continue;
+      suffixTokens += entryTokens[i]!;
+    }
+    return suffixTokens;
+  };
 
-  if (!hasSuperseded && totalSaved < MIN_STALE_BATCH_TOTAL_CHARS) {
+  // 4a. Evaluate superseded candidates independently (0.5 ratio).
+  const supersededCandidates = candidates.filter((c) => c.superseded);
+  let acceptedSuperseded: Candidate[] = [];
+  if (supersededCandidates.length > 0) {
+    const supSavedTokens = supersededCandidates.reduce(
+      (sum, c) => sum + c.savedTokens,
+      0,
+    );
+    const supEarliest = Math.min(...supersededCandidates.map((c) => c.index));
+    const supIndices = new Set(supersededCandidates.map((c) => c.index));
+    const supSuffixTokens = cachedSuffixTokensFrom(supEarliest, supIndices);
+    if (supSavedTokens >= supSuffixTokens * 0.5) {
+      acceptedSuperseded = supersededCandidates;
+    }
+  }
+
+  // 4b. Evaluate stale candidates incrementally (must independently meet MIN_STALE_BATCH_TOTAL_CHARS
+  // and pay 1.5x any extra cached suffix tokens they invalidate before acceptedSuperseded).
+  const staleCandidates = candidates.filter((c) => !c.superseded);
+  let acceptedStale: Candidate[] = [];
+  if (staleCandidates.length > 0) {
+    const staleSavedChars = staleCandidates.reduce(
+      (sum, c) => sum + c.savedChars,
+      0,
+    );
+    const staleSavedTokens = staleCandidates.reduce(
+      (sum, c) => sum + c.savedTokens,
+      0,
+    );
+    if (staleSavedChars >= MIN_STALE_BATCH_TOTAL_CHARS) {
+      const combined = [...acceptedSuperseded, ...staleCandidates];
+      const combinedIndices = new Set(combined.map((c) => c.index));
+      const combinedEarliest = Math.min(...combined.map((c) => c.index));
+      const combinedSuffixTokens = cachedSuffixTokensFrom(
+        combinedEarliest,
+        combinedIndices,
+      );
+
+      const baseSuffixTokens =
+        acceptedSuperseded.length > 0
+          ? cachedSuffixTokensFrom(
+              Math.min(...acceptedSuperseded.map((c) => c.index)),
+              new Set(acceptedSuperseded.map((c) => c.index)),
+            )
+          : 0;
+      const incrementalSuffixTokens = Math.max(
+        0,
+        combinedSuffixTokens - baseSuffixTokens,
+      );
+
+      if (staleSavedTokens >= incrementalSuffixTokens * 1.5) {
+        acceptedStale = staleCandidates;
+      }
+    }
+  }
+
+  const finalCandidates = [...acceptedSuperseded, ...acceptedStale].sort(
+    (a, b) => a.index - b.index,
+  );
+  if (finalCandidates.length === 0) {
     return { edits: [], savedChars: 0, savedTokensEstimate: 0 };
   }
 
-  const earliestIdx = Math.min(...activeCandidates.map((c) => c.index));
-  const candidateIndices = new Set(activeCandidates.map((c) => c.index));
-  let suffixCharsBeforeCurrentTurn = 0;
-  for (let i = earliestIdx + 1; i < contextEntries.length; i++) {
-    const entryId = contextEntries[i]!.sourceEntry.id;
-    // Current-turn tool results are not yet cached in any prior provider request!
-    if (currentTurnToolResultIds.has(entryId)) continue;
-    if (candidateIndices.has(i)) continue;
-    suffixCharsBeforeCurrentTurn += entryChars[i]!;
-  }
+  const totalSavedChars = finalCandidates.reduce(
+    (sum, c) => sum + c.savedChars,
+    0,
+  );
+  const totalSavedTokens = finalCandidates.reduce(
+    (sum, c) => sum + c.savedTokens,
+    0,
+  );
 
-  const requiredRatio = hasSuperseded ? 0.5 : 1.5;
-  if (totalSaved < suffixCharsBeforeCurrentTurn * requiredRatio) {
-    return { edits: [], savedChars: 0, savedTokensEstimate: 0 };
-  }
-
-  const edits: ContextEditEntryDraft[] = activeCandidates.map((c) => ({
+  const edits: ContextEditEntryDraft[] = finalCandidates.map((c) => ({
     type: "context_edit" as const,
     targetId: c.entryId,
-    replacement: {
-      content: [{ type: "text" as const, text: c.foldedText }],
-    },
+    replacement: c.foldedContent,
   }));
 
   return {
     edits,
-    savedChars: totalSaved,
-    savedTokensEstimate: Math.floor(totalSaved / CHARS_PER_ESTIMATED_TOKEN),
+    savedChars: totalSavedChars,
+    savedTokensEstimate: totalSavedTokens,
   };
 }
