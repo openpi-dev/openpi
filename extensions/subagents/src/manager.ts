@@ -210,6 +210,10 @@ export interface SubagentManagerShape {
   get(id: string): Effect.Effect<SubagentSnapshot | undefined>;
   readonly list: Effect.Effect<ReadonlyArray<SubagentSnapshot>>;
   readonly disposeAll: Effect.Effect<void>;
+  syncWatermarks(counters: {
+    readonly modelCounter: number;
+    readonly btwCounter: number;
+  }): void;
   readonly view: SubagentReadModel;
 }
 
@@ -672,6 +676,9 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
               prompt: task.prompt,
               cwd: task.cwd,
               requestedCwd: task.worktree?.repoCwd ?? task.cwd,
+              ...(task.parent.originEntryId !== undefined
+                ? { parentOriginEntryId: task.parent.originEntryId }
+                : {}),
               runGeneration: 1,
               runTranscriptStart: 0,
               status: "running",
@@ -1050,6 +1057,10 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
       get: (id) => Effect.sync(() => entries.get(id)?.snapshot),
       list: Effect.sync(() => [...entries.values()].map((e) => e.snapshot)),
       disposeAll,
+      syncWatermarks(counters) {
+        modelCounter = Math.max(modelCounter, counters.modelCounter);
+        btwCounter = Math.max(btwCounter, counters.btwCounter);
+      },
       view,
     });
   });

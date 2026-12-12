@@ -70,6 +70,7 @@ import {
   resolveStandaloneChildProjectTrust,
 } from "../shared/child-session.ts";
 import { onSetupApply } from "../shared/setup-apply.ts";
+import { restorePlanModeState } from "../plan-mode/persisted-state.ts";
 import { completionOwnerFor } from "../shared/completion-inbox.ts";
 import {
   formatContextUtilization,
@@ -601,11 +602,42 @@ export default function (
   const persistId = (id: string) =>
     pi.appendEntry(SUBAGENT_ID_WATERMARK_ENTRY_TYPE, subagentIdWatermark(id));
 
+  const activeOriginEntryId = (
+    ctx: ExtensionContext | undefined = sessionContext,
+  ) => {
+    const leafId = ctx?.sessionManager?.getLeafId?.() ?? null;
+    if (!leafId) return null;
+    const getBranch = ctx?.sessionManager?.getBranch;
+    if (typeof getBranch !== "function") return leafId;
+    const branch = getBranch.call(ctx!.sessionManager);
+    if (!Array.isArray(branch)) return leafId;
+    return branch.some((entry) => entry.id === leafId) ? leafId : null;
+  };
+
+  const isOnActiveBranch = (
+    snap: SubagentSnapshot,
+    ctx: ExtensionContext | undefined = sessionContext,
+  ) => {
+    const originEntryId = snap.parentOriginEntryId;
+    if (originEntryId === undefined || originEntryId === null) return true;
+    const getBranch = ctx?.sessionManager?.getBranch;
+    if (typeof getBranch !== "function") return true;
+    return getBranch
+      .call(ctx!.sessionManager)
+      .some((entry) => entry.id === originEntryId);
+  };
+
+  const isModelVisibleOnBranch = (
+    snap: SubagentSnapshot,
+    ctx: ExtensionContext | undefined = sessionContext,
+  ) => isModelVisible(snap) && isOnActiveBranch(snap, ctx);
+
   const recordedSessions = new Map<string, string>();
   const persistChildSessions = (manager: SubagentManagerShape) => {
     const parent = sessionContext?.sessionManager;
     if (!parent) return;
     for (const snap of manager.view.list()) {
+      if (!isOnActiveBranch(snap, sessionContext)) continue;
       if (!snap.meta.sessionId || !snap.meta.sessionFilePath) continue;
       const identity = `${parent.getSessionId()}:${snap.meta.sessionId}:${snap.runGeneration ?? 0}:${snap.status}:${snap.outcome ?? ""}`;
       if (recordedSessions.get(snap.id) === identity) continue;
@@ -626,7 +658,10 @@ export default function (
           endEntryId: snap.evidence?.endEntryId,
           createdAt: snap.createdAt,
           parentSessionId: parent.getSessionId(),
-          parentOriginEntryId: parent.getLeafId(),
+          parentOriginEntryId:
+            snap.parentOriginEntryId !== undefined
+              ? snap.parentOriginEntryId
+              : parent.getLeafId(),
         });
         recordedSessions.set(snap.id, identity);
       } catch {
@@ -649,12 +684,16 @@ export default function (
                 kind: "subagents",
                 snapshot: () =>
                   projectSubagentCapability(
-                    manager.view.list(),
+                    manager.view
+                      .list()
+                      .filter((snap) => isOnActiveBranch(snap, sessionContext)),
                     manager.view.childExecutionAdmission?.(),
                   ),
                 detail: (id) => {
                   const snapshot = manager.view.get(id);
-                  return snapshot ? projectSubagentDetail(snapshot) : undefined;
+                  return snapshot && isOnActiveBranch(snapshot, sessionContext)
+                    ? projectSubagentDetail(snapshot)
+                    : undefined;
                 },
                 subscribe: (listener) => manager.view.subscribe(listener),
               })
@@ -677,6 +716,20 @@ export default function (
     ctx: ExtensionContext,
     signal?: AbortSignal,
   ) => {
+    const branch = ctx.sessionManager?.getBranch?.() ?? [];
+    if (restorePlanModeState(branch).planning) {
+      throw new Error(
+        "Legacy Plan Mode state is active; run `/plan off` before starting a side conversation.",
+      );
+    }
+    const inherited =
+      typeof pi.getActiveTools === "function" &&
+      typeof pi.getAllTools === "function"
+        ? inheritedChildToolAllowlist(pi.getActiveTools(), undefined, {
+            availableTools: pi.getAllTools(),
+            cwd: ctx.cwd,
+          })
+        : undefined;
     const manager = await getManager();
     const snap = await runTool(
       getRuntime(),
@@ -685,8 +738,17 @@ export default function (
         prompt,
         title: normalizeSubagentTitle(deriveBtwTitle(prompt), "by the way"),
         cwd: ctx.cwd,
+        ...(inherited
+          ? {
+              tools: inherited.tools,
+              toolSources: inherited.toolSources,
+              inheritedTools: true,
+            }
+          : {}),
         parent: {
           parentCwd: ctx.cwd,
+          sessionId: ctx.sessionManager?.getSessionId?.(),
+          originEntryId: activeOriginEntryId(ctx),
           projectTrusted: ctx.isProjectTrusted(),
           inheritedModel: ctx.model
             ? { provider: ctx.model.provider, id: ctx.model.id }
@@ -707,7 +769,9 @@ export default function (
   const stripEntry = () =>
     navigationManager
       ? selectSubagentStripEntry(
-          navigationManager.view.list(),
+          navigationManager.view
+            .list()
+            .filter((snap) => isOnActiveBranch(snap, sessionContext)),
           settledAcknowledgedAt,
         )
       : undefined;
@@ -748,7 +812,9 @@ export default function (
   const updateStatus = (manager: SubagentManagerShape) => {
     if (!ui) return;
     const counts = unreadActivityCounts(
-      manager.view.list(),
+      manager.view
+        .list()
+        .filter((snap) => isOnActiveBranch(snap, sessionContext)),
       settledAcknowledgedAt,
     );
     // In the TUI the below-editor strip already reports the same activity and
@@ -839,8 +905,13 @@ export default function (
 
   const onSettled = (snap: SubagentSnapshot, consumed: boolean) => {
     // A shutdown can settle children while disposing their scopes. Never
-    // append into a session whose extension runtime is already closing.
+    // append into a session whose extension runtime is already closing, and
+    // never append or deliver results from another tree branch onto the active one.
     if (!sessionContext) return;
+    if (!isOnActiveBranch(snap, sessionContext)) {
+      resultDelivery.consume([snap.id]);
+      return;
+    }
     if (snap.origin === "btw") {
       deliverBtwResult({ ...snap, meta: { ...snap.meta } });
       return;
@@ -903,7 +974,11 @@ export default function (
 
         const manager = await getManager();
         const existing = manager.view.get(request.id);
-        if (!existing || existing.origin !== "btw") {
+        if (
+          !existing ||
+          existing.origin !== "btw" ||
+          !isOnActiveBranch(existing, ctx)
+        ) {
           throw new Error(`Unknown side conversation id "${request.id}".`);
         }
         if (request.action === "send-btw") {
@@ -934,6 +1009,29 @@ export default function (
     for (const notice of formatAgentTypeNotices(agentTypeDiagnostics)) {
       if (ctx.hasUI) ctx.ui.notify(notice.message, notice.level);
       else process.stderr.write(`${notice.message}\n`);
+    }
+  });
+
+  pi.on("session_tree", (_event, ctx) => {
+    sessionContext = ctx;
+    restoredIdCounters = restoreSubagentIdCounters(
+      ctx.sessionManager.getBranch(),
+    );
+    registerStableToolFamily();
+    if (navigationManager) {
+      navigationManager.syncWatermarks(restoredIdCounters);
+      const offBranchIds = navigationManager.view
+        .list()
+        .filter((snap) => !isOnActiveBranch(snap, ctx))
+        .map((snap) => snap.id);
+      if (offBranchIds.length > 0) {
+        resultDelivery.consume(offBranchIds);
+      }
+      updateStatus(navigationManager);
+    } else {
+      managerPromise
+        ?.then((manager) => manager.syncWatermarks(restoredIdCounters))
+        .catch(() => undefined);
     }
   });
 
@@ -1118,7 +1216,7 @@ export default function (
           parent: {
             parentCwd: ctx.cwd,
             sessionId: ctx.sessionManager?.getSessionId?.(),
-            originEntryId: ctx.sessionManager?.getLeafId?.(),
+            originEntryId: activeOriginEntryId(ctx),
             projectTrusted,
             inheritedModel: ctx.model
               ? { provider: ctx.model.provider, id: ctx.model.id }
@@ -1220,11 +1318,11 @@ export default function (
           throw new Error("Provide at least one subagent id.");
         const known = manager.view
           .list()
-          .filter(isModelVisible)
+          .filter((snap) => isModelVisibleOnBranch(snap, ctx))
           .map((snap) => snap.id);
         const unknown = ids.filter((id) => {
           const snap = manager.view.get(id);
-          return !snap || !isModelVisible(snap);
+          return !snap || !isModelVisibleOnBranch(snap, ctx);
         });
         if (unknown.length > 0) {
           throw new Error(
@@ -1365,11 +1463,11 @@ export default function (
 
         const known = manager.view
           .list()
-          .filter(isModelVisible)
+          .filter((snap) => isModelVisibleOnBranch(snap, ctx))
           .map((snap) => snap.id);
         const unknown = ids.filter((id) => {
           const snap = manager.view.get(id);
-          return !snap || !isModelVisible(snap);
+          return !snap || !isModelVisibleOnBranch(snap, ctx);
         });
         if (unknown.length > 0) {
           throw new Error(
@@ -1410,10 +1508,10 @@ export default function (
         if (!params.id) throw new Error("Provide a subagent id.");
         const manager = await getManager();
         const snap = manager.view.get(params.id);
-        if (!snap || !isModelVisible(snap)) {
+        if (!snap || !isModelVisibleOnBranch(snap, ctx)) {
           const known = manager.view
             .list()
-            .filter(isModelVisible)
+            .filter((s) => isModelVisibleOnBranch(s, ctx))
             .map((s) => s.id);
           throw new Error(
             `Unknown subagent id "${params.id}". Known: ${known.join(", ") || "none"}.`,
@@ -1462,7 +1560,9 @@ export default function (
           );
         }
         const manager = await getManager();
-        const subs = manager.view.list().filter(isModelVisible);
+        const subs = manager.view
+          .list()
+          .filter((snap) => isModelVisibleOnBranch(snap, ctx));
         const text =
           subs.length === 0
             ? "No subagents."
@@ -1497,10 +1597,10 @@ export default function (
       }
       const manager = await getManager();
       const snap = manager.view.get(params.id);
-      if (!snap || !isModelVisible(snap)) {
+      if (!snap || !isModelVisibleOnBranch(snap, ctx)) {
         const known = manager.view
           .list()
-          .filter(isModelVisible)
+          .filter((s) => isModelVisibleOnBranch(s, ctx))
           .map((s) => s.id);
         throw new Error(
           `Unknown subagent id "${params.id}". Known: ${known.join(", ") || "none"}.`,

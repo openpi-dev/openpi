@@ -269,6 +269,8 @@ export interface SubagentSnapshot {
   readonly worktreeBranch?: string;
   readonly worktreeBaseSha?: string;
   readonly requestedCwd?: string;
+  /** Parent branch leaf entry active when this subagent was spawned. */
+  readonly parentOriginEntryId?: string | null;
   /** Session-local execution generation; absent on legacy snapshots. */
   readonly runGeneration?: number;
   /** Native boundary before this run; earlier answers remain history, not its result. */

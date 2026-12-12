@@ -1,18 +1,19 @@
 /**
  * Legacy Plan Mode fail-closed compatibility shim.
  *
- * Interactive `/plan`, `plan_ready`, and `git_*` inspection tools have been
- * retired from the active harness. This lightweight shim preserves two safety
- * and host-compatibility commitments with zero active tool/prompt overhead on
- * ordinary sessions:
+ * Interactive `/plan` planning turns, `plan_ready`, and `git_*` inspection
+ * tools have been retired from the active harness. This lightweight shim
+ * preserves safety and host-compatibility commitments with zero model-visible
+ * tool or system-prompt overhead:
  *
  * 1. Historical session branches persisted while `planning` or `ready` (or
  *    with a malformed sidecar entry) fail closed on `tool_call` instead of
- *    silently opening writes until explicitly exited.
- * 2. The Web runtime's `controlPlan` / `projectPlanControl` bridge stays
- *    registered so existing Web sessions can inspect status and exit legacy
- *    locked branches (`action: "mode", enabled: false`), while rejecting new
- *    Plan Mode activation (`410 PLAN_MODE_RETIRED`).
+ *    silently opening writes until explicitly exited via `/plan off` or Web
+ *    Plan control (`action: "mode", enabled: false`).
+ * 2. Registering the slash command `plan` (invisible to LLM requests) keeps
+ *    Web command-discovery compatibility (`support: "plan"`) so Web can exit
+ *    legacy locked sessions, and prevents `/plan <task>` from falling through
+ *    Pi's unknown-command path into an unrestricted writable model turn.
  */
 
 import type {
@@ -41,7 +42,7 @@ export {
 } from "./persisted-state.ts";
 
 const LEGACY_BLOCK_REASON =
-  "Legacy Plan Mode state is active in this historical session; tool execution remains fail-closed until Plan Mode is exited.";
+  "Legacy Plan Mode state is active in this historical session; tool execution remains fail-closed until Plan Mode is exited with `/plan off`.";
 
 export default function planMode(pi: ExtensionAPI) {
   let planning = false;
@@ -90,11 +91,44 @@ export default function planMode(pi: ExtensionAPI) {
       }
       throw new PlanControlError(
         "Plan mode has been retired; exit the legacy plan state to continue.",
-        "PLAN_MODE_RETIRED",
-        410,
+        "PLAN_CONTROL_UNAVAILABLE",
+        501,
       );
     });
   };
+
+  pi.registerCommand("plan", {
+    description:
+      "Exit legacy Plan Mode state (`/plan off`); planning mode is retired",
+    handler: async (rawArgs, ctx) => {
+      const arg = rawArgs.trim().toLowerCase();
+      if (arg === "off") {
+        if (!ctx.isIdle()) {
+          notifyWebCommand(
+            ctx,
+            "Stop the current turn before exiting Plan Mode.",
+            "error",
+          );
+          return;
+        }
+        const current = projectPlanControl(ctx.sessionManager.getBranch());
+        if (current.status !== "inactive") {
+          commitPlanState({ version: 1, status: "inactive" }, ctx);
+          notifyWebCommand(ctx, "Legacy Plan Mode cleared.", "info");
+        } else {
+          notifyWebCommand(ctx, "Plan Mode is already inactive.", "info");
+        }
+        return;
+      }
+      notifyWebCommand(
+        ctx,
+        planning
+          ? "Plan Mode has been retired; run `/plan off` to unlock this legacy session."
+          : "Plan Mode has been retired; send your request directly without `/plan`.",
+        planning ? "warning" : "info",
+      );
+    },
+  });
 
   pi.on("tool_call", () => {
     if (!planning) return;

@@ -377,6 +377,10 @@ export default function openPiSetup(pi: ExtensionAPI) {
       { triggerTurn: false },
     );
 
+  pi.on("session_tree", () => {
+    if (episode !== "active") hideConfigureTool(pi);
+  });
+
   pi.on("session_start", (_event, ctx) => {
     resetEpisode();
     if (!ctx.hasUI) return;

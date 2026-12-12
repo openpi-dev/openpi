@@ -13,7 +13,10 @@ const RUN_KEEP_HEAD_EXAMPLES = 2;
 const RUN_KEEP_TAIL_EXAMPLES = 1;
 
 const HIGH_SIGNAL_LINE_RE =
-  /\b(?:error|err!|fail|failed|failure|fatal|panic|exception|assert|assertionerror|typeerror|referenceerror|syntaxerror|rangeerror|uncaught|segfault|enoent|eacces|eperm|econnrefused|timed?\s*out|expected|actual|caused\s+by)\b|^(?:npm\s+ERR!|error\[E\d+\]|FAIL\s|✖\s|✗\s|<{7}\s|={7}$|>{7}\s|@@\s)/iu;
+  /\b(?:error|err!|fail|failed|failure|fatal|panic|exception|assert|assertionerror|typeerror|referenceerror|syntaxerror|rangeerror|uncaught|segfault|enoent|eacces|eperm|econnrefused|timed?\s*out|expected|actual|caused\s+by|mismatch)\b|\b(?:exit|rc|exit_code|returncode)\s*[:=]\s*[1-9]\d*\b|\b(?:status|status_code|http|http_status|code)\s*[:=]\s*(?![23]\d{2}\b)[1-9]\d*\b|HTTP\/\d(?:\.\d)?\s+[45]\d{2}\b|^(?:npm\s+ERR!|error\[E\d+\]|FAIL\s|✖\s|✗\s|<{7}\s|={7}$|>{7}\s|@@\s)/iu;
+
+const SEMANTIC_STATUS_VALUE_RE =
+  /(\b(?:status|status_code|http|http_status|code|exit|rc|exit_code|returncode)\s*[:=]\s*|HTTP\/\d(?:\.\d)?\s+)(\d+)/giu;
 
 function formatKiB(chars: number) {
   return `${(chars / 1024).toFixed(1)} KiB`;
@@ -22,7 +25,16 @@ function formatKiB(chars: number) {
 export function normalizeLineTemplate(line: string): string {
   const trimmed = line.trim();
   if (!trimmed) return "";
-  return trimmed
+  // Protect semantic status/exit code values before masking generic numeric counters/IDs.
+  const statusTokens: string[] = [];
+  const withProtectedStatus = trimmed.replace(
+    SEMANTIC_STATUS_VALUE_RE,
+    (_full, prefix: string, digits: string) => {
+      const idx = statusTokens.push(digits) - 1;
+      return `${prefix}__STATUS_${idx}__`;
+    },
+  );
+  const masked = withProtectedStatus
     .replace(/\b0x[0-9a-f]+\b/giu, "#")
     .replace(
       /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/giu,
@@ -30,8 +42,14 @@ export function normalizeLineTemplate(line: string): string {
     )
     .replace(/\b[0-9a-f]{7,40}\b/giu, "#")
     .replace(/\d+(?:\.\d+)?/gu, "#")
-    .replace(/\s+/gu, " ")
-    .slice(0, 120);
+    .replace(/\s+/gu, " ");
+  const restored = masked.replace(
+    /__STATUS_#__/gu,
+    () => statusTokens.shift() ?? "#",
+  );
+  return restored.length <= 400
+    ? restored
+    : `${restored.slice(0, 260)}…${restored.slice(-139)}`;
 }
 
 export function isHighSignalDiagnosticLine(line: string): boolean {
@@ -55,13 +73,12 @@ export interface Turn0ProjectionResult {
  * invalidation cost).
  *
  * Invariants:
- * - Preserves head context, tail context, and every diagnostic/error/assertion
+ * - Preserves head context, tail context, and every diagnostic/error/non-2xx/non-zero
  *   line together with a +/-3 line halo.
- * - Collapses only contiguous runs of unprotected lines belonging to templates
- *   that repeat >= 12 times in the output.
+ * - Collapses only contiguous runs of unprotected lines sharing the EXACT SAME
+ *   structural template (never merging distinct templates or rare variants < 12x).
  * - Returns `null` when the output is < 12 KiB, non-repetitive, or does not
- *   save at least 6 KiB and 35% of total size — never blindly truncating unique
- *   evidence.
+ *   save at least 6 KiB and 35% of total size.
  */
 export function projectTurn0ShellOutput(options: {
   readonly rawText: string;
@@ -118,36 +135,39 @@ export function projectTurn0ShellOutput(options: {
     }
   }
 
-  const isRepetitiveLine = (index: number) => {
+  const isFrequentUnprotected = (index: number, expectedTemplate: string) => {
     if (protectedLine[index] === 1) return false;
     const tpl = templates[index]!;
     if (tpl.length === 0) {
-      // Allow blank separator lines inside a repetitive run when surrounded by repetitive lines.
       return (
-        index > 0 &&
         index + 1 < totalLines &&
-        protectedLine[index - 1] === 0 &&
         protectedLine[index + 1] === 0 &&
-        (templateCounts.get(templates[index - 1]!) ?? 0) >=
-          MIN_TEMPLATE_TOTAL_OCCURRENCES &&
-        (templateCounts.get(templates[index + 1]!) ?? 0) >=
-          MIN_TEMPLATE_TOTAL_OCCURRENCES
+        templates[index + 1] === expectedTemplate
       );
     }
-    return (templateCounts.get(tpl) ?? 0) >= MIN_TEMPLATE_TOTAL_OCCURRENCES;
+    return tpl === expectedTemplate;
   };
 
   const outputLines: string[] = [];
   let groupedLineCount = 0;
   let i = 0;
   while (i < totalLines) {
-    if (!isRepetitiveLine(i)) {
+    const startTemplate = templates[i]!;
+    if (
+      protectedLine[i] === 1 ||
+      startTemplate.length === 0 ||
+      (templateCounts.get(startTemplate) ?? 0) < MIN_TEMPLATE_TOTAL_OCCURRENCES
+    ) {
       outputLines.push(lines[i]!);
       i += 1;
       continue;
     }
+
     let runEnd = i + 1;
-    while (runEnd < totalLines && isRepetitiveLine(runEnd)) {
+    while (
+      runEnd < totalLines &&
+      isFrequentUnprotected(runEnd, startTemplate)
+    ) {
       runEnd += 1;
     }
     const runLength = runEnd - i;
@@ -193,10 +213,9 @@ export function projectTurn0ShellOutput(options: {
         : "ok";
 
   const body = outputLines.join("\n");
-  // Reserve footer length estimate first, then format exact projected size.
-  const provisionalFooter = `\n${PROJECTED_OUTPUT_MARKER}${toolName} output · ${statusTag} · ${groupedLineCount} repetitive lines grouped (${formatKiB(rawText.length)} -> 0.0 KiB); all diagnostic lines preserved; raw output in session entry ${entryId}]`;
+  const provisionalFooter = `\n${PROJECTED_OUTPUT_MARKER}${toolName} output · ${statusTag} · ${groupedLineCount} repetitive lines grouped (${formatKiB(rawText.length)} -> 0.0 KiB); raw output in session entry ${entryId}]`;
   const projectedApproxBytes = body.length + provisionalFooter.length;
-  const footer = `${PROJECTED_OUTPUT_MARKER}${toolName} output · ${statusTag} · ${groupedLineCount} repetitive lines grouped (${formatKiB(rawText.length)} -> ${formatKiB(projectedApproxBytes)}); all diagnostic lines preserved; raw output in session entry ${entryId}]`;
+  const footer = `${PROJECTED_OUTPUT_MARKER}${toolName} output · ${statusTag} · ${groupedLineCount} repetitive lines grouped (${formatKiB(rawText.length)} -> ${formatKiB(projectedApproxBytes)}); raw output in session entry ${entryId}]`;
   const projectedText = `${body}\n${footer}`;
 
   const savedChars = rawText.length - projectedText.length;

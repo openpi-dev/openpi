@@ -43,6 +43,7 @@ import {
   createChildResources,
   type DisposableChildSession,
   effectiveChildToolAllowlist,
+  filterHeadlessChildPromptSkills,
   inheritedChildToolAllowlist,
   resolveGitInfoPathOrThrow,
   resolveOrchestrationSkillDirsOrThrow,
@@ -2429,4 +2430,50 @@ test("headless child sessions compact Pi internal SDK docs and slim unmentioned 
       await shutdownAndDisposeChildSession(session);
     }
   });
+});
+
+test("filterHeadlessChildPromptSkills enforces token boundaries, short-name markers, and strict cwd path boundaries", () => {
+  const skills = [
+    {
+      name: "git",
+      baseDir: "/Users/alice/.pi/agent/skills/git",
+      sourceInfo: { scope: "user" },
+    },
+    {
+      name: "go",
+      baseDir: "/Users/alice/.pi/agent/skills/go",
+      sourceInfo: { scope: "user" },
+    },
+    {
+      name: "sibling-leak",
+      baseDir: "/tmp/repo-extra/.agents/skills/sibling-leak",
+      sourceInfo: { scope: "user" },
+    },
+    {
+      name: "repo-local",
+      baseDir: "/tmp/repo/.agents/skills/repo-local",
+      sourceInfo: { scope: "user" },
+    },
+  ];
+
+  // "digital" must not trigger "git"; "go to" must not trigger "go"; "/tmp/repo-extra" must not match "/tmp/repo".
+  const cleanFiltered = filterHeadlessChildPromptSkills(skills, {
+    cwd: "/tmp/repo",
+    prompt: "go to src/digital.ts and inspect signatures",
+  });
+  assert.deepEqual(
+    cleanFiltered.map((s) => s.name),
+    ["repo-local"],
+  );
+
+  // Explicit token "git" and backticked/`/skill:go` markers admit those global skills cleanly.
+  const explicitFiltered = filterHeadlessChildPromptSkills(skills, {
+    cwd: "/tmp/repo",
+    prompt: "Use git helper and `/skill:go` conventions",
+  });
+  assert.deepEqual(explicitFiltered.map((s) => s.name).sort(), [
+    "git",
+    "go",
+    "repo-local",
+  ]);
 });

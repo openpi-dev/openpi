@@ -134,8 +134,12 @@ test("only provably read-only agent calls are replay-safe", () => {
     true,
   );
   assert.equal(isReplaySafeAgentCall({ tools: ["read"] }), true);
-  // Git tools observe the index or refs outside the replay fingerprint.
-  for (const tool of ["git_show", "git_diff", "git_log"]) {
+  // Retired legacy git-read names are stripped at the child boundary down to ["read"].
+  for (const retiredTool of ["git_show", "git_diff", "git_log"]) {
+    assert.equal(isReplaySafeAgentCall({ tools: ["read", retiredTool] }), true);
+  }
+  // Active non-filesystem tools observe external/mutable state and fail closed.
+  for (const tool of ["powershell", "web_search", "codemode"]) {
     assert.equal(isReplaySafeAgentCall({ tools: ["read", tool] }), false);
   }
 

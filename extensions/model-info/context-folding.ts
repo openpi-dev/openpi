@@ -32,7 +32,7 @@ interface ToolCallSignature {
 }
 
 const LOG_CAPTURE_WRAPPER_RE =
-  /^(.+?)\s*(?:>\s*\S+(?:\s+2>&1)?|2>&1\s*>\s*\S+)\s*;\s*(?:status|rc|code)=\$\?\s*;[\s\S]*?\bexit\s+["']?\$(?:status|rc|code)["']?\s*$/u;
+  /^([^\n;|&]+?)\s*(?:>\s*\S+(?:\s+2>&1)?|2>&1\s*>\s*\S+)\s*;\s*(status|rc|code)=\$\?\s*;\s*(?:(?:tail|head|cat)\b[^;&|\n$=]*;\s*)?exit\s+["']?\$\2["']?\s*$/u;
 
 const TRAILING_REDIRECTS_RE = /(?:\s+(?:2>&1|\d*>>?\s*\S+|\d*>&\d+))+\s*$/u;
 
@@ -57,7 +57,15 @@ function collapseUnquotedWhitespace(input: string) {
       out += ch;
       continue;
     }
-    if (/\s/u.test(ch)) {
+    if (ch === "\n") {
+      out = out.trimEnd();
+      if (out.length > 0 && !out.endsWith("\n")) {
+        out += "\n";
+      }
+      inSpace = true;
+      continue;
+    }
+    if (/[ \t\r\f\v]/u.test(ch)) {
       if (!inSpace) {
         out += " ";
         inSpace = true;
@@ -219,7 +227,7 @@ function parseCompletionIdentity(
     typeof claimRef !== "string" ||
     !claimRef ||
     claimRef === "unknown" ||
-    persistence !== "saved"
+    (persistence !== "saved" && persistence !== "unknown")
   ) {
     return null;
   }
@@ -328,6 +336,7 @@ export function planTurnEndContextFolding(options: {
   readonly contextTokens?: number | null;
   readonly contextWindow?: number;
   readonly reserveTokens?: number;
+  readonly compactionEnabled?: boolean;
 }): ContextFoldingPlan {
   const { contextEntries, currentTurnToolResultIds, turn0ShellObservations } =
     options;
@@ -681,6 +690,7 @@ export function planTurnEndContextFolding(options: {
   ].reduce((sum, c) => sum + c.savedTokens, 0);
 
   let acceptedPressure: Candidate[] = [];
+  const compactionEnabled = options.compactionEnabled ?? true;
   const reserveTokens =
     options.reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
   const compactionCeiling = (options.contextWindow ?? 0) - reserveTokens;
@@ -690,8 +700,9 @@ export function planTurnEndContextFolding(options: {
       : Math.max(0, options.contextTokens - prePressureSavedTokens);
 
   if (
+    compactionEnabled &&
     postStage1Tokens !== null &&
-    compactionCeiling > DEFAULT_COMPACTION_RESERVE_TOKENS &&
+    compactionCeiling > 4_096 &&
     postStage1Tokens >=
       Math.floor(compactionCeiling * PRE_COMPACTION_TRIGGER_RATIO)
   ) {

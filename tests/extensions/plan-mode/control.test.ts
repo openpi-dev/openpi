@@ -60,7 +60,7 @@ function harness(initialBranch: Array<Record<string, unknown>> = []) {
   };
 }
 
-test("retired Plan control rejects activation and legacy workflow transitions with 410", () => {
+test("retired Plan control rejects activation and legacy workflow transitions with PLAN_CONTROL_UNAVAILABLE (501)", () => {
   const h = harness([
     {
       type: "custom",
@@ -84,8 +84,8 @@ test("retired Plan control rejects activation and legacy workflow transitions wi
       () => controlPlan(h.ctx.sessionManager, request),
       (error: unknown) =>
         error instanceof PlanControlError &&
-        error.code === "PLAN_MODE_RETIRED" &&
-        error.statusCode === 410,
+        error.code === "PLAN_CONTROL_UNAVAILABLE" &&
+        error.statusCode === 501,
     );
   }
   h.emit("session_shutdown");

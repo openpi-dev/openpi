@@ -386,6 +386,9 @@ export default function askUser(pi: ExtensionAPI) {
   pi.on("session_start", () => {
     syncInteractionTools();
   });
+  pi.on("session_tree", () => {
+    syncInteractionTools();
+  });
 
   pi.registerTool({
     name: "ask_user",

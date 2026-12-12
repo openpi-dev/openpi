@@ -1511,3 +1511,195 @@ test("subagent_check reports the child's cumulative spend", async () => {
     }
   });
 });
+
+test("session_tree isolates subagents across branches, advances ID watermarks, and /btw inherits narrowed parent authority", async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "openpi-subagent-branch-"));
+  let lastSpawnedTools: readonly string[] | undefined;
+  try {
+    const model = {
+      provider: "faux",
+      id: "faux-1",
+      name: "Faux 1",
+      api: "openai-responses",
+      baseUrl: "http://localhost",
+      reasoning: false,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 128_000,
+      maxTokens: 4_096,
+    } as NonNullable<AgentSession["model"]>;
+    __setSubagentTestBackends([
+      makePiBackend({
+        sessionFactory: async (options) => {
+          lastSpawnedTools = options?.tools;
+          const harness = createPiAgentSessionHarness({
+            model: options?.model ?? model,
+            activeTools: options?.tools,
+            prompt: async (_text, child) => {
+              child.emit({ type: "agent_start" });
+              child.emitAssistant("branch-ok");
+              child.emit({ type: "agent_settled", ...{ aborted: false } });
+            },
+          });
+          return { session: harness.session };
+        },
+      }),
+    ]);
+
+    const tools = new Map<string, ToolDefinition>();
+    const commands = new Map<
+      string,
+      { handler: (args: string, ctx: ExtensionContext) => Promise<void> }
+    >();
+    const hooks = new Map<string, (...args: unknown[]) => unknown>();
+    let activeBranch: Array<Record<string, unknown>> = [
+      { type: "message", id: "branch-a-leaf" },
+    ];
+
+    const pi = {
+      events: { on() {}, emit() {} },
+      on(name: string, handler: (...args: unknown[]) => unknown) {
+        hooks.set(name, handler);
+      },
+      registerTool(tool: ToolDefinition) {
+        tools.set(tool.name, tool);
+      },
+      registerCommand(
+        name: string,
+        cmd: {
+          handler: (args: string, ctx: ExtensionContext) => Promise<void>;
+        },
+      ) {
+        commands.set(name, cmd);
+      },
+      registerMessageRenderer() {},
+      registerEntryRenderer() {},
+      appendEntry() {},
+      sendMessage() {},
+      setActiveTools() {},
+      // Parent surface is narrowed to read-only ("read")!
+      getActiveTools: () => ["read", "agent"],
+      getAllTools: () => [
+        {
+          name: "read",
+          sourceInfo: createSyntheticSourceInfo("builtin:read", {
+            source: "builtin",
+          }),
+        },
+        {
+          name: "bash",
+          sourceInfo: createSyntheticSourceInfo("builtin:bash", {
+            source: "builtin",
+          }),
+        },
+      ],
+      getThinkingLevel: () => "off",
+    } as unknown as ExtensionAPI;
+
+    const ctx = {
+      cwd,
+      mode: "tui",
+      hasUI: true,
+      isProjectTrusted: () => false,
+      model,
+      getContextUsage: () => undefined,
+      modelRegistry: { find: () => model, getAll: () => [model] },
+      sessionManager: {
+        getSessionId: () => "branch-test-session",
+        getBranch: () => activeBranch,
+        getLeafId: () =>
+          (activeBranch.at(-1)?.id as string | undefined) ?? null,
+      },
+      ui: {
+        notify() {},
+        setStatus() {},
+        setWidget() {},
+        getToolsExpanded: () => false,
+        custom: async () => null,
+      },
+    } as unknown as ExtensionContext;
+    const toolCtx = toolExecutionContext(ctx);
+
+    try {
+      subagents(pi);
+      await hooks.get("session_start")?.({}, ctx);
+      const agentTool = tools.get("agent")!;
+
+      // Spawn on Branch A -> bound to branch-a-leaf ("sa-1").
+      const branchASpawn = (await agentTool.execute(
+        "spawn-a",
+        { op: "spawn", prompt: "inspect branch A", name: "worker-a" },
+        undefined,
+        undefined,
+        toolCtx,
+      )) as { details: { id: string } };
+      assert.equal(branchASpawn.details.id, "sa-1");
+
+      // Switch to Branch B via session_tree where branch-a-leaf is absent and historical sa-9 exists.
+      activeBranch = [
+        {
+          type: "custom",
+          id: "branch-b-hist",
+          customType: "subagent-session",
+          data: { id: "sa-9" },
+        },
+      ];
+      await hooks.get("session_tree")?.({}, ctx);
+
+      // sa-1 from Branch A must NOT be visible or addressable on Branch B!
+      const listOnB = (await agentTool.execute(
+        "check-list-b",
+        { op: "check" },
+        undefined,
+        undefined,
+        toolCtx,
+      )) as { content: Array<{ type: string; text: string }> };
+      assert.match(listOnB.content[0]!.text, /No subagents/);
+
+      await assert.rejects(
+        () =>
+          agentTool.execute(
+            "check-cross",
+            { op: "check", id: "sa-1" },
+            undefined,
+            undefined,
+            toolCtx,
+          ),
+        /Unknown subagent id "sa-1"/,
+      );
+
+      // Spawning on Branch B must advance past Branch B's historical sa-9 -> sa-10!
+      const branchBSpawn = (await agentTool.execute(
+        "spawn-b",
+        { op: "spawn", prompt: "inspect branch B", name: "worker-b" },
+        undefined,
+        undefined,
+        toolCtx,
+      )) as { details: { id: string } };
+      assert.equal(branchBSpawn.details.id, "sa-10");
+
+      // `/btw` must inherit the parent's narrowed read-only allowlist (NOT writable defaults),
+      // and must refuse to spawn on a legacy fail-closed Plan branch!
+      lastSpawnedTools = undefined;
+      await commands.get("btw")!.handler("quick side check", ctx);
+      assert.deepEqual(lastSpawnedTools, ["read"]);
+
+      lastSpawnedTools = undefined;
+      activeBranch = [
+        {
+          type: "custom",
+          id: "legacy-plan-lock",
+          customType: "my-pi-setup-plan-mode-state",
+          data: { version: 1, status: "planning" },
+        },
+      ];
+      await commands.get("btw")!.handler("blocked side check", ctx);
+      assert.equal(lastSpawnedTools, undefined);
+    } finally {
+      await hooks.get("session_shutdown")?.({}, ctx);
+      __setSubagentTestBackends(undefined);
+    }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});

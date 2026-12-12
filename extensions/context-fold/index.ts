@@ -53,9 +53,16 @@ function buildMilestoneFoldStub(
   return tail.length > 0 ? `${header}\n${tail}` : header;
 }
 
+export interface PlannedMilestoneEdit {
+  readonly draft: ContextEditEntryDraft;
+  readonly savedChars: number;
+}
+
 export interface MilestoneFoldPlan {
+  readonly items: PlannedMilestoneEdit[];
   readonly edits: ContextEditEntryDraft[];
   readonly savedChars: number;
+  readonly skippedAmbiguousCallIds: string[];
 }
 
 /**
@@ -65,21 +72,51 @@ export interface MilestoneFoldPlan {
  * Safety invariants:
  * - Never touches `user`, `system`, `assistant` (toolCall), or governance entries.
  * - Never folds tool results belonging to the current in-flight assistant turn.
- * - Preserves `toolCallId` envelopes intact (replaces only `toolResult.content`),
- *   so provider `toolCall` <-> `toolResult` pairing can never break.
+ * - Explicit empty `callIds: []` or `entryIds: []` is a strict no-op (never widens
+ *   into a historical sweep).
+ * - Reused `toolCallId`s matching more than one historical `toolResult` are skipped
+ *   as ambiguous rather than blindly folding multiple entries.
  */
 export function planMilestoneContextFold(options: {
   readonly contextEntries: readonly ProjectedSessionEntry[];
   readonly callIds?: readonly string[];
+  readonly entryIds?: readonly string[];
   readonly keepRecentTurns?: number;
 }): MilestoneFoldPlan {
   const { contextEntries } = options;
   if (contextEntries.length === 0) {
-    return { edits: [], savedChars: 0 };
+    return {
+      items: [],
+      edits: [],
+      savedChars: 0,
+      skippedAmbiguousCallIds: [],
+    };
+  }
+
+  const hasExplicitSelector =
+    options.callIds !== undefined || options.entryIds !== undefined;
+  const requestedCallIds =
+    options.callIds !== undefined ? new Set(options.callIds) : null;
+  const requestedEntryIds =
+    options.entryIds !== undefined ? new Set(options.entryIds) : null;
+
+  if (
+    hasExplicitSelector &&
+    (requestedCallIds?.size ?? 0) === 0 &&
+    (requestedEntryIds?.size ?? 0) === 0
+  ) {
+    return {
+      items: [],
+      edits: [],
+      savedChars: 0,
+      skippedAmbiguousCallIds: [],
+    };
   }
 
   let totalAssistantTurns = 0;
   const entryTurn = new Array<number>(contextEntries.length).fill(0);
+  const historicalCallIdCounts = new Map<string, number>();
+
   for (let i = 0; i < contextEntries.length; i++) {
     for (const msg of contextEntries[i]!.messages) {
       if (msg.role === "assistant") {
@@ -89,32 +126,53 @@ export function planMilestoneContextFold(options: {
     entryTurn[i] = totalAssistantTurns;
   }
 
-  const explicitCallIds =
-    options.callIds && options.callIds.length > 0
-      ? new Set(options.callIds)
-      : null;
+  for (let i = 0; i < contextEntries.length; i++) {
+    if (entryTurn[i]! >= totalAssistantTurns) continue;
+    const projected = contextEntries[i]!;
+    if (projected.messages.length !== 1) continue;
+    const msg = projected.messages[0]!;
+    if (msg.role !== "toolResult") continue;
+    historicalCallIdCounts.set(
+      msg.toolCallId,
+      (historicalCallIdCounts.get(msg.toolCallId) ?? 0) + 1,
+    );
+  }
+
+  const skippedAmbiguousCallIds = requestedCallIds
+    ? [...requestedCallIds].filter(
+        (id) => (historicalCallIdCounts.get(id) ?? 0) > 1,
+      )
+    : [];
+  const ambiguousSet = new Set(skippedAmbiguousCallIds);
+
   const keepRecentTurns = Math.max(0, options.keepRecentTurns ?? 1);
-  // Current turn is `totalAssistantTurns`; keep it plus `keepRecentTurns` completed turns unfolded.
   const maxFoldableTurn = totalAssistantTurns - 1 - keepRecentTurns;
 
-  const edits: ContextEditEntryDraft[] = [];
+  const items: PlannedMilestoneEdit[] = [];
   let savedChars = 0;
 
   for (let i = 0; i < contextEntries.length; i++) {
-    // Never fold tool results from the current in-flight assistant turn.
     if (entryTurn[i]! >= totalAssistantTurns) continue;
-    if (!explicitCallIds && entryTurn[i]! > maxFoldableTurn) continue;
+    if (!hasExplicitSelector && entryTurn[i]! > maxFoldableTurn) continue;
 
     const projected = contextEntries[i]!;
     if (projected.messages.length !== 1) continue;
     const msg = projected.messages[0]!;
     if (msg.role !== "toolResult") continue;
-    if (explicitCallIds && !explicitCallIds.has(msg.toolCallId)) continue;
+
+    const entryId = projected.sourceEntry.id;
+    if (hasExplicitSelector) {
+      const matchedByEntryId = requestedEntryIds?.has(entryId) === true;
+      const matchedByUniqueCallId =
+        requestedCallIds?.has(msg.toolCallId) === true &&
+        !ambiguousSet.has(msg.toolCallId);
+      if (!matchedByEntryId && !matchedByUniqueCallId) continue;
+    }
 
     const rawText = extractPureText(
       (msg as unknown as { content?: unknown }).content,
     );
-    const minChars = explicitCallIds
+    const minChars = hasExplicitSelector
       ? MIN_EXPLICIT_CALL_FOLD_CHARS
       : MIN_SWEEP_CALL_FOLD_CHARS;
     if (
@@ -125,23 +183,30 @@ export function planMilestoneContextFold(options: {
       continue;
     }
 
-    const entryId = projected.sourceEntry.id;
     const toolName = msg.toolName ?? "tool";
     const stub = buildMilestoneFoldStub(rawText, toolName, entryId);
     const netSaved = rawText.length - stub.length;
     if (netSaved < MIN_NET_SAVED_CHARS) continue;
 
-    edits.push({
-      type: "context_edit",
-      targetId: entryId,
-      replacement: {
-        content: [{ type: "text", text: stub }],
+    items.push({
+      draft: {
+        type: "context_edit",
+        targetId: entryId,
+        replacement: {
+          content: [{ type: "text", text: stub }],
+        },
       },
+      savedChars: netSaved,
     });
     savedChars += netSaved;
   }
 
-  return { edits, savedChars };
+  return {
+    items,
+    edits: items.map((item) => item.draft),
+    savedChars,
+    skippedAmbiguousCallIds,
+  };
 }
 
 export const CONTEXT_FOLD_TOOL_DESCRIPTION =
@@ -153,11 +218,12 @@ export const CONTEXT_FOLD_PROMPT_SNIPPET =
 const ContextFoldParams = Type.Object({
   summary: Type.String(),
   call_ids: Type.Optional(Type.Array(Type.String(), { maxItems: 64 })),
+  entry_ids: Type.Optional(Type.Array(Type.String(), { maxItems: 64 })),
   keep_recent_turns: Type.Optional(Type.Integer({ minimum: 0, maximum: 20 })),
 });
 
 export default function contextFold(pi: ExtensionAPI) {
-  let pendingEdits: ContextEditEntryDraft[] = [];
+  let pendingItems: PlannedMilestoneEdit[] = [];
 
   const syncTools = () =>
     patchOwnedTools(pi, "contextFold", {
@@ -165,24 +231,28 @@ export default function contextFold(pi: ExtensionAPI) {
     });
 
   pi.on("session_start", () => {
-    pendingEdits = [];
+    pendingItems = [];
     syncTools();
   });
 
   pi.on("session_tree", () => {
-    pendingEdits = [];
+    pendingItems = [];
     syncTools();
   });
 
   pi.on("turn_start", () => {
-    pendingEdits = [];
+    pendingItems = [];
   });
 
-  pi.on("turn_end", (event) => {
-    if (pendingEdits.length === 0) return undefined;
-    const queued = pendingEdits;
-    pendingEdits = [];
-    if (event.outcome !== "completed" || !Array.isArray(event.entries)) {
+  pi.on("turn_end", (event, ctx) => {
+    if (pendingItems.length === 0) return undefined;
+    const queued = pendingItems;
+    pendingItems = [];
+    if (
+      event.outcome !== "completed" ||
+      ctx?.signal?.aborted ||
+      !Array.isArray(event.entries)
+    ) {
       return undefined;
     }
     const alreadyEdited = new Set(
@@ -191,10 +261,10 @@ export default function contextFold(pi: ExtensionAPI) {
       ),
     );
     const deduped: ContextEditEntryDraft[] = [];
-    for (const edit of queued) {
-      if (alreadyEdited.has(edit.targetId)) continue;
-      alreadyEdited.add(edit.targetId);
-      deduped.push(edit);
+    for (const item of queued) {
+      if (alreadyEdited.has(item.draft.targetId)) continue;
+      alreadyEdited.add(item.draft.targetId);
+      deduped.push(item.draft);
     }
     if (deduped.length === 0) return undefined;
     return {
@@ -203,7 +273,7 @@ export default function contextFold(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", () => {
-    pendingEdits = [];
+    pendingItems = [];
   });
 
   pi.registerTool(
@@ -234,28 +304,43 @@ export default function contextFold(pi: ExtensionAPI) {
 
         const plan = planMilestoneContextFold({
           contextEntries,
-          ...(params.call_ids ? { callIds: params.call_ids } : {}),
+          ...(params.call_ids !== undefined
+            ? { callIds: params.call_ids }
+            : {}),
+          ...(params.entry_ids !== undefined
+            ? { entryIds: params.entry_ids }
+            : {}),
           ...(params.keep_recent_turns !== undefined
             ? { keepRecentTurns: params.keep_recent_turns }
             : {}),
         });
 
-        const queuedIds = new Set(pendingEdits.map((edit) => edit.targetId));
-        const freshEdits = plan.edits.filter(
-          (edit) => !queuedIds.has(edit.targetId),
+        const queuedIds = new Set(
+          pendingItems.map((item) => item.draft.targetId),
         );
-        pendingEdits.push(...freshEdits);
+        const freshItems = plan.items.filter(
+          (item) => !queuedIds.has(item.draft.targetId),
+        );
+        const freshSavedChars = freshItems.reduce(
+          (sum, item) => sum + item.savedChars,
+          0,
+        );
+        pendingItems.push(...freshItems);
 
+        const ambiguityNote =
+          plan.skippedAmbiguousCallIds.length > 0
+            ? ` Skipped ambiguous reused call_ids (${plan.skippedAmbiguousCallIds.join(", ")}); pass entry_ids for exact entry selection.`
+            : "";
         const text =
-          freshEdits.length > 0
-            ? `Milestone recorded (${freshEdits.length} earlier tool output(s) folded, ~${formatKiB(plan.savedChars)} reclaimed).\nSummary: ${trimmedSummary}`
-            : `Milestone recorded (no eligible earlier heavy tool outputs to fold).\nSummary: ${trimmedSummary}`;
+          freshItems.length > 0
+            ? `Milestone recorded (${freshItems.length} earlier tool output(s) queued for folding at turn end, ~${formatKiB(freshSavedChars)} estimated).${ambiguityNote}\nSummary: ${trimmedSummary}`
+            : `Milestone recorded (no new eligible earlier heavy tool outputs to fold).${ambiguityNote}\nSummary: ${trimmedSummary}`;
 
         return {
           content: [{ type: "text", text }],
           details: {
-            foldedCount: freshEdits.length,
-            savedChars: plan.savedChars,
+            foldedCount: freshItems.length,
+            savedChars: freshSavedChars,
           },
         };
       },
@@ -268,7 +353,7 @@ export default function contextFold(pi: ExtensionAPI) {
           | undefined;
         if (details && typeof details.foldedCount === "number") {
           return new Text(
-            `${theme.fg("toolTitle", "Folded")}  ${theme.fg("dim", `${details.foldedCount} tool output(s) · ~${formatKiB(details.savedChars ?? 0)} reclaimed`)}`,
+            `${theme.fg("toolTitle", "Folded")}  ${theme.fg("dim", `${details.foldedCount} tool output(s) · ~${formatKiB(details.savedChars ?? 0)} estimated`)}`,
             0,
             0,
           );

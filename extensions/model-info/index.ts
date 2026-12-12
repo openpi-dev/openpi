@@ -18,10 +18,14 @@ import {
   createResourceMeterTracker,
   RESOURCE_METER_CUSTOM_TYPE,
 } from "./resource-meter.ts";
-import { planTurnEndContextFolding } from "./context-folding.ts";
+import {
+  DEFAULT_COMPACTION_RESERVE_TOKENS,
+  planTurnEndContextFolding,
+} from "./context-folding.ts";
 import type { Turn0ShellObservation } from "./output-projection.ts";
 import {
   createStaleVerificationTracker,
+  extractShellExitCode,
   STALE_VERIFICATION_CUSTOM_TYPE,
 } from "./verification-guard.ts";
 import {
@@ -136,12 +140,12 @@ export default function modelInfo(pi: ExtensionAPI) {
     runContentTokens = 0;
     runContentStreamMs = 0;
     resetMessageTracking();
-    staleVerification.reset();
     state = { ...state, tokensPerSecond: null, generating: true };
     refresh(ctx);
   });
 
   pi.on("before_agent_start", (event, ctx) => {
+    staleVerification.reset();
     if (
       isBoundChildSessionManager(ctx.sessionManager) &&
       event.systemPromptOptions &&
@@ -291,12 +295,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     // Observe shell execution metadata read-only; never mutate tool_result directly
     // so structuredContent (e.g. codemode) and raw JSONL transcripts remain intact.
     if (event.toolName === "bash" || event.toolName === "powershell") {
-      const details = event.details as { exitCode?: unknown } | undefined;
-      const exitCode =
-        typeof details?.exitCode === "number" &&
-        Number.isFinite(details.exitCode)
-          ? details.exitCode
-          : undefined;
+      const exitCode = extractShellExitCode(event);
       turn0ShellObservations.set(event.toolCallId, {
         isError: Boolean(event.isError),
         ...(exitCode !== undefined ? { exitCode } : {}),
@@ -332,6 +331,61 @@ export default function modelInfo(pi: ExtensionAPI) {
       event.toolResults.length > 0 &&
       Array.isArray(event.entries)
     ) {
+      // Adjust baseline tokens for any context_edit drafts already emitted by earlier turn_end handlers (e.g. context_fold).
+      let priorDraftSavedTokens = 0;
+      if (
+        Array.isArray(event.context?.contextEntries) &&
+        event.entries.some((entry) => entry.type === "context_edit")
+      ) {
+        const editedIds = new Set(
+          event.entries.flatMap((entry) =>
+            entry.type === "context_edit" ? [entry.targetId] : [],
+          ),
+        );
+        for (const projected of event.context.contextEntries) {
+          if (!editedIds.has(projected.sourceEntry.id)) continue;
+          const sourceChars = JSON.stringify(projected.sourceEntry).length;
+          const projectedChars = JSON.stringify(projected.messages).length;
+          if (sourceChars > projectedChars) {
+            priorDraftSavedTokens += Math.floor(
+              (sourceChars - projectedChars) / CHARS_PER_ESTIMATED_TOKEN,
+            );
+          }
+        }
+      }
+      const baselineContextTokens =
+        state.contextTokens === null
+          ? null
+          : Math.max(0, state.contextTokens - priorDraftSavedTokens);
+
+      const compactionSettings =
+        typeof pi.getSettings === "function"
+          ? (
+              pi.getSettings() as
+                | {
+                    compaction?: {
+                      enabled?: boolean;
+                      reserveTokens?: number;
+                      modelOverrides?: Record<
+                        string,
+                        { reserveTokens?: number }
+                      >;
+                    };
+                  }
+                | undefined
+            )?.compaction
+          : undefined;
+      const modelKey = ctx.model
+        ? `${ctx.model.provider}/${ctx.model.id}`
+        : undefined;
+      const effectiveReserveTokens =
+        (modelKey
+          ? compactionSettings?.modelOverrides?.[modelKey]?.reserveTokens
+          : undefined) ??
+        compactionSettings?.reserveTokens ??
+        DEFAULT_COMPACTION_RESERVE_TOKENS;
+      const effectiveCompactionEnabled = compactionSettings?.enabled ?? true;
+
       const folding =
         Array.isArray(event.context?.contextEntries) &&
         Array.isArray(event.toolResultEntryIds)
@@ -339,16 +393,18 @@ export default function modelInfo(pi: ExtensionAPI) {
               contextEntries: event.context.contextEntries,
               currentTurnToolResultIds: new Set(event.toolResultEntryIds),
               turn0ShellObservations,
-              contextTokens: state.contextTokens,
+              contextTokens: baselineContextTokens,
               contextWindow: state.contextWindow,
+              reserveTokens: effectiveReserveTokens,
+              compactionEnabled: effectiveCompactionEnabled,
             })
           : { edits: [], savedChars: 0, savedTokensEstimate: 0 };
       turn0ShellObservations.clear();
 
       const adjustedContextTokens =
-        state.contextTokens === null
+        baselineContextTokens === null
           ? null
-          : Math.max(0, state.contextTokens - folding.savedTokensEstimate);
+          : Math.max(0, baselineContextTokens - folding.savedTokensEstimate);
 
       const meterLine = resourceMeter.observe({
         contextTokens: adjustedContextTokens,
@@ -425,6 +481,7 @@ export default function modelInfo(pi: ExtensionAPI) {
 
   pi.on("agent_settled", (_event, ctx) => {
     runStartedAt = null;
+    staleVerification.reset();
     state = { ...state, generating: false };
     refresh(ctx);
   });

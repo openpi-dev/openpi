@@ -212,7 +212,10 @@ test("context_fold tool queues boundary context_edit drafts for turn_end commit 
     { sessionManager: manager } as unknown as ExtensionToolContext,
   );
   assert.equal(receipt.details.foldedCount, 1);
-  assert.match(receipt.content[0]!.text, /1 earlier tool output\(s\) folded/);
+  assert.match(
+    receipt.content[0]!.text,
+    /1 earlier tool output\(s\) queued for folding/,
+  );
 
   const boundary = handlers.get("turn_end")?.({
     outcome: "completed",
@@ -251,4 +254,128 @@ test("context_fold tool queues boundary context_edit drafts for turn_end commit 
     new RegExp(FOLDED_OUTPUT_MARKER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
   );
   assert.match(JSON.stringify(projectedMsg.content), /TAIL_MARKER_T1/);
+});
+
+test("explicit empty call_ids is a strict no-op, ambiguous reused call_ids are skipped while entry_ids target unambiguously, and duplicate same-turn fold reports zero new savings", async () => {
+  const { manager, turn1ResultId, turn2ResultId } =
+    buildSessionWithInvestigationHistory();
+  const projection = manager.buildSessionProjection();
+
+  // Explicit empty call_ids: [] must NOT fall through into default keep_recent_turns sweep.
+  assert.equal(
+    planMilestoneContextFold({
+      contextEntries: projection.entries,
+      callIds: [],
+    }).edits.length,
+    0,
+  );
+
+  // Append a duplicate reused toolCallId ("call-t1-read") on an earlier historical turn so call_ids is ambiguous,
+  // while entry_ids selects turn1ResultId unambiguously.
+  const dupManager = SessionManager.inMemory("/repo");
+  dupManager.appendMessage({
+    role: "user",
+    content: "Start",
+    timestamp: 1,
+  });
+  const firstDupId = dupManager.appendMessage({
+    role: "toolResult",
+    toolCallId: "dup-call",
+    toolName: "read",
+    content: [{ type: "text", text: "const first = 1;\n".repeat(120) }],
+    isError: false,
+    timestamp: 2,
+  });
+  const secondDupId = dupManager.appendMessage({
+    role: "toolResult",
+    toolCallId: "dup-call",
+    toolName: "read",
+    content: [{ type: "text", text: "const second = 2;\n".repeat(120) }],
+    isError: false,
+    timestamp: 3,
+  });
+  // Current turn
+  dupManager.appendMessage({
+    role: "assistant",
+    content: [
+      {
+        type: "toolCall",
+        id: "fold-now",
+        name: "context_fold",
+        arguments: { summary: "done" },
+      },
+    ],
+    api: "openai-responses",
+    provider: "openai",
+    model: "fixture",
+    usage: {
+      input: 10,
+      output: 5,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 15,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "toolUse",
+    timestamp: 4,
+  });
+
+  const dupProjection = dupManager.buildSessionProjection();
+  assert.equal(
+    planMilestoneContextFold({
+      contextEntries: dupProjection.entries,
+      callIds: ["dup-call"],
+    }).edits.length,
+    0,
+    "ambiguous reused toolCallId must be skipped safely",
+  );
+  const byEntryId = planMilestoneContextFold({
+    contextEntries: dupProjection.entries,
+    entryIds: [secondDupId],
+  });
+  assert.deepEqual(
+    byEntryId.edits.map((e) => e.targetId),
+    [secondDupId],
+  );
+  assert.notEqual(firstDupId, secondDupId);
+
+  // Duplicate context_fold call in the same turn reports 0 fresh items on the second call.
+  let tool:
+    | {
+        execute: (...args: unknown[]) => Promise<{
+          details: { foldedCount: number; savedChars: number };
+        }>;
+      }
+    | undefined;
+  contextFold({
+    on() {},
+    registerTool(t: typeof tool) {
+      tool = t;
+    },
+    getActiveTools: () => ["context_fold"],
+    setActiveTools() {},
+  } as unknown as ExtensionAPI);
+
+  const firstCall = await tool!.execute(
+    "c-fold-1",
+    { summary: "milestone", entry_ids: [turn1ResultId, turn2ResultId] },
+    undefined,
+    undefined,
+    { sessionManager: manager } as unknown as ExtensionToolContext,
+  );
+  assert.equal(firstCall.details.foldedCount, 2);
+  assert.ok(firstCall.details.savedChars > 4_000);
+
+  const duplicateCall = await tool!.execute(
+    "c-fold-2",
+    {
+      summary: "milestone duplicate",
+      entry_ids: [turn1ResultId, turn2ResultId],
+    },
+    undefined,
+    undefined,
+    { sessionManager: manager } as unknown as ExtensionToolContext,
+  );
+  assert.equal(duplicateCall.details.foldedCount, 0);
+  assert.equal(duplicateCall.details.savedChars, 0);
 });

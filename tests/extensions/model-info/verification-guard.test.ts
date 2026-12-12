@@ -31,6 +31,13 @@ test("classifies verification commands and code/config paths without flagging pu
     "git status",
     "cat package.json",
     "rg test src/",
+    "echo 'bun run test'",
+    "rg 'pytest' README.md",
+    "git commit -m 'fix cargo test'",
+    "bun run checker",
+    "npm run test-fixtures",
+    "pytest || true",
+    "bun test; true",
   ]) {
     assert.equal(isVerificationCommand(nonVerify), false, nonVerify);
   }
@@ -224,4 +231,92 @@ test("model-info wires stale-verification notice into agent_before_settle bounda
     ctx,
   );
   assert.equal(secondSettle, undefined);
+});
+
+test("verification tracker handles concurrent edit-during-test ordering, structuredContent exit_code, structured_output suppression, and boundary continuations", () => {
+  const tracker = createStaleVerificationTracker();
+
+  // Establish initial verified baseline using native Pi structuredContent.exit_code = 0.
+  tracker.observeToolCall({
+    toolCallId: "base",
+    toolName: "bash",
+    input: { command: "bun test" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "base",
+    toolName: "bash",
+    isError: false,
+    structuredContent: { exit_code: 0 },
+  });
+
+  // Concurrent race: T2 starts test -> T3 edits code while test is running -> T4 test finishes.
+  // Because T2 started BEFORE T3's mutation completed, T2 did NOT verify T3's edit!
+  tracker.observeToolCall({
+    toolCallId: "race-test",
+    toolName: "bash",
+    input: { command: "bun test" },
+  });
+  tracker.observeToolCall({
+    toolCallId: "race-edit",
+    toolName: "edit",
+    input: { path: "src/race.ts" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "race-edit",
+    toolName: "edit",
+    isError: false,
+  });
+  tracker.observeToolResult({
+    toolCallId: "race-test",
+    toolName: "bash",
+    isError: false,
+    structuredContent: { exit_code: 0 },
+  });
+
+  // structured_output termination turn must NOT be hijacked by a text continuation reminder.
+  tracker.observeToolCall({
+    toolCallId: "so-1",
+    toolName: "structured_output",
+    input: { ok: true },
+  });
+  assert.equal(tracker.checkBeforeSettle(), null);
+
+  // On a fresh prompt without structured_output, concurrent edit-during-test DOES fire reminder,
+  // and simulated agent_start boundary continuation does NOT wipe the reminded state!
+  tracker.reset();
+  tracker.observeToolCall({
+    toolCallId: "b1",
+    toolName: "bash",
+    input: { command: "pytest" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "b1",
+    toolName: "bash",
+    isError: false,
+    structuredContent: { exit_code: 0 },
+  });
+  tracker.observeToolCall({
+    toolCallId: "b2-test",
+    toolName: "bash",
+    input: { command: "pytest" },
+  });
+  tracker.observeToolCall({
+    toolCallId: "b3-edit",
+    toolName: "edit",
+    input: { path: "app/main.py" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "b3-edit",
+    toolName: "edit",
+    isError: false,
+  });
+  tracker.observeToolResult({
+    toolCallId: "b2-test",
+    toolName: "bash",
+    isError: false,
+    structuredContent: { exit_code: 0 },
+  });
+  const reminder = tracker.checkBeforeSettle();
+  assert.match(reminder ?? "", /app\/main\.py.*pytest/);
+  assert.equal(tracker.checkBeforeSettle(), null);
 });

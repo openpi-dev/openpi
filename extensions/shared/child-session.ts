@@ -799,30 +799,26 @@ export interface ChildResourceOptions {
   agentDir?: string;
 }
 
-const BOUND_CHILD_SESSION_IDS_KEY = Symbol.for("openpi.boundChildSessionIds");
+const BOUND_CHILD_SESSION_MANAGERS_KEY = Symbol.for(
+  "openpi.boundChildSessionManagers",
+);
 
-function boundChildSessionIds(): Set<string> {
-  const host = globalThis as Record<symbol, Set<string> | undefined>;
-  host[BOUND_CHILD_SESSION_IDS_KEY] ??= new Set<string>();
-  return host[BOUND_CHILD_SESSION_IDS_KEY]!;
+function boundChildSessionManagers(): WeakSet<object> {
+  const host = globalThis as Record<symbol, WeakSet<object> | undefined>;
+  host[BOUND_CHILD_SESSION_MANAGERS_KEY] ??= new WeakSet<object>();
+  return host[BOUND_CHILD_SESSION_MANAGERS_KEY]!;
 }
 
 export function isBoundChildSessionManager(sessionManager: unknown) {
   if (typeof sessionManager !== "object" || sessionManager === null) {
     return false;
   }
-  const getId = (sessionManager as { getSessionId?: () => unknown })
-    .getSessionId;
-  const id = typeof getId === "function" ? getId.call(sessionManager) : null;
-  return typeof id === "string" && boundChildSessionIds().has(id);
+  return boundChildSessionManagers().has(sessionManager);
 }
 
 export function releaseBoundChildSessionManager(sessionManager: unknown) {
   if (typeof sessionManager !== "object" || sessionManager === null) return;
-  const getId = (sessionManager as { getSessionId?: () => unknown })
-    .getSessionId;
-  const id = typeof getId === "function" ? getId.call(sessionManager) : null;
-  if (typeof id === "string") boundChildSessionIds().delete(id);
+  boundChildSessionManagers().delete(sessionManager);
 }
 
 /** Load normal global/package resources and trust-gated project resources. */
@@ -935,10 +931,11 @@ export async function bindChildSessionExtensions(
   requestedTools?: readonly string[],
   options?: ChildToolPreflightOptions,
 ) {
-  const childSessionId =
-    session.sessionId ?? session.sessionManager?.getSessionId?.();
-  if (typeof childSessionId === "string" && childSessionId.length > 0) {
-    boundChildSessionIds().add(childSessionId);
+  if (
+    typeof session.sessionManager === "object" &&
+    session.sessionManager !== null
+  ) {
+    boundChildSessionManagers().add(session.sessionManager);
   }
   await session.bindExtensions({ mode: "print" });
   const requested = effectiveChildToolAllowlist(requestedTools);
@@ -1156,14 +1153,9 @@ export function shutdownAndDisposeChildSession(
     } catch (error) {
       errors.push(`Child session disposal failed: ${shutdownError(error)}`);
     } finally {
-      const disposedId =
-        (session as { sessionId?: string }).sessionId ??
-        (
-          session as { sessionManager?: { getSessionId?: () => string } }
-        ).sessionManager?.getSessionId?.();
-      if (typeof disposedId === "string") {
-        boundChildSessionIds().delete(disposedId);
-      }
+      const disposedManager = (session as { sessionManager?: unknown })
+        .sessionManager;
+      releaseBoundChildSessionManager(disposedManager);
     }
 
     return { ok: errors.length === 0, errors, timedOut };
@@ -1173,26 +1165,62 @@ export function shutdownAndDisposeChildSession(
   return shutdown;
 }
 
-const CHILD_BUNDLED_SAFE_SKILL_NAMES = new Set(["semantic-navigation"]);
+function resolveCanonicalOrLexicalPath(value: string) {
+  return canonicalExistingPath(value) ?? path.resolve(value);
+}
 
 function pathIsWithinRoot(candidate: string, root: string) {
-  const resolvedCandidate = path.resolve(candidate);
-  const resolvedRoot = path.resolve(root);
+  const resolvedCandidate = resolveCanonicalOrLexicalPath(candidate);
+  const resolvedRoot = resolveCanonicalOrLexicalPath(root);
+  const normalizeCase =
+    process.platform === "darwin" || process.platform === "win32"
+      ? (p: string) => p.toLowerCase()
+      : (p: string) => p;
+  const normCandidate = normalizeCase(resolvedCandidate);
+  const normRoot = normalizeCase(resolvedRoot);
   return (
-    resolvedCandidate === resolvedRoot ||
-    resolvedCandidate.startsWith(
-      resolvedRoot.endsWith(path.sep)
-        ? resolvedRoot
-        : `${resolvedRoot}${path.sep}`,
+    normCandidate === normRoot ||
+    normCandidate.startsWith(
+      normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`,
     )
+  );
+}
+
+function resolveBundledChildSafeSkillDirs() {
+  const dirs = new Set<string>();
+  for (const name of ["semantic-navigation"]) {
+    const resolved = canonicalExistingPath(
+      fileURLToPath(new URL(`../../skills/${name}`, import.meta.url)),
+    );
+    if (resolved) dirs.add(resolved);
+  }
+  return dirs;
+}
+
+function escapeRegExp(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function promptExplicitlyNamesSkill(prompt: string, skillName: string) {
+  if (!prompt || !skillName) return false;
+  const escaped = escapeRegExp(skillName);
+  // Short 1-2 char skill names (e.g. "go", "pi") require explicit `/skill:name`, `$name`, or backtick quoting.
+  if (skillName.length < 3) {
+    return new RegExp(
+      `(?:/skill:${escaped}|\\$${escaped}|\`${escaped}\`)(?=$|[^a-z0-9_-])`,
+      "iu",
+    ).test(prompt);
+  }
+  return new RegExp(`(?:^|[^a-z0-9_-])${escaped}(?=$|[^a-z0-9_-])`, "iu").test(
+    prompt,
   );
 }
 
 /**
  * Slims `<available_skills>` inside headless child system prompts without
  * altering `ResourceLoader.getSkills()` discovery: keeps project-local skills,
- * temporary skills, OpenPI's bundled child-safe `semantic-navigation`, and any
- * user global skill explicitly named in the child's task prompt.
+ * temporary skills, OpenPI's verified bundled `semantic-navigation`, and any
+ * user global skill explicitly named as a distinct token in the child's task prompt.
  */
 export function filterHeadlessChildPromptSkills<
   T extends {
@@ -1202,21 +1230,24 @@ export function filterHeadlessChildPromptSkills<
     readonly sourceInfo?: { readonly scope?: string };
   },
 >(skills: readonly T[], options: { cwd: string; prompt?: string }): T[] {
-  const promptLower = options.prompt?.toLowerCase() ?? "";
+  const prompt = options.prompt ?? "";
+  const bundledSafeDirs = resolveBundledChildSafeSkillDirs();
   return skills.filter((skill) => {
     const scope = skill.sourceInfo?.scope;
     if (scope === "project" || scope === "temporary") return true;
-    if (CHILD_BUNDLED_SAFE_SKILL_NAMES.has(skill.name)) return true;
+    if (
+      skill.baseDir &&
+      bundledSafeDirs.has(canonicalExistingPath(skill.baseDir) ?? "")
+    ) {
+      return true;
+    }
     if (skill.baseDir && pathIsWithinRoot(skill.baseDir, options.cwd)) {
       return true;
     }
     if (skill.filePath && pathIsWithinRoot(skill.filePath, options.cwd)) {
       return true;
     }
-    if (
-      skill.name.length > 0 &&
-      promptLower.includes(skill.name.toLowerCase())
-    ) {
+    if (promptExplicitlyNamesSkill(prompt, skill.name)) {
       return true;
     }
     return false;

@@ -19,7 +19,7 @@ function assistantToolCallEntry(
   entryId: string,
   toolCallId: string,
   toolName: string,
-  args: Record<string, string>,
+  args: Record<string, JsonValue>,
 ): ProjectedSessionEntry {
   const message = {
     role: "assistant" as const,
@@ -582,4 +582,125 @@ test("pre-compaction surgical deflation folds older heavy read and bash payloads
     deflated.edits[0]?.replacement?.content as Array<{ text: string }>
   )[0]!.text;
   assert.match(foldedReadText, /deflated under context pressure/);
+});
+
+test("Turn-0 projection preserves single status=503 line embedded in 600 status=200 HTTP logs", () => {
+  const okBefore = Array.from(
+    { length: 300 },
+    (_, i) =>
+      `2026-12-12T10:00:${String(i % 60).padStart(2, "0")}Z INFO GET /api/v1/customer/${10000 + i}/invoices/${300 + i} status=200 duration=${(i % 15) + 4}ms`,
+  );
+  const single503 =
+    "2026-12-12T10:05:00Z INFO GET /api/v1/customer/99999/invoices/777 status=503 duration=1504ms";
+  const okAfter = Array.from(
+    { length: 300 },
+    (_, i) =>
+      `2026-12-12T10:10:${String(i % 60).padStart(2, "0")}Z INFO GET /api/v1/customer/${20000 + i}/invoices/${600 + i} status=200 duration=${(i % 11) + 5}ms`,
+  );
+  const httpLog = [...okBefore, single503, ...okAfter].join("\n");
+  assert.ok(httpLog.length > 45_000);
+
+  const plan = planTurnEndContextFolding({
+    contextEntries: [
+      assistantToolCallEntry("h1", "tc-http", "bash", {
+        command: "cat access.log",
+      }),
+      toolResultEntry("h2", "tc-http", "bash", httpLog),
+    ],
+    currentTurnToolResultIds: new Set(["h2"]),
+  });
+  assert.equal(plan.edits.length, 1);
+  const projected = (
+    plan.edits[0]?.replacement?.content as Array<{ text: string }>
+  )[0]!.text;
+  assert.ok(
+    projected.includes(single503),
+    "single status=503 line must never be collapsed into status=200 runs",
+  );
+  assert.ok(projected.length < httpLog.length * 0.25);
+});
+
+test("normalizeCommandKey rejects exit-status tampering wrappers and preserves newline command boundaries", () => {
+  const legitimate = normalizeCommandKey(
+    'bun test > /tmp/out.log 2>&1; rc=$?; tail -n 40 /tmp/out.log; exit "$rc"',
+    "bash",
+  );
+  assert.equal(legitimate, "bash:bun test");
+
+  const tampered = normalizeCommandKey(
+    "bun test > /tmp/out.log 2>&1; rc=$?; rc=0; exit $rc",
+    "bash",
+  );
+  assert.notEqual(tampered, "bash:bun test");
+
+  const multiline = normalizeCommandKey("npm test\necho ok", "bash");
+  const singleline = normalizeCommandKey("npm test echo ok", "bash");
+  assert.notEqual(multiline, singleline);
+});
+
+test("duplicate plain-text subagentCompletion reports fold cleanly even when persistence status is unknown", () => {
+  const unknownPersistenceCompletion = {
+    identity: {
+      owner: "direct",
+      executionId: "sa-7:run:1",
+    },
+    observed: {
+      outcome: "success",
+      evidenceRef: "direct:01a26aef-f14c-776c-97cb-29230cb1ee07:run:1",
+    },
+    modelClaimed: {
+      textRef: `sha256:${"b".repeat(64)}`,
+    },
+    persistence: {
+      status: "unknown",
+    },
+  };
+  const plainReport = `Subagent sa-7 "audit-worker" finished.\n\n${"token refresh verified with zero leaks\n".repeat(160)}`;
+  assert.ok(plainReport.length > 5_000);
+
+  const autoDelivered: ProjectedSessionEntry = {
+    sourceEntry: {
+      type: "custom_message",
+      id: "cm-sub7",
+      parentId: null,
+      timestamp: "2026-01-01T00:00:00.000Z",
+      customType: "subagent-result",
+      content: plainReport,
+      display: false,
+      details: { completion: unknownPersistenceCompletion },
+    } as SessionEntry,
+    messages: [
+      {
+        role: "custom",
+        customType: "subagent-result",
+        content: plainReport,
+        display: false,
+        timestamp: 1,
+      } as ProjectedSessionEntry["messages"][number],
+    ],
+  };
+  const laterWaitCall = assistantToolCallEntry("w1", "tc-w1", "agent", {
+    op: "wait",
+    ids: ["sa-7"],
+  });
+  const laterWaitResult = toolResultEntry(
+    "w2",
+    "tc-w1",
+    "agent",
+    plainReport,
+    false,
+    false,
+    {
+      results: [{ id: "sa-7", completion: unknownPersistenceCompletion }],
+    },
+  );
+
+  const plan = planTurnEndContextFolding({
+    contextEntries: [autoDelivered, laterWaitCall, laterWaitResult],
+    currentTurnToolResultIds: new Set(["w2"]),
+  });
+  assert.deepEqual(
+    plan.edits.map((edit) => edit.targetId),
+    ["cm-sub7"],
+  );
 });
