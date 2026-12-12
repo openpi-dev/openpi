@@ -1672,3 +1672,69 @@ test("a failing getSessionStats omits spend but never fails the run", async () =
     [{ _tag: "Completed", finalText: "Done" }],
   );
 });
+
+test("unrecovered length truncation settles as Failed with partialText while recovered truncation completes", async () => {
+  const unrecoveredFixtures = harnessFactory(() => ({}));
+  const unrecoveredBackend = makePiBackend({
+    sessionFactory: unrecoveredFixtures.factory,
+    shutdownTimeoutMs: 50,
+  });
+  const unrecoveredEvents = await spawnDirect(
+    unrecoveredBackend,
+    task("truncated output"),
+    () => {
+      const harness = unrecoveredFixtures.harnesses[0];
+      assert.ok(harness);
+      harness.setStreaming(true);
+      harness.emit({ type: "agent_start" });
+      harness.emitUser("truncated output");
+      harness.emitAssistant("Halfway through the analysis...", {
+        stopReason: "length",
+      });
+      harness.setStreaming(false);
+      harness.emit({ type: "agent_settled", ...{ aborted: false } });
+      harness.resolvePrompt();
+    },
+  );
+  assert.deepEqual(
+    unrecoveredEvents
+      .filter((event) => event._tag === "RunSettled")
+      .map((event) => event.outcome),
+    [
+      {
+        _tag: "Failed",
+        errorText:
+          "Agent response was truncated at the model output token limit before completing.",
+        partialText: "Halfway through the analysis...",
+      },
+    ],
+  );
+
+  const recoveredFixtures = harnessFactory(() => ({}));
+  const recoveredBackend = makePiBackend({
+    sessionFactory: recoveredFixtures.factory,
+    shutdownTimeoutMs: 50,
+  });
+  const recoveredEvents = await spawnDirect(
+    recoveredBackend,
+    task("recovered output"),
+    () => {
+      const harness = recoveredFixtures.harnesses[0];
+      assert.ok(harness);
+      harness.setStreaming(true);
+      harness.emit({ type: "agent_start" });
+      harness.emitUser("recovered output");
+      harness.emitAssistant("cut off", { stopReason: "length" });
+      harness.emitAssistant("Complete final report", { stopReason: "stop" });
+      harness.setStreaming(false);
+      harness.emit({ type: "agent_settled", ...{ aborted: false } });
+      harness.resolvePrompt();
+    },
+  );
+  assert.deepEqual(
+    recoveredEvents
+      .filter((event) => event._tag === "RunSettled")
+      .map((event) => event.outcome),
+    [{ _tag: "Completed", finalText: "Complete final report" }],
+  );
+});

@@ -453,6 +453,19 @@ const makePiSession = (
         });
         return;
       }
+      if (last?.stopReason === "length" && capturedStructured === undefined) {
+        emit({
+          _tag: "RunSettled",
+          evidence: evidenceFor(prompt),
+          outcome: {
+            _tag: "Failed",
+            errorText:
+              "Agent response was truncated at the model output token limit before completing.",
+            partialText,
+          },
+        });
+        return;
+      }
       let structuredResult;
       let structuredPersistence: "saved" | "failed" | "not-run" = "not-run";
       if (capturedStructured) {

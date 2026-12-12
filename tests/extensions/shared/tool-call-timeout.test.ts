@@ -5,6 +5,8 @@ import { Type } from "typebox";
 import {
   CHILD_TOOL_CALL_TIMEOUT_MS,
   createToolCallTimeoutGuard,
+  MAX_CHILD_EXPLICIT_TIMEOUT_MS,
+  resolveChildToolCallTimeoutMs,
   runWithToolCallTimeout,
   ToolCallTimeoutError,
 } from "../../../extensions/shared/tool-call-timeout.ts";
@@ -196,5 +198,68 @@ test("a failing diagnostic observer cannot prevent the actual timeout outcome", 
       },
     ),
     ToolCallTimeoutError,
+  );
+});
+
+test("explicit bash/powershell timeout widens the child guard up to the 30-minute ceiling", async () => {
+  assert.equal(
+    resolveChildToolCallTimeoutMs("bash", { command: "make", timeout: 600 }),
+    605_000,
+  );
+  assert.equal(
+    resolveChildToolCallTimeoutMs("bash", { command: "make", timeout: 30 }),
+    CHILD_TOOL_CALL_TIMEOUT_MS,
+  );
+  assert.equal(
+    resolveChildToolCallTimeoutMs("bash", { command: "make", timeout: 9_999 }),
+    MAX_CHILD_EXPLICIT_TIMEOUT_MS,
+  );
+  assert.equal(
+    resolveChildToolCallTimeoutMs("read", { path: "a.ts", timeout: 600 }),
+    CHILD_TOOL_CALL_TIMEOUT_MS,
+  );
+
+  const bashDef: ToolDefinition = {
+    name: "bash",
+    label: "bash",
+    description: "bash",
+    parameters: Type.Object({
+      command: Type.String(),
+      timeout: Type.Optional(Type.Number()),
+    }),
+    async execute() {
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      return {
+        content: [{ type: "text", text: "finished long build" }],
+        details: {},
+      };
+    },
+  };
+  const guard = createToolCallTimeoutGuard(15);
+  guard.apply({
+    getAllTools: () => [{ name: "bash" }],
+    getToolDefinition: () => bashDef,
+  });
+
+  await assert.rejects(
+    bashDef.execute(
+      "tc-default",
+      { command: "make" },
+      undefined,
+      undefined,
+      {} as never,
+    ),
+    ToolCallTimeoutError,
+  );
+  const widened = await bashDef.execute(
+    "tc-explicit",
+    { command: "make", timeout: 1 },
+    undefined,
+    undefined,
+    {} as never,
+  );
+  assert.equal(
+    widened.content[0]?.type === "text" ? widened.content[0].text : "",
+    "finished long build",
   );
 });

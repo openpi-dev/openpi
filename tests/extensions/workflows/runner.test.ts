@@ -432,6 +432,29 @@ test("schema-less agents fail when prompt resolves without an assistant response
   assert.equal(harness.disposals(), 1);
 });
 
+test("workflow agents fail when final settlement remains stopReason length without structured output", async () => {
+  let respond = () => {};
+  const harness = runnerHarness({ prompt: async () => respond() });
+  respond = () => {
+    const message = {
+      ...assistantTextMessage("partial report cut at token limit"),
+      stopReason: "length" as const,
+    };
+    harness.messages.push(message);
+    harness.emit({ type: "message_end", message });
+  };
+
+  const outcome = await runHarnessAgent(harness);
+
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.aborted, false);
+  assert.equal(outcome.output, "partial report cut at token limit");
+  assert.match(
+    outcome.error ?? "",
+    /truncated at the model output token limit/,
+  );
+});
+
 test("schema-less agents accept an empty assistant message_end", async () => {
   let respond = () => {};
   const harness = runnerHarness({ prompt: async () => respond() });
