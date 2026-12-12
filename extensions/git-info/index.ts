@@ -51,7 +51,12 @@ function parsePullRequestJson(value: string) {
   }
 }
 
-export default function gitInfo(pi: ExtensionAPI) {
+export interface GitInfoOptions {
+  readonly pollIntervalMs?: number;
+}
+
+export default function gitInfo(pi: ExtensionAPI, options?: GitInfoOptions) {
+  const pollIntervalMs = options?.pollIntervalMs ?? POLL_INTERVAL_MS;
   let state = emptyGitInfoState();
   let runtime: GitInfoRuntime | undefined;
   let pollingFiber: Fiber.Fiber<void> | undefined;
@@ -165,7 +170,13 @@ export default function gitInfo(pi: ExtensionAPI) {
     refreshCoordinator.runIfIdle(refreshEffect(ctx, false, refreshGeneration));
 
   const reportBackgroundDefect = (defect: unknown) =>
-    Effect.logError("git-info background task defect", defect);
+    Effect.sync(() => {
+      currentContext = undefined;
+    }).pipe(
+      Effect.andThen(
+        Effect.logError("git-info background task defect", defect),
+      ),
+    );
 
   const poll = (ctx: ExtensionContext, pollGeneration: number) =>
     Effect.suspend(() =>
@@ -173,10 +184,9 @@ export default function gitInfo(pi: ExtensionAPI) {
         ? refreshIfIdle(ctx, pollGeneration)
         : Effect.fail("stale polling session"),
     ).pipe(
-      Effect.catchDefect(reportBackgroundDefect),
-      Effect.repeat(Schedule.fixed(POLL_INTERVAL_MS)),
+      Effect.repeat(Schedule.fixed(pollIntervalMs)),
       Effect.catch(() => Effect.void),
-      Effect.delay(POLL_INTERVAL_MS),
+      Effect.delay(pollIntervalMs),
       Effect.asVoid,
     );
 
@@ -198,7 +208,9 @@ export default function gitInfo(pi: ExtensionAPI) {
   };
 
   const stopRefreshListener = pi.events.on(REFRESH_CHANNEL, () => {
-    if (currentContext) refreshInBackground(currentContext);
+    if (currentContext && currentContext.mode === "tui") {
+      refreshInBackground(currentContext);
+    }
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -207,6 +219,10 @@ export default function gitInfo(pi: ExtensionAPI) {
 
     await stopPolling();
     if (sessionGeneration !== generation) return;
+    if (ctx.mode !== "tui") {
+      currentContext = undefined;
+      return;
+    }
 
     // Do not block Pi startup on GitHub/network I/O. The initial refresh publishes
     // state when it completes; polling continues to keep it current afterwards.
@@ -215,12 +231,12 @@ export default function gitInfo(pi: ExtensionAPI) {
   });
 
   pi.on("input", (_event, ctx) => {
-    refreshInBackground(ctx);
+    if (ctx.mode === "tui") refreshInBackground(ctx);
     return { action: "continue" };
   });
 
   pi.on("tool_execution_end", (_event, ctx) => {
-    refreshInBackground(ctx);
+    if (ctx.mode === "tui") refreshInBackground(ctx);
   });
 
   pi.on("session_shutdown", async () => {

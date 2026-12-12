@@ -278,3 +278,120 @@ test("rapid session starts do not leave a stale polling context", async () => {
     await hooks.get("session_shutdown")?.({}, makeContext(activeSession));
   }
 });
+
+test("invalidated context without session_shutdown terminates polling instead of looping forever", async () => {
+  const root = process.cwd();
+  const hooks = new Map<
+    string,
+    (event: unknown, ctx: ExtensionContext) => unknown
+  >();
+  let invalidated = false;
+  let staleThrows = 0;
+
+  const api = {
+    events: {
+      on: () => () => undefined,
+      emit: () => undefined,
+    },
+    on: (
+      event: string,
+      handler: (event: unknown, ctx: ExtensionContext) => unknown,
+    ) => {
+      hooks.set(event, handler);
+    },
+    registerCommand: () => undefined,
+  } as unknown as ExtensionAPI;
+
+  const ctx = {
+    mode: "tui",
+    signal: undefined,
+    ui: { notify: () => undefined },
+  } as Record<string, unknown>;
+  Object.defineProperty(ctx, "cwd", {
+    get: () => {
+      if (invalidated) {
+        staleThrows += 1;
+        throw new Error(
+          "This extension ctx is stale after session replacement or reload.",
+        );
+      }
+      return root;
+    },
+  });
+
+  gitInfo(api, { pollIntervalMs: 25 });
+  try {
+    await hooks.get("session_start")?.({}, ctx as unknown as ExtensionContext);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    invalidated = true;
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    // Must observe at most one post-invalidation poll defect and then terminate the polling fiber.
+    assert.equal(
+      staleThrows <= 1,
+      true,
+      `expected <= 1 stale poll throw, got ${staleThrows}`,
+    );
+  } finally {
+    await hooks.get("session_shutdown")?.({}, {
+      cwd: root,
+      mode: "tui",
+      signal: undefined,
+      ui: { notify: () => undefined },
+    } as unknown as ExtensionContext);
+  }
+});
+
+test("non-tui sessions skip automatic dashboard git polling while keeping explicit /pr available", async () => {
+  const hooks = new Map<
+    string,
+    (event: unknown, ctx: ExtensionContext) => unknown
+  >();
+  const commands = new Map<string, RegisteredCommand>();
+  let cwdReads = 0;
+
+  const api = {
+    events: {
+      on: () => () => undefined,
+      emit: () => undefined,
+    },
+    on: (
+      event: string,
+      handler: (event: unknown, ctx: ExtensionContext) => unknown,
+    ) => {
+      hooks.set(event, handler);
+    },
+    registerCommand: (name: string, command: RegisteredCommand) => {
+      commands.set(name, command);
+    },
+  } as unknown as ExtensionAPI;
+
+  const headlessCtx = {
+    mode: "print",
+    signal: undefined,
+    ui: { notify: () => undefined },
+  } as Record<string, unknown>;
+  Object.defineProperty(headlessCtx, "cwd", {
+    get: () => {
+      cwdReads += 1;
+      return tmpdir();
+    },
+  });
+
+  gitInfo(api, { pollIntervalMs: 25 });
+  try {
+    const typedCtx = headlessCtx as unknown as ExtensionContext;
+    await hooks.get("session_start")?.({}, typedCtx);
+    await hooks.get("input")?.({}, typedCtx);
+    await hooks.get("tool_execution_end")?.({}, typedCtx);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(cwdReads, 0);
+
+    await commands.get("pr")?.handler("", typedCtx);
+    assert.equal(cwdReads > 0, true);
+  } finally {
+    await hooks.get("session_shutdown")?.(
+      {},
+      headlessCtx as unknown as ExtensionContext,
+    );
+  }
+});
