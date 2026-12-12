@@ -6,7 +6,7 @@ import type {
 export const FOLDED_OUTPUT_MARKER = "[... folded ";
 export const MIN_SUPERSEDED_FOLD_CHARS = 12_288; // 12 KiB
 export const MIN_STALE_BATCH_ENTRY_CHARS = 20_480; // 20 KiB
-export const MIN_STALE_BATCH_TOTAL_CHARS = 40_960; // 40 KiB
+export const MIN_STALE_BATCH_TOTAL_CHARS = 24_576; // 24 KiB
 export const MIN_STALE_ASSISTANT_TURNS_AGO = 3;
 
 const HEAD_LINES = 6;
@@ -19,14 +19,22 @@ interface ToolCallSignature {
   readonly key: string | null;
 }
 
-function normalizeCommandKey(command: unknown) {
+export function normalizeCommandKey(command: unknown) {
   if (typeof command !== "string") return null;
-  const normalized = command.trim().replace(/\s+/gu, " ");
-  return normalized.length > 0 ? `bash:${normalized}` : null;
+  // Strip trailing log redirection / status capture / head|tail filters models often add on re-runs
+  // (e.g. `node scripts/build.mjs > /tmp/out.log 2>&1; status=$?; tail -5 /tmp/out.log; exit "$status"`).
+  const firstClause =
+    command.split(/\s*(?:;|\|\s*(?:tail|head|tee)\b)/u)[0] ?? "";
+  const strippedRedirects = firstClause
+    .replace(/\s+(?:\d*>>?|\d*>&\d+)\s*\S+/gu, "")
+    .trim()
+    .replace(/\s+/gu, " ");
+  return strippedRedirects.length > 0 ? `bash:${strippedRedirects}` : null;
 }
 
 function normalizeFullReadKey(args: Record<string, unknown>) {
-  if (args.offset !== undefined || args.limit !== undefined) return null;
+  // OpenAI/Codex strict grammar emits explicit `null` for omitted optional parameters.
+  if (args.offset != null || args.limit != null) return null;
   const rawPath = args.path;
   if (typeof rawPath !== "string" || rawPath.trim().length === 0) return null;
   return `read:${rawPath.trim()}`;

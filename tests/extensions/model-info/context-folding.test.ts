@@ -6,6 +6,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   FOLDED_OUTPUT_MARKER,
+  normalizeCommandKey,
   planTurnEndContextFolding,
 } from "../../../extensions/model-info/context-folding.ts";
 
@@ -110,7 +111,8 @@ test("folds earlier large bash output when superseded by a fresh run of the same
     }),
     toolResultEntry("e4", "tc-2", "edit", "Edited src/a.mjs"),
     assistantToolCallEntry("e5", "tc-3", "bash", {
-      command: "node   scripts/build-and-test.mjs ",
+      command:
+        'node scripts/build-and-test.mjs > /tmp/out.log 2>&1; status=$?; tail -5 /tmp/out.log; exit "$status"',
     }),
     toolResultEntry("e6", "tc-3", "bash", secondRunLog),
   ];
@@ -129,6 +131,12 @@ test("folds earlier large bash output when superseded by a fresh run of the same
   assert.ok(replacementText.includes(FOLDED_OUTPUT_MARKER));
   assert.ok(replacementText.includes("FIRST_FAILURE"));
   assert.ok(replacementText.includes("[chunk-0]"));
+  assert.equal(
+    normalizeCommandKey("node scripts/build-and-test.mjs"),
+    normalizeCommandKey(
+      'node scripts/build-and-test.mjs > /tmp/out.log 2>&1; status=$?; tail -5 /tmp/out.log; exit "$status"',
+    ),
+  );
 });
 
 test("refuses to fold when cached suffix makes cache invalidation unprofitable or when output includes images", () => {

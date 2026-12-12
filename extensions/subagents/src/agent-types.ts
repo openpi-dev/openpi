@@ -124,27 +124,29 @@ export const BUILT_IN_AGENT_TYPES: readonly AgentType[] = [
   {
     name: "explorer",
     planningCompatible: true,
-    description: "Code exploration; moderate reasoning.",
+    description: "Code exploration; moderate reasoning, scale to task.",
     body: "Explore the codebase. Trace the real flow, inspect related callers, and report concise evidence with file paths and line references.",
     source: "built-in:explorer",
   },
   {
     name: "implementer",
-    description: "Focused implementation; medium-high reasoning.",
+    description:
+      "Focused implementation; medium-high reasoning, scale to task.",
     body: "Implement the requested change carefully. Trace the affected flow first, make the smallest correct edit, and run relevant checks before reporting results.",
     source: "built-in:implementer",
   },
   {
     name: "reviewer",
     planningCompatible: true,
-    description: "Correctness/regression review; high reasoning.",
+    description:
+      "Correctness/regression review; high reasoning, scale to task.",
     body: "Review the requested code or change. Identify concrete correctness, security, and regression risks with evidence.",
     source: "built-in:reviewer",
   },
   {
     name: "advisor",
     planningCompatible: true,
-    description: "Tradeoff analysis; high reasoning.",
+    description: "Tradeoff analysis; high reasoning, scale to task.",
     body: "Analyze the problem deeply. Explain the relevant tradeoffs, risks, and recommended next step using repository evidence.",
     source: "built-in:advisor",
   },
