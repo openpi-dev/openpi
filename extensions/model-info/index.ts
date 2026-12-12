@@ -13,6 +13,7 @@ import {
   estimateToolResultsTokens,
   RESOURCE_METER_CUSTOM_TYPE,
 } from "./resource-meter.ts";
+import { planTurnEndContextFolding } from "./context-folding.ts";
 import {
   CACHE_DIAGNOSTICS_CHANNEL,
   createCacheDiagnosticsTracker,
@@ -251,8 +252,22 @@ export default function modelInfo(pi: ExtensionAPI) {
       event.toolResults.length > 0 &&
       Array.isArray(event.entries)
     ) {
+      const folding =
+        Array.isArray(event.context?.contextEntries) &&
+        Array.isArray(event.toolResultEntryIds)
+          ? planTurnEndContextFolding({
+              contextEntries: event.context.contextEntries,
+              currentTurnToolResultIds: new Set(event.toolResultEntryIds),
+            })
+          : { edits: [], savedChars: 0, savedTokensEstimate: 0 };
+
+      const adjustedContextTokens =
+        state.contextTokens === null
+          ? null
+          : Math.max(0, state.contextTokens - folding.savedTokensEstimate);
+
       const meterLine = resourceMeter.observe({
-        contextTokens: state.contextTokens,
+        contextTokens: adjustedContextTokens,
         toolResultsTokens: estimateToolResultsTokens(event.toolResults),
         contextWindow: state.contextWindow,
         turnIndex: event.turnIndex,
@@ -260,16 +275,22 @@ export default function modelInfo(pi: ExtensionAPI) {
         cost: state.cost,
         elapsedMs: runStartedAt === null ? null : Date.now() - runStartedAt,
       });
-      if (meterLine) {
+
+      if (folding.edits.length > 0 || meterLine) {
         return {
           entries: [
             ...event.entries,
-            {
-              type: "custom_message" as const,
-              customType: RESOURCE_METER_CUSTOM_TYPE,
-              content: meterLine,
-              display: false,
-            },
+            ...folding.edits,
+            ...(meterLine
+              ? [
+                  {
+                    type: "custom_message" as const,
+                    customType: RESOURCE_METER_CUSTOM_TYPE,
+                    content: meterLine,
+                    display: false,
+                  },
+                ]
+              : []),
           ],
         };
       }
