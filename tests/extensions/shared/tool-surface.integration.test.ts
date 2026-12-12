@@ -411,3 +411,42 @@ test("filesystem ownership does not hide a first-registered foreign namesake", a
     await rm(fixtureRoot, { recursive: true, force: true });
   }
 });
+
+test("configuring subagent_role_models during /openpi-setup hot-refreshes the active session agent_type schema immediately", {
+  timeout: 60_000,
+}, async () => {
+  let providerId = "";
+  const fixture = await createFrozenFixture({
+    responses: [
+      () =>
+        fauxAssistantMessage([
+          fauxToolCall("configure_my_pi_setup", {
+            subagent_role_models: {
+              reviewer: { provider: providerId, model: "fixture" },
+            },
+          }),
+        ]),
+      () => fauxAssistantMessage("Configured reviewer role model."),
+      () => fauxAssistantMessage("Next turn sees updated reviewer model."),
+    ],
+  });
+  const { session, requests } = fixture;
+  try {
+    await session.bindExtensions({ mode: "print" });
+    providerId = session.model!.provider;
+
+    await session.prompt("/openpi-setup assign reviewer to fixture");
+    await session.waitForIdle();
+
+    await session.prompt("inspect updated tool surface");
+    await session.waitForIdle();
+
+    const latestTools = requests.at(-1)!.tools;
+    assert.match(
+      latestTools,
+      new RegExp(`reviewer \\(high reasoning · ${providerId}/fixture\\)`),
+    );
+  } finally {
+    await fixture.cleanup();
+  }
+});

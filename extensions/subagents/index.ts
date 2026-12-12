@@ -622,11 +622,23 @@ export default function (
       ...(admission ? { admission } : {}),
     }));
 
+  let lastRoleModelsKey = JSON.stringify(
+    loadSetupConfig().subagents.roleModels,
+  );
+
   if (pi.events) {
     onSetupApply(pi, () => {
+      const config = loadSetupConfig();
       admission?.configure({
-        maxActive: loadSetupConfig().childExecutions.maxActive,
+        maxActive: config.childExecutions.maxActive,
       });
+      const nextRoleModelsKey = JSON.stringify(config.subagents.roleModels);
+      if (nextRoleModelsKey !== lastRoleModelsKey) {
+        refreshAgentTypes(
+          sessionContext?.cwd ?? process.cwd(),
+          sessionContext?.isProjectTrusted() ?? false,
+        );
+      }
     });
   }
 
@@ -1194,10 +1206,9 @@ export default function (
     agentTypes = loaded.agentTypes;
     agentTypeDiagnostics = loaded.diagnostics;
     agentTypeList = [...agentTypes.values()];
-    const surface = createAgentToolSurface(
-      agentTypeList,
-      loadSetupConfig().subagents.roleModels,
-    );
+    const roleModels = loadSetupConfig().subagents.roleModels;
+    lastRoleModelsKey = JSON.stringify(roleModels);
+    const surface = createAgentToolSurface(agentTypeList, roleModels);
     agentTool.description = surface.description;
     agentTool.parameters = surface.parameters;
     registerAgentTool();
