@@ -48,6 +48,7 @@ export interface DirectEvidenceQuery {
     | "handoff"
     | "patch";
   readonly paths?: readonly string[];
+  readonly hunks?: readonly number[];
   /** Unicode code-point offset, not a file or entry offset. */
   readonly offset?: number;
   readonly limit?: number;
@@ -261,15 +262,25 @@ export async function queryDirectEvidence(
       return unavailable("oversized");
     } else if (query.paths !== undefined && query.paths.length === 0) {
       return unavailable("requested-paths-not-in-patch");
+    } else if (query.hunks !== undefined && query.hunks.length === 0) {
+      return unavailable("requested-hunks-not-in-patch");
     } else if (!parsedHandoff.patch) {
       handoffText = "";
-    } else if (query.paths && query.paths.length > 0) {
+    } else if (
+      (query.paths && query.paths.length > 0) ||
+      (query.hunks && query.hunks.length > 0)
+    ) {
       try {
         handoffText = filterUnifiedDiff(parsedHandoff.patch, {
           paths: query.paths,
+          hunks: query.hunks,
         }).patch;
       } catch {
-        return unavailable("requested-paths-not-in-patch");
+        return unavailable(
+          query.hunks && query.hunks.length > 0 && !query.paths
+            ? "requested-hunks-not-in-patch"
+            : "requested-paths-not-in-patch",
+        );
       }
     } else {
       handoffText = parsedHandoff.patch;
@@ -452,6 +463,7 @@ export async function resolveVerifiedHandoffArtifact(
   | {
       readonly ok: true;
       readonly generation: number;
+      readonly artifactDigest: string;
       readonly artifact: WorkspaceHandoffArtifact;
     }
   | { readonly ok: false; readonly reason: string }
@@ -538,6 +550,7 @@ export async function resolveVerifiedHandoffArtifact(
     return {
       ok: true,
       generation: binding.generation,
+      artifactDigest: handoffMeta.artifactDigest,
       artifact,
     };
   } catch {

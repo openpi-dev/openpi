@@ -559,19 +559,29 @@ export async function createWorktree(options: {
   };
 }
 
+export interface CapturedWorkspaceTree {
+  readonly gitDir: string;
+  readonly repoRoot: string;
+  readonly headSha: string;
+  readonly headTreeSha: string;
+  readonly treeSha: string;
+  readonly worktreesDir: string;
+  readonly subdir?: string;
+  readonly tempIndexPath?: string;
+}
+
 /**
- * Create an isolated snapshot worktree capturing the parent's exact dirty
- * working tree (staged + unstaged + safe untracked files) into synthetic commit
- * `S` with zero mutation of the parent `.git/index`, `HEAD`, or `git status`.
+ * Captures the exact dirty working tree (staged + unstaged + safe untracked files)
+ * into a Git tree SHA via a private ephemeral `GIT_INDEX_FILE` after passing
+ * `checkSnapshotAdmission`, with zero mutation of the real `.git/index` or `HEAD`.
  */
-export async function createSnapshotWorktree(options: {
-  cwd: string;
-  label: string;
-  id: string;
-  sessionScope?: string;
-  linkNodeModules?: boolean;
-  disableHooks?: boolean;
-}): Promise<WorktreeResult> {
+export async function captureWorkspaceSnapshotTree(options: {
+  readonly cwd: string;
+  readonly retainTempIndex?: boolean;
+}): Promise<
+  | ({ readonly ok: true } & CapturedWorkspaceTree)
+  | { readonly ok: false; readonly reason: string }
+> {
   const resolvedGitDir = await resolveGitCommonDir(options.cwd);
   const gitDir = resolvedGitDir
     ? path.resolve(options.cwd, resolvedGitDir)
@@ -616,8 +626,6 @@ export async function createSnapshotWorktree(options: {
   }
 
   // Phase 2: Private ephemeral GIT_INDEX_FILE seeded from parent index.
-  // Only approved paths are staged (GIT_LITERAL_PATHSPECS=1 + stdin -z), so
-  // unapproved files never touch `.git/objects` and pathspec magic cannot trip.
   const worktreesDir = path.join(gitDir, ...WORKTREE_DIR_SEGMENTS);
   fs.mkdirSync(worktreesDir, { recursive: true });
   const tmpIndexPath = path.join(
@@ -625,7 +633,7 @@ export async function createSnapshotWorktree(options: {
     `.tmp-snap-${randomBytes(6).toString("hex")}.idx`,
   );
 
-  let treeSha = "";
+  let keepTempIndex = false;
   try {
     if (fs.existsSync(parentIndexPath)) {
       fs.copyFileSync(parentIndexPath, tmpIndexPath);
@@ -677,14 +685,158 @@ export async function createSnapshotWorktree(options: {
         reason: firstLine(written.stderr) || "git write-tree failed",
       };
     }
-    treeSha = firstLine(written.stdout);
+    const treeSha = firstLine(written.stdout);
+    keepTempIndex = Boolean(options.retainTempIndex);
+    return {
+      ok: true,
+      gitDir,
+      repoRoot,
+      headSha,
+      headTreeSha,
+      treeSha,
+      worktreesDir,
+      ...(subdir ? { subdir } : {}),
+      ...(keepTempIndex ? { tempIndexPath: tmpIndexPath } : {}),
+    };
   } finally {
-    try {
-      fs.rmSync(tmpIndexPath, { force: true });
-    } catch {
-      // Best-effort temp index removal.
+    if (!keepTempIndex) {
+      try {
+        fs.rmSync(tmpIndexPath, { force: true });
+      } catch {
+        // Best-effort temp index removal.
+      }
     }
   }
+}
+
+export async function checkoutDetachedTrialWorktree(options: {
+  readonly repoRoot: string;
+  readonly worktreesDir: string;
+  readonly treeSha: string;
+  readonly parentHeadSha: string;
+  readonly label: string;
+  readonly subdir?: string;
+  readonly disableHooks?: boolean;
+}): Promise<
+  | {
+      readonly ok: true;
+      readonly worktreePath: string;
+      readonly execCwd: string;
+    }
+  | { readonly ok: false; readonly reason: string }
+> {
+  const committed = await runGit(
+    [
+      "commit-tree",
+      options.treeSha,
+      "-p",
+      options.parentHeadSha,
+      "-m",
+      "openpi: counterfactual trial",
+    ],
+    options.repoRoot,
+  );
+  if (committed.code !== 0 || !firstLine(committed.stdout)) {
+    return {
+      ok: false,
+      reason:
+        firstLine(committed.stderr) ||
+        "git commit-tree failed for trial checkout",
+    };
+  }
+  const commitSha = firstLine(committed.stdout);
+  const name = `trial-${worktreeSlug(options.label, "sa", 20)}-${randomBytes(4).toString("hex")}`;
+  const worktreePath = path.join(options.worktreesDir, name);
+  const hookArgs = options.disableHooks
+    ? ["-c", "core.hooksPath=/dev/null"]
+    : [];
+  const added = await runGit(
+    [
+      ...hookArgs,
+      "worktree",
+      "add",
+      "--quiet",
+      "--detach",
+      worktreePath,
+      commitSha,
+    ],
+    options.repoRoot,
+  );
+  if (added.code !== 0) {
+    return {
+      ok: false,
+      reason: firstLine(added.stderr) || "git worktree add failed for trial",
+    };
+  }
+  linkNodeModules(options.repoRoot, worktreePath);
+  let execCwd = options.subdir
+    ? path.join(worktreePath, options.subdir)
+    : worktreePath;
+  try {
+    const realWt = fs.realpathSync.native(worktreePath);
+    const realExec = fs.realpathSync.native(execCwd);
+    if (realExec !== realWt && !realExec.startsWith(`${realWt}${path.sep}`)) {
+      execCwd = worktreePath;
+    }
+  } catch {
+    execCwd = worktreePath;
+  }
+  return { ok: true, worktreePath, execCwd };
+}
+
+export async function cleanupEphemeralTrialWorktree(
+  repoRoot: string,
+  worktreePath: string,
+): Promise<
+  { readonly ok: true } | { readonly ok: false; readonly reason: string }
+> {
+  const baseName = path.basename(worktreePath);
+  if (!baseName.startsWith("trial-")) {
+    return {
+      ok: false,
+      reason: `refusing to force-remove non-trial path ${worktreePath}`,
+    };
+  }
+  const removed = await runGit(
+    ["worktree", "remove", "--force", worktreePath],
+    repoRoot,
+    10_000,
+  );
+  if (removed.code !== 0) {
+    return {
+      ok: false,
+      reason: firstLine(removed.stderr) || "git worktree remove --force failed",
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Create an isolated snapshot worktree capturing the parent's exact dirty
+ * working tree (staged + unstaged + safe untracked files) into synthetic commit
+ * `S` with zero mutation of the parent `.git/index`, `HEAD`, or `git status`.
+ */
+export async function createSnapshotWorktree(options: {
+  cwd: string;
+  label: string;
+  id: string;
+  sessionScope?: string;
+  linkNodeModules?: boolean;
+  disableHooks?: boolean;
+}): Promise<WorktreeResult> {
+  const captured = await captureWorkspaceSnapshotTree({ cwd: options.cwd });
+  if (!captured.ok) {
+    return { ok: false, reason: captured.reason };
+  }
+  const {
+    gitDir,
+    repoRoot,
+    headSha,
+    headTreeSha,
+    treeSha,
+    worktreesDir,
+    subdir,
+  } = captured;
 
   // Phase 3: Deduplicate (including concurrent in-flight callers) or synthesize `S = commit-tree <treeSha> -p <headSha>`.
   let snapshotSha = headSha;

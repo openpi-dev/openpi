@@ -28,6 +28,7 @@ export interface WaitResultItem {
 
 export interface WaitResultDetails {
   readonly results?: readonly WaitResultItem[];
+  readonly pending?: readonly string[];
 }
 
 function singleLine(value: string) {
@@ -91,6 +92,9 @@ export function buildWaitResultPreview(
           "warning",
           ` · ${artifactFailures} artifact${artifactFailures === 1 ? "" : "s"} not saved`,
         )
+      : "") +
+    ((details?.pending?.length ?? 0) > 0
+      ? theme.fg("muted", ` · ${details!.pending!.length} still running`)
       : "");
   const lines = [header];
   const statusRows = selectStatusRows(results);

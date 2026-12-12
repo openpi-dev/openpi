@@ -1,13 +1,25 @@
 /** All model-facing strings for the subagents tools. */
 
+import * as path from "node:path";
+import type { SourceInfo } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { effectiveChildToolAllowlist } from "../../shared/child-session.ts";
+import {
+  CHILD_READ_DERIVED_TOOL_NAMES,
+  effectiveChildToolAllowlist,
+  inheritedChildToolAllowlist,
+} from "../../shared/child-session.ts";
 import {
   isSubagentRoleName,
   SUBAGENT_ROLE_NAMES,
   type SubagentRoleModels,
 } from "../../shared/subagent-roles.ts";
-import { type AgentType, READ_ONLY_AGENT_TOOLS } from "./agent-types.ts";
+import { sanitizeTerminalText } from "../../shared/terminal-text.ts";
+import {
+  type AgentType,
+  READ_ONLY_AGENT_TOOLS,
+  roleModelForAgentType,
+  selectSubagentModel,
+} from "./agent-types.ts";
 import { REASONING_EFFORTS } from "./domain.ts";
 import { MAX_RUNNING } from "./manager.ts";
 
@@ -44,7 +56,7 @@ function compareNames(left: string, right: string) {
 }
 
 /** Built-ins stay familiar; project/global additions are stable by name. */
-function orderedAgentTypes(agentTypes: readonly AgentType[]) {
+export function orderedAgentTypes(agentTypes: readonly AgentType[]) {
   const builtInOrder = new Map<string, number>(
     SUBAGENT_ROLE_NAMES.map((name, index) => [name, index]),
   );
@@ -152,21 +164,214 @@ export function buildAgentTypeParameterDescription(
   return `${intro}${entries.join("; ")}${omission}`;
 }
 
-/** Generated schema for the dynamic agent-type roster. */
+export const AGENT_TYPE_PARAMETER_DESCRIPTION =
+  "explorer, implementer, reviewer, advisor. check view=roles.";
+
+/** Constant-size O(1) wire schema; active roster & trust are enforced at spawn and inspectable via check(view="roles"). */
 export function createAgentTypeParameterSchema(
-  agentTypes: readonly AgentType[],
-  roleModels?: SubagentRoleModels,
+  _agentTypes?: readonly AgentType[],
+  _roleModels?: SubagentRoleModels,
 ) {
-  const ordered = orderedAgentTypes(agentTypes);
   return Type.Optional(
-    Type.Enum(
-      ordered.map((agentType) => agentType.name) as [string, ...string[]],
-      {
-        type: "string",
-        description: buildAgentTypeParameterDescription(ordered, roleModels),
-      },
-    ),
+    Type.String({
+      description: AGENT_TYPE_PARAMETER_DESCRIPTION,
+    }),
   );
+}
+
+export const ROLE_DIRECTORY_MAX_BYTES = 4096;
+export const ROLE_DIRECTORY_DEFAULT_LIMIT = 20;
+
+export interface RoleDirectoryItem {
+  readonly name: string;
+  readonly source: "built-in" | "global" | "project";
+  readonly capability:
+    | "inherited-tools"
+    | "read-only"
+    | "workspace-write"
+    | "restricted"
+    | "no-tools";
+  readonly declaredTools: readonly string[] | "inherit";
+  readonly effectiveTools: readonly string[];
+  readonly model: string | "inherit";
+  readonly modelAvailable: boolean;
+  readonly reasoningEffort: string | "inherit";
+  readonly description: string;
+}
+
+export interface RoleDirectorySnapshot {
+  readonly current: {
+    readonly model: string | "none";
+    readonly thinkingLevel: string;
+  };
+  readonly projectTrusted: boolean;
+  readonly offset: number;
+  readonly total: number;
+  readonly nextOffset?: number;
+  readonly roles: readonly RoleDirectoryItem[];
+}
+
+function classifyRoleSource(
+  source: string,
+  cwd: string,
+): "built-in" | "global" | "project" {
+  if (source.startsWith("built-in:")) return "built-in";
+  const projectAgentsDir = path.resolve(cwd, ".pi", "agents");
+  const resolvedSource = path.resolve(cwd, source);
+  if (
+    resolvedSource === projectAgentsDir ||
+    resolvedSource.startsWith(`${projectAgentsDir}${path.sep}`)
+  ) {
+    return "project";
+  }
+  return "global";
+}
+
+export function formatRoleDirectory(snapshot: RoleDirectorySnapshot): string {
+  const lines: string[] = [
+    `Active Roles (${snapshot.roles.length} of ${snapshot.total}, offset=${snapshot.offset} · parent=${snapshot.current.model} [${snapshot.current.thinkingLevel}] · trusted=${snapshot.projectTrusted ? "yes" : "no"})`,
+  ];
+  for (const r of snapshot.roles) {
+    const modelNote =
+      r.model === "inherit"
+        ? "inherit"
+        : r.modelAvailable
+          ? r.model
+          : `${r.model} (unavailable)`;
+    const toolsNote =
+      r.declaredTools === "inherit"
+        ? `inherit (${r.effectiveTools.length} active)`
+        : r.effectiveTools.join(",") || "none";
+    lines.push(
+      `- ${sanitizeTerminalText(r.name)} [${r.source} · ${r.capability}] model=${sanitizeTerminalText(modelNote)} effort=${r.reasoningEffort} tools=${toolsNote} — ${sanitizeTerminalText(r.description)}`,
+    );
+  }
+  if (snapshot.nextOffset !== undefined) {
+    lines.push(
+      `Next page: agent({ op: "check", view: "roles", offset: ${snapshot.nextOffset} })`,
+    );
+  }
+  return lines.join("\n");
+}
+
+export function buildRoleDirectory(options: {
+  readonly agentTypes: readonly AgentType[];
+  readonly roleModels?: SubagentRoleModels;
+  readonly availableModels?: readonly { provider: string; id: string }[];
+  readonly currentModel?: { provider: string; id: string };
+  readonly currentThinkingLevel?: string;
+  readonly parentActiveTools: readonly string[];
+  readonly availableTools?: readonly {
+    name: string;
+    sourceInfo?: SourceInfo;
+  }[];
+  readonly cwd: string;
+  readonly projectTrusted: boolean;
+  readonly offset?: number;
+}): RoleDirectorySnapshot {
+  const ordered = orderedAgentTypes(options.agentTypes);
+  const offset = options.offset ?? 0;
+  if (
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    (offset > 0 && offset >= ordered.length)
+  ) {
+    throw new Error(
+      `Invalid role directory offset ${offset} (total roles: ${ordered.length}).`,
+    );
+  }
+  const availableModelKeys = new Set(
+    (options.availableModels ?? []).map((m) => `${m.provider}/${m.id}`),
+  );
+  const hasRegistry = (options.availableModels ?? []).length > 0;
+
+  const allItems: RoleDirectoryItem[] = ordered.map((agentType) => {
+    const declaredAllowlist = effectiveChildToolAllowlist(agentType.tools);
+    const parentAllowed =
+      effectiveChildToolAllowlist([...options.parentActiveTools]) ?? [];
+    const effectiveTools = options.availableTools
+      ? inheritedChildToolAllowlist(
+          [...options.parentActiveTools],
+          declaredAllowlist,
+          {
+            availableTools: options.availableTools,
+            cwd: options.cwd,
+          },
+        ).tools
+      : declaredAllowlist === undefined
+        ? parentAllowed
+        : declaredAllowlist.filter(
+            (name) =>
+              parentAllowed.includes(name) ||
+              (parentAllowed.includes("read") &&
+                (CHILD_READ_DERIVED_TOOL_NAMES as readonly string[]).includes(
+                  name,
+                )),
+          );
+    const selectedModel =
+      selectSubagentModel(
+        undefined,
+        agentType,
+        roleModelForAgentType(agentType, options.roleModels ?? {}),
+      ) ?? "inherit";
+    const builtInDefaultEffort =
+      agentType.reasoningEffort ??
+      (agentType.name === "explorer"
+        ? "medium"
+        : agentType.name === "implementer"
+          ? "high"
+          : agentType.name === "reviewer" || agentType.name === "advisor"
+            ? "high"
+            : "inherit");
+    return {
+      name: agentType.name,
+      source: classifyRoleSource(agentType.source, options.cwd),
+      capability: capabilityClass(agentType),
+      declaredTools:
+        agentType.tools === undefined ? "inherit" : (declaredAllowlist ?? []),
+      effectiveTools,
+      model: selectedModel,
+      modelAvailable:
+        selectedModel === "inherit" ||
+        !hasRegistry ||
+        availableModelKeys.has(selectedModel),
+      reasoningEffort: builtInDefaultEffort,
+      description: boundedPurpose(agentType.description),
+    };
+  });
+
+  const currentHeader = {
+    model: options.currentModel
+      ? `${options.currentModel.provider}/${options.currentModel.id}`
+      : ("none" as const),
+    thinkingLevel: options.currentThinkingLevel ?? "off",
+  };
+
+  let end = Math.min(allItems.length, offset + ROLE_DIRECTORY_DEFAULT_LIMIT);
+  let snapshot: RoleDirectorySnapshot = {
+    current: currentHeader,
+    projectTrusted: options.projectTrusted,
+    offset,
+    total: allItems.length,
+    ...(end < allItems.length ? { nextOffset: end } : {}),
+    roles: allItems.slice(offset, end),
+  };
+  while (
+    end > offset + 1 &&
+    Buffer.byteLength(formatRoleDirectory(snapshot), "utf8") >
+      ROLE_DIRECTORY_MAX_BYTES
+  ) {
+    end -= 1;
+    snapshot = {
+      current: currentHeader,
+      projectTrusted: options.projectTrusted,
+      offset,
+      total: allItems.length,
+      nextOffset: end,
+      roles: allItems.slice(offset, end),
+    };
+  }
+  return snapshot;
 }
 
 /** Adds background subagent delegation to the parent model's available-tools prompt. */
@@ -194,19 +399,20 @@ export const AGENT_OPERATIONS = [
   "check",
   "cancel",
   "wait",
+  "trial",
   "apply",
 ] as const;
 
 /** The exact name/description/wire-schema source used by registration/tests. */
 export function createAgentToolSurface(
-  agentTypes: readonly AgentType[],
-  roleModels?: SubagentRoleModels,
+  _agentTypes?: readonly AgentType[],
+  _roleModels?: SubagentRoleModels,
 ) {
   return {
     description: AGENT_TOOL_DESCRIPTION,
     parameters: Type.Object({
       op: Type.Enum(AGENT_OPERATIONS, { type: "string" }),
-      agent_type: createAgentTypeParameterSchema(agentTypes, roleModels),
+      agent_type: createAgentTypeParameterSchema(),
       prompt: Type.Optional(Type.String()),
       name: Type.Optional(Type.String()),
       working_dir: Type.Optional(Type.String()),
@@ -229,6 +435,9 @@ export function createAgentToolSurface(
       id: Type.Optional(Type.String()),
       text: Type.Optional(Type.String()),
       ids: Type.Optional(Type.Array(Type.String(), { maxItems: 64 })),
+      wait_mode: Type.Optional(
+        Type.Enum(["all", "any"] as const, { type: "string" }),
+      ),
       generation: Type.Optional(Type.Integer({ minimum: 1 })),
       evidence: Type.Optional(
         Type.Enum(
@@ -239,7 +448,7 @@ export function createAgentToolSurface(
         ),
       ),
       view: Type.Optional(
-        Type.Enum(["models"] as const, {
+        Type.Enum(["models", "roles"] as const, {
           type: "string",
         }),
       ),
@@ -253,6 +462,8 @@ export function createAgentToolSurface(
           maxItems: 128,
         }),
       ),
+      command: Type.Optional(Type.String()),
+      expect: Type.Optional(Type.String()),
       target: Type.Optional(Type.String()),
       dry_run: Type.Optional(Type.Boolean()),
     }),

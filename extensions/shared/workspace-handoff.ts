@@ -1,8 +1,9 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { sanitizeTerminalText } from "./terminal-text.ts";
 import {
+  captureWorkspaceSnapshotTree,
   isSensitiveUntrackedPath,
   recordSessionRefGitDir,
   resolveGitCommonDir,
@@ -946,9 +947,73 @@ export function formatWorkspaceHandoffHeader(
     `Changed: ${handoff.changedFiles} file${handoff.changedFiles === 1 ? "" : "s"} (+${handoff.insertions}/-${handoff.deletions}, ${handoff.totalHunks} hunk${handoff.totalHunks === 1 ? "" : "s"}) — ${filePreview}${more}`,
     handoff.patchTruncated
       ? `Patch >512KiB omitted from inline apply; inspect branch/commit ${shortHead} directly.`
-      : `Fuse/Apply: agent({ op: "apply", id: "${subagentId}" }) | Diff: agent({ op: "check", id: "${subagentId}", evidence: "patch" })`,
+      : `Fuse/Apply: agent({ op: "apply", id: "${subagentId}", generation: ${generation} }) | Diff: agent({ op: "check", id: "${subagentId}", generation: ${generation}, evidence: "patch" })`,
   ];
   return lines.join("\n");
+}
+
+export interface TrialReceiptInput {
+  readonly parentSessionId: string;
+  readonly targetRoot: string;
+  readonly subagentId: string;
+  readonly generation: number;
+  readonly artifactDigest: string;
+  readonly touchedPaths: readonly string[];
+  readonly selectedHunks: readonly number[];
+  readonly baseTreeSha: string;
+  readonly mergedTreeSha: string;
+  readonly preimages: Readonly<Record<string, string>>;
+}
+
+export function computeTrialReceipt(input: TrialReceiptInput): string {
+  const sortedPaths = [...input.touchedPaths].sort();
+  const sortedHunks = [...input.selectedHunks].sort((a, b) => a - b);
+  const orderedPreimages = sortedPaths.map((p) => [
+    p,
+    input.preimages[p] ?? "absent",
+  ]);
+  const canonical = JSON.stringify({
+    v: 1,
+    s: input.parentSessionId,
+    r: input.targetRoot,
+    id: input.subagentId,
+    g: input.generation,
+    a: input.artifactDigest,
+    p: sortedPaths,
+    h: sortedHunks,
+    bt: input.baseTreeSha,
+    mt: input.mergedTreeSha,
+    pre: orderedPreimages,
+  });
+  const digest = createHash("sha256").update(canonical, "utf8").digest("hex");
+  return `trial:${digest.slice(0, 32)}`;
+}
+
+function hashTargetPreimages(
+  targetRoot: string,
+  touchedPaths: readonly string[],
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const rel of touchedPaths) {
+    const abs = path.resolve(targetRoot, rel);
+    const st = fs.lstatSync(abs, { throwIfNoEntry: false });
+    if (!st) {
+      out[rel] = "absent";
+    } else if (st.isSymbolicLink()) {
+      const linkTarget = fs.readlinkSync(abs);
+      const digest = createHash("sha256")
+        .update(linkTarget, "utf8")
+        .digest("hex");
+      out[rel] = `symlink:${digest}`;
+    } else if (st.isFile()) {
+      const data = fs.readFileSync(abs);
+      const digest = createHash("sha256").update(data).digest("hex");
+      out[rel] = `file:${st.mode & 0o777}:${digest}`;
+    } else {
+      out[rel] = "other";
+    }
+  }
+  return out;
 }
 
 export type ApplyHandoffResult =
@@ -962,6 +1027,7 @@ export type ApplyHandoffResult =
       readonly ok: false;
       readonly reason: string;
       readonly conflicts?: string;
+      readonly stale?: boolean;
       readonly touchedPaths?: readonly string[];
     };
 
@@ -1056,12 +1122,209 @@ function validateNoSymlinkTraversal(
   return { ok: true };
 }
 
+export interface ExpectTrialBinding {
+  readonly receipt: string;
+  readonly parentSessionId: string;
+  readonly subagentId: string;
+  readonly generation: number;
+  readonly artifactDigest: string;
+}
+
+export type CounterfactualTrialPrepResult =
+  | {
+      readonly ok: true;
+      readonly merge: "clean";
+      readonly repoRoot: string;
+      readonly worktreesDir: string;
+      readonly headSha: string;
+      readonly subdir?: string;
+      readonly baseTreeSha: string;
+      readonly mergedTreeSha: string;
+      readonly touchedPaths: readonly string[];
+      readonly selectedHunks: readonly number[];
+      readonly receipt: string;
+    }
+  | {
+      readonly ok: false;
+      readonly merge: "conflict" | "error";
+      readonly reason: string;
+      readonly conflicts?: string;
+      readonly touchedPaths?: readonly string[];
+    };
+
+/**
+ * Prepares a counterfactual 3-way trial merge `M = merge3(P_current, Δ)` on a
+ * full dirty-workspace snapshot tree of `targetCwd` without modifying `targetCwd`'s
+ * working tree or `.git/index`, and mints a cryptographic `trial:...` CAS receipt.
+ */
+export async function prepareCounterfactualTrial(options: {
+  readonly patchText: string;
+  readonly targetCwd: string;
+  readonly parentSessionId: string;
+  readonly subagentId: string;
+  readonly generation: number;
+  readonly artifactDigest: string;
+  readonly paths?: readonly string[];
+  readonly hunks?: readonly number[];
+  readonly signal?: AbortSignal;
+}): Promise<CounterfactualTrialPrepResult> {
+  options.signal?.throwIfAborted();
+  let filtered: ReturnType<typeof filterUnifiedDiff>;
+  try {
+    filtered = filterUnifiedDiff(options.patchText, {
+      paths: options.paths,
+      hunks: options.hunks,
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      merge: "error",
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  const topRes = await runGitWithEnv(
+    ["rev-parse", "--show-toplevel"],
+    options.targetCwd,
+  );
+  if (topRes.code !== 0 || !firstLine(topRes.stdout)) {
+    return {
+      ok: false,
+      merge: "error",
+      reason: `Target directory is not a git repository: ${options.targetCwd}`,
+    };
+  }
+  const targetRoot = fs.realpathSync.native(firstLine(topRes.stdout));
+
+  return withTargetApplyLock(targetRoot, async () => {
+    options.signal?.throwIfAborted();
+    for (const rel of filtered.touchedPaths) {
+      const check = validateNoSymlinkTraversal(targetRoot, rel);
+      if (!check.ok) {
+        return {
+          ok: false,
+          merge: "error",
+          reason: check.reason,
+          touchedPaths: filtered.touchedPaths,
+        };
+      }
+    }
+
+    const captured = await captureWorkspaceSnapshotTree({
+      cwd: options.targetCwd,
+      retainTempIndex: true,
+    });
+    if (!captured.ok) {
+      return {
+        ok: false,
+        merge: "error",
+        reason: captured.reason,
+        touchedPaths: filtered.touchedPaths,
+      };
+    }
+
+    const tmpIdx = captured.tempIndexPath!;
+    const tmpPatchPath = path.join(
+      captured.worktreesDir,
+      `.tmp-trial-${randomBytes(6).toString("hex")}.patch`,
+    );
+    try {
+      const preimages = hashTargetPreimages(targetRoot, filtered.touchedPaths);
+      fs.writeFileSync(tmpPatchPath, filtered.patch, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      const trialEnv = {
+        ...process.env,
+        GIT_INDEX_FILE: tmpIdx,
+        GIT_LITERAL_PATHSPECS: "1",
+      };
+      const applied = await runGitWithEnv(
+        ["apply", "-p1", "--cached", "--3way", tmpPatchPath],
+        targetRoot,
+        { env: trialEnv },
+      );
+      if (applied.code !== 0) {
+        return {
+          ok: false,
+          merge: "conflict",
+          reason:
+            "3-way trial merge detected a conflict against current parent workspace (0 files modified).",
+          conflicts: (applied.stderr || applied.stdout).trim().slice(0, 2048),
+          touchedPaths: filtered.touchedPaths,
+        };
+      }
+      const unmerged = await runGitWithEnv(["ls-files", "-u"], targetRoot, {
+        env: trialEnv,
+      });
+      if (unmerged.code !== 0 || unmerged.stdout.trim().length > 0) {
+        return {
+          ok: false,
+          merge: "conflict",
+          reason:
+            "3-way trial merge left unmerged index stages against current parent workspace.",
+          conflicts: unmerged.stdout.trim().slice(0, 2048),
+          touchedPaths: filtered.touchedPaths,
+        };
+      }
+      const written = await runGitWithEnv(["write-tree"], targetRoot, {
+        env: trialEnv,
+      });
+      if (written.code !== 0 || !firstLine(written.stdout)) {
+        return {
+          ok: false,
+          merge: "error",
+          reason:
+            firstLine(written.stderr) ||
+            "git write-tree failed after trial merge",
+          touchedPaths: filtered.touchedPaths,
+        };
+      }
+      const mergedTreeSha = firstLine(written.stdout);
+      const receipt = computeTrialReceipt({
+        parentSessionId: options.parentSessionId,
+        targetRoot,
+        subagentId: options.subagentId,
+        generation: options.generation,
+        artifactDigest: options.artifactDigest,
+        touchedPaths: filtered.touchedPaths,
+        selectedHunks: filtered.selectedHunks,
+        baseTreeSha: captured.treeSha,
+        mergedTreeSha,
+        preimages,
+      });
+      return {
+        ok: true,
+        merge: "clean",
+        repoRoot: targetRoot,
+        worktreesDir: captured.worktreesDir,
+        headSha: captured.headSha,
+        ...(captured.subdir ? { subdir: captured.subdir } : {}),
+        baseTreeSha: captured.treeSha,
+        mergedTreeSha,
+        touchedPaths: filtered.touchedPaths,
+        selectedHunks: filtered.selectedHunks,
+        receipt,
+      };
+    } finally {
+      for (const p of [tmpIdx, tmpPatchPath]) {
+        try {
+          fs.rmSync(p, { force: true });
+        } catch {
+          // Best-effort temp cleanup
+        }
+      }
+    }
+  });
+}
+
 export async function applyWorkspaceHandoff(options: {
   readonly patchText: string;
   readonly targetCwd: string;
   readonly paths?: readonly string[];
   readonly hunks?: readonly number[];
   readonly dryRun?: boolean;
+  readonly expect?: ExpectTrialBinding;
   readonly signal?: AbortSignal;
 }): Promise<ApplyHandoffResult> {
   options.signal?.throwIfAborted();
@@ -1214,6 +1477,85 @@ export async function applyWorkspaceHandoff(options: {
         };
       }
 
+      if (options.expect) {
+        const expectedBuf = Buffer.from(options.expect.receipt.trim(), "utf8");
+        const snapNow = await captureWorkspaceSnapshotTree({
+          cwd: targetRoot,
+          retainTempIndex: true,
+        });
+        if (!snapNow.ok) {
+          return {
+            ok: false,
+            stale: true,
+            reason: `Could not verify trial receipt against current workspace (${snapNow.reason}).`,
+            touchedPaths: filtered.touchedPaths,
+          };
+        }
+        const casIdx = snapNow.tempIndexPath!;
+        try {
+          const preimagesNow = hashTargetPreimages(
+            targetRoot,
+            filtered.touchedPaths,
+          );
+          const casEnv = {
+            ...process.env,
+            GIT_INDEX_FILE: casIdx,
+            GIT_LITERAL_PATHSPECS: "1",
+          };
+          const casApply = await runGitWithEnv(
+            ["apply", "-p1", "--cached", "--3way", tmpPatchPath],
+            targetRoot,
+            { env: casEnv },
+          );
+          const casUnmerged =
+            casApply.code === 0
+              ? await runGitWithEnv(["ls-files", "-u"], targetRoot, {
+                  env: casEnv,
+                })
+              : undefined;
+          const casTree =
+            casApply.code === 0 &&
+            casUnmerged?.code === 0 &&
+            casUnmerged.stdout.trim().length === 0
+              ? await runGitWithEnv(["write-tree"], targetRoot, { env: casEnv })
+              : undefined;
+          const mergedTreeNow =
+            casTree && casTree.code === 0 ? firstLine(casTree.stdout) : "";
+          const actualReceipt = mergedTreeNow
+            ? computeTrialReceipt({
+                parentSessionId: options.expect.parentSessionId,
+                targetRoot,
+                subagentId: options.expect.subagentId,
+                generation: options.expect.generation,
+                artifactDigest: options.expect.artifactDigest,
+                touchedPaths: filtered.touchedPaths,
+                selectedHunks: filtered.selectedHunks,
+                baseTreeSha: snapNow.treeSha,
+                mergedTreeSha: mergedTreeNow,
+                preimages: preimagesNow,
+              })
+            : "";
+          const actualBuf = Buffer.from(actualReceipt, "utf8");
+          const matches =
+            expectedBuf.length === actualBuf.length &&
+            timingSafeEqual(expectedBuf, actualBuf);
+          if (!matches) {
+            return {
+              ok: false,
+              stale: true,
+              reason: `Stale trial receipt (${options.expect.receipt}): parent workspace or selected patch changed since trial (current tree ${snapNow.treeSha.slice(0, 8)}). Re-run agent({ op: "trial", id: "${options.expect.subagentId}", generation: ${options.expect.generation} }) before applying.`,
+              touchedPaths: filtered.touchedPaths,
+            };
+          }
+        } finally {
+          try {
+            fs.rmSync(casIdx, { force: true });
+          } catch {
+            // Best-effort cleanup
+          }
+        }
+      }
+
       if (options.dryRun) {
         return {
           ok: true,
@@ -1257,6 +1599,7 @@ export async function applyWorkspaceHandoff(options: {
         { env: seedEnv },
       );
       if (applied.code !== 0) {
+        let rollbackComplete = true;
         for (const [abs, pre] of preimages) {
           try {
             if (pre.kind === "absent") {
@@ -1266,13 +1609,15 @@ export async function applyWorkspaceHandoff(options: {
               fs.writeFileSync(abs, pre.data, { mode: pre.mode });
             }
           } catch {
-            // Best-effort rollback
+            rollbackComplete = false;
           }
         }
+        const rollbackStatus = rollbackComplete
+          ? "changes rolled back"
+          : "rollback incomplete due to concurrent external modification — check git status";
         return {
           ok: false,
-          reason:
-            "git apply --3way failed unexpectedly after clean preflight (changes rolled back).",
+          reason: `git apply --3way failed unexpectedly after clean preflight (${rollbackStatus}).`,
           conflicts: (applied.stderr || applied.stdout).trim().slice(0, 2048),
           touchedPaths: filtered.touchedPaths,
         };

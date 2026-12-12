@@ -3,8 +3,8 @@
 import {
   type AgentSession,
   type MarkdownTransformer,
-  ToolExecutionComponent,
   type ToolDefinition,
+  ToolExecutionComponent,
 } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import {

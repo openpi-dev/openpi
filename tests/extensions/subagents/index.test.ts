@@ -1,42 +1,43 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { fileURLToPath } from "node:url";
 import * as path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import type {
   EntryRenderer,
   ExtensionAPI,
   ExtensionContext,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { convertToLlm } from "@earendil-works/pi-coding-agent";
-import { encodeStructuredResult } from "../../../extensions/shared/structured-output.ts";
-import { initTheme, keyHint, keyText } from "@earendil-works/pi-coding-agent";
-import subagents, {
-  createSubagentResultDispatcher,
-  truncatedOutput,
-} from "../../../extensions/subagents/index.ts";
-import { projectResult } from "../../../extensions/subagents/src/result-artifact.ts";
+import {
+  type AgentSession,
+  convertToLlm,
+  createAgentSession,
+  createSyntheticSourceInfo,
+  DefaultResourceLoader,
+  initTheme,
+  keyHint,
+  keyText,
+  SessionManager,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import { shutdownAndDisposeChildSession } from "../../../extensions/shared/child-session.ts";
 import {
   delegationCompletionText,
   projectDelegationCompletion,
 } from "../../../extensions/shared/delegation-completion.ts";
-
-import {
-  type AgentSession,
-  createAgentSession,
-  createSyntheticSourceInfo,
-  DefaultResourceLoader,
-  SessionManager,
-  SettingsManager,
-} from "@earendil-works/pi-coding-agent";
-import type { SubagentSnapshot } from "../../../extensions/subagents/src/domain.ts";
-import { shutdownAndDisposeChildSession } from "../../../extensions/shared/child-session.ts";
+import { encodeStructuredResult } from "../../../extensions/shared/structured-output.ts";
+import subagents, {
+  createSubagentResultDispatcher,
+  truncatedOutput,
+} from "../../../extensions/subagents/index.ts";
 import { makePiBackend } from "../../../extensions/subagents/src/backends/pi.ts";
+import type { SubagentSnapshot } from "../../../extensions/subagents/src/domain.ts";
+import { projectResult } from "../../../extensions/subagents/src/result-artifact.ts";
 import { __setSubagentTestBackends } from "../../../extensions/subagents/src/runtime.ts";
-import { createPiAgentSessionHarness } from "../../support/pi-agent-session-harness.ts";
 import { toolExecutionContext } from "../../support/extension-tool-context.ts";
+import { createPiAgentSessionHarness } from "../../support/pi-agent-session-harness.ts";
 
 initTheme("dark", false);
 
@@ -1001,18 +1002,27 @@ test("session_start re-registers agent types for its cwd and live trust decision
     const start = sessionStarts[0];
     assert.ok(start);
 
-    start({}, {
+    const trustedCtx = {
       cwd,
       hasUI: false,
       isProjectTrusted: () => true,
       sessionManager: emptySessionManager,
-    } as unknown as ExtensionContext);
-    assert.ok(spawnTools.length > 1, "session_start re-registers spawn");
-    assert.ok(
-      spawnTools
-        .at(-1)
-        ?.parameters.properties.agent_type.enum?.includes("session-only"),
-    );
+    } as unknown as ExtensionContext;
+    start({}, trustedCtx);
+    assert.ok(spawnTools.length > 1, "session_start refreshes agent roster");
+    const checkRoles = async (ctx: ExtensionContext) => {
+      const res = (await spawnTools.at(-1)!.execute!(
+        "tc-roles",
+        { op: "check", view: "roles" },
+        undefined,
+        undefined,
+        ctx,
+      )) as {
+        details: { roles: Array<{ name: string }> };
+      };
+      return res.details.roles.map((r) => r.name);
+    };
+    assert.ok((await checkRoles(trustedCtx)).includes("session-only"));
 
     const alternateCwd = path.join(cwd, "alternate");
     await mkdir(path.join(alternateCwd, ".pi", "agents"), {
@@ -1022,35 +1032,38 @@ test("session_start re-registers agent types for its cwd and live trust decision
       path.join(alternateCwd, ".pi", "agents", "alternate-only.md"),
       "---\nname: alternate-only\ndescription: Present only in another trusted session cwd.\ntools: [read]\n---\nRead only.",
     );
-    start({}, {
+    const alternateCtx = {
       cwd: alternateCwd,
       hasUI: false,
       isProjectTrusted: () => true,
       sessionManager: emptySessionManager,
-    } as unknown as ExtensionContext);
-    assert.ok(
-      spawnTools
-        .at(-1)
-        ?.parameters.properties.agent_type.enum?.includes("alternate-only"),
-    );
-    assert.equal(
-      spawnTools
-        .at(-1)
-        ?.parameters.properties.agent_type.enum?.includes("session-only"),
-      false,
-    );
+    } as unknown as ExtensionContext;
+    start({}, alternateCtx);
+    const alternateRoles = await checkRoles(alternateCtx);
+    assert.ok(alternateRoles.includes("alternate-only"));
+    assert.equal(alternateRoles.includes("session-only"), false);
 
-    start({}, {
+    const untrustedCtx = {
       cwd,
       hasUI: false,
       isProjectTrusted: () => false,
       sessionManager: emptySessionManager,
-    } as unknown as ExtensionContext);
+    } as unknown as ExtensionContext;
+    start({}, untrustedCtx);
     assert.equal(
-      spawnTools
-        .at(-1)
-        ?.parameters.properties.agent_type.enum?.includes("session-only"),
+      (await checkRoles(untrustedCtx)).includes("session-only"),
       false,
+    );
+    await assert.rejects(
+      () =>
+        spawnTools.at(-1)!.execute!(
+          "tc-blocked",
+          { op: "spawn", agent_type: "session-only", prompt: "x" },
+          undefined,
+          undefined,
+          untrustedCtx,
+        ),
+      /Unknown or blocked agent_type "session-only"/,
     );
   });
 });

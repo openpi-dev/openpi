@@ -19,17 +19,17 @@ import {
   type WebSearchConfig,
 } from "../web-search/support.ts";
 import {
-  EXTERNAL_BROWSERS,
   type BrowserConfig,
+  EXTERNAL_BROWSERS,
   isBrowserId,
   isBrowserList,
 } from "./browser-config.ts";
+import { REASONING_LEVELS, type ReasoningLevel } from "./reasoning-levels.ts";
 import {
   SUBAGENT_ROLE_NAMES,
   type SubagentRoleModel,
   type SubagentRoleModels,
 } from "./subagent-roles.ts";
-import { REASONING_LEVELS, type ReasoningLevel } from "./reasoning-levels.ts";
 
 export { REASONING_LEVELS, type ReasoningLevel };
 

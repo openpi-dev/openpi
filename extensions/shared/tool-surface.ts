@@ -1,3 +1,5 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
@@ -93,6 +95,22 @@ function ownedToolNames(owner: OpenPiToolOwner) {
   ] as readonly string[];
 }
 
+const realpathCache = new Map<string, string>();
+
+function canonicalSourcePath(rawPath: string): string {
+  const cached = realpathCache.get(rawPath);
+  if (cached !== undefined) return cached;
+  let resolved = path.resolve(rawPath);
+  try {
+    resolved = fs.realpathSync.native(resolved);
+  } catch {
+    // Keep path.resolve fallback for synthetic unit-test paths not on disk.
+  }
+  if (realpathCache.size >= 512) realpathCache.clear();
+  realpathCache.set(rawPath, resolved);
+  return resolved;
+}
+
 function availableOwnedToolNames(
   pi: ActiveToolSurface,
   state: ToolSurfaceState,
@@ -110,12 +128,14 @@ function availableOwnedToolNames(
     );
   }
 
-  const expectedSource = OPENPI_OWNER_SOURCE_PATHS[owner];
+  const expectedSource = canonicalSourcePath(OPENPI_OWNER_SOURCE_PATHS[owner]);
   return new Set(
     reportedTools
       .filter(
         (tool) =>
-          owned.has(tool.name) && tool.sourceInfo?.path === expectedSource,
+          owned.has(tool.name) &&
+          typeof tool.sourceInfo?.path === "string" &&
+          canonicalSourcePath(tool.sourceInfo.path) === expectedSource,
       )
       .map(({ name }) => name),
   );

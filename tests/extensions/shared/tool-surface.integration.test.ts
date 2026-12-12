@@ -343,7 +343,7 @@ test("resident OpenPI tool budget stays inside the measured bound", {
     );
     // Single-Tool OpenPI surface (`agent` ONLY!) stays <= 1,950 chars (-71% vs main's 6,626 chars).
     assert.deepEqual(RESIDENT_OPENPI_TOOLS, ["agent"]);
-    const RESIDENT_BUDGET_CHARS = 1950;
+    const RESIDENT_BUDGET_CHARS = 1905;
     assert.ok(
       chars <= RESIDENT_BUDGET_CHARS,
       `resident OpenPI surface is ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools (${breakdown.join(", ")})`,
@@ -412,12 +412,13 @@ test("filesystem ownership does not hide a first-registered foreign namesake", a
   }
 });
 
-test("configuring subagent_role_models during /openpi-setup hot-refreshes the active session agent_type schema immediately", {
+test("configuring subagent_role_models during /openpi-setup hot-refreshes active role directory without mutating resident wire tools", {
   timeout: 60_000,
 }, async () => {
   let providerId = "";
   const fixture = await createFrozenFixture({
     responses: [
+      () => fauxAssistantMessage("Baseline turn."),
       () =>
         fauxAssistantMessage([
           fauxToolCall("configure_my_pi_setup", {
@@ -427,7 +428,11 @@ test("configuring subagent_role_models during /openpi-setup hot-refreshes the ac
           }),
         ]),
       () => fauxAssistantMessage("Configured reviewer role model."),
-      () => fauxAssistantMessage("Next turn sees updated reviewer model."),
+      () =>
+        fauxAssistantMessage([
+          fauxToolCall("agent", { op: "check", view: "roles" }),
+        ]),
+      () => fauxAssistantMessage("Inspected updated reviewer role."),
     ],
   });
   const { session, requests } = fixture;
@@ -435,16 +440,25 @@ test("configuring subagent_role_models during /openpi-setup hot-refreshes the ac
     await session.bindExtensions({ mode: "print" });
     providerId = session.model!.provider;
 
+    await session.prompt("baseline");
+    await session.waitForIdle();
+    const baselineTools = requests[0]!.tools;
+
     await session.prompt("/openpi-setup assign reviewer to fixture");
     await session.waitForIdle();
 
-    await session.prompt("inspect updated tool surface");
+    await session.prompt("inspect updated roles");
     await session.waitForIdle();
 
-    const latestTools = requests.at(-1)!.tools;
+    const latestRequest = requests.at(-1)!;
+    assert.equal(
+      latestRequest.tools,
+      baselineTools,
+      "resident wire tool schema must remain byte-identical across roleModels updates (0 KV-cache break)",
+    );
     assert.match(
-      latestTools,
-      new RegExp(`reviewer \\(high reasoning · ${providerId}/fixture\\)`),
+      JSON.stringify(session.sessionManager.getBranch()),
+      new RegExp(`reviewer.*model=${providerId}/fixture`),
     );
   } finally {
     await fixture.cleanup();

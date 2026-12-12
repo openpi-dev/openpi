@@ -4,8 +4,8 @@ import type { AssistantMessage, JsonObject } from "@earendil-works/pi-ai";
 import {
   AssistantMessageComponent,
   getMarkdownTheme,
-  UserMessageComponent,
   type Theme,
+  UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
 import { Text, TruncatedText } from "@earendil-works/pi-tui";
 import type {
@@ -13,12 +13,12 @@ import type {
   AgentToolRenderer,
 } from "./agent-tool-renderer.ts";
 import { sanitizeTerminalText } from "./terminal-text.ts";
-import type { ToolArgumentPreview } from "./tool-arguments.ts";
 import {
   parseToolArgsPreview,
   renderPaddedToolActivityLine,
   type ToolActivityStatus,
 } from "./tool-activity.ts";
+import type { ToolArgumentPreview } from "./tool-arguments.ts";
 
 export type AgentTranscriptPart =
   | { readonly type: "text"; readonly text: string }

@@ -49,13 +49,13 @@ import {
 import { projectToolArguments } from "../../../shared/tool-arguments.ts";
 import { createToolCallTimeoutGuard } from "../../../shared/tool-call-timeout.ts";
 import {
-  formatWorktreeCleanupWarning,
-  reclaimWorktree,
-} from "../../../shared/worktree.ts";
-import {
   sealGenerationHandoff,
   type WorkspaceHandoffSummary,
 } from "../../../shared/workspace-handoff.ts";
+import {
+  formatWorktreeCleanupWarning,
+  reclaimWorktree,
+} from "../../../shared/worktree.ts";
 import { resolveAgentModel } from "../agent-types.ts";
 import type {
   SubagentBackend,
@@ -86,6 +86,14 @@ type ThinkingLevel = NonNullable<
 export type PiAgentSessionFactory = (
   options: Parameters<typeof createAgentSession>[0],
 ) => Promise<{ session: AgentSession }>;
+
+import {
+  captureWorkspaceCheckpoint,
+  computeWarmWorkspaceDelta,
+  createChildObservationLedger,
+  recordChildToolFileObservation,
+  type WorkspaceCheckpoint,
+} from "../workspace-delta.ts";
 
 export interface PiBackendOptions {
   /** Test seam for production-adapter lifecycle coverage. */
@@ -574,6 +582,12 @@ const makePiSession = (
       }
     };
 
+    const observationLedger = createChildObservationLedger();
+    const pendingToolPaths = new Map<string, string>();
+    const childCheckoutRoot = task.worktree?.path ?? task.cwd;
+    const parentTrackingCwd = task.parent.parentCwd ?? task.cwd;
+    let lastParentCheckpointPromise: Promise<WorkspaceCheckpoint> | undefined;
+
     const handleEvent = (event: AgentSessionEvent) => {
       if (state.closed) return;
       const activePrompt = state.activePrompt;
@@ -641,6 +655,16 @@ const makePiSession = (
           break;
         }
         case "tool_execution_start":
+          if (
+            event.args &&
+            typeof event.args === "object" &&
+            typeof (event.args as { path?: unknown }).path === "string"
+          ) {
+            pendingToolPaths.set(
+              event.toolCallId,
+              (event.args as { path: string }).path,
+            );
+          }
           toolRenderer.start(
             event.toolCallId,
             event.toolName,
@@ -670,7 +694,17 @@ const makePiSession = (
             outputPreview: toolPreview(event.partialResult),
           });
           break;
-        case "tool_execution_end":
+        case "tool_execution_end": {
+          const observedRawPath = pendingToolPaths.get(event.toolCallId);
+          pendingToolPaths.delete(event.toolCallId);
+          if (!event.isError) {
+            recordChildToolFileObservation({
+              ledger: observationLedger,
+              checkoutRoot: childCheckoutRoot,
+              toolName: event.toolName,
+              rawPath: observedRawPath,
+            });
+          }
           toolRenderer.end(
             event.toolCallId,
             event.toolName,
@@ -688,6 +722,7 @@ const makePiSession = (
             outputPreview: toolPreview(event.result),
           });
           break;
+        }
         case "queue_update":
           emit({
             _tag: "QueueChanged",
@@ -811,9 +846,53 @@ const makePiSession = (
         generation: activePrompt.generation,
         startEntryId: activePrompt.startEntryId,
       });
-      let prompt: Promise<void>;
-      try {
-        prompt = session.prompt(text, {
+      const runGen = activePrompt.generation;
+      const runPromptWithWarmDelta = async () => {
+        let promptText = text;
+        if (runGen === 1) {
+          lastParentCheckpointPromise = captureWorkspaceCheckpoint({
+            cwd: parentTrackingCwd,
+            generation: 1,
+          }).catch(() => ({
+            generation: 1,
+            isGitRepo: false,
+            repoRoot: parentTrackingCwd,
+            dirtyDigests: new Map(),
+            partial: true,
+          }));
+        } else if (lastParentCheckpointPromise) {
+          try {
+            const prevParent = await lastParentCheckpointPromise;
+            const computed = await computeWarmWorkspaceDelta({
+              prevParent,
+              parentCwd: parentTrackingCwd,
+              ledger: observationLedger,
+              ...(task.worktree
+                ? {
+                    isolation: {
+                      mode: task.worktree.mode ?? "worktree",
+                      checkoutPath: task.worktree.path,
+                      baseSha: task.worktree.baseSha,
+                    },
+                  }
+                : {}),
+            });
+            lastParentCheckpointPromise = Promise.resolve(computed.nextParent);
+            if (computed.nextCheckoutDigests) {
+              observationLedger.lastCheckoutDigests =
+                computed.nextCheckoutDigests;
+            }
+            if (computed.deltaBlock) {
+              promptText = `${text}\n\n${computed.deltaBlock}`;
+            }
+          } catch {
+            // Best-effort warm workspace delta sensor; never fail child prompt.
+          }
+        }
+        if (activePrompt.cancelled || state.closed) {
+          throw new Error("Subagent prompt was cancelled during preflight.");
+        }
+        await session.prompt(promptText, {
           preflightResult: (accepted) => {
             if (accepted && (activePrompt.cancelled || state.closed)) {
               // This callback runs immediately before Pi enters
@@ -826,6 +905,10 @@ const makePiSession = (
             }
           },
         });
+      };
+      let prompt: Promise<void>;
+      try {
+        prompt = runPromptWithWarmDelta();
       } catch (error) {
         prompt = Promise.reject(error);
       }
@@ -847,15 +930,30 @@ const makePiSession = (
             !state.closed &&
             !activePrompt.cancelled &&
             !activePrompt.lifecycleAborted &&
-            task.worktree?.baseSha
+            task.worktree
           ) {
-            activePrompt.handoff = await sealGenerationHandoff({
-              worktree: task.worktree,
-              childSessionId: session.sessionManager.getSessionId?.(),
+            if (task.worktree.baseSha) {
+              activePrompt.handoff = await sealGenerationHandoff({
+                worktree: task.worktree,
+                childSessionId: session.sessionManager.getSessionId?.(),
+                generation: activePrompt.generation,
+                artifactRootDir: getAgentDir(),
+                sessionScope: task.parent.sessionId,
+              }).catch(() => undefined);
+              if (activePrompt.handoff?.files) {
+                for (const f of activePrompt.handoff.files) {
+                  observationLedger.localChangedPaths.add(f);
+                }
+              }
+            }
+            const checkoutEnd = await captureWorkspaceCheckpoint({
+              cwd: task.worktree.path,
               generation: activePrompt.generation,
-              artifactRootDir: getAgentDir(),
-              sessionScope: task.parent.sessionId,
+              extraWatchedPaths: observationLedger.observedDigests.keys(),
             }).catch(() => undefined);
+            if (checkoutEnd) {
+              observationLedger.lastCheckoutDigests = checkoutEnd.dirtyDigests;
+            }
           }
         })
         .finally(() => {

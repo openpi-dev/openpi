@@ -5,31 +5,31 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { Value } from "typebox/value";
+import {
+  effectiveChildToolAllowlist,
+  inheritedChildToolAllowlist,
+} from "../../../extensions/shared/child-session.ts";
+import {
+  AGENT_TYPE_LIMITS,
+  type AgentType,
+  BUILT_IN_AGENT_TYPES,
+  READ_ONLY_AGENT_TOOLS,
+} from "../../../extensions/subagents/src/agent-types.ts";
 import { MAX_RUNNING } from "../../../extensions/subagents/src/manager.ts";
 import {
   buildAgentTypeParameterDescription,
   buildSubagentResultBatchMessage,
   buildSubagentSendResult,
   buildSubagentSpawnResult,
-  createSubagentSpawnToolSurface,
   createAgentTypeParameterSchema,
+  createSubagentSpawnToolSurface,
   SUBAGENT_RESULT_TRANSPORT_INSTRUCTION,
   SUBAGENT_SCHEMA_BUDGETS,
-  SUBAGENT_SPAWN_PROMPT_GUIDELINES,
   SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS,
+  SUBAGENT_SPAWN_PROMPT_GUIDELINES,
   SUBAGENT_SPAWN_TOOL_DESCRIPTION,
   SUBAGENT_WAIT_TOOL_DESCRIPTION,
 } from "../../../extensions/subagents/src/prompt.ts";
-import {
-  AGENT_TYPE_LIMITS,
-  BUILT_IN_AGENT_TYPES,
-  READ_ONLY_AGENT_TOOLS,
-  type AgentType,
-} from "../../../extensions/subagents/src/agent-types.ts";
-import {
-  effectiveChildToolAllowlist,
-  inheritedChildToolAllowlist,
-} from "../../../extensions/shared/child-session.ts";
 
 function spawnSurfaceBytes(agentTypes: readonly AgentType[]) {
   const surface = createSubagentSpawnToolSurface(agentTypes);
@@ -74,9 +74,13 @@ test("the generated agent_type schema exposes a compact, enforced role index", (
     "advisor",
     "parent-only",
   ]) {
-    assert.equal(Value.Check(schema, name), true, `${name} is in the enum`);
+    assert.equal(
+      Value.Check(schema, name),
+      true,
+      `${name} is accepted by constant O(1) string schema`,
+    );
   }
-  assert.equal(Value.Check(schema, "missing-type"), false);
+  assert.equal(Value.Check(schema, 42), false);
 
   const description = buildAgentTypeParameterDescription([
     ...BUILT_IN_AGENT_TYPES,
@@ -240,12 +244,15 @@ test("role summaries are deterministic and truncate UTF-8 without splitting it",
   };
   const forward = createSubagentSpawnToolSurface([long, peer]);
   const reverse = createSubagentSpawnToolSurface([peer, long]);
-  const description = (
-    forward.parameters.properties.agent_type as { description?: string }
-  ).description;
+  const description = buildAgentTypeParameterDescription([long, peer]);
 
   assert.deepEqual(forward, reverse);
-  assert.match(description ?? "", /界…/u);
+  assert.equal(
+    spawnSurfaceBytes(BUILT_IN_AGENT_TYPES),
+    spawnSurfaceBytes(maximumRoster()),
+    "resident wire tool surface must remain O(1) constant across 4..128 roles",
+  );
+  assert.match(description, /界…/u);
   assert.doesNotMatch(description ?? "", /�/u);
 });
 

@@ -24,6 +24,7 @@
  * against one shared ManagedRuntime.
  */
 
+import { spawn as spawnChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type {
@@ -43,6 +44,7 @@ import {
   truncateHead,
 } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text } from "@earendil-works/pi-tui";
+import { restorePlanModeState } from "../plan-mode/persisted-state.ts";
 import {
   createStatusWriter,
   formatActivityStatus,
@@ -51,46 +53,40 @@ import {
 } from "../shared/activity-status.ts";
 import { sanitizeText } from "../shared/agent-transcript.ts";
 import {
-  delegationCompletionText,
-  type DelegationCompletion,
-} from "../shared/delegation-completion.ts";
-import {
-  buildModelPalette,
-  formatModelPalette,
-} from "../shared/model-palette.ts";
-import { subagentCompletion } from "./src/completion.ts";
-import {
-  queryDirectEvidence,
-  resolveVerifiedHandoffArtifact,
-} from "./src/evidence.ts";
-import {
-  sessionChildExecutionAdmission,
-  type ChildExecutionAdmission,
-} from "../shared/child-execution-admission.ts";
-import {
   BelowEditorNavigationEditor,
   BelowEditorStripState,
 } from "../shared/below-editor-navigation.ts";
+import {
+  type ChildExecutionAdmission,
+  sessionChildExecutionAdmission,
+} from "../shared/child-execution-admission.ts";
 import {
   effectiveChildToolAllowlist,
   inheritedChildToolAllowlist,
   resolveStandaloneChildProjectTrust,
 } from "../shared/child-session.ts";
-import { onSetupApply } from "../shared/setup-apply.ts";
-import { restorePlanModeState } from "../plan-mode/persisted-state.ts";
 import { completionOwnerFor } from "../shared/completion-inbox.ts";
 import {
   formatContextUtilization,
   formatSubagentSpend,
 } from "../shared/context-utilization.ts";
 import {
+  type DelegationCompletion,
+  delegationCompletionText,
+} from "../shared/delegation-completion.ts";
+import {
   registerEditorLayer,
   removeEditorLayer,
 } from "../shared/editor-layers.ts";
 import {
+  buildModelPalette,
+  formatModelPalette,
+} from "../shared/model-palette.ts";
+import {
   allocateResultBudgets,
   type ParentContextUsage,
 } from "../shared/result-budget.ts";
+import { onSetupApply } from "../shared/setup-apply.ts";
 import { type DetailDisplay, loadSetupConfig } from "../shared/setup-config.ts";
 import {
   OPENPI_TOOL_SURFACE,
@@ -103,17 +99,21 @@ import {
   registerWebCapabilityActions,
 } from "../shared/web-observer-registry.ts";
 import {
+  applyWorkspaceHandoff,
+  formatWorkspaceHandoffHeader,
+  prepareCounterfactualTrial,
+} from "../shared/workspace-handoff.ts";
+import {
+  checkoutDetachedTrialWorktree,
+  cleanupEphemeralTrialWorktree,
   cleanupSessionSnapshotRefs,
   createSnapshotWorktree,
   createWorktree,
   formatWorktreeCleanupWarning,
   reclaimWorktree,
+  runGitWithEnv,
   type Worktree,
 } from "../shared/worktree.ts";
-import {
-  applyWorkspaceHandoff,
-  formatWorkspaceHandoffHeader,
-} from "../shared/workspace-handoff.ts";
 import {
   normalizeSubagentTitle,
   SubagentStripWidget,
@@ -131,6 +131,7 @@ import {
   deriveSubagentTitle,
   isModelVisible,
 } from "./src/by-the-way.ts";
+import { subagentCompletion } from "./src/completion.ts";
 import {
   BACKEND_NAMES,
   formatElapsed,
@@ -139,18 +140,29 @@ import {
   type SubagentSpend,
 } from "./src/domain.ts";
 import {
+  queryDirectEvidence,
+  resolveVerifiedHandoffArtifact,
+} from "./src/evidence.ts";
+import {
   restoreSubagentIdCounters,
   SUBAGENT_ID_WATERMARK_ENTRY_TYPE,
   type SubagentIdCounters,
   subagentIdWatermark,
 } from "./src/id-sequence.ts";
-import { SubagentManager, type SubagentManagerShape } from "./src/manager.ts";
 import {
+  MAX_RUNNING,
+  SubagentManager,
+  type SubagentManagerShape,
+} from "./src/manager.ts";
+import {
+  buildRoleDirectory,
   buildSubagentResultBatchMessage,
   buildSubagentResultDisplayMessage,
   buildSubagentSendResult,
   buildSubagentSpawnResult,
   createAgentToolSurface,
+  formatRoleDirectory,
+  orderedAgentTypes,
   SUBAGENT_RESULT_TRANSPORT_INSTRUCTION,
   SUBAGENT_SPAWN_PROMPT_GUIDELINES,
   SUBAGENT_SPAWN_PROMPT_SNIPPET,
@@ -782,6 +794,17 @@ export default function (
               })
             : undefined;
         manager.view.setOnSettled(onSettled);
+        manager.view.setOnWaitAbortedRestore?.((snaps) => {
+          if (!sessionContext) return;
+          for (const snap of snaps) {
+            if (
+              snap.origin === "model" &&
+              isOnActiveBranch(snap, sessionContext)
+            ) {
+              resultDelivery.defer({ ...snap, meta: { ...snap.meta } });
+            }
+          }
+        });
         unsubStatus?.();
         unsubStatus = manager.view.subscribe(() => {
           persistChildSessions(manager);
@@ -1017,7 +1040,12 @@ export default function (
       if (snap.evidence) snap.evidence.parentBound = false;
     }
     if (consumed) {
-      resultDelivery.consume([snap.id]);
+      resultDelivery.consumeGenerations([
+        {
+          id: snap.id,
+          generation: snap.completionGeneration ?? snap.runGeneration,
+        },
+      ]);
       return;
     }
     // Keep the result retractable while the parent is working. A later
@@ -1227,8 +1255,17 @@ export default function (
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       if (params.view !== undefined && params.op !== "check") {
         throw new Error(
-          'view is only supported with op: "check" (e.g. agent({ op: "check", view: "models" })).',
+          'view is only supported with op: "check" (e.g. agent({ op: "check", view: "models" }) or view: "roles").',
         );
+      }
+      if (params.wait_mode !== undefined && params.op !== "wait") {
+        throw new Error('wait_mode is only supported with op: "wait".');
+      }
+      if (params.command !== undefined && params.op !== "trial") {
+        throw new Error('command is only supported with op: "trial".');
+      }
+      if (params.expect !== undefined && params.op !== "apply") {
+        throw new Error('expect is only supported with op: "apply".');
       }
 
       if (params.op === "spawn") {
@@ -1242,10 +1279,22 @@ export default function (
           throw new Error(`working_dir is not a directory: ${cwd}`);
         }
 
-        const requestedType = (params as { agent_type?: string }).agent_type;
+        const rawRequestedType = params.agent_type;
+        const requestedType = rawRequestedType?.trim();
+        if (rawRequestedType !== undefined && !requestedType) {
+          throw new Error(
+            'agent_type cannot be empty; omit agent_type or inspect active roles via agent({ op: "check", view: "roles" }).',
+          );
+        }
         const agentType = requestedType
           ? agentTypes.get(requestedType)
           : undefined;
+        if (requestedType && !agentType) {
+          const available = orderedAgentTypes(agentTypeList).map((t) => t.name);
+          throw new Error(
+            `Unknown or blocked agent_type "${requestedType}". Active roles: ${available.join(", ") || "none"} (inspect via agent({ op: "check", view: "roles" })).`,
+          );
+        }
 
         const fallbackName = agentType?.name ?? "subagent";
         const rawName =
@@ -1278,6 +1327,25 @@ export default function (
             loadSetupConfig().subagents.roleModels,
           ),
         );
+
+        const manager = await getManager();
+        if (
+          params.isolation === "worktree" ||
+          params.isolation === "snapshot"
+        ) {
+          const activeModelRunning = manager.view
+            .list()
+            .filter(
+              (s) =>
+                s.origin === "model" &&
+                (s.status === "running" || manager.view.isBusy?.(s.id)),
+            ).length;
+          if (activeModelRunning >= MAX_RUNNING) {
+            throw new Error(
+              `Max ${MAX_RUNNING} subagents can run concurrently; wait for or cancel a running subagent before spawning another isolated checkout.`,
+            );
+          }
+        }
 
         let worktree: Worktree | undefined;
         if (
@@ -1325,7 +1393,6 @@ export default function (
           }
         }
 
-        const manager = await getManager();
         const spawn = manager.spawn(harness, {
           prompt: params.prompt,
           title,
@@ -1467,21 +1534,37 @@ export default function (
           );
         }
 
-        await runTool(
+        const waitMode = params.wait_mode ?? "all";
+        const waitOutcome = await runTool(
           getRuntime(),
-          manager.waitFor(ids, (pending) => {
-            onUpdate?.({
-              content: [
-                { type: "text", text: `Waiting for ${pending.join(", ")}...` },
-              ],
-              details: { op: "wait" as const, pending },
-            });
+          manager.waitFor(ids, {
+            mode: waitMode,
+            onPending: (pending) => {
+              onUpdate?.({
+                content: [
+                  {
+                    type: "text",
+                    text: `Waiting (${waitMode}) for ${pending.join(", ")}...`,
+                  },
+                ],
+                details: { op: "wait" as const, pending },
+              });
+            },
           }),
           { signal, interruptMessage: "Wait aborted. Subagents keep running." },
         );
 
-        resultDelivery.consume(ids);
+        resultDelivery.consumeGenerations(
+          waitOutcome.settled.map((item) => ({
+            id: item.id,
+            generation: item.generation,
+          })),
+        );
 
+        const settledById = new Map(
+          waitOutcome.settled.map((item) => [item.id, item]),
+        );
+        const returnedIds = waitOutcome.settled.map((item) => item.id);
         const entries: Array<
           | { readonly id: string; readonly section: string }
           | {
@@ -1489,8 +1572,8 @@ export default function (
               readonly snap: SubagentSnapshot;
               readonly header: string;
             }
-        > = ids.map((id) => {
-          const snap = manager.view.get(id);
+        > = returnedIds.map((id) => {
+          const snap = settledById.get(id)?.snapshot ?? manager.view.get(id);
           if (!snap) return { id, section: `## ${id}\n\n(no longer tracked)` };
           const verb = snap.status === "error" ? "failed" : "finished";
           let header = `## ${snap.id} "${snap.title}" ${verb}`;
@@ -1527,7 +1610,7 @@ export default function (
           } => "snap" in entry,
         );
         const projectionBatchBytes = Math.max(
-          WAIT_MIN_RESULT_BYTES * resultEntries.length,
+          WAIT_MIN_RESULT_BYTES * Math.max(1, resultEntries.length),
           WAIT_OUTPUT_MAX_BYTES - fixedBytes,
         );
         const allocation = allocateResultBudgets(
@@ -1555,6 +1638,11 @@ export default function (
           if (projection.artifactPath) fullResultsSaved.add(entry.id);
           return `${entry.header}\n\n${projection.text}`;
         });
+        if (waitOutcome.pending.length > 0) {
+          sections.push(
+            `Pending (still running; will auto-deliver or pass to wait): ${waitOutcome.pending.join(", ")}`,
+          );
+        }
 
         const combined = sections.join("\n\n---\n\n");
         const bounded = truncateHead(combined, {
@@ -1568,8 +1656,17 @@ export default function (
           content: [{ type: "text", text }],
           details: {
             op: "wait" as const,
-            results: ids.map((id) => {
-              const snap = manager.view.get(id);
+            waitMode: waitOutcome.mode,
+            pending: waitOutcome.pending,
+            settled: waitOutcome.settled.map((item) => ({
+              id: item.id,
+              generation: item.generation,
+              status: item.status,
+              ...(item.outcome ? { outcome: item.outcome } : {}),
+            })),
+            results: returnedIds.map((id) => {
+              const snap =
+                settledById.get(id)?.snapshot ?? manager.view.get(id);
               return {
                 id,
                 ...(snap ? { completion: subagentCompletion(snap) } : {}),
@@ -1692,11 +1789,304 @@ export default function (
         };
       }
 
+      if (params.op === "trial") {
+        if (!params.id) {
+          throw new Error(
+            'Provide a source subagent id for op: "trial" (e.g. agent({ op: "trial", id: "sa-1", command: "bun test" })).',
+          );
+        }
+        if (params.target !== undefined && params.target !== "parent") {
+          throw new Error(
+            'op: "trial" evaluates merges against the parent workspace only.',
+          );
+        }
+        if (params.dry_run !== undefined) {
+          throw new Error(
+            'op: "trial" is already non-mutating on the parent workspace; omit dry_run.',
+          );
+        }
+        const activeTools =
+          typeof pi.getActiveTools === "function"
+            ? pi.getActiveTools()
+            : ["bash", "edit", "write"];
+        const trimmedCmd = params.command?.trim();
+        if (params.command !== undefined && !trimmedCmd) {
+          throw new Error("trial command cannot be empty when provided.");
+        }
+        if (trimmedCmd) {
+          if (
+            !activeTools.includes("bash") ||
+            (!activeTools.includes("edit") && !activeTools.includes("write"))
+          ) {
+            throw new Error(
+              'agent trial with command requires active "bash" and workspace write ("edit" or "write") authority.',
+            );
+          }
+        }
+        if (params.paths !== undefined && params.paths.length === 0) {
+          throw new Error("paths filter cannot be empty when provided.");
+        }
+        if (params.hunks !== undefined && params.hunks.length === 0) {
+          throw new Error("hunks filter cannot be empty when provided.");
+        }
+
+        const resolved = await resolveVerifiedHandoffArtifact(
+          ctx,
+          { id: params.id, generation: params.generation },
+          signal,
+        );
+        if (!resolved.ok) {
+          throw new Error(resolved.reason);
+        }
+        if (resolved.artifact.changedFiles === 0 || !resolved.artifact.patch) {
+          throw new Error(
+            `Subagent ${params.id} (generation ${resolved.generation}) produced 0 file changes; nothing to trial.`,
+          );
+        }
+
+        const parentSessionId = ctx.sessionManager?.getSessionId?.() ?? "";
+        const prep = await prepareCounterfactualTrial({
+          patchText: resolved.artifact.patch,
+          targetCwd: ctx.cwd,
+          parentSessionId,
+          subagentId: params.id,
+          generation: resolved.generation,
+          artifactDigest: resolved.artifactDigest,
+          paths: params.paths,
+          hunks: params.hunks,
+          signal,
+        });
+        if (!prep.ok) {
+          const conflictBlock = prep.conflicts
+            ? `\n\nGit 3-way conflict details:\n${prep.conflicts}`
+            : "";
+          throw new Error(
+            `Counterfactual trial of ${params.id} (gen ${resolved.generation}) could not merge cleanly: ${prep.reason}${conflictBlock}`,
+          );
+        }
+
+        if (!trimmedCmd) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Counterfactual 3-way merge trial clean for ${params.id} (gen ${resolved.generation}): ${prep.touchedPaths.length} file(s) (${prep.touchedPaths.join(", ")}), ${prep.selectedHunks.length} hunk(s).\nReceipt: ${prep.receipt}\nApply with CAS: agent({ op: "apply", id: "${params.id}", generation: ${resolved.generation}, expect: "${prep.receipt}" })`,
+              },
+            ],
+            details: {
+              op: "trial" as const,
+              id: params.id,
+              generation: resolved.generation,
+              merge: "clean" as const,
+              baseTree: prep.baseTreeSha,
+              mergedTree: prep.mergedTreeSha,
+              touchedPaths: prep.touchedPaths,
+              selectedHunks: prep.selectedHunks,
+              receipt: prep.receipt,
+            },
+          };
+        }
+
+        const checkedOut = await checkoutDetachedTrialWorktree({
+          repoRoot: prep.repoRoot,
+          worktreesDir: prep.worktreesDir,
+          treeSha: prep.mergedTreeSha,
+          parentHeadSha: prep.headSha,
+          label: params.id,
+          subdir: prep.subdir,
+          disableHooks: !ctx.isProjectTrusted(),
+        });
+        if (!checkedOut.ok) {
+          throw new Error(
+            `Counterfactual trial checkout failed (${checkedOut.reason}).`,
+          );
+        }
+
+        let quiescent = false;
+        let exitCode: number | undefined;
+        let cmdOutputText = "";
+        let cmdIsError = false;
+        let durationMs = 0;
+        let sideEffects: string[] = [];
+        let cleanupWarning: string | undefined;
+
+        try {
+          const startedAt = performance.now();
+          if (typeof ctx.executeTool === "function") {
+            const quotedCwd = `'${checkedOut.execCwd.replace(/'/g, "'\\''")}'`;
+            const wrappedCommand = `(cd -- ${quotedCwd} && (\n${trimmedCmd}\n)); exit $?`;
+            const outcome = await ctx.executeTool(
+              "bash",
+              { command: wrappedCommand, timeout: 120 },
+              { signal },
+            );
+            quiescent = true;
+            durationMs = Math.round(performance.now() - startedAt);
+            cmdIsError = outcome.isError;
+            const structuredExit = (
+              outcome.result.structuredContent as
+                | { exit_code?: unknown }
+                | undefined
+            )?.exit_code;
+            const detailsExit = (
+              outcome.result.details as { exitCode?: unknown } | undefined
+            )?.exitCode;
+            exitCode =
+              typeof structuredExit === "number" &&
+              Number.isFinite(structuredExit)
+                ? structuredExit
+                : typeof detailsExit === "number" &&
+                    Number.isFinite(detailsExit)
+                  ? detailsExit
+                  : undefined;
+            cmdOutputText = Array.isArray(outcome.result.content)
+              ? outcome.result.content
+                  .filter(
+                    (b): b is { type: "text"; text: string } =>
+                      b?.type === "text" && typeof b.text === "string",
+                  )
+                  .map((b) => b.text)
+                  .join("\n")
+              : "";
+          } else {
+            // Fallback for direct unit-test execution contexts without `ctx.executeTool`.
+            const direct = await new Promise<{
+              code: number | null;
+              output: string;
+            }>((resolve, reject) => {
+              const child = spawnChildProcess("sh", ["-c", trimmedCmd], {
+                cwd: checkedOut.execCwd,
+                stdio: ["ignore", "pipe", "pipe"],
+              });
+              const chunks: Buffer[] = [];
+              const onAbort = () => {
+                child.kill("SIGKILL");
+              };
+              signal?.addEventListener("abort", onAbort, { once: true });
+              const timer = setTimeout(() => {
+                child.kill("SIGKILL");
+              }, 120_000);
+              child.stdout.on("data", (d: Buffer) => chunks.push(d));
+              child.stderr.on("data", (d: Buffer) => chunks.push(d));
+              child.on("error", (err) => {
+                clearTimeout(timer);
+                signal?.removeEventListener("abort", onAbort);
+                reject(err);
+              });
+              child.on("close", (code) => {
+                clearTimeout(timer);
+                signal?.removeEventListener("abort", onAbort);
+                resolve({
+                  code,
+                  output: Buffer.concat(chunks).toString("utf8"),
+                });
+              });
+            });
+            quiescent = true;
+            durationMs = Math.round(performance.now() - startedAt);
+            exitCode = direct.code ?? undefined;
+            cmdIsError = exitCode !== 0;
+            cmdOutputText = direct.output;
+          }
+
+          const sideStatus = await runGitWithEnv(
+            ["status", "--porcelain=v1"],
+            checkedOut.worktreePath,
+            { timeoutMs: 2_000 },
+          );
+          if (sideStatus.code === 0 && sideStatus.stdout.trim()) {
+            sideEffects = sideStatus.stdout
+              .trim()
+              .split("\n")
+              .map((l) => l.slice(3).trim())
+              .filter(Boolean)
+              .slice(0, 12);
+          }
+        } finally {
+          if (quiescent) {
+            const cleaned = await cleanupEphemeralTrialWorktree(
+              prep.repoRoot,
+              checkedOut.worktreePath,
+            );
+            if (!cleaned.ok) {
+              cleanupWarning = `trial checkout preserved at ${checkedOut.worktreePath} (${cleaned.reason})`;
+            }
+          } else {
+            cleanupWarning = `trial process did not quiesce; checkout preserved at ${checkedOut.worktreePath}`;
+          }
+        }
+
+        const verificationStatus: "passed" | "failed" | "unknown" =
+          exitCode === 0 && !cmdIsError
+            ? "passed"
+            : exitCode !== undefined || cmdIsError
+              ? "failed"
+              : "unknown";
+        const boundedOut = truncateHead(cmdOutputText.trim(), {
+          maxBytes: 8_192,
+          maxLines: 120,
+        });
+        const outputSection = boundedOut.content
+          ? `\n\nCommand output:\n${boundedOut.content}${boundedOut.truncated ? "\n[... trial output truncated ...]" : ""}`
+          : "";
+        const sideNote =
+          sideEffects.length > 0
+            ? `\nSandbox side-effect files discarded on cleanup: ${sideEffects.join(", ")}`
+            : "";
+        const warnNote = cleanupWarning ? `\nWarning: ${cleanupWarning}` : "";
+        const applyHint =
+          verificationStatus === "passed"
+            ? `\nApply with CAS: agent({ op: "apply", id: "${params.id}", generation: ${resolved.generation}, expect: "${prep.receipt}" })`
+            : "\nParent workspace remains untouched (0 files modified).";
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Counterfactual trial [${verificationStatus.toUpperCase()}] for ${params.id} (gen ${resolved.generation}) · exit=${exitCode ?? "unknown"} · ${durationMs}ms · ${prep.touchedPaths.length} file(s) (${prep.touchedPaths.join(", ")}), ${prep.selectedHunks.length} hunk(s).\nReceipt: ${prep.receipt}${sideNote}${warnNote}${applyHint}${outputSection}`,
+            },
+          ],
+          details: {
+            op: "trial" as const,
+            id: params.id,
+            generation: resolved.generation,
+            merge: "clean" as const,
+            verification: {
+              status: verificationStatus,
+              command: trimmedCmd,
+              ...(exitCode !== undefined ? { exitCode } : {}),
+              durationMs,
+            },
+            baseTree: prep.baseTreeSha,
+            mergedTree: prep.mergedTreeSha,
+            touchedPaths: prep.touchedPaths,
+            selectedHunks: prep.selectedHunks,
+            receipt: prep.receipt,
+            ...(sideEffects.length > 0
+              ? { trialSideEffectFiles: sideEffects }
+              : {}),
+            ...(cleanupWarning ? { cleanupWarning } : {}),
+          },
+        };
+      }
+
       if (params.op === "apply") {
         if (!params.id) {
           throw new Error(
             'Provide a source subagent id for op: "apply" (e.g. agent({ op: "apply", id: "sa-1" })).',
           );
+        }
+        if (params.expect !== undefined) {
+          if (params.target !== undefined && params.target !== "parent") {
+            throw new Error(
+              "expect is only supported when applying onto the parent workspace.",
+            );
+          }
+          if (!/^trial:[0-9a-f]{32}$/u.test(params.expect.trim())) {
+            throw new Error(
+              `Invalid trial receipt format "${params.expect}"; expected "trial:<32-hex>" returned by agent({ op: "trial", ... }).`,
+            );
+          }
         }
         if (!params.dry_run) {
           const activeTools =
@@ -1781,6 +2171,17 @@ export default function (
           paths: params.paths,
           hunks: params.hunks,
           dryRun: params.dry_run,
+          ...(params.expect !== undefined
+            ? {
+                expect: {
+                  receipt: params.expect.trim(),
+                  parentSessionId: ctx.sessionManager?.getSessionId?.() ?? "",
+                  subagentId: params.id,
+                  generation: resolved.generation,
+                  artifactDigest: resolved.artifactDigest,
+                },
+              }
+            : {}),
           signal,
         });
         if (!applied.ok) {
@@ -1816,6 +2217,48 @@ export default function (
       }
 
       // op === "check"
+      if (params.view === "roles") {
+        if (
+          params.id !== undefined ||
+          params.generation !== undefined ||
+          params.evidence !== undefined
+        ) {
+          throw new Error(
+            'view: "roles" cannot be combined with id, generation, or evidence; pass optional offset only.',
+          );
+        }
+        const projectTrusted = ctx.isProjectTrusted();
+        const availableModels = ctx.modelRegistry?.getAvailable?.() ?? [];
+        const directory = buildRoleDirectory({
+          agentTypes: agentTypeList,
+          roleModels: loadSetupConfig().subagents.roleModels,
+          availableModels,
+          currentModel: ctx.model
+            ? { provider: ctx.model.provider, id: ctx.model.id }
+            : undefined,
+          currentThinkingLevel:
+            typeof pi.getThinkingLevel === "function"
+              ? pi.getThinkingLevel()
+              : "off",
+          parentActiveTools:
+            typeof pi.getActiveTools === "function"
+              ? pi.getActiveTools()
+              : ["read", "bash", "edit", "write", "grep", "find", "ls"],
+          availableTools:
+            typeof pi.getAllTools === "function" ? pi.getAllTools() : undefined,
+          cwd: ctx.cwd,
+          projectTrusted,
+          offset: params.offset,
+        });
+        return {
+          content: [{ type: "text", text: formatRoleDirectory(directory) }],
+          details: {
+            op: "check" as const,
+            view: "roles" as const,
+            ...directory,
+          },
+        };
+      }
       if (params.view === "models") {
         if (
           params.id !== undefined ||
@@ -1832,7 +2275,10 @@ export default function (
           currentModel: ctx.model
             ? { provider: ctx.model.provider, id: ctx.model.id }
             : undefined,
-          currentThinkingLevel: pi.getThinkingLevel(),
+          currentThinkingLevel:
+            typeof pi.getThinkingLevel === "function"
+              ? pi.getThinkingLevel()
+              : "off",
           roleModels: loadSetupConfig().subagents.roleModels,
           offset: params.offset,
         });
