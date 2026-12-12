@@ -8,6 +8,7 @@ import { Value } from "typebox/value";
 import { MAX_RUNNING } from "../../../extensions/subagents/src/manager.ts";
 import {
   buildAgentTypeParameterDescription,
+  buildSubagentSendResult,
   buildSubagentSpawnResult,
   createSubagentSpawnToolSurface,
   createAgentTypeParameterSchema,
@@ -376,4 +377,25 @@ test("blocking wait is reserved for an explicit synchronous contract", () => {
     SUBAGENT_WAIT_TOOL_DESCRIPTION,
     /synthesize several children.*nothing else to do/i,
   );
+});
+
+test("spawn schema omits the single-value harness field and non-interactive send reminds the parent to wait", () => {
+  const surface = createSubagentSpawnToolSurface(BUILT_IN_AGENT_TYPES);
+  assert.equal("harness" in surface.parameters.properties, false);
+
+  const nonInteractiveRestart = buildSubagentSendResult({
+    id: "sa-3",
+    title: "audit",
+    wasRunning: false,
+    exitsAfterTurn: true,
+  });
+  assert.match(nonInteractiveRestart, /non-interactive run/);
+  assert.match(nonInteractiveRestart, /subagent_wait\(ids: \["sa-3"\]\)/);
+
+  const interactiveRestart = buildSubagentSendResult({
+    id: "sa-3",
+    title: "audit",
+    wasRunning: false,
+  });
+  assert.match(interactiveRestart, /delivered automatically/);
 });

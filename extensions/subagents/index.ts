@@ -1061,8 +1061,7 @@ export default function (
     promptSnippet: SUBAGENT_SPAWN_PROMPT_SNIPPET,
     promptGuidelines: SUBAGENT_SPAWN_PROMPT_GUIDELINES,
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      // Only one backend exists; harness is optional and defaults to it.
-      const harness = params.harness ?? BACKEND_NAMES[0];
+      const harness = BACKEND_NAMES[0];
 
       const cwd = path.resolve(ctx.cwd, params.working_dir ?? ".");
       if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
@@ -1491,7 +1490,7 @@ export default function (
         description: SUBAGENT_CANCEL_PARAMETER_DESCRIPTIONS.ids,
       }),
     }),
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const manager = await getManager();
       const ids = [...new Set(params.ids)];
       if (ids.length === 0)
@@ -1518,7 +1517,9 @@ export default function (
 
       const lines = report.map((entry) =>
         entry.cancelled
-          ? `Cancelled ${entry.id} "${entry.title}".`
+          ? entry.terminationUncertain
+            ? `Cancellation requested for ${entry.id} "${entry.title}"; termination is not yet confirmed.`
+            : `Cancelled ${entry.id} "${entry.title}".`
           : `${entry.id} "${entry.title}" was already ${entry.status}.`,
       );
 
@@ -1529,6 +1530,9 @@ export default function (
             id: entry.id,
             title: entry.title,
             status: entry.status,
+            ...(entry.terminationUncertain
+              ? { terminationUncertain: true }
+              : {}),
           })),
         },
       };
@@ -1547,7 +1551,7 @@ export default function (
         description: SUBAGENT_SEND_PARAMETER_DESCRIPTIONS.text,
       }),
     }),
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const manager = await getManager();
       const snap = manager.view.get(params.id);
       if (!snap || !isModelVisible(snap)) {
@@ -1581,6 +1585,7 @@ export default function (
               id: snap.id,
               title: snap.title,
               wasRunning,
+              exitsAfterTurn: ctx.mode === "print" || ctx.mode === "json",
             }),
           },
         ],
@@ -1606,7 +1611,7 @@ export default function (
       generation: Type.Optional(
         Type.Integer({
           minimum: 1,
-          description: "Run generation to read; defaults to the latest.",
+          description: "Finished run generation (default latest).",
         }),
       ),
       evidence: Type.Optional(
@@ -1617,23 +1622,14 @@ export default function (
             Type.Literal("structured"),
           ],
           {
-            description:
-              'Evidence to read from a finished subagent: "transcript", "final", or "structured".',
+            description: "Finished run evidence kind.",
           },
         ),
       ),
       offset: Type.Optional(
         Type.Integer({
           minimum: 0,
-          description:
-            "Code-point offset for paging; pass nextOffset from the previous page.",
-        }),
-      ),
-      limit: Type.Optional(
-        Type.Integer({
-          minimum: 1,
-          maximum: 4096,
-          description: "Maximum code points per page (default 2048).",
+          description: "Page offset (pass previous nextOffset).",
         }),
       ),
     }),
@@ -1642,8 +1638,7 @@ export default function (
         if (
           params.generation !== undefined ||
           params.evidence !== undefined ||
-          params.offset !== undefined ||
-          params.limit !== undefined
+          params.offset !== undefined
         ) {
           throw new Error(
             "Evidence reads require a subagent id; call subagent_check without parameters to list subagent ids.",
@@ -1670,8 +1665,7 @@ export default function (
       if (
         params.generation !== undefined ||
         params.evidence !== undefined ||
-        params.offset !== undefined ||
-        params.limit !== undefined
+        params.offset !== undefined
       ) {
         const evidence = await queryDirectEvidence(
           ctx,

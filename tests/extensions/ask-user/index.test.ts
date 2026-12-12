@@ -62,20 +62,21 @@ test("interaction tools follow overlapping Plan and Setup modes", () => {
   channelHandlers.get(PLAN_MODE_CHANNEL)?.({
     planning: true,
   } satisfies PlanModeState);
+  assert.deepEqual(active, ["read", "third_party_tool", "ask_user"]);
+
+  channelHandlers.get(OPENPI_SETUP_EPISODE_CHANNEL)?.({
+    active: true,
+  } satisfies OpenPiSetupEpisodeState);
+  assert.deepEqual(active, ["read", "third_party_tool", "ask_user"]);
+  channelHandlers.get(PLAN_MODE_CHANNEL)?.({
+    planning: false,
+  } satisfies PlanModeState);
   assert.deepEqual(active, [
     "read",
     "third_party_tool",
     "ask_user",
     "human_handoff",
   ]);
-
-  channelHandlers.get(OPENPI_SETUP_EPISODE_CHANNEL)?.({
-    active: true,
-  } satisfies OpenPiSetupEpisodeState);
-  channelHandlers.get(PLAN_MODE_CHANNEL)?.({
-    planning: false,
-  } satisfies PlanModeState);
-  assert.ok(active.includes("ask_user"));
 
   channelHandlers.get(OPENPI_SETUP_EPISODE_CHANNEL)?.({
     active: false,

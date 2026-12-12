@@ -181,6 +181,7 @@ export interface CancelResult {
   readonly title: string;
   readonly status: SubagentStatus;
   readonly cancelled: boolean;
+  readonly terminationUncertain?: boolean;
 }
 
 export interface SubagentManagerShape {
@@ -831,12 +832,16 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
           Effect.map(
             (): ReadonlyArray<CancelResult> =>
               unique.map((id) => {
-                const snapshot = entries.get(id)?.snapshot;
+                const entry = entries.get(id);
+                const snapshot = entry?.snapshot;
                 return {
                   id,
                   title: snapshot?.title ?? "?",
                   status: snapshot?.status ?? "error",
                   cancelled: runningIds.includes(id),
+                  ...(entry?.admissionUncertain
+                    ? { terminationUncertain: true }
+                    : {}),
                 };
               }),
           ),

@@ -282,14 +282,14 @@ test("frozen surface: /plan is a user boundary that adds exactly the plan tools"
     const planTools = new Set([
       ...OPENPI_TOOL_SURFACE.gitRead.boundary,
       ...OPENPI_TOOL_SURFACE.plan.boundary,
-      ...OPENPI_TOOL_SURFACE.interaction.boundary,
+      "ask_user",
     ]);
     const duringPlan = session.getActiveToolNames();
     const added = duringPlan.filter((name) => !baseline.includes(name));
     assert.deepEqual(
       [...added].sort(),
       [...planTools].sort(),
-      "plan entry must add exactly git_*, plan_ready, ask_user, human_handoff",
+      "plan entry must add exactly git_*, plan_ready, ask_user",
     );
     const removed = baseline.filter((name) => !duringPlan.includes(name));
     assert.deepEqual(removed, [], "plan entry must not remove tools");
@@ -356,7 +356,7 @@ test("resident OpenPI tool budget stays inside the measured bound", {
       `resident OpenPI surface: ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools, wire-only ${wireChars} chars (${breakdown.join(", ")})`,
     );
     // Measured budget; ceiling keeps ~10% headroom for schema text drift.
-    const RESIDENT_BUDGET_CHARS = 5100;
+    const RESIDENT_BUDGET_CHARS = 3200;
     assert.ok(
       chars <= RESIDENT_BUDGET_CHARS,
       `resident OpenPI surface is ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools (${breakdown.join(", ")})`,

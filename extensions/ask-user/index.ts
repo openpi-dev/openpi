@@ -372,11 +372,15 @@ export default function askUser(pi: ExtensionAPI) {
   let planning = false;
   let setupActive = false;
   const syncInteractionTools = () =>
-    patchOwnedTools(pi, "interaction", {
-      ...(planning || setupActive
-        ? { enable: OPENPI_TOOL_SURFACE.interaction.boundary }
-        : { disable: OPENPI_TOOL_SURFACE.interaction.boundary }),
-    });
+    patchOwnedTools(
+      pi,
+      "interaction",
+      planning
+        ? { enable: ["ask_user"], disable: ["human_handoff"] }
+        : setupActive
+          ? { enable: OPENPI_TOOL_SURFACE.interaction.boundary }
+          : { disable: OPENPI_TOOL_SURFACE.interaction.boundary },
+    );
 
   pi.events.on(PLAN_MODE_CHANNEL, (state: unknown) => {
     planning =

@@ -4,7 +4,7 @@ import { Type } from "typebox";
 import { effectiveChildToolAllowlist } from "../../shared/child-session.ts";
 import { SUBAGENT_ROLE_NAMES } from "../../shared/subagent-roles.ts";
 import { type AgentType, READ_ONLY_AGENT_TOOLS } from "./agent-types.ts";
-import { BACKEND_NAMES, REASONING_EFFORTS } from "./domain.ts";
+import { REASONING_EFFORTS } from "./domain.ts";
 import { MAX_RUNNING } from "./manager.ts";
 
 export const SUBAGENT_SCHEMA_BUDGETS = Object.freeze({
@@ -16,7 +16,7 @@ export const SUBAGENT_SCHEMA_BUDGETS = Object.freeze({
 
 /** Describes subagent_spawn, including the fixed concurrency cap. */
 export const SUBAGENT_SPAWN_TOOL_DESCRIPTION =
-  "Start a background Pi subagent with its own context. Returns an id immediately; the result is delivered to you automatically when it finishes. The child cannot see this conversation or ask the user. " +
+  "Start a background Pi subagent with isolated context (no parent chat or user access). Auto-delivers when done. " +
   `Max ${MAX_RUNNING} running at once.`;
 
 /** UTF-8 bounded, whitespace-normalized text for the parent-facing roster. */
@@ -86,8 +86,7 @@ export function buildAgentTypeParameterDescription(
   agentTypes: readonly AgentType[],
 ) {
   const ordered = orderedAgentTypes(agentTypes);
-  const intro =
-    "Role preset (prompt plus enforced tool limits). Omit for a general child. Roles: ";
+  const intro = "Role preset: ";
   const outro = "";
   const entries: string[] = [];
   for (const agentType of ordered) {
@@ -135,23 +134,20 @@ export const SUBAGENT_SPAWN_PROMPT_SNIPPET =
 
 /** Guides the parent model to delegate standalone tasks and avoid unnecessary blocking waits. */
 export const SUBAGENT_SPAWN_PROMPT_GUIDELINES = [
-  "Delegate only substantial, independent work. After spawning, keep working or end your turn: results arrive automatically, so never poll or wait just because a later step depends on them.",
+  "Delegate standalone work; keep working or end your turn and never poll or wait just because a later step depends on results.",
 ];
 
 /** Model-facing schema descriptions for subagent_spawn task and execution options. */
 export const SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS = {
-  prompt:
-    "Complete standalone task: context, file paths, constraints, and the expected report.",
-  name: "Short label for listings.",
-  harness: 'Only "pi" (the default).',
-  workingDir: "Child working directory, absolute or relative to this one.",
+  prompt: "Standalone task, file paths, and expected report.",
+  name: "Short label.",
+  workingDir: "Child cwd.",
   isolation:
-    '"worktree" gives the child its own git worktree; use it for concurrent writers and tell the child to commit.',
-  model:
-    '"provider/model-id" override. Omit to inherit. Never guess a model name.',
+    '"worktree" creates a git worktree for concurrent writers (tell child to commit).',
+  model: '"provider/model-id" override (never guess).',
   reasoningEffort:
-    "Child thinking level. Omit to use the role default or the parent level; honor any level the user requested.",
-  outputSchema: "JSON Schema the child's final result must match.",
+    "Uses role default or the parent level; honor any level the user requested.",
+  outputSchema: "JSON Schema for final result.",
 };
 
 /** The exact name/description/wire-schema source used by registration/tests. */
@@ -168,12 +164,6 @@ export function createSubagentSpawnToolSurface(
       name: Type.String({
         description: SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS.name,
       }),
-      harness: Type.Optional(
-        Type.Enum(BACKEND_NAMES, {
-          type: "string",
-          description: SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS.harness,
-        }),
-      ),
       working_dir: Type.Optional(
         Type.String({
           description: SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS.workingDir,
@@ -255,30 +245,30 @@ export function buildSubagentSpawnResult(options: {
 
 /** Describes explicit blocking collection of one or more subagent results. */
 export const SUBAGENT_WAIT_TOOL_DESCRIPTION =
-  "Block until the listed subagents finish and return their results. Use only when the user explicitly asks to keep this response open for them, or a non-interactive run must return them now; otherwise end your turn and the results arrive automatically.";
+  "Block for results only when the user explicitly asks to keep this response open or in non-interactive runs; otherwise end your turn for auto-delivery.";
 
 /** Model-facing schema description for the subagent ids to await. */
 export const SUBAGENT_WAIT_PARAMETER_DESCRIPTIONS = {
-  ids: 'Subagent ids, e.g. ["sa-1"].',
+  ids: "Subagent ids.",
 };
 
 /** Describes aborting running subagents while retaining their partial transcripts. */
 export const SUBAGENT_CANCEL_TOOL_DESCRIPTION =
-  "Stop running subagents. Their partial transcripts are kept.";
+  "Stop running subagents; partial transcripts are kept.";
 
 /** Model-facing schema description for the subagent ids to cancel. */
 export const SUBAGENT_CANCEL_PARAMETER_DESCRIPTIONS = {
-  ids: 'Subagent ids, e.g. ["sa-1"].',
+  ids: "Subagent ids.",
 };
 
 /** Describes sending a follow-up to one subagent: steer a running one or restart a settled one. */
 export const SUBAGENT_SEND_TOOL_DESCRIPTION =
-  "Send a message to an existing subagent: steers it if it is running, or starts another turn on its transcript if it has finished. Prefer this over respawning for follow-ups on the same task. The result is delivered automatically.";
+  "Steer a running subagent or continue a finished one on its transcript; auto-delivers.";
 
 /** Model-facing schema descriptions for the subagent id and follow-up message. */
 export const SUBAGENT_SEND_PARAMETER_DESCRIPTIONS = {
-  id: 'Subagent id, e.g. "sa-1".',
-  text: "Self-contained message; the child cannot see this conversation.",
+  id: "Subagent id.",
+  text: "Standalone message.",
 };
 
 /** Builds the subagent_send result, distinguishing a live steer from a restart. */
@@ -286,19 +276,25 @@ export function buildSubagentSendResult(options: {
   id: string;
   title: string;
   wasRunning: boolean;
+  exitsAfterTurn?: boolean;
 }) {
-  return options.wasRunning
-    ? `Steered ${options.id} "${options.title}". It is queued into the active run; the result is delivered when it settles.`
+  if (options.wasRunning) {
+    return options.exitsAfterTurn
+      ? `Steered ${options.id} "${options.title}". This non-interactive run exits when your turn ends: call subagent_wait(ids: ["${options.id}"]) before your final answer.`
+      : `Steered ${options.id} "${options.title}". It is queued into the active run; the result is delivered when it settles.`;
+  }
+  return options.exitsAfterTurn
+    ? `Restarted ${options.id} "${options.title}" for another turn on its existing transcript. This non-interactive run exits when your turn ends: call subagent_wait(ids: ["${options.id}"]) before your final answer.`
     : `Restarted ${options.id} "${options.title}" for another turn on its existing transcript. The result is delivered automatically when it settles.`;
 }
 
 /** Describes nonblocking inspection of a subagent without consuming its result. */
 export const SUBAGENT_CHECK_TOOL_DESCRIPTION =
-  "Show one subagent's status and latest output without blocking, or omit id to list all subagents. Not for waiting: results arrive automatically. Set evidence to page through a finished subagent's transcript, final output, or structured result.";
+  "Peek status/output without blocking (omit id to list), or page finished evidence.";
 
 /** Model-facing schema description for the subagent id to inspect. */
 export const SUBAGENT_CHECK_PARAMETER_DESCRIPTIONS = {
-  id: "Subagent id; omit to list all.",
+  id: "Subagent id; omit to list.",
 };
 
 const SUBAGENT_RESULT_TRANSPORT_INSTRUCTION =
