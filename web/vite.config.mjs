@@ -41,6 +41,7 @@ export default defineConfig({
     outDir: fileURLToPath(new URL("./dist/", import.meta.url)),
     emptyOutDir: true,
     cssCodeSplit: false,
+    reportCompressedSize: false,
     sourcemap: false,
     rollupOptions: {
       output: {

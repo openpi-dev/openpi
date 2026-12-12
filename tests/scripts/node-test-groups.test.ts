@@ -108,3 +108,27 @@ test("CI's Windows shards are disjoint and cover all discovered Node files", () 
   assert.equal(new Set(selected).size, selected.length);
   assert.deepEqual([...selected].sort(), [...files].sort());
 });
+
+test("LPT sharding balances weighted files across shards with deterministic tie-breaking", () => {
+  const heavyA = resolve("tests/web/session-fork.test.ts");
+  const heavyB = resolve("tests/web/session-worktree.test.ts");
+  const heavyC = resolve("tests/extensions/shared/setup-config.test.ts");
+  const lightA = resolve("tests/unlisted-a.test.ts");
+  const lightB = resolve("tests/unlisted-b.test.ts");
+  const input = [lightB, heavyC, lightA, heavyA, heavyB];
+  const shard1 = selectNodeTestShard(input, "1/2");
+  const shard2 = selectNodeTestShard(input, "2/2");
+
+  // Heaviest file goes to shard 1; the next two heavy files balance shard 2.
+  assert.ok(shard1.includes(heavyA));
+  assert.ok(shard2.includes(heavyB));
+  assert.equal(new Set([...shard1, ...shard2]).size, input.length);
+  assert.deepEqual(
+    selectNodeTestShard(input, "1/2"),
+    shard1,
+    "LPT shard assignment must be deterministic",
+  );
+  // Equal-weight unlisted files break ties alphabetically.
+  assert.deepEqual(selectNodeTestShard([lightB, lightA], "1/2"), [lightA]);
+  assert.deepEqual(selectNodeTestShard([lightB, lightA], "2/2"), [lightB]);
+});

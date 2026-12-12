@@ -1,6 +1,8 @@
 {
   "compilerOptions": {
     "allowImportingTsExtensions": true,
+    "incremental": true,
+    "tsBuildInfoFile": "./node_modules/.cache/tsc/root.tsbuildinfo",
     "jsx": "react-jsx",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",

@@ -5,8 +5,8 @@ import {
   cleanup,
   fireEvent,
   render,
+  waitFor as rtlWaitFor,
   screen,
-  waitFor,
   within,
 } from "@testing-library/react";
 import { createElement } from "react";
@@ -45,6 +45,11 @@ beforeAll(() => {
     },
   });
 });
+const waitFor = <T>(
+  callback: () => T | Promise<T>,
+  options?: Parameters<typeof rtlWaitFor>[1],
+) => rtlWaitFor(callback, { interval: 2, ...options });
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();

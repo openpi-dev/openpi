@@ -1,19 +1,12 @@
 // @vitest-environment jsdom
 
 import {
-  enterPrompt,
-  isPromptDisabled,
-  isPromptReadOnly,
-  promptStart,
-  readPrompt,
-} from "./composer-editor-fixture.ts";
-import {
   act,
   cleanup,
   fireEvent,
   render,
+  waitFor as rtlWaitFor,
   screen,
-  waitFor,
 } from "@testing-library/react";
 import { type ComponentProps, createElement } from "react";
 import { I18nextProvider } from "react-i18next";
@@ -31,19 +24,30 @@ import type {
   WebSnapshot,
 } from "../../web/protocol/types.ts";
 import { Composer } from "../../web/ui/src/features/composer/Composer.tsx";
+import * as draftStorageModule from "../../web/ui/src/features/composer/composer-draft-storage.ts";
 import {
   type ComposerDraft,
   type ComposerDraftStorage,
   createComposerDraftMemory,
 } from "../../web/ui/src/features/composer/composer-drafts.ts";
-import * as draftStorageModule from "../../web/ui/src/features/composer/composer-draft-storage.ts";
-import type { StagedPromptImage } from "../../web/ui/src/features/composer/image-attachments.ts";
 import type { StagedPromptFile } from "../../web/ui/src/features/composer/file-attachments.ts";
+import type { StagedPromptImage } from "../../web/ui/src/features/composer/image-attachments.ts";
 import { i18n } from "../../web/ui/src/i18n.ts";
 import { WebClient } from "../../web/ui/src/protocol/client.ts";
 import type { EventStreamOptions } from "../../web/ui/src/protocol/event-stream.ts";
 import { createWebStore } from "../../web/ui/src/store/web-store.ts";
+import {
+  enterPrompt,
+  isPromptDisabled,
+  isPromptReadOnly,
+  promptStart,
+  readPrompt,
+} from "./composer-editor-fixture.ts";
 
+const waitFor = <T>(
+  callback: () => T | Promise<T>,
+  options?: Parameters<typeof rtlWaitFor>[1],
+) => rtlWaitFor(callback, { interval: 2, ...options });
 type Props = ComponentProps<typeof Composer>;
 let savedDrafts: Map<string, unknown>;
 let storageReadFailure = false;

@@ -1,13 +1,32 @@
-import { realpathSync } from "node:fs";
-import { isAbsolute, relative } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 import { defineConfig } from "vitest/config";
+
+const fsModuleCacheEnabled =
+  !process.env.CI &&
+  process.env.OPENPI_VITEST_CACHE !== "0" &&
+  existsSync(resolve("bun.lock"));
+const fsModuleCacheKey = createHash("sha1")
+  .update(realpathSync("."))
+  .digest("hex")
+  .slice(0, 12);
 
 // Test-only: Vite's **/.git/** deny also matches the ancestor of an isolated
 // .git/pi-worktrees checkout. Keep its default private-file matcher and strict
 // allow-list, but evaluate checkout files relative to that checkout boundary.
 // The Web dev server deliberately retains Vite's unmodified deny policy.
 export default defineConfig({
-  test: { setupFiles: ["./tests/browser-environment.ts"] },
+  test: {
+    setupFiles: ["./tests/browser-environment.ts"],
+    pool: "forks",
+    experimental: fsModuleCacheEnabled
+      ? {
+          fsModuleCache: true,
+          fsModuleCachePath: `./node_modules/.cache/vitest/${fsModuleCacheKey}`,
+        }
+      : { fsModuleCache: false },
+  },
   plugins: [
     {
       name: "openpi-worktree-test-files",

@@ -5,11 +5,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  cleanup,
   fireEvent,
   render,
+  waitFor as rtlWaitFor,
   screen,
-  waitFor,
-  cleanup,
 } from "@testing-library/react";
 import { createElement } from "react";
 import { I18nextProvider } from "react-i18next";
@@ -18,8 +18,13 @@ import { readGitReview } from "../../web/host/git-review.ts";
 import type { WebSessionProjection } from "../../web/protocol/types.ts";
 import { ReviewPanel } from "../../web/ui/src/features/review/ReviewPanel.tsx";
 import { useGitReview } from "../../web/ui/src/features/review/use-git-review.ts";
-import { WebClient } from "../../web/ui/src/protocol/client.ts";
 import { i18n } from "../../web/ui/src/i18n.ts";
+import { WebClient } from "../../web/ui/src/protocol/client.ts";
+
+const waitFor = <T>(
+  callback: () => T | Promise<T>,
+  options?: Parameters<typeof rtlWaitFor>[1],
+) => rtlWaitFor(callback, { interval: 2, ...options });
 
 it("rejects changed contents when switching files in a pinned comparison until latest is adopted", async () => {
   // Real Git subprocesses are slower on Windows than jsdom's default 1s wait.
@@ -29,12 +34,18 @@ it("rejects changed contents when switching files in a pinned comparison until l
     execFileSync("git", ["-C", root, ...args], { stdio: "pipe" });
   try {
     git("init", "-b", "main");
-    git("config", "user.name", "Review");
-    git("config", "user.email", "review@example.invalid");
     for (const path of ["a.txt", "b.txt"])
       writeFileSync(join(root, path), "base\n");
     git("add", ".");
-    git("commit", "-m", "base");
+    git(
+      "-c",
+      "user.name=Review",
+      "-c",
+      "user.email=review@example.invalid",
+      "commit",
+      "-m",
+      "base",
+    );
     writeFileSync(join(root, "a.txt"), "old-a\n");
     writeFileSync(join(root, "b.txt"), "OLD_PINNED_B\n");
     vi.stubGlobal(
