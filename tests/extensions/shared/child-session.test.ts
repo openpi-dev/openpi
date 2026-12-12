@@ -2353,3 +2353,79 @@ test("role lists derive read-only search tools within the parent's read authorit
     parent,
   );
 });
+
+test("headless child sessions compact Pi internal SDK docs while preserving project context and user skills", async () => {
+  await withTempDir(async (directory) => {
+    const cwd = path.join(directory, "project");
+    const agentDir = path.join(directory, "agent");
+    const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+    const skillDir = path.join(agentDir, "skills", "custom-helper");
+    await mkdir(cwd, { recursive: true });
+    await mkdir(skillDir, { recursive: true });
+    await writeFile(
+      path.join(agentDir, "settings.json"),
+      JSON.stringify({ packages: [repoRoot] }),
+    );
+    await writeFile(
+      path.join(cwd, "AGENTS.md"),
+      "# Child Project Contract\nKeep edits minimal.\n",
+    );
+    await writeFile(
+      path.join(skillDir, "SKILL.md"),
+      "---\nname: custom-helper\ndescription: Custom user helper skill.\n---\nHelper body\n",
+    );
+
+    const { loader, settingsManager } = await createChildResources({
+      cwd,
+      agentDir,
+      projectTrusted: true,
+    });
+    const provider = fauxProvider();
+    let capturedMessagesJson = "";
+    let liveSystemPrompt = "";
+    provider.setResponses([
+      (context) => {
+        capturedMessagesJson = JSON.stringify(context.messages);
+        liveSystemPrompt = session.systemPrompt ?? "";
+        return fauxAssistantMessage("done");
+      },
+    ]);
+    const modelRuntime = await ModelRuntime.create({
+      credentials: new InMemoryCredentialStore(),
+      modelsPath: null,
+      refreshOnCreate: false,
+    });
+    modelRuntime.registerNativeProvider(provider.provider);
+    await modelRuntime.setRuntimeApiKey(provider.provider.id, "fixture-key");
+    const { session } = await createAgentSession({
+      cwd,
+      agentDir,
+      resourceLoader: loader,
+      settingsManager,
+      sessionManager: SessionManager.inMemory(cwd),
+      modelRuntime,
+      model: provider.getModel(),
+      ...childToolPolicy(["read"]),
+    });
+    try {
+      await bindChildSessionExtensions(session, ["read"]);
+      await session.prompt("Inspect project");
+      await session.waitForIdle();
+
+      const docsMatch = liveSystemPrompt.match(/<docs>\n([\s\S]*?)\n<\/docs>/);
+      assert.ok(
+        docsMatch,
+        "child prompt should still include compact <docs> pointer",
+      );
+      assert.ok(
+        docsMatch[1]!.length < 300,
+        `expected compact child <docs> < 300 chars, got ${docsMatch[1]!.length}`,
+      );
+      assert.doesNotMatch(capturedMessagesJson, /docs\/prompt-templates\.md/);
+      assert.match(capturedMessagesJson, /# Child Project Contract/);
+      assert.match(capturedMessagesJson, /<name>custom-helper<\/name>/);
+    } finally {
+      await shutdownAndDisposeChildSession(session);
+    }
+  });
+});

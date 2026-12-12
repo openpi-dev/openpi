@@ -1,7 +1,12 @@
-import type {
-  ExtensionAPI,
-  ExtensionContext,
+import {
+  type ExtensionAPI,
+  type ExtensionContext,
+  getPackageDir,
 } from "@earendil-works/pi-coding-agent";
+import {
+  isBoundChildSessionManager,
+  releaseBoundChildSessionManager,
+} from "../shared/child-session.ts";
 import {
   emptyModelInfoState,
   MODEL_INFO_CHANNEL,
@@ -127,6 +132,16 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", (event, ctx) => {
+    if (
+      isBoundChildSessionManager(ctx.sessionManager) &&
+      event.systemPromptOptions?.sections &&
+      !event.systemPromptOptions.customPrompt &&
+      event.systemPromptOptions.forceSystemPrompt === undefined &&
+      event.systemPromptOptions.sections.docs === undefined
+    ) {
+      const pkgDir = getPackageDir();
+      event.systemPromptOptions.sections.docs = `For Pi/SDK tasks, read ${pkgDir}/README.md and linked docs under ${pkgDir}/docs.`;
+    }
     const selectedTools = event.systemPromptOptions.selectedTools ?? [];
     cacheIdentity = {
       provider: ctx.model?.provider ?? "",
@@ -134,6 +149,22 @@ export default function modelInfo(pi: ExtensionAPI) {
       thinking: ctx.model?.reasoning ? pi.getThinkingLevel() : "off",
       toolSurfaceFingerprint: fingerprintCacheSurface(selectedTools),
       systemPromptFingerprint: fingerprintCacheSurface(event.systemPrompt),
+    };
+  });
+
+  pi.on("turn_start", (_event, ctx) => {
+    if (
+      typeof ctx.getSystemPrompt !== "function" ||
+      typeof pi.getActiveTools !== "function"
+    ) {
+      return;
+    }
+    cacheIdentity = {
+      provider: ctx.model?.provider ?? "",
+      modelId: ctx.model?.id ?? "no-model",
+      thinking: ctx.model?.reasoning ? pi.getThinkingLevel() : "off",
+      toolSurfaceFingerprint: fingerprintCacheSurface(pi.getActiveTools()),
+      systemPromptFingerprint: fingerprintCacheSurface(ctx.getSystemPrompt()),
     };
   });
 
@@ -321,7 +352,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     refresh(ctx);
   });
 
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", (_event, ctx) => {
+    releaseBoundChildSessionManager(ctx?.sessionManager);
     stopRefreshListener();
     currentContext = undefined;
     sessionMetrics.reset();

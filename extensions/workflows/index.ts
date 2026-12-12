@@ -32,6 +32,7 @@
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   type ExtensionAPI,
   type ExtensionContext,
@@ -69,6 +70,7 @@ import { onSetupApply } from "../shared/setup-apply.ts";
 import { loadSetupConfig } from "../shared/setup-config.ts";
 import { SPINNER_INTERVAL_MS } from "../shared/spinner.ts";
 import {
+  isOwnedToolActive,
   OPENPI_TOOL_SURFACE,
   patchOwnedTools,
 } from "../shared/tool-surface.ts";
@@ -1227,6 +1229,37 @@ export default function workflows(
       }
     }
     void resultDelivery.flushIfIdle();
+  });
+
+  const bundledWorkflowSkillDir = (() => {
+    try {
+      return fs.realpathSync.native(
+        fileURLToPath(new URL("../../skills/workflows", import.meta.url)),
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  })();
+
+  pi.on("before_agent_start", (event) => {
+    if (!bundledWorkflowSkillDir) return;
+    const promptOptions = event.systemPromptOptions;
+    if (
+      promptOptions.selectedTools.includes("workflow") &&
+      isOwnedToolActive(pi, "workflows", "workflow")
+    ) {
+      return;
+    }
+    promptOptions.skills = promptOptions.skills.filter((skill) => {
+      try {
+        return (
+          fs.realpathSync.native(skill.baseDir) !== bundledWorkflowSkillDir
+        );
+      } catch {
+        return true;
+      }
+    });
   });
 
   pi.on("agent_settled", () => {

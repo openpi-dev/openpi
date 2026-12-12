@@ -799,6 +799,32 @@ export interface ChildResourceOptions {
   agentDir?: string;
 }
 
+const BOUND_CHILD_SESSION_IDS_KEY = Symbol.for("openpi.boundChildSessionIds");
+
+function boundChildSessionIds(): Set<string> {
+  const host = globalThis as Record<symbol, Set<string> | undefined>;
+  host[BOUND_CHILD_SESSION_IDS_KEY] ??= new Set<string>();
+  return host[BOUND_CHILD_SESSION_IDS_KEY]!;
+}
+
+export function isBoundChildSessionManager(sessionManager: unknown) {
+  if (typeof sessionManager !== "object" || sessionManager === null) {
+    return false;
+  }
+  const getId = (sessionManager as { getSessionId?: () => unknown })
+    .getSessionId;
+  const id = typeof getId === "function" ? getId.call(sessionManager) : null;
+  return typeof id === "string" && boundChildSessionIds().has(id);
+}
+
+export function releaseBoundChildSessionManager(sessionManager: unknown) {
+  if (typeof sessionManager !== "object" || sessionManager === null) return;
+  const getId = (sessionManager as { getSessionId?: () => unknown })
+    .getSessionId;
+  const id = typeof getId === "function" ? getId.call(sessionManager) : null;
+  if (typeof id === "string") boundChildSessionIds().delete(id);
+}
+
 /** Load normal global/package resources and trust-gated project resources. */
 export async function createChildResources(options: ChildResourceOptions) {
   const agentDir = options.agentDir ?? getAgentDir();
@@ -868,6 +894,8 @@ export function resolveStandaloneChildProjectTrust(options: {
 }
 
 interface ChildSessionStartup {
+  readonly sessionId?: string;
+  readonly sessionManager?: { getSessionId?: () => string };
   bindExtensions(bindings: { mode: "print" }): Promise<void>;
   getActiveToolNames?(): string[];
   getAllTools?(): ChildToolInfo[];
@@ -907,6 +935,11 @@ export async function bindChildSessionExtensions(
   requestedTools?: readonly string[],
   options?: ChildToolPreflightOptions,
 ) {
+  const childSessionId =
+    session.sessionId ?? session.sessionManager?.getSessionId?.();
+  if (typeof childSessionId === "string" && childSessionId.length > 0) {
+    boundChildSessionIds().add(childSessionId);
+  }
   await session.bindExtensions({ mode: "print" });
   const requested = effectiveChildToolAllowlist(requestedTools);
   const registered = session.getAllTools?.();
@@ -1122,6 +1155,15 @@ export function shutdownAndDisposeChildSession(
       session.dispose();
     } catch (error) {
       errors.push(`Child session disposal failed: ${shutdownError(error)}`);
+    } finally {
+      const disposedId =
+        (session as { sessionId?: string }).sessionId ??
+        (
+          session as { sessionManager?: { getSessionId?: () => string } }
+        ).sessionManager?.getSessionId?.();
+      if (typeof disposedId === "string") {
+        boundChildSessionIds().delete(disposedId);
+      }
     }
 
     return { ok: errors.length === 0, errors, timedOut };
