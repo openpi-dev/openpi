@@ -572,15 +572,27 @@ test("prefetched native history loads on upward reading without moving the visib
     await page.screenshot({
       path: testInfo.outputPath("history-original-question-restored.png"),
     });
-    const input = page.getByRole("textbox", { name: "描述任务" });
-    await input.fill("New user request while reading old history");
-    await page.getByRole("button", { name: "发送", exact: true }).click();
-    await expectPrompt(input, "");
+    const composer = page.locator("form.composer");
+    const input = composer.getByRole("textbox", { name: "描述任务" });
+    const prompt = "New user request while reading old history";
+    await input.fill(prompt);
+    const [admission] = await Promise.all([
+      page.waitForResponse(
+        (response) =>
+          new URL(response.url()).pathname === "/api/prompt" &&
+          response.request().method() === "POST",
+      ),
+      composer.getByRole("button", { name: "发送", exact: true }).click(),
+    ]);
+    expect(admission.ok()).toBe(true);
+    expect(admission.request().postDataJSON()).toMatchObject({
+      sessionId: fixture.manager.getSessionId(),
+      content: prompt,
+    });
     await expect(
-      conversation.getByText("New user request while reading old history", {
-        exact: true,
-      }),
+      conversation.getByText(prompt, { exact: true }),
     ).toBeInViewport();
+    await expectPrompt(input, "");
   } finally {
     release();
     await context.close();
