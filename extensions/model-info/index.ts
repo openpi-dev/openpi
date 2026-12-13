@@ -108,7 +108,11 @@ export default function modelInfo(pi: ExtensionAPI) {
   const turn0FailedEdits = new Map<string, Turn0EditFailureObservation>();
   const fileDriftByAbsPath = new Map<
     string,
-    { editsSinceFullRead: number; cumulativeLineDelta: number }
+    {
+      editsSinceFullRead: number;
+      cumulativeLineDelta: number;
+      hadWindowedRead: boolean;
+    }
   >();
   const pendingPreEditSnapshots = new Map<
     string,
@@ -457,13 +461,18 @@ export default function modelInfo(pi: ExtensionAPI) {
         offset?: unknown;
         limit?: unknown;
       };
-      if (
-        typeof inp.path === "string" &&
-        inp.offset == null &&
-        inp.limit == null
-      ) {
+      if (typeof inp.path === "string") {
         const abs = path.resolve(ctx.cwd, inp.path.replace(/^@+/u, ""));
-        fileDriftByAbsPath.delete(abs);
+        if (inp.offset == null && inp.limit == null) {
+          fileDriftByAbsPath.delete(abs);
+        } else {
+          const prev = fileDriftByAbsPath.get(abs) ?? {
+            editsSinceFullRead: 0,
+            cumulativeLineDelta: 0,
+            hadWindowedRead: false,
+          };
+          fileDriftByAbsPath.set(abs, { ...prev, hadWindowedRead: true });
+        }
       }
     } else if (
       event.parentToolCallId === undefined &&
@@ -480,18 +489,28 @@ export default function modelInfo(pi: ExtensionAPI) {
           : 0;
       const prevDrift =
         event.toolName === "write"
-          ? { editsSinceFullRead: 0, cumulativeLineDelta: 0 }
+          ? {
+              editsSinceFullRead: 0,
+              cumulativeLineDelta: 0,
+              hadWindowedRead: false,
+            }
           : (fileDriftByAbsPath.get(preEditSnap.absPath) ?? {
               editsSinceFullRead: 0,
               cumulativeLineDelta: 0,
+              hadWindowedRead: false,
             });
       const nextDrift =
         event.toolName === "write"
-          ? { editsSinceFullRead: 0, cumulativeLineDelta: 0 }
+          ? {
+              editsSinceFullRead: 0,
+              cumulativeLineDelta: 0,
+              hadWindowedRead: false,
+            }
           : {
               editsSinceFullRead: prevDrift.editsSinceFullRead + 1,
               cumulativeLineDelta:
                 prevDrift.cumulativeLineDelta + callLineDelta,
+              hadWindowedRead: prevDrift.hadWindowedRead,
             };
       fileDriftByAbsPath.set(preEditSnap.absPath, nextDrift);
       const nextTurnCount =
@@ -515,6 +534,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         turnEditCountOnFile: nextTurnCount,
         runEditCountSinceFullRead: nextDrift.editsSinceFullRead,
         cumulativeLineDeltaSinceRead: nextDrift.cumulativeLineDelta,
+        hadWindowedRead: nextDrift.hadWindowedRead,
         lastCallLineDelta: callLineDelta,
         hunks,
       });

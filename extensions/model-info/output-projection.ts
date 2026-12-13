@@ -10,6 +10,9 @@ export const MIN_TURN0_PROJECTION_CHARS = 12_288; // 12 KiB
 export const MIN_TURN0_SAVED_CHARS = 6_144; // 6 KiB minimum savings
 export const MIN_TURN0_TEST_PROJECTION_CHARS = 2_560; // 2.5 KiB for verbose passing test suites
 export const MIN_TURN0_TEST_SAVED_CHARS = 1_280; // 1.25 KiB minimum test-suite savings
+export const MAX_TURN0_SINGLE_LINE_CHARS = 1_200; // Clip minified JS / .js.map / huge single-line blobs
+export const CLIPPED_LINE_PREVIEW_CHARS = 280;
+export const MIN_MONSTER_LINE_SAVED_CHARS = 4_096; // 4 KiB minimum savings for monster-line clipping
 export const MAX_TURN0_PROJECTED_RATIO = 0.65;
 const MIN_PASS_UNITS_FOR_FAST_GATE = 12;
 const MIN_CONTIGUOUS_PASS_UNITS_TO_GROUP = 6;
@@ -677,7 +680,7 @@ function detectCanonicalPassingTestUnits(
 
 export function projectTurn0ShellOutput(options: {
   readonly rawText: string;
-  readonly toolName: "bash" | "powershell" | "codemode";
+  readonly toolName: "bash" | "powershell" | "codemode" | "grep";
   readonly entryId: string;
   readonly observation?: Turn0ShellObservation;
   readonly fullOutputPath?: string;
@@ -691,19 +694,91 @@ export function projectTurn0ShellOutput(options: {
     return null;
   }
 
-  const lines = rawText.split("\n");
-  const totalLines = lines.length;
-  const detectedPassUnits = detectCanonicalPassingTestUnits(lines);
-  const fastTestMode = detectedPassUnits.length >= MIN_PASS_UNITS_FOR_FAST_GATE;
+  const rawLines = rawText.split("\n");
 
-  if (!fastTestMode && rawText.length < MIN_TURN0_PROJECTION_CHARS) {
-    return null;
-  }
+  // Stage 0 (OpenCode / Codex-inspired): Clip monster single lines (minified JS, .js.map, giant JSON blobs)
+  // even when total line count is small (e.g. 27 grep hits hitting dist/*.js.map).
+  let clippedLineCount = 0;
+  let monsterSavedChars = 0;
+  const lines = rawLines.map((line) => {
+    if (line.length <= MAX_TURN0_SINGLE_LINE_CHARS) return line;
+    const omitted = line.length - CLIPPED_LINE_PREVIEW_CHARS;
+    const replacement = `${line.slice(0, CLIPPED_LINE_PREVIEW_CHARS)}… [clipped ${omitted} chars on single line]`;
+    const delta = line.length - replacement.length;
+    if (delta <= 0) return line;
+    clippedLineCount += 1;
+    monsterSavedChars += delta;
+    return replacement;
+  });
+
+  const totalLines = lines.length;
+  const detectedPassUnits =
+    toolName === "grep" ? [] : detectCanonicalPassingTestUnits(lines);
+  const fastTestMode = detectedPassUnits.length >= MIN_PASS_UNITS_FOR_FAST_GATE;
+  const monsterClipMode =
+    clippedLineCount > 0 && monsterSavedChars >= MIN_MONSTER_LINE_SAVED_CHARS;
+
+  const buildProjectedResult = (
+    outputBody: string,
+    groupedLineCount: number,
+    groupedPassUnitCount: number,
+  ): Turn0ProjectionResult | null => {
+    const statusTag =
+      typeof observation?.exitCode === "number" &&
+      Number.isFinite(observation.exitCode)
+        ? `exit ${observation.exitCode}`
+        : observation?.isError
+          ? "error"
+          : "ok";
+    const offloadPath = options.fullOutputPath ?? observation?.fullOutputPath;
+    const pathNote = offloadPath
+      ? `; full output: ${offloadPath} (inspect via read/grep)`
+      : "";
+    const actionParts: string[] = [];
+    if (groupedLineCount > 0) {
+      actionParts.push(`${groupedLineCount} repetitive lines grouped`);
+    }
+    if (clippedLineCount > 0) {
+      actionParts.push(`${clippedLineCount} oversized line(s) clipped`);
+    }
+    const actionSummary = actionParts.join(", ");
+    const provisionalFooter = `\n${PROJECTED_OUTPUT_MARKER}${toolName} output · ${statusTag} · ${actionSummary} (${formatKiB(rawText.length)} -> 0.0 KiB)${pathNote}; raw output in session entry ${entryId}]`;
+    const projectedApproxBytes = outputBody.length + provisionalFooter.length;
+    const footer = `${PROJECTED_OUTPUT_MARKER}${toolName} output · ${statusTag} · ${actionSummary} (${formatKiB(rawText.length)} -> ${formatKiB(projectedApproxBytes)})${pathNote}; raw output in session entry ${entryId}]`;
+    const projectedText = `${outputBody}\n${footer}`;
+
+    const minSavedNeeded =
+      groupedPassUnitCount > 0
+        ? MIN_TURN0_TEST_SAVED_CHARS
+        : monsterClipMode && groupedLineCount === 0
+          ? MIN_MONSTER_LINE_SAVED_CHARS
+          : MIN_TURN0_SAVED_CHARS;
+    const savedChars = rawText.length - projectedText.length;
+    if (
+      savedChars < minSavedNeeded ||
+      projectedText.length >
+        Math.floor(rawText.length * MAX_TURN0_PROJECTED_RATIO)
+    ) {
+      return null;
+    }
+
+    return {
+      projectedText,
+      savedChars,
+      groupedLineCount: groupedLineCount + clippedLineCount,
+    };
+  };
+
   if (
-    !fastTestMode &&
-    totalLines <
-      HEAD_PROTECTED_LINES + TAIL_PROTECTED_LINES + MIN_RUN_LINES_TO_GROUP
+    toolName === "grep" ||
+    (!fastTestMode && rawText.length < MIN_TURN0_PROJECTION_CHARS) ||
+    (!fastTestMode &&
+      totalLines <
+        HEAD_PROTECTED_LINES + TAIL_PROTECTED_LINES + MIN_RUN_LINES_TO_GROUP)
   ) {
+    if (monsterClipMode) {
+      return buildProjectedResult(lines.join("\n"), 0, 0);
+    }
     return null;
   }
 
@@ -920,42 +995,11 @@ export function projectTurn0ShellOutput(options: {
     i = runEnd;
   }
 
-  if (groupedLineCount === 0) return null;
+  if (groupedLineCount === 0 && !monsterClipMode) return null;
 
-  const statusTag =
-    typeof observation?.exitCode === "number" &&
-    Number.isFinite(observation.exitCode)
-      ? `exit ${observation.exitCode}`
-      : observation?.isError
-        ? "error"
-        : "ok";
-
-  const offloadPath = options.fullOutputPath ?? observation?.fullOutputPath;
-  const pathNote = offloadPath
-    ? `; full output: ${offloadPath} (inspect via read/grep)`
-    : "";
-  const body = outputLines.join("\n");
-  const provisionalFooter = `\n${PROJECTED_OUTPUT_MARKER}${toolName} output · ${statusTag} · ${groupedLineCount} repetitive lines grouped (${formatKiB(rawText.length)} -> 0.0 KiB)${pathNote}; raw output in session entry ${entryId}]`;
-  const projectedApproxBytes = body.length + provisionalFooter.length;
-  const footer = `${PROJECTED_OUTPUT_MARKER}${toolName} output · ${statusTag} · ${groupedLineCount} repetitive lines grouped (${formatKiB(rawText.length)} -> ${formatKiB(projectedApproxBytes)})${pathNote}; raw output in session entry ${entryId}]`;
-  const projectedText = `${body}\n${footer}`;
-
-  const minSavedNeeded =
-    groupedPassUnitCount > 0
-      ? MIN_TURN0_TEST_SAVED_CHARS
-      : MIN_TURN0_SAVED_CHARS;
-  const savedChars = rawText.length - projectedText.length;
-  if (
-    savedChars < minSavedNeeded ||
-    projectedText.length >
-      Math.floor(rawText.length * MAX_TURN0_PROJECTED_RATIO)
-  ) {
-    return null;
-  }
-
-  return {
-    projectedText,
-    savedChars,
+  return buildProjectedResult(
+    outputLines.join("\n"),
     groupedLineCount,
-  };
+    groupedPassUnitCount,
+  );
 }

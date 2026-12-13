@@ -1,6 +1,6 @@
 ---
 name: subagents
-description: Reference for custom subagent role files (agents/*.md), multi-writer worktree merge rules, and output_schema contracts; ordinary delegation uses agent directly.
+description: Custom agents/*.md roles, worktree merge rules, and output_schema contracts.
 ---
 
 # Subagents

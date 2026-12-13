@@ -1,6 +1,6 @@
 ---
 name: semantic-navigation
-description: Resolve symbol definitions or references when text search is ambiguous, inspect a module's static export/import blast radius before changing shared contracts, or compare a file's language-server diagnostics before and after an edit.
+description: LSP definition/references/diagnostics and zero-daemon JS/TS/Python blast_radius import/export graph analysis.
 ---
 
 # Semantic navigation

@@ -774,7 +774,8 @@ export function planTurnEndContextFolding(options: {
         if (
           toolName === "bash" ||
           toolName === "powershell" ||
-          toolName === "codemode"
+          toolName === "codemode" ||
+          toolName === "grep"
         ) {
           const observation = turn0ShellObservations?.get(msg.toolCallId) ?? {
             isError: Boolean(msg.isError),

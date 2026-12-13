@@ -653,13 +653,20 @@ test("post-edit turn-end sensor catches valid->broken syntax regressions quietly
     });
     assert.equal(turn3, undefined);
 
-    // 5. Edit-chain drift sensor: full `read` resets drift; tiny +1-line edit stays silent;
-    //    large +14-line insertion above >=5 trailing lines emits `[edit-chain drift: ...]`.
+    // 5. Edit-chain drift sensor: full `read` resets drift; silent on full-read files and small edits;
+    //    fires only after windowed `read(offset, limit)` + large shift (>=24 lines) above >=15 trailing lines.
     harness.emit("tool_result", {
       toolCallId: "tc-full-read",
       toolName: "read",
       input: { path: mjsRel },
       content: [{ type: "text", text: initialLines.join("\n") }],
+      isError: false,
+    });
+    harness.emit("tool_result", {
+      toolCallId: "tc-windowed-read",
+      toolName: "read",
+      input: { path: mjsRel, offset: 1, limit: 20 },
+      content: [{ type: "text", text: initialLines.slice(0, 20).join("\n") }],
       isError: false,
     });
 
@@ -703,14 +710,14 @@ test("post-edit turn-end sensor catches valid->broken syntax regressions quietly
     });
     assert.equal(turnTiny, undefined);
 
-    // Second edit inserting +12 lines near top -> triggers edit-chain drift note with shifted-below line anchor!
+    // Second edit inserting +24 lines near top on a windowed-read file -> triggers edit-chain drift note!
     harness.emit("tool_call", {
       toolCallId: "tc-big",
       toolName: "edit",
       input: { path: mjsRel },
     });
     const insertedBlock = Array.from(
-      { length: 12 },
+      { length: 24 },
       (_, idx) => `export const added${idx} = ${idx};`,
     );
     const shiftedLines = [
@@ -725,7 +732,7 @@ test("post-edit turn-end sensor catches valid->broken syntax regressions quietly
       input: { path: mjsRel },
       content: [{ type: "text", text: "Big block edit ok." }],
       isError: false,
-      details: { patch: "@@ -5,1 +5,13 @@\n export const v4 = 4;\n+..." },
+      details: { patch: "@@ -5,1 +5,25 @@\n export const v4 = 4;\n+..." },
     });
     const resBig = toolResultEntry(
       "tr-big",
@@ -760,7 +767,7 @@ test("post-edit turn-end sensor catches valid->broken syntax regressions quietly
     assert.ok(driftText.includes(EDIT_CHAIN_DRIFT_MARKER));
     assert.match(
       driftText,
-      /src\/calc\.mjs now 43 lines \(net \+13 across 2 edit\(s\) since last full read; lines below L17 shifted by \+12/,
+      /src\/calc\.mjs now 55 lines \(net \+25 across 2 edit\(s\) since last full read; lines below L29 shifted by \+24/,
     );
 
     // Full read resets cumulative drift so a subsequent +1-line edit stays silent again!
@@ -1429,6 +1436,32 @@ test("wave E: canonical passing-test Turn-0 projection, EOF summary-table protec
       undefined,
       "full-file write must not trigger edit-chain drift noise",
     );
+
+    // 5. Wave F: Turn-0 monster-line / minified .js.map bomb clipper shrinks 27-line 32KiB grep output by >90%!
+    const mapBlob = `hooks/dist/hooks.js.map:1:{"version":3,"sources":["../src/index.js"],"mappings":"${"AAAA,SAAS;".repeat(1600)}"}`;
+    const umdBlob = `hooks/dist/hooks.umd.js:1:!function(n,t){${"var a=1;".repeat(1800)}}()`;
+    const preactGrepOut = [
+      "hooks/src/index.js:355: if (!currentComponent.componentDidCatch) {",
+      "hooks/test/browser/errorBoundary.test.js:29: const [err, reset] = useErrorBoundary();",
+      mapBlob,
+      umdBlob,
+    ].join("\n");
+    assert.ok(preactGrepOut.length > 30_000);
+    const clippedGrep = projectTurn0ShellOutput({
+      toolName: "grep",
+      rawText: preactGrepOut,
+      entryId: "grep-map-bomb",
+      fullOutputPath: "/tmp/full-grep.log",
+    });
+    assert.ok(
+      clippedGrep,
+      "monster minified lines in grep/bash must clip even when totalLines < 66",
+    );
+    assert.ok(clippedGrep.projectedText.length < 2_500);
+    assert.match(clippedGrep.projectedText, /hooks\/src\/index\.js:355/);
+    assert.match(clippedGrep.projectedText, /clipped \d+ chars on single line/);
+    assert.match(clippedGrep.projectedText, /2 oversized line\(s\) clipped/);
+    assert.match(clippedGrep.projectedText, /\/tmp\/full-grep\.log/);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

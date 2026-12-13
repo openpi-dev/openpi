@@ -392,6 +392,7 @@ export interface Turn0SuccessfulMutationObservation {
   readonly turnEditCountOnFile: number;
   readonly runEditCountSinceFullRead: number;
   readonly cumulativeLineDeltaSinceRead: number;
+  readonly hadWindowedRead?: boolean;
   readonly lastCallLineDelta?: number;
   readonly hunks: readonly UnifiedHunkSpan[];
 }
@@ -795,8 +796,9 @@ export function diagnoseTurnEndPostEdit(
   );
   if (contractDiagnostic) return contractDiagnostic;
 
-  // Priority 3: Edit-chain line-number drift sensor (only on incremental `edit`; full-file `write` already starts at L1).
-  if (obs.toolName !== "edit") return null;
+  // Priority 3: Edit-chain line-number drift sensor (only on incremental `edit` of files read with windowed `offset`/`limit`
+  // after substantial accumulated drift — silent on normal content-anchored edits and full-file reads).
+  if (obs.toolName !== "edit" || obs.hadWindowedRead !== true) return null;
 
   const turnNetDelta =
     obs.preLineCount !== null
@@ -808,23 +810,14 @@ export function diagnoseTurnEndPostEdit(
     : 0;
   const trailingLines = postLines.length - anchorNewLine;
 
-  if (trailingLines < 5) return null;
+  if (trailingLines < 15) return null;
 
-  const multiHunkShiftInTurn =
-    (obs.hunks.length >= 2 &&
-      lastHunk !== undefined &&
-      lastHunk.newStart !== lastHunk.oldStart) ||
-    (obs.turnEditCountOnFile >= 2 && turnNetDelta !== 0);
   const cumulativeChainShift =
-    obs.runEditCountSinceFullRead >= 2 &&
-    Math.abs(obs.cumulativeLineDeltaSinceRead) >= 4;
-  const largeSingleBlockShift = Math.abs(turnNetDelta) >= 12;
+    obs.runEditCountSinceFullRead >= 3 &&
+    Math.abs(obs.cumulativeLineDeltaSinceRead) >= 15;
+  const largeWindowedBlockShift = Math.abs(turnNetDelta) >= 24;
 
-  if (
-    !multiHunkShiftInTurn &&
-    !cumulativeChainShift &&
-    !largeSingleBlockShift
-  ) {
+  if (!cumulativeChainShift && !largeWindowedBlockShift) {
     return null;
   }
 
