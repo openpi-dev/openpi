@@ -16,6 +16,7 @@ import {
 import { sanitizeTerminalText } from "../../shared/terminal-text.ts";
 import {
   type AgentType,
+  BUILT_IN_AGENT_TYPES,
   READ_ONLY_AGENT_TOOLS,
   roleModelForAgentType,
   selectSubagentModel,
@@ -31,7 +32,7 @@ export const SUBAGENT_SCHEMA_BUDGETS = Object.freeze({
 });
 
 /** Describes the unified agent tool, including the fixed concurrency cap and synchronous wait boundary. */
-export const AGENT_TOOL_DESCRIPTION = `Fresh-context subagents (op="spawn", prompt; no skill read for built-in roles). Max ${MAX_RUNNING} running at once. wait only if user explicitly asks to keep this response open or non-interactive.`;
+export const AGENT_TOOL_DESCRIPTION = `Fresh-context subagents (op="spawn", prompt; no skill read for built-ins). Max ${MAX_RUNNING} running at once. wait only if user explicitly asks to keep this response open or non-interactive.`;
 export const SUBAGENT_SPAWN_TOOL_DESCRIPTION = AGENT_TOOL_DESCRIPTION;
 
 /** UTF-8 bounded, whitespace-normalized text for the parent-facing roster. */
@@ -96,12 +97,27 @@ const BUILT_IN_COMPACT_LABELS: Readonly<Record<string, string>> = {
   advisor: "advisor (high reasoning)",
 };
 
+const CANONICAL_BUILT_IN_BY_NAME = new Map(
+  BUILT_IN_AGENT_TYPES.map((role) => [role.name, role]),
+);
+
+function sameToolList(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+) {
+  if (left === right) return true;
+  if (!left || !right || left.length !== right.length) return false;
+  return left.every((tool, idx) => tool === right[idx]);
+}
+
 function isCanonicalBuiltIn(agentType: AgentType) {
+  const canonical = CANONICAL_BUILT_IN_BY_NAME.get(agentType.name);
   return (
+    canonical !== undefined &&
     agentType.source === `built-in:${agentType.name}` &&
     BUILT_IN_COMPACT_LABELS[agentType.name] !== undefined &&
-    agentType.tools === undefined &&
-    agentType.reasoningEffort === undefined
+    sameToolList(agentType.tools, canonical.tools) &&
+    agentType.reasoningEffort === canonical.reasoningEffort
   );
 }
 
@@ -119,7 +135,8 @@ export function buildAgentTypeParameterDescription(
 ) {
   const ordered = orderedAgentTypes(agentTypes);
   const intro = "Role: ";
-  const builtIns: string[] = [];
+  const readOnlyBuiltIns: string[] = [];
+  const inheritedBuiltIns: string[] = [];
   const customAgents: AgentType[] = [];
   for (const agentType of ordered) {
     if (isCanonicalBuiltIn(agentType)) {
@@ -131,15 +148,24 @@ export function buildAgentTypeParameterDescription(
       const annotated = rm
         ? baseLabel.replace(/\)$/, ` · ${rm.provider}/${rm.model})`)
         : baseLabel;
-      builtIns.push(annotated);
+      if (capabilityClass(agentType) === "read-only") {
+        readOnlyBuiltIns.push(annotated);
+      } else {
+        inheritedBuiltIns.push(annotated);
+      }
     } else {
       customAgents.push(agentType);
     }
   }
-  const initialEntries =
-    builtIns.length > 0 ? [`${builtIns.join(", ")} [inherited-tools]`] : [];
+  const initialEntries: string[] = [];
+  if (readOnlyBuiltIns.length > 0) {
+    initialEntries.push(`${readOnlyBuiltIns.join(", ")} [read-only]`);
+  }
+  if (inheritedBuiltIns.length > 0) {
+    initialEntries.push(`${inheritedBuiltIns.join(", ")} [inherited-tools]`);
+  }
   const entries = [...initialEntries];
-  let includedAgents = builtIns.length;
+  let includedAgents = readOnlyBuiltIns.length + inheritedBuiltIns.length;
   for (const agentType of customAgents) {
     const summary = agentTypeSummary(agentType);
     const next = [...entries, summary];

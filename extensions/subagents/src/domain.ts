@@ -85,6 +85,10 @@ export interface SpawnTask {
   readonly agentTypeName?: string;
   /** Optional JSON Schema for one terminating, validated child result. */
   readonly outputSchema?: unknown;
+  /** Optional runtime ceiling on assistant turns for a single run. */
+  readonly maxTurns?: number;
+  /** Optional runtime wall-clock ceiling in milliseconds for a single run. */
+  readonly timeoutMs?: number;
   /**
    * Isolated git worktree this child runs in, created by the tool layer. The
    * backend only reclaims it when the session scope closes; it does not know

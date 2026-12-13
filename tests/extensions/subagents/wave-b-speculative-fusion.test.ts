@@ -116,7 +116,7 @@ test("buildRoleDirectory exposes active capabilities, configured roleModels, and
   const formatted = formatRoleDirectory(snap);
   assert.match(
     formatted,
-    /reviewer \[built-in · inherited-tools\] model=openai-codex\/gpt-6\.2-astra/,
+    /reviewer \[built-in · read-only\] model=openai-codex\/gpt-6\.2-astra/,
   );
   assert.match(
     formatted,

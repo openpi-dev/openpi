@@ -1468,6 +1468,12 @@ export default function (
           toolSources,
           inheritedTools: agentType?.tools === undefined,
           ...(agentType ? { agentTypeName: agentType.name } : {}),
+          ...(agentType?.maxTurns !== undefined
+            ? { maxTurns: agentType.maxTurns }
+            : {}),
+          ...(agentType?.timeoutMs !== undefined
+            ? { timeoutMs: agentType.timeoutMs }
+            : {}),
           ...(params.output_schema !== undefined
             ? { outputSchema: params.output_schema }
             : {}),

@@ -316,6 +316,9 @@ const makePiSession = (
       lifecycleAborted: boolean;
       promptSettled: boolean;
       promptError?: string;
+      assistantTurns: number;
+      budgetReason?: string;
+      budgetTimer?: ReturnType<typeof setTimeout>;
       lastAssistant?: AssistantMessage;
       finalText: string;
       liveText: string;
@@ -454,9 +457,36 @@ const makePiSession = (
       };
     };
 
+    const clearBudgetTimer = (prompt: ActivePrompt | undefined) => {
+      if (prompt?.budgetTimer !== undefined) {
+        clearTimeout(prompt.budgetTimer);
+        prompt.budgetTimer = undefined;
+      }
+    };
+
+    const triggerBudgetStop = (prompt: ActivePrompt, reason: string) => {
+      if (
+        state.closed ||
+        state.activePrompt !== prompt ||
+        state.settled ||
+        prompt.cancelled ||
+        prompt.budgetReason !== undefined
+      ) {
+        return;
+      }
+      prompt.budgetReason = reason;
+      clearBudgetTimer(prompt);
+      try {
+        void session.abort().catch(() => undefined);
+      } catch {
+        // Best-effort abort; settle will still surface budgetReason.
+      }
+    };
+
     const settle = (prompt = state.activePrompt) => {
       if (!prompt || state.activePrompt !== prompt || state.settled) return;
       state.settled = true;
+      clearBudgetTimer(prompt);
       // Final cumulative spend before the settled snapshot is read.
       emitUsage();
       const keepLease = Boolean(
@@ -478,6 +508,7 @@ const makePiSession = (
       const partialText = prompt.liveText || prompt.finalText || undefined;
       const errorText =
         prompt.promptError ??
+        prompt.budgetReason ??
         (!prompt.lifecycleAborted && last?.stopReason === "error"
           ? (last.errorMessage ?? "Run failed")
           : undefined);
@@ -641,6 +672,7 @@ const makePiSession = (
           } else if (role === "assistant") {
             const assistant = event.message as AssistantMessage;
             activePrompt.lastAssistant = assistant;
+            activePrompt.assistantTurns += 1;
             const text = assistantText(assistant);
             if (text) activePrompt.finalText = text;
             activePrompt.liveText = "";
@@ -650,6 +682,16 @@ const makePiSession = (
             });
             emitUsage();
             emit({ _tag: "MetaChanged", meta: currentMeta() });
+            if (
+              task.maxTurns !== undefined &&
+              activePrompt.assistantTurns >= task.maxTurns &&
+              assistant.stopReason === "toolUse"
+            ) {
+              triggerBudgetStop(
+                activePrompt,
+                `Subagent reached max_turns budget (${task.maxTurns}).`,
+              );
+            }
           }
           // toolResult messages are covered by tool_execution_end.
           break;
@@ -752,6 +794,7 @@ const makePiSession = (
     yield* Effect.addFinalizer(() =>
       Effect.promise(async () => {
         state.closed = true;
+        clearBudgetTimer(state.activePrompt);
         unsubscribe();
         try {
           session.clearQueue();
@@ -835,11 +878,22 @@ const makePiSession = (
         lifecycleSettled: false,
         lifecycleAborted: false,
         promptSettled: false,
+        assistantTurns: 0,
         finalText: "",
         liveText: "",
         promise: Promise.resolve(),
       };
       state.activePrompt = activePrompt;
+      if (task.timeoutMs !== undefined && task.timeoutMs > 0) {
+        const timeoutMs = task.timeoutMs;
+        activePrompt.budgetTimer = setTimeout(() => {
+          triggerBudgetStop(
+            activePrompt,
+            `Subagent reached wall-clock timeout (${Math.round(timeoutMs / 1000)}s).`,
+          );
+        }, timeoutMs);
+        activePrompt.budgetTimer.unref?.();
+      }
       capturedStructured = undefined;
       state.settled = false;
       emit({
@@ -1100,6 +1154,7 @@ const makePiSession = (
         const activePrompt = state.activePrompt;
         if (activePrompt) {
           activePrompt.cancelled = true;
+          clearBudgetTimer(activePrompt);
           activePrompt.partialTextAtCancel = pendingRestart
             ? undefined
             : activePrompt.liveText || activePrompt.finalText || undefined;

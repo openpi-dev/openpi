@@ -18,6 +18,7 @@ import {
   formatAgentTypeNotices,
   loadAgentTypes,
   parseAgentType,
+  READ_ONLY_AGENT_TOOLS,
   roleModelForAgentType,
   selectSubagentModel,
 } from "../../../extensions/subagents/src/agent-types.ts";
@@ -64,38 +65,48 @@ async function seed(
   return { agentDir, cwd };
 }
 
-test("built-in roles inherit the parent tool surface and no fixed model or effort defaults", () => {
+test("built-in roles enforce read-only investigator boundaries and no fixed model or effort defaults", () => {
   assert.deepEqual(
     BUILT_IN_AGENT_TYPES.map((role) => ({
       name: role.name,
       tools: role.tools,
       effort: role.reasoningEffort,
       model: role.model,
+      maxTurns: role.maxTurns,
+      timeoutMs: role.timeoutMs,
     })),
     [
       {
         name: "explorer",
-        tools: undefined,
+        tools: READ_ONLY_AGENT_TOOLS,
         effort: undefined,
         model: undefined,
+        maxTurns: 8,
+        timeoutMs: 120_000,
       },
       {
         name: "implementer",
         tools: undefined,
         effort: undefined,
         model: undefined,
+        maxTurns: undefined,
+        timeoutMs: undefined,
       },
       {
         name: "reviewer",
-        tools: undefined,
+        tools: READ_ONLY_AGENT_TOOLS,
         effort: undefined,
         model: undefined,
+        maxTurns: 6,
+        timeoutMs: 120_000,
       },
       {
         name: "advisor",
-        tools: undefined,
+        tools: READ_ONLY_AGENT_TOOLS,
         effort: undefined,
         model: undefined,
+        maxTurns: 4,
+        timeoutMs: 90_000,
       },
     ],
   );
@@ -108,6 +119,34 @@ test("built-in roles inherit the parent tool surface and no fixed model or effor
     /medium-high reasoning/,
   );
   assert.match(BUILT_IN_AGENT_TYPES[2]?.description ?? "", /high reasoning/);
+
+  const bounded = parseAgentType(
+    `---
+name: fast-audit
+description: Bounded read-only auditor.
+tools: [read, grep]
+max_turns: 5
+timeout_sec: 60
+---
+Audit changes.`,
+    "fast-audit",
+    "/tmp/fast-audit.md",
+  );
+  assert.equal(bounded.agentType?.maxTurns, 5);
+  assert.equal(bounded.agentType?.timeoutMs, 60_000);
+
+  const badBudget = parseAgentType(
+    `---
+name: bad-audit
+description: Bad budget.
+max_turns: 0
+---
+Audit.`,
+    "bad-audit",
+    "/tmp/bad-audit.md",
+  );
+  assert.equal(badBudget.agentType, undefined);
+  assert.match(badBudget.diagnostics[0]?.message ?? "", /max_turns/);
   assert.match(BUILT_IN_AGENT_TYPES[3]?.description ?? "", /high reasoning/);
   assert.ok(
     BUILT_IN_AGENT_TYPES.every(

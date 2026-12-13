@@ -1186,7 +1186,7 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
       await parent.bindExtensions({ mode: "print" });
       parent.setActiveToolsByName(["read", "intercom"]);
       subagents(pi);
-      for (const agent_type of [undefined, "advisor"]) {
+      for (const agent_type of [undefined, "implementer"]) {
         const spawned = (await tools.get("agent")!.execute(
           "spawn",
           {

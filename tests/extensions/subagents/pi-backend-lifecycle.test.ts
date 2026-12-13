@@ -1738,3 +1738,120 @@ test("unrecovered length truncation settles as Failed with partialText while rec
     [{ _tag: "Completed", finalText: "Complete final report" }],
   );
 });
+
+test("runtime maxTurns and timeoutMs budgets abort runaway children and preserve partial findings", async () => {
+  // 1. Reaching maxTurns with stopReason=toolUse aborts and reports budget exhaustion + partialText.
+  const turnFixtures = harnessFactory(() => ({}));
+  const turnBackend = makePiBackend({
+    sessionFactory: turnFixtures.factory,
+    shutdownTimeoutMs: 50,
+  });
+  const turnEvents = await spawnDirect(
+    turnBackend,
+    { ...task("bounded review"), maxTurns: 2 },
+    () => {
+      const harness = turnFixtures.harnesses[0];
+      assert.ok(harness);
+      harness.setStreaming(true);
+      harness.emit({ type: "agent_start" });
+      harness.emitAssistant("Finding 1: missing guard", {
+        stopReason: "toolUse",
+      });
+      assert.equal(harness.calls.aborts, 0);
+      harness.emitAssistant("Checking more files", { stopReason: "toolUse" });
+      assert.equal(harness.calls.aborts, 1);
+      harness.setStreaming(false);
+      harness.emit({ type: "agent_settled", ...{ aborted: true } });
+      harness.resolvePrompt();
+    },
+  );
+  assert.ok((turnFixtures.harnesses[0]?.calls.aborts ?? 0) >= 1);
+  assert.deepEqual(
+    turnEvents
+      .filter((event) => event._tag === "RunSettled")
+      .map((event) => event.outcome),
+    [
+      {
+        _tag: "Failed",
+        errorText: "Subagent reached max_turns budget (2).",
+        partialText: "Checking more files",
+      },
+    ],
+  );
+
+  // 2. Finishing cleanly ON turn === maxTurns (stopReason=stop) succeeds without aborting.
+  const exactFixtures = harnessFactory(() => ({}));
+  const exactBackend = makePiBackend({
+    sessionFactory: exactFixtures.factory,
+    shutdownTimeoutMs: 50,
+  });
+  const exactEvents = await spawnDirect(
+    exactBackend,
+    { ...task("exact turn review"), maxTurns: 2 },
+    () => {
+      const harness = exactFixtures.harnesses[0];
+      assert.ok(harness);
+      harness.setStreaming(true);
+      harness.emit({ type: "agent_start" });
+      harness.emitAssistant("Reading files", { stopReason: "toolUse" });
+      harness.emitAssistant("Final audit report", { stopReason: "stop" });
+      assert.equal(harness.calls.aborts, 0);
+      harness.setStreaming(false);
+      harness.emit({ type: "agent_settled", ...{ aborted: false } });
+      harness.resolvePrompt();
+    },
+  );
+  assert.deepEqual(
+    exactEvents
+      .filter((event) => event._tag === "RunSettled")
+      .map((event) => event.outcome),
+    [{ _tag: "Completed", finalText: "Final audit report" }],
+  );
+
+  // 3. Wall-clock timeoutMs aborts a stalled child and reports timeout reason.
+  const timeoutFixtures = harnessFactory(() => ({
+    abort: async () => {
+      const harness = timeoutFixtures.harnesses[0];
+      if (!harness) return;
+      harness.setStreaming(false);
+      harness.emit({ type: "agent_settled", ...{ aborted: true } });
+      harness.resolvePrompt();
+    },
+  }));
+  const timeoutBackend = makePiBackend({
+    sessionFactory: timeoutFixtures.factory,
+    shutdownTimeoutMs: 50,
+  });
+  const keepAlive = setTimeout(() => {}, 2_000);
+  let timeoutEvents: Awaited<ReturnType<typeof spawnDirect>>;
+  try {
+    timeoutEvents = await spawnDirect(
+      timeoutBackend,
+      { ...task("stalled review"), timeoutMs: 40 },
+      () => {
+        const harness = timeoutFixtures.harnesses[0];
+        assert.ok(harness);
+        harness.setStreaming(true);
+        harness.emit({ type: "agent_start" });
+        harness.emitAssistant("Partial audit finding", {
+          stopReason: "toolUse",
+        });
+      },
+    );
+  } finally {
+    clearTimeout(keepAlive);
+  }
+  assert.ok((timeoutFixtures.harnesses[0]?.calls.aborts ?? 0) >= 1);
+  assert.deepEqual(
+    timeoutEvents
+      .filter((event) => event._tag === "RunSettled")
+      .map((event) => event.outcome),
+    [
+      {
+        _tag: "Failed",
+        errorText: "Subagent reached wall-clock timeout (0s).",
+        partialText: "Partial audit finding",
+      },
+    ],
+  );
+});

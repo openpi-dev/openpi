@@ -48,17 +48,15 @@ All built-ins omit a model, so they inherit the parent model unless configured
 through `/openpi-setup`. Their complete definitions can be replaced by a custom
 file with the same name.
 
-| Role          | Tools                                                               | Relative effort guidance | Purpose                                                |
-| ------------- | ------------------------------------------------------------------- | ------------------------ | ------------------------------------------------------ |
-| `explorer`    | Active parent child-eligible tools                 | Moderate                 | Codebase tracing; increase for harder tasks.           |
-| `implementer` | Active parent child-eligible tools | Medium-high              | Focused implementation; adjust for scope and risk.     |
-| `reviewer`    | Active parent child-eligible tools                 | High                     | Correctness, safety, and regression review.            |
-| `advisor`     | Active parent child-eligible tools                 | High                     | Deep technical analysis and advice.                    |
+| Role          | Tools                                     | Default budget  | Relative effort guidance | Purpose                                                    |
+| ------------- | ----------------------------------------- | --------------- | ------------------------ | ---------------------------------------------------------- |
+| `explorer`    | Read-only (`read`, `grep`, `find`, `ls`)  | 8 turns / 120s  | Moderate                 | Read-only codebase tracing; increase for harder tasks.     |
+| `implementer` | Active parent child-eligible tools        | Unbounded       | Medium-high              | Focused implementation; adjust for scope and risk.         |
+| `reviewer`    | Read-only (`read`, `grep`, `find`, `ls`)  | 6 turns / 120s  | High                     | Read-only correctness, safety, and regression review.      |
+| `advisor`     | Read-only (`read`, `grep`, `find`, `ls`)  | 4 turns / 90s   | High                     | Read-only technical analysis and advice.                   |
 
 These are relative selection hints, not fixed Pi thinking levels. Built-ins set
-no model or reasoning-effort default. An explicit user requirement takes
-priority; otherwise the parent model chooses from levels supported by the
-resolved child model according to the role and task difficulty. Custom role allowlists intersect with active parent tools and the child denylist. Built-in role names guide task selection; explicit tool lists create the applicable child-tool boundary. Existing custom role files are never widened automatically.
+no model or reasoning-effort default. Built-in investigator roles (`explorer`, `reviewer`, `advisor`) enforce `read`, `grep`, `find`, `ls` and bounded runtime turn/wall-clock ceilings (Decision 0007); `implementer` inherits active parent tools. Custom role files may specify `tools`, `max_turns` (1–200), and `timeout_sec` (5–3600) under existing trust rules. Existing custom role files are never widened automatically.
 
 ## Discovery
 

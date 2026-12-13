@@ -909,6 +909,7 @@ interface ChildSessionStartup {
   readonly sessionManager?: { getSessionId?: () => string };
   bindExtensions(bindings: { mode: "print" }): Promise<void>;
   getActiveToolNames?(): string[];
+  getCallableToolNames?(): string[];
   getAllTools?(): ChildToolInfo[];
   setActiveToolsByName?(toolNames: string[]): void;
 }
@@ -1015,7 +1016,33 @@ export async function bindChildSessionExtensions(
   }
 
   const missing = [...new Set(requested)].filter((name) => !active.has(name));
-  if (missing.length === 0) return;
+  if (missing.length === 0) {
+    // Pi 1.10+ allows non-MCP allowlists to retain MCP tools with `codemode`/`deferred`
+    // exposure. For strictly read-only children (read + read-derived tools only, plus
+    // optional structured_output), verify the final callable surface stays inside the
+    // requested allowlist so no extra MCP or write tool can escape.
+    const readOnlyAllowed = new Set<string>([
+      "read",
+      ...CHILD_READ_DERIVED_TOOL_NAMES,
+      "structured_output",
+    ]);
+    if (
+      session.getCallableToolNames &&
+      requested.length > 0 &&
+      requested.every((name) => readOnlyAllowed.has(name))
+    ) {
+      const requestedSet = new Set(requested);
+      const unexpectedCallable = session
+        .getCallableToolNames()
+        .filter((name) => !requestedSet.has(name));
+      if (unexpectedCallable.length > 0) {
+        throw new Error(
+          `Child tool preflight failed: read-only child exposed unrequested callable tool${unexpectedCallable.length === 1 ? "" : "s"} ${boundedToolNames(unexpectedCallable)}.`,
+        );
+      }
+    }
+    return;
+  }
 
   // An explicit allowlist is a claim about what the child must have, so a name
   // it names still fails before the first prompt.

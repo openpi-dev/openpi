@@ -87,6 +87,10 @@ export const KNOWN_FRONTMATTER_KEYS: readonly string[] = [
   "model",
   "reasoning_effort",
   "reasoningEffort",
+  "max_turns",
+  "maxTurns",
+  "timeout_sec",
+  "timeoutSec",
 ];
 
 export interface AgentType {
@@ -97,6 +101,10 @@ export interface AgentType {
   /** "provider/model-id" or a bare id; resolved by the pi backend. */
   readonly model?: string;
   readonly reasoningEffort?: ReasoningEffort;
+  /** Optional runtime ceiling on assistant turns for a single run. */
+  readonly maxTurns?: number;
+  /** Optional runtime wall-clock ceiling in milliseconds for a single run. */
+  readonly timeoutMs?: number;
   /** Markdown body, appended to the child's system prompt. */
   readonly body?: string;
   /** Absolute path this type was loaded from, for diagnostics. */
@@ -107,14 +115,21 @@ export const READ_ONLY_AGENT_TOOLS = ["read", "grep", "find", "ls"];
 
 /**
  * Built-in role definitions are deliberately provider-free: model selection is
- * inherited unless the user assigns one in package setup. Files may replace a
- * complete role definition; `loadAgentTypes` reports every replacement.
+ * inherited unless the user assigns one in package setup. Investigator roles
+ * (`explorer`, `reviewer`, `advisor`) enforce `READ_ONLY_AGENT_TOOLS` and
+ * bounded runtime turn/wall-clock ceilings (Decision 0007); `implementer`
+ * inherits the parent's full active tool surface. Files may replace a complete
+ * role definition; `loadAgentTypes` reports every replacement.
  */
 export const BUILT_IN_AGENT_TYPES: readonly AgentType[] = [
   {
     name: "explorer",
-    description: "Code exploration; moderate reasoning, scale to task.",
-    body: "Explore the codebase. Trace the real flow, inspect related callers, and report concise evidence with file paths and line references.",
+    description:
+      "Read-only code exploration; moderate reasoning, scale to task.",
+    tools: READ_ONLY_AGENT_TOOLS,
+    maxTurns: 8,
+    timeoutMs: 120_000,
+    body: "Explore the codebase using read-only tools. Trace the real flow, inspect related callers, and report concise evidence with file:line references.",
     source: "built-in:explorer",
   },
   {
@@ -126,14 +141,21 @@ export const BUILT_IN_AGENT_TYPES: readonly AgentType[] = [
   },
   {
     name: "reviewer",
-    description: "Code & requirement review; high reasoning, scale to task.",
-    body: "Review the delivered changes against explicit requirements and measurable thresholds. Report only concrete, reproducible defects with file:line evidence, stop once the requested scope is covered, and report zero findings when clean.",
+    description:
+      "Read-only code & requirement review; high reasoning, scale to task.",
+    tools: READ_ONLY_AGENT_TOOLS,
+    maxTurns: 6,
+    timeoutMs: 120_000,
+    body: "Review the delivered changes against explicit requirements and measurable thresholds using read-only tools. Report only concrete, reproducible defects with file:line evidence and exact verification commands the parent can run, stop once the requested scope is covered, and report zero findings when clean.",
     source: "built-in:reviewer",
   },
   {
     name: "advisor",
-    description: "Tradeoff analysis; high reasoning, scale to task.",
-    body: "Analyze the problem deeply. Explain the relevant tradeoffs, risks, and recommended next step using repository evidence.",
+    description: "Read-only tradeoff analysis; high reasoning, scale to task.",
+    tools: READ_ONLY_AGENT_TOOLS,
+    maxTurns: 4,
+    timeoutMs: 90_000,
+    body: "Analyze the problem deeply using read-only tools. Explain the relevant tradeoffs, risks, and recommended next step using repository evidence.",
     source: "built-in:advisor",
   },
 ];
@@ -388,6 +410,41 @@ export function parseAgentType(
   }
   const reasoningEffort = rawEffort as ReasoningEffort | undefined;
 
+  const rawMaxTurns = frontmatter.max_turns ?? frontmatter.maxTurns;
+  let maxTurns: number | undefined;
+  if (rawMaxTurns !== undefined) {
+    const parsed =
+      typeof rawMaxTurns === "number"
+        ? rawMaxTurns
+        : typeof rawMaxTurns === "string" && /^\d+$/u.test(rawMaxTurns.trim())
+          ? Number(rawMaxTurns.trim())
+          : Number.NaN;
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 200) {
+      return fail(
+        `max_turns "${String(rawMaxTurns)}" must be an integer between 1 and 200`,
+      );
+    }
+    maxTurns = parsed;
+  }
+
+  const rawTimeoutSec = frontmatter.timeout_sec ?? frontmatter.timeoutSec;
+  let timeoutMs: number | undefined;
+  if (rawTimeoutSec !== undefined) {
+    const parsed =
+      typeof rawTimeoutSec === "number"
+        ? rawTimeoutSec
+        : typeof rawTimeoutSec === "string" &&
+            /^\d+$/u.test(rawTimeoutSec.trim())
+          ? Number(rawTimeoutSec.trim())
+          : Number.NaN;
+    if (!Number.isInteger(parsed) || parsed < 5 || parsed > 3600) {
+      return fail(
+        `timeout_sec "${String(rawTimeoutSec)}" must be an integer between 5 and 3600`,
+      );
+    }
+    timeoutMs = parsed * 1000;
+  }
+
   const trimmedBody = body.trim();
   if (trimmedBody.length > AGENT_TYPE_LIMITS.bodyChars) {
     return fail(`body exceeds ${AGENT_TYPE_LIMITS.bodyChars} characters`);
@@ -400,6 +457,8 @@ export function parseAgentType(
       ...(tools ? { tools } : {}),
       ...(model ? { model } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(maxTurns !== undefined ? { maxTurns } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       ...(trimmedBody ? { body: trimmedBody } : {}),
       source,
     },

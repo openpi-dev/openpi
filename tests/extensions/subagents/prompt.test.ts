@@ -114,35 +114,32 @@ test("reasoning guidance prioritizes the user and task difficulty without fixing
   );
 });
 
-test("investigator roles describe the same inherited capability that spawn reports", () => {
+test("investigator roles enforce read-only boundaries while implementer inherits parent capability", () => {
   const parentTools = ["read", "bash", "edit", "write", "grep", "agent"];
-  const expectedTools = ["read", "bash", "edit", "write", "grep"];
+  const registeredTools = [...parentTools, "find", "ls"];
+  const expectedReadOnlyTools = ["read", "grep", "find", "ls"];
 
   for (const name of ["explorer", "reviewer", "advisor"]) {
     const role = BUILT_IN_AGENT_TYPES.find(
       (candidate) => candidate.name === name,
     );
     assert.ok(role);
-    assert.equal(role.tools, undefined);
-    assert.doesNotMatch(role.body ?? "", /read-only|do not modify/i, name);
+    assert.deepEqual(role.tools, READ_ONLY_AGENT_TOOLS);
+    assert.match(role.body ?? "", /read-only/i, name);
 
-    // Inspect each public roster entry independently: a later role's label
-    // must not satisfy this role's assertion.
     const description = buildAgentTypeParameterDescription([role]);
-    assert.match(description, /\[inherited-tools\]/);
-    assert.doesNotMatch(description, /read-only/i, name);
+    assert.match(description, /\[read-only\]/);
 
-    const inherited = inheritedChildToolAllowlist(parentTools, role.tools, {
+    const narrowed = inheritedChildToolAllowlist(parentTools, role.tools, {
       cwd: process.cwd(),
-      availableTools: parentTools.map((name) => ({
-        name,
-        sourceInfo: createSyntheticSourceInfo(`<sdk:${name}>`, {
+      availableTools: registeredTools.map((toolName) => ({
+        name: toolName,
+        sourceInfo: createSyntheticSourceInfo(`<sdk:${toolName}>`, {
           source: "sdk",
         }),
       })),
     });
-    assert.deepEqual(inherited.tools, expectedTools);
-    assert.deepEqual(effectiveChildToolAllowlist(parentTools), expectedTools);
+    assert.deepEqual(narrowed.tools, expectedReadOnlyTools);
     const result = buildSubagentSpawnResult({
       id: "sa-1",
       title: name,
@@ -150,11 +147,31 @@ test("investigator roles describe the same inherited capability that spawn repor
       modelLabel: "fixture",
       cwd: "/repo",
       agentTypeName: name,
-      tools: inherited.tools,
+      tools: narrowed.tools,
     });
-    assert.match(result, /It can only use: read, bash, edit, write, grep\./);
-    assert.doesNotMatch(result, /only use:.*agent/);
+    assert.match(result, /It can only use: read, grep, find, ls\./);
+    assert.doesNotMatch(result, /only use:.*(?:write|edit|bash|agent)/);
   }
+
+  const impl = BUILT_IN_AGENT_TYPES.find((c) => c.name === "implementer");
+  assert.ok(impl);
+  assert.equal(impl.tools, undefined);
+  const implInherited = inheritedChildToolAllowlist(parentTools, impl.tools, {
+    cwd: process.cwd(),
+    availableTools: parentTools.map((toolName) => ({
+      name: toolName,
+      sourceInfo: createSyntheticSourceInfo(`<sdk:${toolName}>`, {
+        source: "sdk",
+      }),
+    })),
+  });
+  assert.deepEqual(implInherited.tools, [
+    "read",
+    "bash",
+    "edit",
+    "write",
+    "grep",
+  ]);
 
   const restricted = buildAgentTypeParameterDescription([
     {
