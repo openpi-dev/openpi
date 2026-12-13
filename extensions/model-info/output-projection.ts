@@ -1123,8 +1123,14 @@ function projectGrepCoverageByFile(
   return { body: out.join("\n"), omittedLines };
 }
 
+const MISSING_RUNTIME_MODULE_RE =
+  /\b(?:No module named|Cannot find module|ERR_MODULE_NOT_FOUND|ModuleNotFoundError)\b/iu;
+
 const MISSING_COMMAND_OR_MODULE_RE =
   /\b(?:command not found|not recognized as an internal|No module named|Cannot find module|ERR_MODULE_NOT_FOUND|ModuleNotFoundError)\b/iu;
+
+const EXPLORATION_CLI_NOT_FOUND_RE =
+  /(?:^|[\s:/])(?:rg|fd|fdfind|ag|ack|bat|tree|jq|exa|eza|fzf|sd):\s*(?:command not found|not found)\b|\b(?:rg|fd|fdfind|ag|ack|bat|tree|jq|exa|eza|fzf|sd)\b[^\n]*\bnot recognized as an internal\b/iu;
 
 const ARTIFACT_PATH_RE =
   /(?:^|[\s("'`])((?:[A-Za-z0-9_.@-]+\/)*(?:dist|lib|build|out)\/[A-Za-z0-9_./@-]+\.(?:[cm]?js|so|pyd))\b/gu;
@@ -1210,10 +1216,16 @@ export function diagnoseShellFailureEnvironment(options: {
     }
   }
 
-  // 2. Failure-triggered manifest command facts (once per session, 0 tokens on normal runs)
+  // 2. Failure-triggered manifest command facts (once per session, 0 tokens on normal runs).
+  // Skip when the failure is only a missing interactive/search CLI (e.g. `rg: command not found`)
+  // with no runtime module/dependency error, so we neither emit noise nor burn the one-shot slot.
   let emittedManifestFacts = false;
+  const isExplorationCliOnlyMiss =
+    EXPLORATION_CLI_NOT_FOUND_RE.test(rawOutput) &&
+    !MISSING_RUNTIME_MODULE_RE.test(rawOutput);
   if (
     !options.alreadyEmittedManifestFacts &&
+    !isExplorationCliOnlyMiss &&
     (exitCode === 127 || MISSING_COMMAND_OR_MODULE_RE.test(rawOutput))
   ) {
     const facts = collectRepoManifestFacts(cwd);

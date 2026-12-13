@@ -1,6 +1,6 @@
 ---
 name: workflows
-description: Orchestrates multi-agent work with OpenPI's inline JavaScript Workflow DSL. Use when a task needs multi-phase fan-out, pipelines, barriers, structured handoffs, or resumable background orchestration.
+description: Inline JS multi-phase subagent fan-out, pipelines, and barriers.
 ---
 
 # Workflows

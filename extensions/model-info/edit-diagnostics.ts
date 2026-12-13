@@ -1323,6 +1323,31 @@ function resolveLocalModuleOnDisk(
     const hit = checkFile(path.join(baseAbs, `index${candExt}`));
     if (hit) return hit;
   }
+
+  // Local workspace sub-package directory with its own package.json (e.g. `../../hooks` -> `hooks/package.json`).
+  const pkgJsonReal = checkFile(path.join(baseAbs, "package.json"));
+  if (pkgJsonReal) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgJsonReal, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      for (const field of ["source", "module", "main", "types", "typings"]) {
+        const entry = pkg[field];
+        if (typeof entry !== "string" || entry.trim().length === 0) continue;
+        const entryAbs = path.resolve(baseAbs, entry);
+        const directEntry = checkFile(entryAbs);
+        if (directEntry) return directEntry;
+        for (const candExt of CONTRACT_DISK_EXT_CANDIDATES) {
+          const hit = checkFile(entryAbs + candExt);
+          if (hit) return hit;
+        }
+      }
+    } catch {
+      // Malformed package.json still confirms a local package directory exists.
+    }
+    return pkgJsonReal;
+  }
   return null;
 }
 

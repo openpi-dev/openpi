@@ -25,6 +25,7 @@ import {
 } from "../../../extensions/model-info/context-folding.ts";
 import {
   classifySourceSyntax,
+  diagnoseTurnEndPostEdit,
   EDIT_CHAIN_DRIFT_MARKER,
   POST_EDIT_CONTRACT_MARKER,
   POST_EDIT_IGNORED_MARKER,
@@ -1652,6 +1653,55 @@ test("wave G: parent docs compaction, grep file-coverage projection, git-ignored
       envDiag.notice ?? "",
       /\[repo facts: package\.json scripts: build, test/,
     );
+
+    // Wave H2: missing search CLI (`rg: command not found`) must NOT emit [repo facts]
+    const rgMiss = diagnoseShellFailureEnvironment({
+      cwd: tmpRepo,
+      exitCode: 127,
+      isError: true,
+      rawOutput: "/bin/bash: line 1: rg: command not found\n",
+      mutatedAbsPaths: new Set(),
+      alreadyEmittedManifestFacts: false,
+    });
+    assert.equal(rgMiss.emittedManifestFacts, undefined);
+    assert.equal(rgMiss.notice, undefined);
+
+    // Wave H3: relative import pointing to a local sub-package directory with package.json
+    // must NOT false-positive as broken import even when built dist/ entry is absent.
+    await fs.mkdir(path.join(tmpRepo, "hooks"), { recursive: true });
+    await fs.mkdir(path.join(tmpRepo, "test/ts"), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpRepo, "hooks/package.json"),
+      JSON.stringify({ name: "hooks", main: "dist/hooks.js" }),
+      "utf8",
+    );
+    const tsxAbs = path.join(tmpRepo, "test/ts/app.tsx");
+    await fs.writeFile(
+      tsxAbs,
+      'import { useState } from "../../hooks";\nexport const x = useState;\n',
+      "utf8",
+    );
+    const subpkgDiag = diagnoseTurnEndPostEdit(
+      {
+        toolCallId: "tc-subpkg",
+        toolName: "edit",
+        rawPath: "test/ts/app.tsx",
+        absPath: tsxAbs,
+        preSyntax: "valid",
+        preLineCount: 1,
+        hunks: [{ oldStart: 1, oldCount: 1, newStart: 1, newCount: 2 }],
+        turnEditCountOnFile: 1,
+        runEditCountSinceFullRead: 1,
+        cumulativeLineDeltaSinceRead: 1,
+        hadWindowedRead: false,
+        preExports: new Set(),
+        preCompleteStaticExports: true,
+        preUnresolvedSpecifiers: new Set(),
+        preMissingImportedSymbols: new Set(),
+      },
+      tmpRepo,
+    );
+    assert.equal(subpkgDiag, null);
   } finally {
     await fs.rm(tmpRepo, { recursive: true, force: true });
   }
