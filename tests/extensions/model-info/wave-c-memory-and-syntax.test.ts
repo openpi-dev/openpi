@@ -1761,11 +1761,11 @@ test("wave I: verification quiet-skip & cross-scope ledger, evidence preservatio
   assert.match(crossDelta ?? "", /cross-scope regression/i);
   assert.match(crossDelta ?? "", /test_subdirs/);
 
-  // I-4 Evidence preservation: wide grep keeps trailing FATAL line; monster-line keeps tail ERROR
+  // I-4 Evidence preservation: wide grep (>12 KiB) keeps trailing FATAL line; monster-line keeps tail ERROR
   const wideHits = Array.from(
-    { length: 180 },
+    { length: 260 },
     (_, idx) =>
-      `src/mod${idx % 4}.ts:${idx + 1}: const value_${idx} = compute(${idx});`,
+      `src/mod${idx % 4}.ts:${idx + 1}: const unique_symbol_payload_${idx} = compute(${idx}, "tag_${idx}");`,
   );
   wideHits.push("FATAL: EVIDENCE_ABC");
   const wideProj = projectTurn0ShellOutput({

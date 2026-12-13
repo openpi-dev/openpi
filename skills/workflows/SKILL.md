@@ -1,6 +1,6 @@
 ---
 name: workflows
-description: Inline JS multi-phase subagent fan-out, pipelines, and barriers.
+description: Use when a task needs inline JS multi-phase fan-out, pipelines, or barriers.
 ---
 
 # Workflows

@@ -749,6 +749,7 @@ export function projectTurn0ShellOutput(options: {
   let templateDominantMode = false;
   if (
     toolName !== "grep" &&
+    !observation?.isError &&
     !fastTestMode &&
     rawText.length >= MIN_TURN0_TEMPLATE_DOMINANT_CHARS &&
     rawText.length < MIN_TURN0_PROJECTION_CHARS &&
