@@ -186,6 +186,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     }
   >();
   const sessionMutatedAbsPaths = new Set<string>();
+  const emittedGitIgnoredPaths = new Set<string>();
   let emittedShellManifestFacts = false;
   const pendingPreEditSnapshots = new Map<
     string,
@@ -291,6 +292,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0NestedVerificationsByRoot.clear();
     fileDriftByAbsPath.clear();
     sessionMutatedAbsPaths.clear();
+    emittedGitIgnoredPaths.clear();
     emittedShellManifestFacts = false;
     pendingPreEditSnapshots.clear();
     turnPreEditSampledByPath.clear();
@@ -614,13 +616,12 @@ export default function modelInfo(pi: ExtensionAPI) {
               | { truncation?: { truncated?: unknown } }
               | undefined
           )?.truncation?.truncated === true;
-        if (
-          !isNested &&
-          inp.offset == null &&
-          inp.limit == null &&
-          !readTruncated
-        ) {
-          fileDriftByAbsPath.delete(abs);
+        if (inp.offset == null && inp.limit == null && !readTruncated) {
+          if (!isNested) {
+            fileDriftByAbsPath.delete(abs);
+          }
+          // A nested full `tools.read({ path })` inside codemode is not a windowed read;
+          // leave drift state untouched rather than falsely flagging `hadWindowedRead`.
         } else {
           const prev = fileDriftByAbsPath.get(abs) ?? {
             editsSinceFullRead: 0,
@@ -1074,7 +1075,11 @@ export default function modelInfo(pi: ExtensionAPI) {
         if (!obs.fromNested) {
           turn0PostEditMutations.set(obs.toolCallId, obs);
         } else if (ctx.cwd && canReadWorkspaceFiles) {
-          const postDiag = diagnoseTurnEndPostEdit(obs, ctx.cwd);
+          const postDiag = diagnoseTurnEndPostEdit(
+            obs,
+            ctx.cwd,
+            emittedGitIgnoredPaths,
+          );
           if (postDiag) {
             const b = ensureBucket(obs.ownerToolCallId);
             if (postDiag.includes(POST_EDIT_SYNTAX_MARKER)) {
@@ -1127,6 +1132,7 @@ export default function modelInfo(pi: ExtensionAPI) {
               turn0FailedEdits,
               turn0PostEditMutations,
               turn0NestedNoticesByRoot,
+              alreadyNotedGitIgnoredPaths: emittedGitIgnoredPaths,
               cwd: ctx.cwd,
               offloadRootDir: canReadWorkspaceFiles ? getAgentDir() : undefined,
               sessionScope: ctx.sessionManager?.getSessionId?.(),
@@ -1494,6 +1500,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0NestedVerificationsByRoot.clear();
     fileDriftByAbsPath.clear();
     sessionMutatedAbsPaths.clear();
+    emittedGitIgnoredPaths.clear();
     emittedShellManifestFacts = false;
     pendingPreEditSnapshots.clear();
     turnPreEditSampledByPath.clear();

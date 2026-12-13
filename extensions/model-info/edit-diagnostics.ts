@@ -734,6 +734,7 @@ export function parseUnifiedPatchHunks(patch: unknown): UnifiedHunkSpan[] {
 export function diagnoseTurnEndPostEdit(
   obs: Turn0SuccessfulMutationObservation,
   cwd: string,
+  alreadyNotedGitIgnoredPaths?: Set<string>,
 ): string | null {
   try {
     const realCwd = fs.realpathSync.native(cwd);
@@ -790,7 +791,12 @@ export function diagnoseTurnEndPostEdit(
   if (postSyntax.kind === "syntax_error") return null;
 
   // Priority 1.5: Git-ignored target provenance fact (neutral across git-diff and system-state tasks).
-  if (isGitIgnoredTarget(obs.absPath, cwd)) {
+  // Emitted at most once per session per path when a dedup set is provided.
+  if (
+    !alreadyNotedGitIgnoredPaths?.has(obs.absPath) &&
+    isGitIgnoredTarget(obs.absPath, cwd)
+  ) {
+    alreadyNotedGitIgnoredPaths?.add(obs.absPath);
     return `${POST_EDIT_IGNORED_MARKER} — ${relDisplay} is matched by .gitignore]`;
   }
 
@@ -1113,18 +1119,18 @@ export function extractStaticModuleContract(
       clean,
     );
 
-  if (/(?:^|\n)\s*export\s+default\b/u.test(clean)) {
+  if (/(?:^|[\n;])\s*export\s+default\b/u.test(clean)) {
     exports.add("default");
   }
 
   const directDeclRe =
-    /(?:^|\n)\s*export\s+(?:declare\s+)?(?:async\s+)?(?:function\s*\*?|const\s+enum|enum|interface|type|namespace|(?:abstract\s+)?class)\s+([A-Za-z_$][\w$]*)/gu;
+    /(?:^|[\n;])\s*export\s+(?:declare\s+)?(?:async\s+)?(?:function\s*\*?|const\s+enum|enum|interface|type|namespace|(?:abstract\s+)?class)\s+([A-Za-z_$][\w$]*)/gu;
   for (const m of clean.matchAll(directDeclRe)) {
     if (m[1]) exports.add(m[1]);
   }
 
   const varDeclStmtRe =
-    /(?:^|\n)\s*export\s+(?:declare\s+)?(?:const|let|var)\s+(?!enum\b)([^\n;]+)/gu;
+    /(?:^|[\n;])\s*export\s+(?:declare\s+)?(?:const|let|var)\s+(?!enum\b)([^\n;]+)/gu;
   for (const m of clean.matchAll(varDeclStmtRe)) {
     const head = (m[1] ?? "").trim();
     if (head.startsWith("{") || head.startsWith("[")) {
@@ -1148,7 +1154,7 @@ export function extractStaticModuleContract(
   }
 
   const localExportClauseRe =
-    /(?:^|\n)\s*export\s+(?:type\s+)?\{([^}]*)\}(?!\s*from\b)/gu;
+    /(?:^|[\n;])\s*export\s+(?:type\s+)?\{([^}]*)\}(?!\s*from\b)/gu;
   for (const m of clean.matchAll(localExportClauseRe)) {
     for (const pair of parseBraceClausePairs(m[1] ?? "")) {
       if (pair.alias && pair.alias !== "*") exports.add(pair.alias);

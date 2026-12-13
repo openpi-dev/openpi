@@ -1122,7 +1122,7 @@ export function projectTurn0ShellOutput(options: {
 }
 
 const GREP_HIT_LINE_RE =
-  /^([A-Za-z0-9_./@+-][^\n:]{0,220}):(\d+)(?::\d+)?:(.*)$/u;
+  /^([A-Za-z0-9_./@+-][^\n:]{0,220}):(\d+)((?::\d+)?):(.*)$/u;
 
 /**
  * Losslessly factors repeated `file:line:text` prefixes into `file\n  line:text` blocks
@@ -1163,15 +1163,16 @@ function projectLosslessGrepGrouping(
     }
     const file = m[1]!;
     const lineNo = m[2]!;
-    const rest = m[3]!;
+    const colPart = m[3] ?? "";
+    const rest = m[4]!;
     matchedCount += 1;
     if (file === lastFile) {
       repeatedPathCount += 1;
-      out.push(`  ${lineNo}:${rest}`);
+      out.push(`  ${lineNo}${colPart}:${rest}`);
     } else {
       lastFile = file;
       out.push(file);
-      out.push(`  ${lineNo}:${rest}`);
+      out.push(`  ${lineNo}${colPart}:${rest}`);
     }
   }
 

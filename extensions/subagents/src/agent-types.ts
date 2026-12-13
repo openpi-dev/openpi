@@ -126,9 +126,8 @@ export const BUILT_IN_AGENT_TYPES: readonly AgentType[] = [
   },
   {
     name: "reviewer",
-    description:
-      "Blind requirement & correctness review; high reasoning, scale to task.",
-    body: "Review the delivered code or artifact against the explicit requirements and measurable thresholds. Try to break edge cases with concrete commands when tools allow, report only reproducible defects or unmet requirements with file:line evidence, and report zero findings when clean.",
+    description: "Code & requirement review; high reasoning, scale to task.",
+    body: "Review the delivered changes against explicit requirements and measurable thresholds. Report only concrete, reproducible defects with file:line evidence, stop once the requested scope is covered, and report zero findings when clean.",
     source: "built-in:reviewer",
   },
   {

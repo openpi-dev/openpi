@@ -1,6 +1,6 @@
 ---
 name: subagents
-description: Custom agents/*.md roles, worktree merge rules, and output_schema contracts.
+description: Advanced custom agents/*.md roles, worktree/snapshot merge, trial/apply, and output_schema contracts; plain spawn, wait, and send use the agent tool directly.
 ---
 
 # Subagents

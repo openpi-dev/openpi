@@ -2219,3 +2219,221 @@ test("wave K: codemode-only skill compaction, nested sensor rollup preserving id
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("wave N: lossless grep column preservation, honest thrash-sensor unchanged/critic facts, inline multi-export & gitignore dedup, and unknown-occupancy cache freeze", async () => {
+  // N1: thrash-sensor must NOT falsely claim [unchanged: ...] when failure changes A -> B,
+  // and must NOT recommend a same-model reviewer when no cross-model critic is configured.
+  const tracker = createThrashSensorTracker();
+  tracker.observeToolCall({
+    toolCallId: "b1",
+    toolName: "bash",
+    input: { command: "pytest -q" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "b1",
+    toolName: "bash",
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: "FAILED tests/test_a.py::test_alpha\n1 failed in 0.2s\n",
+      },
+    ],
+  });
+  tracker.observeToolCall({
+    toolCallId: "e1",
+    toolName: "edit",
+    input: { path: "src/app.py" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "e1",
+    toolName: "edit",
+    isError: false,
+    content: [{ type: "text", text: "ok" }],
+  });
+  tracker.observeToolCall({
+    toolCallId: "b2",
+    toolName: "bash",
+    input: { command: "pytest -q" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "b2",
+    toolName: "bash",
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: "FAILED tests/test_b.py::test_beta\n1 failed in 0.2s\n",
+      },
+    ],
+  });
+  const sameModelNudge = tracker.evaluateAtTurnEnd({
+    turnIndex: 2,
+    canUseAgentTool: true,
+    currentModelKey: "openai-codex/gpt-6.3-astra",
+    roleModels: {},
+  });
+  assert.ok(sameModelNudge, "expected thrash nudge on 2nd failure");
+  assert.doesNotMatch(
+    sameModelNudge!,
+    /\[unchanged:/,
+    "distinct failure B after failure A must NOT be labeled unchanged",
+  );
+  assert.doesNotMatch(
+    sameModelNudge!,
+    /reviewer/i,
+    "same-model fallback must NOT suggest reviewer subagent",
+  );
+
+  // N2: lossless grep file grouping preserves column numbers (`file:line:col:text`).
+  const grepLines = Array.from(
+    { length: 40 },
+    (_, i) =>
+      `src/app/components/generated/long-name/file.js:${100 + i}:${17 + (i % 5)}:const v${i} = x`,
+  ).join("\n");
+  const projectedGrep = projectTurn0ShellOutput({
+    rawText: grepLines,
+    toolName: "grep",
+    entryId: "e-grep-col",
+    observation: { isError: false, exitCode: 0 },
+  });
+  assert.ok(projectedGrep, "expected lossless grep grouping");
+  assert.ok(
+    projectedGrep!.projectedText.includes("  100:17:const v0 = x"),
+    `expected column number 17 preserved, got:\n${projectedGrep!.projectedText.slice(0, 300)}`,
+  );
+
+  // N4: single-line multi-export JS must NOT false-positive as missing export,
+  // and git-ignored target notice must be deduplicated across repeated edits.
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "openpi-waven-"));
+  try {
+    await fs.writeFile(
+      path.join(tmpDir, "module.js"),
+      "export const a = 1; export const b = 2;\n",
+      "utf8",
+    );
+    const consumerAbs = path.join(tmpDir, "consumer.js");
+    await fs.writeFile(
+      consumerAbs,
+      'import { b } from "./module.js";\nexport const out = b;\n',
+      "utf8",
+    );
+    const multiExportDiag = diagnoseTurnEndPostEdit(
+      {
+        toolCallId: "tc-me",
+        toolName: "edit",
+        rawPath: "consumer.js",
+        absPath: consumerAbs,
+        preSyntax: "valid",
+        preLineCount: 1,
+        hunks: [{ oldStart: 1, oldCount: 1, newStart: 1, newCount: 2 }],
+        turnEditCountOnFile: 1,
+        runEditCountSinceFullRead: 1,
+        cumulativeLineDeltaSinceRead: 1,
+        hadWindowedRead: false,
+      },
+      tmpDir,
+    );
+    assert.equal(
+      multiExportDiag,
+      null,
+      `inline second export 'b' must not false-positive: ${multiExportDiag}`,
+    );
+
+    // Git-ignored dedup check using a real git repo
+    execFileSync("git", ["init", "-q"], { cwd: tmpDir });
+    await fs.writeFile(path.join(tmpDir, ".gitignore"), "out/\n", "utf8");
+    await fs.mkdir(path.join(tmpDir, "out"), { recursive: true });
+    const ignoredAbs = path.join(tmpDir, "out/gen.js");
+    await fs.writeFile(ignoredAbs, "export const x = 1;\n", "utf8");
+    const noted = new Set<string>();
+    const obs = {
+      toolCallId: "tc-ig1",
+      toolName: "edit" as const,
+      rawPath: "out/gen.js",
+      absPath: ignoredAbs,
+      preSyntax: "valid" as const,
+      preLineCount: 1,
+      hunks: [{ oldStart: 1, oldCount: 1, newStart: 1, newCount: 1 }],
+      turnEditCountOnFile: 1,
+      runEditCountSinceFullRead: 1,
+      cumulativeLineDeltaSinceRead: 0,
+      hadWindowedRead: false,
+    };
+    assert.match(
+      diagnoseTurnEndPostEdit(obs, tmpDir, noted) ?? "",
+      /git-ignored target/,
+    );
+    assert.equal(
+      diagnoseTurnEndPostEdit(obs, tmpDir, noted),
+      null,
+      "second edit on same git-ignored target must be deduplicated",
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // N5: live runtime with contextWindow but unknown contextTokens freezes historical prefix folding,
+  // and Turn-0 dedup does NOT drop a codemode entry that carries pending nested notices.
+  const repeatedOutput = "identical script stdout ".repeat(200);
+  const oldBigOutput = "old historical flood line\n".repeat(1200);
+  const cmEntries = [
+    toProjected(
+      assistantCallEntry("a1", null, "c-old", "bash", { command: "npm test" }),
+    ),
+    toProjected(
+      toolResultEntry("e-old", "a1", "c-old", "bash", oldBigOutput, false),
+    ),
+    toProjected(
+      assistantCallEntry("a2", "e-old", "c-cm1", "codemode", {
+        code: "return 1",
+      }),
+    ),
+    toProjected(
+      toolResultEntry(
+        "e-cm1",
+        "a2",
+        "c-cm1",
+        "codemode",
+        repeatedOutput,
+        false,
+      ),
+    ),
+    toProjected(
+      assistantCallEntry("a3", "e-cm1", "c-cm2", "codemode", {
+        code: "return 2",
+      }),
+    ),
+    toProjected(
+      toolResultEntry(
+        "e-cm2",
+        "a3",
+        "c-cm2",
+        "codemode",
+        repeatedOutput,
+        false,
+      ),
+    ),
+  ];
+  const plan = planTurnEndContextFolding({
+    contextEntries: cmEntries,
+    currentTurnToolResultIds: new Set(["e-cm2"]),
+    contextWindow: 400_000,
+    contextTokens: null,
+    turn0NestedNoticesByRoot: new Map([
+      ["c-cm2", ["[edit diagnostic: syntax regression in a.ts]"]],
+    ]),
+  });
+  assert.equal(
+    plan.edits.some((e) => e.targetId === "e-old"),
+    false,
+    "unknown occupancy with known contextWindow must freeze historical folding",
+  );
+  const cm2Edit = plan.edits.find((e) => e.targetId === "e-cm2");
+  assert.ok(cm2Edit, "expected codemode nested notice appended on e-cm2");
+  const cm2Text = (cm2Edit!.replacement?.content as Array<{ text: string }>)
+    .map((b) => b.text)
+    .join("\n");
+  assert.match(cm2Text, /\[edit diagnostic: syntax regression in a\.ts\]/);
+  assert.doesNotMatch(cm2Text, /byte-identical/);
+});

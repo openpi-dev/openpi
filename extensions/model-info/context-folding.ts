@@ -494,6 +494,7 @@ export function planTurnEndContextFolding(options: {
     Turn0SuccessfulMutationObservation
   >;
   readonly turn0NestedNoticesByRoot?: ReadonlyMap<string, readonly string[]>;
+  readonly alreadyNotedGitIgnoredPaths?: Set<string>;
   readonly cwd?: string;
   readonly offloadRootDir?: string;
   readonly sessionScope?: string;
@@ -512,6 +513,7 @@ export function planTurnEndContextFolding(options: {
     turn0FailedEdits,
     turn0PostEditMutations,
     turn0NestedNoticesByRoot,
+    alreadyNotedGitIgnoredPaths,
     cwd,
     offloadRootDir,
     sessionScope,
@@ -775,6 +777,9 @@ export function planTurnEndContextFolding(options: {
           toolName === "codemode"
             ? turn0ShellObservations?.get(msg.toolCallId)
             : undefined;
+        const hasPendingNestedNotices =
+          toolName === "codemode" &&
+          (turn0NestedNoticesByRoot?.get(msg.toolCallId)?.length ?? 0) > 0;
         const canTurn0Dedup =
           toolName === "read" ||
           toolName === "grep" ||
@@ -783,6 +788,7 @@ export function planTurnEndContextFolding(options: {
           ((toolName === "bash" ||
             toolName === "powershell" ||
             toolName === "codemode") &&
+            !hasPendingNestedNotices &&
             !shellObsForDedup?.verificationNotice &&
             !shellObsForDedup?.rescuedHeadBlock);
         if (
@@ -1014,7 +1020,11 @@ export function planTurnEndContextFolding(options: {
         ) {
           const postObs = turn0PostEditMutations?.get(msg.toolCallId);
           if (postObs) {
-            const postDiag = diagnoseTurnEndPostEdit(postObs, cwd);
+            const postDiag = diagnoseTurnEndPostEdit(
+              postObs,
+              cwd,
+              alreadyNotedGitIgnoredPaths,
+            );
             if (postDiag) {
               const combinedText = `${rawText}\n${postDiag}`;
               const savedChars = rawText.length - combinedText.length;
@@ -1177,10 +1187,12 @@ export function planTurnEndContextFolding(options: {
       ? postTurn0Tokens / compactionCeiling
       : null;
 
-  // Freeze already-sent historical entries below 50% context occupancy so warm KV-cache
-  // prefixes and WebSocket `previous_response_id` delta continuations remain 100% intact.
+  // Freeze already-sent historical entries below 50% context occupancy — and also when live
+  // runtime provides a contextWindow but current token occupancy is temporarily unknown —
+  // so warm KV-cache prefixes and WebSocket `previous_response_id` delta continuations remain intact.
   const freezeHistoricalPrefix =
-    liveOccupancy !== null && liveOccupancy < MIN_HISTORICAL_FOLD_OCCUPANCY;
+    (liveOccupancy !== null && liveOccupancy < MIN_HISTORICAL_FOLD_OCCUPANCY) ||
+    (options.contextWindow != null && liveOccupancy === null);
 
   const eligibleHistoricalCandidates = freezeHistoricalPrefix
     ? []

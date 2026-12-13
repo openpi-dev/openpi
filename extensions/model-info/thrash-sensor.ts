@@ -50,6 +50,7 @@ export function createThrashSensorTracker() {
   let lastFailedScopeKey: string | undefined;
   let lastFailedCount: number | undefined;
   let lastFailureFingerprint: string | undefined;
+  let lastFailureWasUnchanged = false;
   let madeProgressOnLatestFail = false;
   let mutatedSinceLastFailedVerification = false;
   const mutationsSincePassByPath = new Map<string, number>();
@@ -65,6 +66,7 @@ export function createThrashSensorTracker() {
     lastFailedScopeKey = undefined;
     lastFailedCount = undefined;
     lastFailureFingerprint = undefined;
+    lastFailureWasUnchanged = false;
     madeProgressOnLatestFail = false;
     mutatedSinceLastFailedVerification = false;
     mutationsSincePassByPath.clear();
@@ -213,6 +215,7 @@ export function createThrashSensorTracker() {
         lastFailedScopeKey = undefined;
         lastFailedCount = undefined;
         lastFailureFingerprint = undefined;
+        lastFailureWasUnchanged = false;
         madeProgressOnLatestFail = false;
         mutatedSinceLastFailedVerification = false;
         mutationsSincePassByPath.clear();
@@ -232,6 +235,11 @@ export function createThrashSensorTracker() {
         // Distinct pre-fix reproduction probes (with zero code mutations in between) are normal
         // diagnosis, not thrashing. Only count repeated failures after a mutation or an identical
         // unchanged failure on the same scope.
+        const exactFingerprintMatch =
+          lastFailedScopeKey === evidence.scopeKey &&
+          lastFailureFingerprint !== undefined &&
+          evidence.failureFingerprint !== undefined &&
+          lastFailureFingerprint === evidence.failureFingerprint;
         const sameUnchangedFailure =
           lastFailedScopeKey === evidence.scopeKey &&
           (lastFailureFingerprint === undefined ||
@@ -249,6 +257,7 @@ export function createThrashSensorTracker() {
         lastFailedScopeKey = evidence.scopeKey;
         lastFailedCount = currFailCount;
         lastFailureFingerprint = evidence.failureFingerprint;
+        lastFailureWasUnchanged = exactFingerprintMatch;
       }
       // Note: `zero-tests` / `all-skipped` / `collection-only` neither clear failure state nor establish progress!
     }
@@ -326,11 +335,12 @@ export function createThrashSensorTracker() {
     const heteroCriticFact =
       criticKey && criticKey !== options.currentModelKey
         ? ` Configured cross-model ${criticRole}: ${criticKey}.`
-        : " Independent `reviewer` subagent is available to challenge assumptions or find a counterexample.";
+        : "";
 
-    const unchangedNote = lastFailureFingerprint
-      ? ` [unchanged: ${lastFailureFingerprint.slice(0, 96)}]`
-      : "";
+    const unchangedNote =
+      lastFailureWasUnchanged && lastFailureFingerprint
+        ? ` [unchanged: ${lastFailureFingerprint.slice(0, 96)}]`
+        : "";
     const symptom =
       triggeredByFileChurn && churnHotspot
         ? `${churnHotspot.count} unverified edits on \`${churnHotspot.path}\` with ${consecutiveFailedVerifications} failing check(s)${unchangedNote}`
