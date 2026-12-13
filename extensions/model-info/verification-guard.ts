@@ -198,27 +198,42 @@ interface PendingToolInput {
   readonly mutationSeqAtStart: number;
 }
 
+const DATA_ONLY_EXT_RE = /\.(?:csv|tsv|log|jsonl|parquet|sqlite|db)$/iu;
+
+function isL1ExecutableCodeOrConfigPath(rawPath: string | undefined): boolean {
+  if (!rawPath || !isCodeOrConfigPath(rawPath)) return false;
+  return !DATA_ONLY_EXT_RE.test(rawPath.trim());
+}
+
 export function createStaleVerificationTracker() {
   const pendingCalls = new Map<string, PendingToolInput>();
   let mutationSeq = 0;
+  let unexecutedEditMutationSeq = 0;
+  let sawShellExecution = false;
+  let executedUpToMutationSeq = 0;
   let hasPassingVerification = false;
   let verifiedUpToMutationSeq = 0;
   let attemptedUpToMutationSeq = 0;
   let lastVerificationCommand: string | null = null;
   let remindedMutationSeq = 0;
   let remindersEmitted = 0;
+  let unexecutedRemindersEmitted = 0;
   let sawTerminatingStructuredOutput = false;
   let mutatedPaths = new Map<string, number>();
 
   const reset = () => {
     pendingCalls.clear();
     mutationSeq = 0;
+    unexecutedEditMutationSeq = 0;
+    sawShellExecution = false;
+    executedUpToMutationSeq = 0;
     hasPassingVerification = false;
     verifiedUpToMutationSeq = 0;
     attemptedUpToMutationSeq = 0;
     lastVerificationCommand = null;
     remindedMutationSeq = 0;
     remindersEmitted = 0;
+    unexecutedRemindersEmitted = 0;
     sawTerminatingStructuredOutput = false;
     mutatedPaths = new Map();
   };
@@ -286,6 +301,9 @@ export function createStaleVerificationTracker() {
       const targetPath = pending?.path;
       if (targetPath !== undefined && !isCodeOrConfigPath(targetPath)) return;
       mutationSeq += 1;
+      if (isL1ExecutableCodeOrConfigPath(targetPath)) {
+        unexecutedEditMutationSeq = mutationSeq;
+      }
       const label = targetPath?.trim() || event.toolName;
       mutatedPaths.set(label, mutationSeq);
       return;
@@ -324,8 +342,20 @@ export function createStaleVerificationTracker() {
           for (const p of touched) {
             mutatedPaths.set(p.trim(), mutationSeq);
           }
+          if (touched.some(isL1ExecutableCodeOrConfigPath)) {
+            unexecutedEditMutationSeq = mutationSeq;
+          }
         } else {
           mutatedPaths.set("agent.apply", mutationSeq);
+        }
+        if (
+          typeof details.verifiedTrialCommand === "string" &&
+          details.verifiedTrialCommand.trim().length > 0
+        ) {
+          executedUpToMutationSeq = Math.max(
+            executedUpToMutationSeq,
+            mutationSeq,
+          );
         }
         if (
           typeof details.verifiedTrialCommand === "string" &&
@@ -353,10 +383,16 @@ export function createStaleVerificationTracker() {
 
     if (event.toolName === "bash" || event.toolName === "powershell") {
       const command = pending?.command;
-      if (!isVerificationCommand(command)) return;
       const coveredSeq = pending?.mutationSeqAtStart ?? mutationSeq;
-      attemptedUpToMutationSeq = Math.max(attemptedUpToMutationSeq, coveredSeq);
       const exitCode = extractShellExitCode(event);
+      // Record confirmed shell execution BEFORE filtering through isVerificationCommand (Wave L1):
+      // works for bun run release, python -c, curl, psql, make, etc.
+      if (exitCode !== undefined) {
+        sawShellExecution = true;
+        executedUpToMutationSeq = Math.max(executedUpToMutationSeq, coveredSeq);
+      }
+      if (!isVerificationCommand(command)) return;
+      attemptedUpToMutationSeq = Math.max(attemptedUpToMutationSeq, coveredSeq);
       const evidence =
         precomputedEvidence ??
         analyzeVerificationExecution({
@@ -377,27 +413,59 @@ export function createStaleVerificationTracker() {
     }
   };
 
-  const checkBeforeSettle = (): string | null => {
+  const checkBeforeSettle = (options?: {
+    readonly allowUnexecutedFallback?: boolean;
+  }): string | null => {
     if (
       sawTerminatingStructuredOutput ||
-      !hasPassingVerification ||
-      mutationSeq <= attemptedUpToMutationSeq ||
-      remindedMutationSeq >= mutationSeq ||
       remindersEmitted >= MAX_REMINDERS_PER_PROMPT
     ) {
       return null;
     }
-    remindedMutationSeq = mutationSeq;
-    remindersEmitted += 1;
-    const unverifiedPaths = [...mutatedPaths.entries()]
-      .filter(([, seq]) => seq > verifiedUpToMutationSeq)
-      .map(([label]) => label);
-    const filesLabel =
-      unverifiedPaths.length > 0
-        ? summarizePaths(unverifiedPaths)
-        : "workspace files";
-    const cmdLabel = lastVerificationCommand ?? "last check";
-    return `[verification] ${filesLabel} modified after the last passing check (\`${cmdLabel}\`); current state is unverified. Re-run verification before finishing if these edits affect behavior.`;
+    // 1. Existing stale-verification reminder (when a recognized test suite passed earlier).
+    if (
+      hasPassingVerification &&
+      mutationSeq > attemptedUpToMutationSeq &&
+      remindedMutationSeq < mutationSeq
+    ) {
+      remindedMutationSeq = mutationSeq;
+      remindersEmitted += 1;
+      const unverifiedPaths = [...mutatedPaths.entries()]
+        .filter(([, seq]) => seq > verifiedUpToMutationSeq)
+        .map(([label]) => label);
+      const filesLabel =
+        unverifiedPaths.length > 0
+          ? summarizePaths(unverifiedPaths)
+          : "workspace files";
+      const cmdLabel = lastVerificationCommand ?? "last check";
+      return `[verification] ${filesLabel} modified after the last passing check (\`${cmdLabel}\`); current state is unverified. Re-run verification before finishing if these edits affect behavior.`;
+    }
+    // 2. Wave L1 zero-regex unexecuted-edit fact: if a shell actually ran earlier in this prompt,
+    // and an executable code/config file was edited with zero subsequent shell execution.
+    if (
+      options?.allowUnexecutedFallback !== false &&
+      sawShellExecution &&
+      unexecutedRemindersEmitted < 1 &&
+      unexecutedEditMutationSeq > executedUpToMutationSeq &&
+      remindedMutationSeq < unexecutedEditMutationSeq
+    ) {
+      remindedMutationSeq = unexecutedEditMutationSeq;
+      remindersEmitted += 1;
+      unexecutedRemindersEmitted += 1;
+      const unexecutedPaths = [...mutatedPaths.entries()]
+        .filter(
+          ([label, seq]) =>
+            seq > executedUpToMutationSeq &&
+            isL1ExecutableCodeOrConfigPath(label),
+        )
+        .map(([label]) => label);
+      const filesLabel =
+        unexecutedPaths.length > 0
+          ? summarizePaths(unexecutedPaths)
+          : "workspace files";
+      return `[verification] No command execution was observed after the latest edit to ${filesLabel}. If permitted and behavior-affecting, check the final behavior against the request; otherwise report what remains unverified.`;
+    }
+    return null;
   };
 
   return {

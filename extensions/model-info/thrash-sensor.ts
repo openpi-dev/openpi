@@ -54,6 +54,7 @@ export function createThrashSensorTracker() {
   let mutatedSinceLastFailedVerification = false;
   const mutationsSincePassByPath = new Map<string, number>();
   const failedEditsByPath = new Map<string, number>();
+  const failedEditCountedForRootPath = new Set<string>();
   let nudgesEmitted = 0;
   let lastNudgeTurnIndex = -999;
 
@@ -68,6 +69,7 @@ export function createThrashSensorTracker() {
     mutatedSinceLastFailedVerification = false;
     mutationsSincePassByPath.clear();
     failedEditsByPath.clear();
+    failedEditCountedForRootPath.clear();
     nudgesEmitted = 0;
     lastNudgeTurnIndex = -999;
   };
@@ -81,7 +83,6 @@ export function createThrashSensorTracker() {
     },
     cwd?: string,
   ) => {
-    if (event.parentToolCallId !== undefined) return;
     const input =
       event.input && typeof event.input === "object"
         ? (event.input as Record<string, unknown>)
@@ -121,7 +122,6 @@ export function createThrashSensorTracker() {
     },
     precomputedEvidence?: VerificationEvidence,
   ) => {
-    if (event.parentToolCallId !== undefined) return;
     const pending = pendingCalls.get(event.toolCallId);
     pendingCalls.delete(event.toolCallId);
 
@@ -129,6 +129,12 @@ export function createThrashSensorTracker() {
       const target = pending?.targetPath;
       if (!target || !isCodeOrConfigPath(target)) return;
       if (event.isError && event.toolName === "edit") {
+        // Count at most one failed edit per (parentToolCallId, path) so try/fallback scripts inside codemode don't false-alarm.
+        if (event.parentToolCallId !== undefined) {
+          const rootKey = `${event.parentToolCallId}\0${target}`;
+          if (failedEditCountedForRootPath.has(rootKey)) return;
+          failedEditCountedForRootPath.add(rootKey);
+        }
         failedEditsByPath.set(target, (failedEditsByPath.get(target) ?? 0) + 1);
       } else if (!event.isError) {
         failedEditsByPath.delete(target);
@@ -320,7 +326,7 @@ export function createThrashSensorTracker() {
     const heteroCriticFact =
       criticKey && criticKey !== options.currentModelKey
         ? ` Configured cross-model ${criticRole}: ${criticKey}.`
-        : "";
+        : " Independent `reviewer` subagent is available to challenge assumptions or find a counterexample.";
 
     const unchangedNote = lastFailureFingerprint
       ? ` [unchanged: ${lastFailureFingerprint.slice(0, 96)}]`

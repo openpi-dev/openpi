@@ -1962,6 +1962,7 @@ test("wave K: codemode-only skill compaction, nested sensor rollup preserving id
     const sysOpts = {
       selectedTools: ["codemode", "agent"],
       sections: {} as Record<string, unknown>,
+      promptGuidelines: [] as string[],
       skills: [
         {
           name: "workflows",
@@ -1985,6 +1986,65 @@ test("wave K: codemode-only skill compaction, nested sensor rollup preserving id
       "codemode-only must compact pure bundled OpenPI skills",
     );
     assert.equal(typeof sysOpts.sections.skills, "string");
+    assert.ok(
+      sysOpts.promptGuidelines.some((g) => /Seek a counterexample/i.test(g)),
+      "wave L2 must append requirement-driven falsification guideline for parent sessions",
+    );
+
+    // Wave L3: nested codemode failed edits dedup per (parentToolCallId, path) in thrash-sensor
+    const nestedThrash = createThrashSensorTracker();
+    for (let i = 1; i <= 3; i++) {
+      nestedThrash.observeToolCall(
+        {
+          toolCallId: `cm-root/e${i}`,
+          parentToolCallId: "cm-root",
+          toolName: "edit",
+          input: { path: "calc.js" },
+        },
+        tmpDir,
+      );
+      nestedThrash.observeToolResult({
+        toolCallId: `cm-root/e${i}`,
+        parentToolCallId: "cm-root",
+        toolName: "edit",
+        isError: true,
+      });
+    }
+    assert.equal(
+      nestedThrash.evaluateAtTurnEnd({
+        turnIndex: 1,
+        canUseAgentTool: true,
+        codemodeOnly: true,
+      }),
+      null,
+      "3 failed edits inside a single codemode try/fallback script must count as 1, not trip thrash-sensor",
+    );
+    for (const root of ["cm-root-2", "cm-root-3"]) {
+      nestedThrash.observeToolCall(
+        {
+          toolCallId: `${root}/e1`,
+          parentToolCallId: root,
+          toolName: "edit",
+          input: { path: "calc.js" },
+        },
+        tmpDir,
+      );
+      nestedThrash.observeToolResult({
+        toolCallId: `${root}/e1`,
+        parentToolCallId: root,
+        toolName: "edit",
+        isError: true,
+      });
+    }
+    assert.match(
+      nestedThrash.evaluateAtTurnEnd({
+        turnIndex: 2,
+        canUseAgentTool: true,
+        codemodeOnly: true,
+      }) ?? "",
+      /3 consecutive failed edits.*tools\.read/,
+      "3 failed edits across distinct codemode turns must fire with tools.read hint",
+    );
 
     // 2. Nested tools.edit (syntax regression) + nested tools.bash (zero-tests) inside codemode
     const toolCallHandlers = handlers.get("tool_call") ?? [];

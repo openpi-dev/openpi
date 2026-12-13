@@ -320,3 +320,99 @@ test("verification tracker handles concurrent edit-during-test ordering, structu
   assert.match(reminder ?? "", /app\/main\.py.*pytest/);
   assert.equal(tracker.checkBeforeSettle(), null);
 });
+
+test("wave L1: reminds once on unexecuted final code/config edit after arbitrary shell use without test-runner regex", () => {
+  const tracker = createStaleVerificationTracker();
+
+  // 1. Write-only prompt (no prior confirmed shell execution) stays silent.
+  tracker.observeToolCall({
+    toolCallId: "w1",
+    toolName: "write",
+    input: { path: "scripts/release.ts" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "w1",
+    toolName: "write",
+    isError: false,
+  });
+  assert.equal(tracker.checkBeforeSettle(), null);
+
+  // 2. Arbitrary shell command (e.g. `bun run release`, NOT matching isVerificationCommand) confirms shell is usable.
+  tracker.observeToolCall({
+    toolCallId: "s1",
+    toolName: "bash",
+    input: { command: "bun run release" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "s1",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+  });
+  assert.equal(tracker.checkBeforeSettle(), null);
+
+  // 3. Pure data file edit (.csv) stays silent for L1.
+  tracker.observeToolCall({
+    toolCallId: "d1",
+    toolName: "write",
+    input: { path: "output/results.csv" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "d1",
+    toolName: "write",
+    isError: false,
+  });
+  assert.equal(tracker.checkBeforeSettle(), null);
+
+  // 4. Subsequent code edit with zero execution triggers exactly ONE L1 reminder.
+  tracker.observeToolCall({
+    toolCallId: "e1",
+    toolName: "edit",
+    input: { path: "scripts/release.ts" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "e1",
+    toolName: "edit",
+    isError: false,
+  });
+  assert.equal(
+    tracker.checkBeforeSettle({ allowUnexecutedFallback: false }),
+    null,
+    "bound child session suppresses L1 fallback",
+  );
+  const notice = tracker.checkBeforeSettle();
+  assert.match(
+    notice ?? "",
+    /No command execution was observed after the latest edit to scripts\/release\.ts/,
+  );
+  assert.equal(
+    tracker.checkBeforeSettle(),
+    null,
+    "L1 must fire at most once per prompt",
+  );
+
+  // 5. Running any arbitrary command after an edit suppresses L1 cleanly.
+  tracker.reset();
+  tracker.observeToolCall({
+    toolCallId: "e2",
+    toolName: "edit",
+    input: { path: "cracker.py" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "e2",
+    toolName: "edit",
+    isError: false,
+  });
+  tracker.observeToolCall({
+    toolCallId: "s2",
+    toolName: "bash",
+    input: { command: "python3 -c 'import cracker'" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "s2",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+  });
+  assert.equal(tracker.checkBeforeSettle(), null);
+});

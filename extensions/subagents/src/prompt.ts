@@ -31,7 +31,7 @@ export const SUBAGENT_SCHEMA_BUDGETS = Object.freeze({
 });
 
 /** Describes the unified agent tool, including the fixed concurrency cap and synchronous wait boundary. */
-export const AGENT_TOOL_DESCRIPTION = `Subagents (cold start; Max ${MAX_RUNNING} running at once). wait only if user explicitly asks to keep this response open or non-interactive.`;
+export const AGENT_TOOL_DESCRIPTION = `Fresh-context subagents for parallel work or blind review (reviewer); Max ${MAX_RUNNING} running at once. wait only if user explicitly asks to keep this response open or non-interactive.`;
 export const SUBAGENT_SPAWN_TOOL_DESCRIPTION = AGENT_TOOL_DESCRIPTION;
 
 /** UTF-8 bounded, whitespace-normalized text for the parent-facing roster. */
