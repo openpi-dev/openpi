@@ -163,6 +163,14 @@ import {
   type SubagentManagerShape,
 } from "./src/manager.ts";
 import {
+  formatTrialComparison,
+  MAX_TRIAL_RECORDS,
+  resolveVerifiedTrialForApply,
+  restoreTrialRecordsFromBranch,
+  TRIAL_EVIDENCE_ENTRY_TYPE,
+  type TrialVerificationRecord,
+} from "./src/trial-evidence.ts";
+import {
   buildRoleDirectory,
   buildSubagentResultBatchMessage,
   buildSubagentResultDisplayMessage,
@@ -1119,6 +1127,10 @@ export default function (
       },
     });
     settledAcknowledgedAt = 0;
+    restoreTrialRecordsFromBranch(
+      ctx.sessionManager.getBranch(),
+      trialRecordByReceipt,
+    );
     if (ctx.hasUI) ui = ctx.ui;
     installSubagentNavigation(ctx);
     updateSubagentWidget();
@@ -1135,6 +1147,10 @@ export default function (
     sessionContext = ctx;
     restoredIdCounters = restoreSubagentIdCounters(
       ctx.sessionManager.getBranch(),
+    );
+    restoreTrialRecordsFromBranch(
+      ctx.sessionManager.getBranch(),
+      trialRecordByReceipt,
     );
     registerStableToolFamily();
     if (navigationManager) {
@@ -1162,20 +1178,26 @@ export default function (
     managerPromise?.then(updateStatus).catch(() => undefined);
   });
 
-  const verifiedTrialCommandByReceipt = new Map<string, string>();
-  const recordVerifiedTrialReceipt = (receipt: string, command: string) => {
-    if (!receipt || !command) return;
-    verifiedTrialCommandByReceipt.delete(receipt);
-    verifiedTrialCommandByReceipt.set(receipt, command);
-    while (verifiedTrialCommandByReceipt.size > 128) {
-      const oldest = verifiedTrialCommandByReceipt.keys().next().value;
+  const trialRecordByReceipt = new Map<string, TrialVerificationRecord>();
+
+  const recordTrialVerification = (record: TrialVerificationRecord) => {
+    if (!record.receipt || !record.command) return;
+    trialRecordByReceipt.delete(record.receipt);
+    trialRecordByReceipt.set(record.receipt, record);
+    while (trialRecordByReceipt.size > MAX_TRIAL_RECORDS) {
+      const oldest = trialRecordByReceipt.keys().next().value;
       if (!oldest) break;
-      verifiedTrialCommandByReceipt.delete(oldest);
+      trialRecordByReceipt.delete(oldest);
+    }
+    try {
+      pi.appendEntry(TRIAL_EVIDENCE_ENTRY_TYPE, record);
+    } catch {
+      // Session persistence may be stubbed in isolated unit tests.
     }
   };
 
   pi.on("session_shutdown", async () => {
-    verifiedTrialCommandByReceipt.clear();
+    trialRecordByReceipt.clear();
     if (navigationLayerRegistered) {
       removeEditorLayer(pi, "subagents");
       navigationLayerRegistered = false;
@@ -2062,9 +2084,27 @@ export default function (
             : exitCode !== undefined || cmdIsError
               ? "failed"
               : "unknown";
-        if (verifiedEvidence?.outcome === "passed") {
-          recordVerifiedTrialReceipt(prep.receipt, trimmedCmd);
-        }
+        const trialRecord: TrialVerificationRecord = {
+          receipt: prep.receipt,
+          subagentId: params.id,
+          generation: resolved.generation,
+          command: trimmedCmd,
+          status: verificationStatus,
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          durationMs,
+          ...(verifiedEvidence?.counts
+            ? { counts: verifiedEvidence.counts }
+            : {}),
+          failingCases: verifiedEvidence?.failingCases.slice(0, 3) ?? [],
+          touchedFileCount: prep.touchedPaths.length,
+          sideEffectCount: sideEffects.length,
+          recordedAt: Date.now(),
+        };
+        recordTrialVerification(trialRecord);
+        const compareSection = formatTrialComparison(
+          trialRecordByReceipt.values(),
+          trimmedCmd,
+        );
         const trimmedOut = cmdOutputText.trim();
         let projectedTrialOut = trimmedOut;
         let trialTruncated = false;
@@ -2140,7 +2180,7 @@ export default function (
           content: [
             {
               type: "text",
-              text: `Counterfactual trial [${verificationStatus.toUpperCase()}] for ${params.id} (gen ${resolved.generation}) · exit=${exitCode ?? "unknown"} · ${durationMs}ms · ${prep.touchedPaths.length} file(s) (${prep.touchedPaths.join(", ")}), ${prep.selectedHunks.length} hunk(s).\nReceipt: ${prep.receipt}${anomalyNote}${sideNote}${warnNote}${applyHint}${outputSection}`,
+              text: `Counterfactual trial [${verificationStatus.toUpperCase()}] for ${params.id} (gen ${resolved.generation}) · exit=${exitCode ?? "unknown"} · ${durationMs}ms · ${prep.touchedPaths.length} file(s) (${prep.touchedPaths.join(", ")}), ${prep.selectedHunks.length} hunk(s).\nReceipt: ${prep.receipt}${anomalyNote}${sideNote}${warnNote}${compareSection}${applyHint}${outputSection}`,
             },
           ],
           details: {
@@ -2153,6 +2193,12 @@ export default function (
               command: trimmedCmd,
               ...(exitCode !== undefined ? { exitCode } : {}),
               durationMs,
+              ...(verifiedEvidence?.counts
+                ? { counts: verifiedEvidence.counts }
+                : {}),
+              ...(verifiedEvidence?.failingCases.length
+                ? { failingCases: verifiedEvidence.failingCases.slice(0, 5) }
+                : {}),
             },
             baseTree: prep.baseTreeSha,
             mergedTree: prep.mergedTreeSha,
@@ -2293,14 +2339,20 @@ export default function (
         const verb = applied.dryRun
           ? "Preflight 3-way check passed (dry_run=true, 0 files modified)"
           : "Applied 3-way fused changes";
-        const verifiedTrialCommand =
-          !applied.dryRun &&
-          params.expect !== undefined &&
-          (params.target === undefined || params.target === "parent")
-            ? verifiedTrialCommandByReceipt.get(params.expect.trim())
-            : undefined;
+        const verifiedTrialRecord = resolveVerifiedTrialForApply(
+          trialRecordByReceipt,
+          {
+            dryRun: applied.dryRun,
+            expect: params.expect,
+            target: params.target,
+          },
+        );
+        const verifiedTrialCommand = verifiedTrialRecord?.command;
+        const casCountNote = verifiedTrialRecord?.counts
+          ? `, ${verifiedTrialRecord.counts.passed} passed/${verifiedTrialRecord.counts.failed} failed`
+          : "";
         const casNote = verifiedTrialCommand
-          ? ` (CAS-verified in trial via \`${verifiedTrialCommand}\`)`
+          ? ` (CAS-verified in trial via \`${verifiedTrialCommand}\`${casCountNote}, ${verifiedTrialRecord!.durationMs}ms)`
           : "";
         return {
           content: [
@@ -2320,6 +2372,18 @@ export default function (
             touchedPaths: applied.touchedPaths,
             selectedHunks: applied.selectedHunks,
             ...(verifiedTrialCommand ? { verifiedTrialCommand } : {}),
+            ...(verifiedTrialRecord
+              ? {
+                  verifiedTrialEvidence: {
+                    command: verifiedTrialRecord.command,
+                    status: verifiedTrialRecord.status,
+                    durationMs: verifiedTrialRecord.durationMs,
+                    ...(verifiedTrialRecord.counts
+                      ? { counts: verifiedTrialRecord.counts }
+                      : {}),
+                  },
+                }
+              : {}),
           },
         };
       }

@@ -812,3 +812,167 @@ test("wave E: Racy-Git same-second dirty snapshot immunity, sequential sibling C
     await fs.rm(artifactRoot, { recursive: true, force: true });
   }
 });
+
+test("wave J2: trial evidence restores across session branches, compares multi-candidate trials, and gates CAS apply fail-closed", async () => {
+  const {
+    formatTrialComparison,
+    resolveVerifiedTrialForApply,
+    restoreTrialRecordsFromBranch,
+    TRIAL_EVIDENCE_ENTRY_TYPE,
+  } = await import("../../../extensions/subagents/src/trial-evidence.ts");
+
+  const records = new Map();
+  restoreTrialRecordsFromBranch(
+    [
+      { type: "custom", customType: "other", data: { receipt: "r-ignored" } },
+      {
+        type: "custom",
+        customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+        data: {
+          receipt: "r-bad-status",
+          subagentId: "sa-bad",
+          generation: 1,
+          command: "pytest -q",
+          status: "forged-status",
+        },
+      },
+      {
+        type: "custom",
+        customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+        data: {
+          receipt: "r-a-fail",
+          subagentId: "sa-1",
+          generation: 1,
+          command: "pytest -q",
+          status: "failed",
+          exitCode: 1,
+          durationMs: 840,
+          counts: { passed: 4, failed: 1, skipped: 0 },
+          failingCases: ["tests/test_auth.py::test_refresh"],
+          touchedFileCount: 2,
+          sideEffectCount: 1,
+          recordedAt: 1000,
+        },
+      },
+      {
+        type: "custom",
+        customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+        data: {
+          receipt: "r-b-pass",
+          subagentId: "sa-2",
+          generation: 1,
+          command: "pytest -q",
+          status: "passed",
+          exitCode: 0,
+          durationMs: 620,
+          counts: { passed: 5, failed: 0, skipped: 0 },
+          failingCases: [],
+          touchedFileCount: 1,
+          sideEffectCount: 0,
+          recordedAt: 2000,
+        },
+      },
+      {
+        type: "custom",
+        customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+        data: {
+          receipt: "r-c-skipped",
+          subagentId: "sa-3",
+          generation: 1,
+          command: "pytest -q",
+          status: "all-skipped",
+          exitCode: 0,
+          durationMs: 210,
+          counts: { passed: 0, failed: 0, skipped: 2 },
+          failingCases: [],
+          touchedFileCount: 1,
+          sideEffectCount: 0,
+          recordedAt: 3000,
+        },
+      },
+      {
+        type: "custom",
+        customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+        data: {
+          receipt: "r-non-verif",
+          subagentId: "sa-4",
+          generation: 1,
+          command: "ls -la",
+          status: "passed",
+          exitCode: 0,
+          durationMs: 12,
+          failingCases: [],
+          touchedFileCount: 1,
+          sideEffectCount: 0,
+          recordedAt: 4000,
+        },
+      },
+    ],
+    records,
+  );
+
+  assert.equal(records.has("r-ignored"), false);
+  assert.equal(records.has("r-bad-status"), false);
+  assert.equal(records.size, 4);
+
+  assert.equal(formatTrialComparison(records.values(), "ls -la"), "");
+
+  const compare = formatTrialComparison(records.values(), "pytest -q");
+  assert.match(compare, /\[trial compare · `pytest -q`\]/);
+  assert.match(
+    compare,
+    /sa-1 \(gen 1\): failed \(4 passed, 1 failed\) \[tests\/test_auth\.py::test_refresh\] · 840ms · 2 file\(s\) · 1 side-effect/,
+  );
+  assert.match(
+    compare,
+    /sa-2 \(gen 1\): passed \(5 passed, 0 failed\) · 620ms · 1 file\(s\)/,
+  );
+  assert.match(
+    compare,
+    /sa-3 \(gen 1\): all-skipped \(0 passed, 0 failed, 2 skipped\)/,
+  );
+
+  assert.equal(
+    resolveVerifiedTrialForApply(records, {
+      dryRun: false,
+      expect: "r-b-pass",
+    })?.receipt,
+    "r-b-pass",
+  );
+  assert.equal(
+    resolveVerifiedTrialForApply(records, {
+      dryRun: true,
+      expect: "r-b-pass",
+    }),
+    undefined,
+  );
+  assert.equal(
+    resolveVerifiedTrialForApply(records, {
+      dryRun: false,
+      expect: "r-b-pass",
+      target: "sa-1",
+    }),
+    undefined,
+  );
+  assert.equal(
+    resolveVerifiedTrialForApply(records, {
+      dryRun: false,
+      expect: "r-a-fail",
+    }),
+    undefined,
+  );
+  assert.equal(
+    resolveVerifiedTrialForApply(records, {
+      dryRun: false,
+      expect: "r-c-skipped",
+    }),
+    undefined,
+  );
+  assert.equal(
+    resolveVerifiedTrialForApply(records, {
+      dryRun: false,
+      expect: "r-non-verif",
+    }),
+    undefined,
+  );
+});
