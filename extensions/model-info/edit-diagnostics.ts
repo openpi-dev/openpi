@@ -1335,27 +1335,10 @@ function resolveLocalModuleOnDisk(
   }
 
   // Local workspace sub-package directory with its own package.json (e.g. `../../hooks` -> `hooks/package.json`).
+  // Return `pkgJsonReal` directly so the path resolves as valid without triggering false missing-export
+  // alarms when a TS file imports types/interfaces declared in separate `.d.ts` files alongside JS `main`/`module`.
   const pkgJsonReal = checkFile(path.join(baseAbs, "package.json"));
   if (pkgJsonReal) {
-    try {
-      const pkg = JSON.parse(fs.readFileSync(pkgJsonReal, "utf8")) as Record<
-        string,
-        unknown
-      >;
-      for (const field of ["source", "module", "main", "types", "typings"]) {
-        const entry = pkg[field];
-        if (typeof entry !== "string" || entry.trim().length === 0) continue;
-        const entryAbs = path.resolve(baseAbs, entry);
-        const directEntry = checkFile(entryAbs);
-        if (directEntry) return directEntry;
-        for (const candExt of CONTRACT_DISK_EXT_CANDIDATES) {
-          const hit = checkFile(entryAbs + candExt);
-          if (hit) return hit;
-        }
-      }
-    } catch {
-      // Malformed package.json still confirms a local package directory exists.
-    }
     return pkgJsonReal;
   }
   return null;
@@ -1737,6 +1720,7 @@ export function resetChangedSymbolImpactCacheForTests(): void {
 function extractEditedEnclosingSymbols(
   postLines: readonly string[],
   hunks: readonly UnifiedHunkSpan[],
+  isPython: boolean,
 ): string[] {
   const symbols: string[] = [];
   const seen = new Set<string>();
@@ -1745,9 +1729,15 @@ function extractEditedEnclosingSymbols(
       postLines.length - 1,
       Math.max(0, hunk.newStart - 1),
     );
+    const hunkLine = postLines[startIdx] ?? "";
+    const hunkIndent = hunkLine.length - hunkLine.trimStart().length;
     const minIdx = Math.max(0, startIdx - 45);
     for (let i = startIdx; i >= minIdx; i--) {
       const line = postLines[i]!;
+      // Stop scanning upward when we cross a top-level closing brace of a previous sibling function.
+      if (!isPython && i < startIdx && /^\}\s*(?:;)?$/u.test(line)) {
+        break;
+      }
       let matched: string | null = null;
       for (const re of IMPACT_ENCLOSING_PATTERNS) {
         const m = re.exec(line);
@@ -1757,6 +1747,13 @@ function extractEditedEnclosingSymbols(
         }
       }
       if (!matched) continue;
+      if (isPython && i < startIdx) {
+        const declIndent = line.length - line.trimStart().length;
+        // In Python, a sibling function at the same or deeper indent does NOT enclose `startIdx`.
+        if (declIndent >= hunkIndent && hunkLine.trim().length > 0) {
+          break;
+        }
+      }
       const lower = matched.toLowerCase();
       if (
         matched.startsWith("__") ||
@@ -1778,6 +1775,9 @@ function extractEditedEnclosingSymbols(
   return symbols;
 }
 
+const IMPACT_NOISE_PATH_RE =
+  /(?:^|\/)(?:benchmarks?|examples?|docs?|scripts?)\/|\.d\.ts$/iu;
+
 function diagnoseChangedSymbolImpact(
   obs: Turn0SuccessfulMutationObservation,
   relDisplay: string,
@@ -1785,10 +1785,12 @@ function diagnoseChangedSymbolImpact(
   cwd: string,
 ): string | null {
   if (!IMPACT_CODE_EXT_RE.test(relDisplay)) return null;
+  if (relDisplay.endsWith(".d.ts")) return null;
   if (IMPACT_TEST_PATH_RE.test(relDisplay)) return null;
   if (!obs.hunks || obs.hunks.length === 0) return null;
 
-  const symbols = extractEditedEnclosingSymbols(postLines, obs.hunks);
+  const isPython = relDisplay.toLowerCase().endsWith(".py");
+  const symbols = extractEditedEnclosingSymbols(postLines, obs.hunks, isPython);
   if (symbols.length === 0) return null;
 
   let selfRel = relDisplay.replace(/\\/gu, "/").replace(/^\.\//u, "");
@@ -1830,7 +1832,8 @@ function diagnoseChangedSymbolImpact(
           !l.startsWith(".git/") &&
           !l.includes("/node_modules/") &&
           !l.includes("/dist/") &&
-          !l.includes("/build/"),
+          !l.includes("/build/") &&
+          !IMPACT_NOISE_PATH_RE.test(l),
       );
 
     // Record once per session whether or not it crosses thresholds so we don't re-grep repeatedly.
@@ -1840,26 +1843,26 @@ function diagnoseChangedSymbolImpact(
     }
     impactEmittedCache.add(cacheKey);
 
-    if (refs.length === 0 || refs.length > 25) continue;
-
     const testRefs: string[] = [];
     const prodRefs: string[] = [];
     for (const r of refs) {
       if (IMPACT_TEST_PATH_RE.test(r)) testRefs.push(r);
       else prodRefs.push(r);
     }
-    if (prodRefs.length === 0 && testRefs.length === 0) continue;
+    // Fire ONLY for tightly-coupled shared helpers (1-5 cross-file prod callers, <=10 total refs).
+    // High-fanout public APIs (e.g. roc_curve) and test-only targets stay silent to avoid exploration bloat.
+    if (prodRefs.length === 0 || prodRefs.length > 5 || refs.length > 10) {
+      continue;
+    }
 
     const parts: string[] = [];
-    if (prodRefs.length > 0) {
-      const shown = prodRefs.slice(0, 3).join(", ");
-      const more = prodRefs.length > 3 ? ` (+${prodRefs.length - 3})` : "";
-      parts.push(`callers: ${shown}${more}`);
-    }
+    const shownProd = prodRefs.slice(0, 3).join(", ");
+    const moreProd = prodRefs.length > 3 ? ` (+${prodRefs.length - 3})` : "";
+    parts.push(`callers: ${shownProd}${moreProd}`);
     if (testRefs.length > 0) {
-      const shown = testRefs.slice(0, 3).join(", ");
-      const more = testRefs.length > 3 ? ` (+${testRefs.length - 3})` : "";
-      parts.push(`tests: ${shown}${more}`);
+      const shownTest = testRefs.slice(0, 3).join(", ");
+      const moreTest = testRefs.length > 3 ? ` (+${testRefs.length - 3})` : "";
+      parts.push(`tests: ${shownTest}${moreTest}`);
     }
     return `${POST_EDIT_IMPACT_MARKER} edited ${sym} (${selfRel}) — ${parts.join("; ")} (static refs)`;
   }

@@ -1332,17 +1332,24 @@ export function diagnoseShellFailureEnvironment(options: {
 
   const notes: string[] = [];
 
-  // 1. Stale compiled build artifact check
+  const TEST_SOURCE_PATH_RE =
+    /(?:^|\/)(?:tests?|testing|specs?|__tests__|fixtures?)\/|(?:^|\/)test_[^/]+\.py$|\.(?:test|spec)\.[^./]+$|_test\.go$/iu;
+
+  // 1. Stale compiled build artifact check (ignore test-only mutations so editing tests never triggers false rebuild notices)
   if (mutatedAbsPaths.size > 0 && rawOutput) {
     let latestSrcMtime = 0;
     let latestSrcRel = "";
     const mutatedBasenames = new Set<string>();
+    const mutatedSrcAbsPaths: string[] = [];
     for (const abs of mutatedAbsPaths) {
+      const rel = path.relative(cwd, abs).split(path.sep).join("/");
+      if (TEST_SOURCE_PATH_RE.test(rel)) continue;
+      mutatedSrcAbsPaths.push(abs);
       try {
         const st = fs.statSync(abs);
         if (st.mtimeMs > latestSrcMtime) {
           latestSrcMtime = st.mtimeMs;
-          latestSrcRel = path.relative(cwd, abs).split(path.sep).join("/");
+          latestSrcRel = rel;
         }
         mutatedBasenames.add(
           path.basename(abs, path.extname(abs)).toLowerCase(),
@@ -1369,7 +1376,7 @@ export function diagnoseShellFailureEnvironment(options: {
             .basename(candAbs, path.extname(candAbs))
             .toLowerCase();
           const artParentPkg = candRel.split(/\/(?:dist|lib|build|out)\//u)[0];
-          const samePackageMutated = [...mutatedAbsPaths].some((srcAbs) => {
+          const samePackageMutated = mutatedSrcAbsPaths.some((srcAbs) => {
             const srcRel = path.relative(cwd, srcAbs).split(path.sep).join("/");
             return artParentPkg
               ? srcRel.startsWith(`${artParentPkg}/`)
