@@ -139,9 +139,6 @@ function buildCompactBundledSkillsSection(
   return lines.join("\n");
 }
 
-const REQUIREMENT_FALSIFICATION_GUIDELINE =
-  "Before finishing, check the delivered result against the user's requirements. Seek a counterexample your current checks would miss, especially at boundaries or measurable targets. Respect execution restrictions.";
-
 function estimateContentTokens(characters: number) {
   return Math.ceil(characters / CHARS_PER_ESTIMATED_TOKEN);
 }
@@ -388,25 +385,6 @@ export default function modelInfo(pi: ExtensionAPI) {
           event.systemPromptOptions.skills = [];
           event.systemPromptOptions.sections.skills = compactSkills;
         }
-      }
-      // Wave L2: compact requirement-driven falsification cue for parent sessions with mutating/exec tools.
-      const hasParentExecOrEditTools =
-        !Array.isArray(selectedToolsForSkills) ||
-        selectedToolsForSkills.includes("codemode") ||
-        selectedToolsForSkills.includes("bash") ||
-        selectedToolsForSkills.includes("edit") ||
-        selectedToolsForSkills.includes("write");
-      if (
-        !isBoundChildSessionManager(ctx.sessionManager) &&
-        hasParentExecOrEditTools &&
-        Array.isArray(event.systemPromptOptions.promptGuidelines) &&
-        !event.systemPromptOptions.promptGuidelines.includes(
-          REQUIREMENT_FALSIFICATION_GUIDELINE,
-        )
-      ) {
-        event.systemPromptOptions.promptGuidelines.push(
-          REQUIREMENT_FALSIFICATION_GUIDELINE,
-        );
       }
     }
     const selectedTools = event.systemPromptOptions.selectedTools ?? [];

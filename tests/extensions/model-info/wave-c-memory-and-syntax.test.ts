@@ -1986,9 +1986,10 @@ test("wave K: codemode-only skill compaction, nested sensor rollup preserving id
       "codemode-only must compact pure bundled OpenPI skills",
     );
     assert.equal(typeof sysOpts.sections.skills, "string");
-    assert.ok(
-      sysOpts.promptGuidelines.some((g) => /Seek a counterexample/i.test(g)),
-      "wave L2 must append requirement-driven falsification guideline for parent sessions",
+    assert.equal(
+      sysOpts.promptGuidelines.length,
+      0,
+      "must not inject speculative promptGuidelines into parent sessions (reverted after k=3 TB-4.1 ablation)",
     );
 
     // Wave L3: nested codemode failed edits dedup per (parentToolCallId, path) in thrash-sensor
