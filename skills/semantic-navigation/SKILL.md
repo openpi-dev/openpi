@@ -40,7 +40,7 @@ These snapshots bind the opened text and server identity; they do not freeze pro
 
 ## Query blast radius before changing exports or contracts
 
-Before renaming, removing, or changing the signature of an exported function, class, constant, or TypeScript interface/type in a shared JS/TS module, run `operation: "blast_radius"`. This operation uses zero-daemon static AST and barrel module-graph analysis (up to 4 `export *` / named re-export hops, including `./foo.js` -> `./foo.ts` resolution) and requires no language server:
+Before renaming, removing, or changing the signature of an exported function, class, constant, or TypeScript interface/type in a shared JS/TS or Python module, run `operation: "blast_radius"`. This operation uses zero-daemon static AST and barrel/`__init__.py` module-graph analysis (up to 4 `export *` / named re-export hops, including `./foo.js` -> `./foo.ts` and intra-repo Python package resolution) and requires no language server:
 
 ```sh
 node /absolute/path/to/semantic-navigation/scripts/semantic.mjs <<'JSON'

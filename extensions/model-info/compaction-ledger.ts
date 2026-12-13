@@ -358,12 +358,17 @@ export function buildCompactionLedger(options: {
               msg as unknown as {
                 details?: {
                   applied?: unknown;
+                  repoRoot?: unknown;
                   touchedPaths?: unknown;
                   verifiedTrialCommand?: unknown;
                 };
               }
             ).details;
             if (details?.applied !== false) {
+              const applyBaseCwd =
+                typeof details?.repoRoot === "string" && details.repoRoot
+                  ? details.repoRoot
+                  : cwd;
               const touched = Array.isArray(details?.touchedPaths)
                 ? details.touchedPaths.filter(
                     (p): p is string => typeof p === "string" && p.length > 0,
@@ -375,7 +380,7 @@ export function buildCompactionLedger(options: {
                   : [];
               if (touched.length > 0) {
                 for (const p of touched) {
-                  const norm = normalizeRelPath(p, cwd);
+                  const norm = normalizeRelPath(p, applyBaseCwd);
                   if (isCodeOrConfigPath(norm)) {
                     recordMutatedPath(norm, callTurn);
                   }
@@ -386,7 +391,7 @@ export function buildCompactionLedger(options: {
               if (
                 !isSuppressed &&
                 typeof details?.verifiedTrialCommand === "string" &&
-                details.verifiedTrialCommand.trim().length > 0
+                isVerificationCommand(details.verifiedTrialCommand)
               ) {
                 lastVerification = {
                   command: `${singleLine(sanitizeEchoedCommand(details.verifiedTrialCommand), 44)} (trial CAS)`,

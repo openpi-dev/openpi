@@ -46,8 +46,10 @@ import {
 } from "./context-folding.ts";
 import {
   classifySourceSyntax,
+  type PreEditModuleContractSample,
   parseUnifiedPatchHunks,
   type SyntaxCheckResult,
+  samplePreEditModuleContract,
   type Turn0SuccessfulMutationObservation,
 } from "./edit-diagnostics.ts";
 import {
@@ -115,11 +117,14 @@ export default function modelInfo(pi: ExtensionAPI) {
       absPath: string;
       preSyntax: SyntaxCheckResult["kind"];
       preLineCount: number | null;
-    }
+    } & PreEditModuleContractSample
   >();
   const turnPreEditSampledByPath = new Map<
     string,
-    { preSyntax: SyntaxCheckResult["kind"]; preLineCount: number | null }
+    {
+      preSyntax: SyntaxCheckResult["kind"];
+      preLineCount: number | null;
+    } & PreEditModuleContractSample
   >();
   const turnEditCountByPath = new Map<string, number>();
   const turn0LatestMutationByPath = new Map<
@@ -246,7 +251,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         event.systemPromptOptions.sections.docs === undefined
       ) {
         const pkgDir = getPackageDir();
-        event.systemPromptOptions.sections.docs = `For Pi/SDK tasks, read ${pkgDir}/README.md and linked docs under ${pkgDir}/docs.`;
+        event.systemPromptOptions.sections.docs = `For Pi/SDK tasks, read README.md and docs/ under ${pkgDir}.`;
       }
       if (Array.isArray(event.systemPromptOptions.skills)) {
         const triggerPrompt =
@@ -414,6 +419,7 @@ export default function modelInfo(pi: ExtensionAPI) {
                 .replace(/^\uFEFF/u, "")
                 .replace(/\r\n/gu, "\n")
                 .split("\n").length,
+              ...samplePreEditModuleContract(rawPath, absPath, raw, ctx.cwd),
             };
           } else {
             sampled = { preSyntax: "unsupported", preLineCount: null };
@@ -426,8 +432,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       pendingPreEditSnapshots.set(event.toolCallId, {
         rawPath,
         absPath,
-        preSyntax: sampled.preSyntax,
-        preLineCount: sampled.preLineCount,
+        ...sampled,
       });
     }
     return undefined;
@@ -499,6 +504,14 @@ export default function modelInfo(pi: ExtensionAPI) {
         absPath: preEditSnap.absPath,
         preSyntax: preEditSnap.preSyntax,
         preLineCount: preEditSnap.preLineCount,
+        ...(preEditSnap.preExports
+          ? {
+              preExports: preEditSnap.preExports,
+              preCompleteStaticExports: preEditSnap.preCompleteStaticExports,
+              preUnresolvedSpecifiers: preEditSnap.preUnresolvedSpecifiers,
+              preMissingImportedSymbols: preEditSnap.preMissingImportedSymbols,
+            }
+          : {}),
         turnEditCountOnFile: nextTurnCount,
         runEditCountSinceFullRead: nextDrift.editsSinceFullRead,
         cumulativeLineDeltaSinceRead: nextDrift.cumulativeLineDelta,
@@ -517,6 +530,7 @@ export default function modelInfo(pi: ExtensionAPI) {
             applied?: unknown;
             dryRun?: unknown;
             target?: unknown;
+            repoRoot?: unknown;
             touchedPaths?: unknown;
           }
         | undefined;
@@ -527,9 +541,13 @@ export default function modelInfo(pi: ExtensionAPI) {
         (details.target === undefined || details.target === "parent") &&
         Array.isArray(details.touchedPaths)
       ) {
+        const baseDir =
+          typeof details.repoRoot === "string" && details.repoRoot
+            ? details.repoRoot
+            : ctx.cwd;
         for (const tp of details.touchedPaths) {
           if (typeof tp === "string") {
-            fileDriftByAbsPath.delete(path.resolve(ctx.cwd, tp));
+            fileDriftByAbsPath.delete(path.resolve(baseDir, tp));
           }
         }
       }
@@ -653,6 +671,7 @@ export default function modelInfo(pi: ExtensionAPI) {
               applied?: unknown;
               dryRun?: unknown;
               target?: unknown;
+              repoRoot?: unknown;
               touchedPaths?: unknown;
             }
           | undefined;
@@ -663,9 +682,13 @@ export default function modelInfo(pi: ExtensionAPI) {
           (details.target === undefined || details.target === "parent") &&
           Array.isArray(details.touchedPaths)
         ) {
+          const baseDir =
+            typeof details.repoRoot === "string" && details.repoRoot
+              ? details.repoRoot
+              : ctx.cwd;
           for (const tp of details.touchedPaths) {
             if (typeof tp === "string") {
-              overwrittenAbsPaths.add(path.resolve(ctx.cwd, tp));
+              overwrittenAbsPaths.add(path.resolve(baseDir, tp));
             }
           }
         }

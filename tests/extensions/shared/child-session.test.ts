@@ -1,15 +1,14 @@
 import assert from "node:assert/strict";
-import { toolExecutionContext } from "../../support/extension-tool-context.ts";
+import fs from "node:fs";
 import {
   mkdir,
   mkdtemp,
-  realpath,
   readdir,
   readFile,
+  realpath,
   rm,
   writeFile,
 } from "node:fs/promises";
-import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -50,6 +49,7 @@ import {
   resolveStandaloneChildProjectTrust,
   shutdownAndDisposeChildSession,
 } from "../../../extensions/shared/child-session.ts";
+import { toolExecutionContext } from "../../support/extension-tool-context.ts";
 
 async function withTempDir(run: (directory: string) => Promise<void>) {
   const directory = await mkdtemp(path.join(tmpdir(), "pi-child-policy-"));
@@ -1702,7 +1702,15 @@ test("child package snapshot handles canonical and historical package Git source
     assert.deepEqual(child.settingsManager.getGlobalSettings().packages, [
       ...openPiSources.map((source) => ({
         source,
-        extensions: ["-extensions/git-info/index.ts"],
+        extensions: [
+          "-extensions/git-info/index.ts",
+          "-extensions/web-search/index.ts",
+          "-extensions/subagents/index.ts",
+          "-extensions/workflows/index.ts",
+          "-extensions/ask-user/index.ts",
+          "-extensions/setup/index.ts",
+          "-extensions/browser/index.ts",
+        ],
       })),
       ordinarySource,
     ]);

@@ -4,11 +4,13 @@ import * as path from "node:path";
 import { sanitizeTerminalText } from "./terminal-text.ts";
 import {
   captureWorkspaceSnapshotTree,
+  copyIndexPreservingMtime,
   isSensitiveUntrackedPath,
   recordSessionRefGitDir,
   resolveGitCommonDir,
   runGitBufferWithEnv,
   runGitWithEnv,
+  SNAPSHOT_MAX_TRACKED_FILE_BYTES,
   SNAPSHOT_MAX_UNTRACKED_FILE_BYTES,
   WORKTREE_DIR_SEGMENTS,
   type Worktree,
@@ -338,11 +340,13 @@ export function filterUnifiedDiff(
   filter?: {
     readonly paths?: readonly string[];
     readonly hunks?: readonly number[];
+    readonly subdir?: string;
   },
 ): {
   readonly patch: string;
   readonly touchedPaths: readonly string[];
   readonly selectedHunks: readonly number[];
+  readonly sections: readonly ParsedDiffSection[];
 } {
   const sections = parseUnifiedDiff(patch);
   if (sections.length === 0) {
@@ -356,9 +360,30 @@ export function filterUnifiedDiff(
     throw new Error("hunks filter cannot be empty when provided.");
   }
 
+  const availablePaths = new Set<string>();
+  for (const sec of sections) {
+    if (sec.canonicalPath) availablePaths.add(sec.canonicalPath);
+    if (sec.oldPath && sec.oldPath !== "/dev/null")
+      availablePaths.add(sec.oldPath);
+    if (sec.newPath && sec.newPath !== "/dev/null")
+      availablePaths.add(sec.newPath);
+  }
+
+  const normSubdir = filter?.subdir ? normalizeFilterPath(filter.subdir) : "";
+  const resolveRequestedPath = (rawReq: string): string => {
+    const clean = normalizeFilterPath(rawReq);
+    if (!clean) return "";
+    if (availablePaths.has(clean)) return clean;
+    if (normSubdir) {
+      const prefixed = `${normSubdir}/${clean}`;
+      if (availablePaths.has(prefixed)) return prefixed;
+    }
+    return clean;
+  };
+
   const pathSet =
     filter?.paths && filter.paths.length > 0
-      ? new Set(filter.paths.map(normalizeFilterPath).filter(Boolean))
+      ? new Set(filter.paths.map(resolveRequestedPath).filter(Boolean))
       : undefined;
   if (filter?.paths !== undefined && (!pathSet || pathSet.size === 0)) {
     throw new Error("paths filter contained no valid file paths.");
@@ -369,14 +394,6 @@ export function filterUnifiedDiff(
       : undefined;
 
   if (pathSet) {
-    const availablePaths = new Set<string>();
-    for (const sec of sections) {
-      if (sec.canonicalPath) availablePaths.add(sec.canonicalPath);
-      if (sec.oldPath && sec.oldPath !== "/dev/null")
-        availablePaths.add(sec.oldPath);
-      if (sec.newPath && sec.newPath !== "/dev/null")
-        availablePaths.add(sec.newPath);
-    }
     const missing = [...pathSet].filter((req) => !availablePaths.has(req));
     if (missing.length > 0) {
       throw new Error(
@@ -410,12 +427,14 @@ export function filterUnifiedDiff(
       patch,
       touchedPaths: [...touched],
       selectedHunks: allHunks,
+      sections,
     };
   }
 
   const outLines: string[] = [];
   const touched = new Set<string>();
   const selectedHunks: number[] = [];
+  const keptSections: ParsedDiffSection[] = [];
 
   for (const sec of sections) {
     if (
@@ -428,6 +447,7 @@ export function filterUnifiedDiff(
     }
 
     if (!hunkSet) {
+      keptSections.push(sec);
       outLines.push(...sec.headerLines);
       for (const h of sec.hunks) {
         selectedHunks.push(h.globalIndex);
@@ -449,6 +469,7 @@ export function filterUnifiedDiff(
       );
     }
 
+    keptSections.push({ ...sec, hunks: matchingHunks });
     outLines.push(...sec.headerLines);
     let cumulativeDelta = 0;
     for (const h of matchingHunks) {
@@ -475,6 +496,7 @@ export function filterUnifiedDiff(
     patch: `${outLines.join("\n")}\n`,
     touchedPaths: [...touched],
     selectedHunks,
+    sections: keptSections,
   };
 }
 
@@ -681,7 +703,7 @@ export async function sealGenerationHandoff(options: {
   let childTreeSha = "";
   try {
     if (wtIndexPath && fs.existsSync(wtIndexPath)) {
-      fs.copyFileSync(wtIndexPath, tmpIdx);
+      copyIndexPreservingMtime(wtIndexPath, tmpIdx);
     }
     const env = {
       ...process.env,
@@ -692,13 +714,87 @@ export async function sealGenerationHandoff(options: {
     if (trackedAdded.code !== 0) return undefined;
     if (approvedUntracked.length > 0) {
       const untrackedAdded = await git(
-        ["update-index", "--add", "-z", "--stdin"],
+        ["update-index", "--add", "--replace", "-z", "--stdin"],
         wtPath,
         env,
         `${approvedUntracked.join("\0")}\0`,
       );
       if (untrackedAdded.code !== 0) return undefined;
     }
+
+    // Security audit of staged index entries vs baseSha: block `git add -f .env`,
+    // oversized blobs, or escaping symlinks (`mode 120000`) staged directly by child commands!
+    const stagedDiff = await git(
+      ["diff-index", "--cached", "-z", "--name-status", baseSha],
+      wtPath,
+      env,
+    );
+    if (stagedDiff.code === 0 && stagedDiff.stdout) {
+      const sTokens = stagedDiff.stdout.split("\0");
+      const toRemoveFromIdx: string[] = [];
+      const toResetToBase: string[] = [];
+      let si = 0;
+      while (si < sTokens.length - 1) {
+        const statusTok = sTokens[si++] ?? "";
+        if (!statusTok) continue;
+        const code = statusTok[0] ?? "";
+        let checkPath = sTokens[si++] ?? "";
+        if (code === "R" || code === "C") {
+          checkPath = sTokens[si++] ?? checkPath;
+        }
+        if (!checkPath || code === "D") continue;
+        const safeDisp = sanitizeTerminalText(checkPath);
+        let violation: string | undefined;
+        if (code === "A" && isSensitiveUntrackedPath(checkPath)) {
+          violation = "secret-pattern";
+        } else {
+          try {
+            const abs = path.resolve(wtPath, checkPath);
+            if (abs !== wtPath && !abs.startsWith(`${wtPath}${path.sep}`)) {
+              violation = "outside-root";
+            } else {
+              const st = fs.lstatSync(abs, { throwIfNoEntry: false });
+              if (st?.isSymbolicLink()) {
+                const linkTarget = path.resolve(
+                  path.dirname(abs),
+                  fs.readlinkSync(abs),
+                );
+                if (
+                  linkTarget !== wtPath &&
+                  !linkTarget.startsWith(`${wtPath}${path.sep}`)
+                ) {
+                  violation = "escaping-symlink";
+                }
+              } else if (
+                st?.isFile() &&
+                st.size > SNAPSHOT_MAX_TRACKED_FILE_BYTES
+              ) {
+                violation = "oversized";
+              }
+            }
+          } catch {
+            violation = "unreadable";
+          }
+        }
+        if (violation) {
+          untrackedSkipped.push(`${safeDisp} (${violation})`);
+          if (code === "A") toRemoveFromIdx.push(checkPath);
+          else toResetToBase.push(checkPath);
+        }
+      }
+      if (toRemoveFromIdx.length > 0) {
+        await git(
+          ["update-index", "--force-remove", "-z", "--stdin"],
+          wtPath,
+          env,
+          `${toRemoveFromIdx.join("\0")}\0`,
+        );
+      }
+      for (const resetPath of toResetToBase) {
+        await git(["reset", "-q", baseSha, "--", resetPath], wtPath, env);
+      }
+    }
+
     const treeRes = await git(["write-tree"], wtPath, env);
     if (treeRes.code !== 0 || !firstLine(treeRes.stdout)) return undefined;
     childTreeSha = firstLine(treeRes.stdout);
@@ -768,13 +864,13 @@ export async function sealGenerationHandoff(options: {
     options.childSessionId?.slice(0, 16) || options.subagentId || "child";
   const idSlug = worktreeSlug(rawIdentity, "sa", 24);
   recordSessionRefGitDir(options.sessionScope, commonDir);
-  await git([
-    "update-ref",
-    `refs/openpi/handoffs/${scopeSlug}/${idSlug}-g${options.generation}`,
-    commitSha,
-  ]);
 
-  const [numstatRes, nameStatusRes, patchBufRes] = await Promise.all([
+  const [, numstatRes, nameStatusRes, patchBufRes] = await Promise.all([
+    git([
+      "update-ref",
+      `refs/openpi/handoffs/${scopeSlug}/${idSlug}-g${options.generation}`,
+      commitSha,
+    ]),
     git([
       "diff",
       "--no-ext-diff",
@@ -793,6 +889,7 @@ export async function sealGenerationHandoff(options: {
       "--src-prefix=a/",
       "--dst-prefix=b/",
       "--name-status",
+      "-z",
       baseSha,
       childTreeSha,
       "--",
@@ -841,21 +938,44 @@ export async function sealGenerationHandoff(options: {
     );
   }
 
-  const statusLines = nameStatusRes.stdout.split("\n").filter(Boolean);
+  const nsTokens = nameStatusRes.stdout.split("\0");
   const files: string[] = [];
   const rawChangedPaths: string[] = [];
-  for (const line of statusLines) {
-    const parts = line.split("\t");
-    const status = sanitizeTerminalText(parts[0] ?? "M");
-    const rawPath = (parts[parts.length - 1] ?? "").replace(/\\/g, "/").trim();
-    if (rawPath) rawChangedPaths.push(rawPath);
-    const displayPath = sanitizeTerminalText(parts[parts.length - 1] ?? "");
-    const delta = numstatByPath.get(displayPath);
-    files.push(
-      delta
-        ? `${status} ${displayPath} (${delta})`
-        : `${status} ${displayPath}`,
-    );
+  const humanNameStatusLines: string[] = [];
+  let nsi = 0;
+  let changedFileCount = 0;
+  while (nsi < nsTokens.length - 1) {
+    const rawStatus = nsTokens[nsi++] ?? "";
+    if (!rawStatus) continue;
+    changedFileCount += 1;
+    const status = sanitizeTerminalText(rawStatus);
+    if (rawStatus.startsWith("R") || rawStatus.startsWith("C")) {
+      const oldP = (nsTokens[nsi++] ?? "").replace(/\\/g, "/").trim();
+      const newP = (nsTokens[nsi++] ?? "").replace(/\\/g, "/").trim();
+      if (oldP) rawChangedPaths.push(oldP);
+      if (newP && newP !== oldP) rawChangedPaths.push(newP);
+      const displayPath = sanitizeTerminalText(newP || oldP);
+      const delta = numstatByPath.get(displayPath);
+      files.push(
+        delta
+          ? `${status} ${displayPath} (${delta})`
+          : `${status} ${displayPath}`,
+      );
+      humanNameStatusLines.push(
+        `${status}\t${sanitizeTerminalText(oldP)}\t${displayPath}`,
+      );
+    } else {
+      const p = (nsTokens[nsi++] ?? "").replace(/\\/g, "/").trim();
+      if (p) rawChangedPaths.push(p);
+      const displayPath = sanitizeTerminalText(p);
+      const delta = numstatByPath.get(displayPath);
+      files.push(
+        delta
+          ? `${status} ${displayPath} (${delta})`
+          : `${status} ${displayPath}`,
+      );
+      humanNameStatusLines.push(`${status}\t${displayPath}`);
+    }
   }
 
   let patchTruncated =
@@ -892,11 +1012,11 @@ export async function sealGenerationHandoff(options: {
     mode,
     baseSha,
     commitSha,
-    changedFiles: statusLines.length,
+    changedFiles: changedFileCount,
     insertions,
     deletions,
     files: files.slice(0, 32),
-    nameStatus: sanitizeTerminalText(nameStatusRes.stdout.trim()),
+    nameStatus: humanNameStatusLines.join("\n"),
     numstat: sanitizeTerminalText(numstatRes.stdout.trim()),
     hunksIndex,
     untrackedSkipped,
@@ -915,7 +1035,7 @@ export async function sealGenerationHandoff(options: {
     mode,
     baseSha,
     commitSha,
-    changedFiles: statusLines.length,
+    changedFiles: changedFileCount,
     insertions,
     deletions,
     totalHunks: hunksIndex.length,
@@ -1025,6 +1145,7 @@ export type ApplyHandoffResult =
   | {
       readonly ok: true;
       readonly dryRun: boolean;
+      readonly repoRoot?: string;
       readonly touchedPaths: readonly string[];
       readonly selectedHunks: readonly number[];
     }
@@ -1127,6 +1248,161 @@ function validateNoSymlinkTraversal(
   return { ok: true };
 }
 
+function validatePatchSymlinkSafety(
+  targetRoot: string,
+  sections: readonly ParsedDiffSection[],
+  touchedPaths: readonly string[],
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  for (const sec of sections) {
+    const createsSymlink = sec.headerLines.some(
+      (l) =>
+        /^new (?:file )?mode 120000\b/u.test(l) ||
+        /^index [0-9a-f]+\.\.[0-9a-f]+ 120000\b/u.test(l),
+    );
+    if (!createsSymlink) continue;
+    const linkRel =
+      sec.newPath !== "/dev/null" ? sec.newPath : sec.canonicalPath;
+    if (sec.isBinary || sec.hunks.length !== 1) {
+      return {
+        ok: false,
+        reason: `Refusing unverified or binary symbolic link patch entry: ${linkRel}`,
+      };
+    }
+    const addedLines = sec.hunks[0]!.bodyLines.filter((l) => l.startsWith("+"));
+    if (addedLines.length !== 1) {
+      return {
+        ok: false,
+        reason: `Refusing multi-line symbolic link target in patch: ${linkRel}`,
+      };
+    }
+    const linkTargetRaw = addedLines[0]!.slice(1);
+    const linkAbs = path.resolve(targetRoot, linkRel);
+    const resolvedTarget = path.resolve(path.dirname(linkAbs), linkTargetRaw);
+    if (
+      resolvedTarget !== targetRoot &&
+      !resolvedTarget.startsWith(`${targetRoot}${path.sep}`)
+    ) {
+      return {
+        ok: false,
+        reason: `Refusing patch symbolic link escaping repository root: ${linkRel} -> ${linkTargetRaw}`,
+      };
+    }
+    const prefix = `${linkRel.replace(/\/+$/u, "")}/`;
+    if (touchedPaths.some((tp) => tp.startsWith(prefix))) {
+      return {
+        ok: false,
+        reason: `Refusing patch that traverses newly created symbolic link directory "${linkRel}".`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+const VERIFIED_MERGED_TREE_CACHE_MAX = 128;
+const verifiedMergedTreeCache = new Map<string, string>();
+
+function makeMergedTreeCacheKey(options: {
+  readonly baseTreeSha: string;
+  readonly artifactDigest: string;
+  readonly touchedPaths: readonly string[];
+  readonly selectedHunks: readonly number[];
+}): string {
+  return [
+    options.baseTreeSha,
+    options.artifactDigest,
+    [...options.touchedPaths].sort().join("\0"),
+    [...options.selectedHunks].sort((a, b) => a - b).join(","),
+  ].join("|");
+}
+
+function rememberVerifiedMergedTree(key: string, mergedTreeSha: string) {
+  if (!key || !mergedTreeSha) return;
+  verifiedMergedTreeCache.delete(key);
+  verifiedMergedTreeCache.set(key, mergedTreeSha);
+  while (verifiedMergedTreeCache.size > VERIFIED_MERGED_TREE_CACHE_MAX) {
+    const oldest = verifiedMergedTreeCache.keys().next().value;
+    if (!oldest) break;
+    verifiedMergedTreeCache.delete(oldest);
+  }
+}
+
+async function localizeConflictingHunks(options: {
+  readonly fullPatchText: string;
+  readonly candidateHunks: readonly number[];
+  readonly seedIndexPath: string;
+  readonly scratchDir: string;
+  readonly targetRoot: string;
+}): Promise<string> {
+  const {
+    fullPatchText,
+    candidateHunks,
+    seedIndexPath,
+    scratchDir,
+    targetRoot,
+  } = options;
+  if (candidateHunks.length < 2 || candidateHunks.length > 24) return "";
+  if (!fs.existsSync(seedIndexPath)) return "";
+
+  const conflicting: number[] = [];
+  const clean: number[] = [];
+  const probeIdx = path.join(
+    scratchDir,
+    `.tmp-hunk-probe-${randomBytes(5).toString("hex")}.idx`,
+  );
+  const probePatch = path.join(
+    scratchDir,
+    `.tmp-hunk-probe-${randomBytes(5).toString("hex")}.patch`,
+  );
+  try {
+    for (const hId of candidateHunks) {
+      let single: ReturnType<typeof filterUnifiedDiff>;
+      try {
+        single = filterUnifiedDiff(fullPatchText, { hunks: [hId] });
+      } catch {
+        continue;
+      }
+      copyIndexPreservingMtime(seedIndexPath, probeIdx);
+      fs.writeFileSync(probePatch, single.patch, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      const probeEnv = {
+        ...process.env,
+        GIT_INDEX_FILE: probeIdx,
+        GIT_LITERAL_PATHSPECS: "1",
+      };
+      const res = await runGitWithEnv(
+        ["apply", "-p1", "--cached", "--3way", probePatch],
+        targetRoot,
+        { env: probeEnv, timeoutMs: 1_500 },
+      );
+      if (res.code !== 0) {
+        conflicting.push(hId);
+        continue;
+      }
+      const unmerged = await runGitWithEnv(["ls-files", "-u"], targetRoot, {
+        env: probeEnv,
+        timeoutMs: 1_500,
+      });
+      if (unmerged.code === 0 && unmerged.stdout.trim().length === 0) {
+        clean.push(hId);
+      } else {
+        conflicting.push(hId);
+      }
+    }
+  } finally {
+    for (const p of [probeIdx, probePatch]) {
+      try {
+        fs.rmSync(p, { force: true });
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+  }
+  if (conflicting.length === 0 && clean.length === 0) return "";
+  return `\n[Hunk localization: conflicting hunks [${conflicting.join(", ")}]; clean integrable hunks [${clean.join(", ")}]]`;
+}
+
 export interface ExpectTrialBinding {
   readonly receipt: string;
   readonly parentSessionId: string;
@@ -1174,20 +1450,6 @@ export async function prepareCounterfactualTrial(options: {
   readonly signal?: AbortSignal;
 }): Promise<CounterfactualTrialPrepResult> {
   options.signal?.throwIfAborted();
-  let filtered: ReturnType<typeof filterUnifiedDiff>;
-  try {
-    filtered = filterUnifiedDiff(options.patchText, {
-      paths: options.paths,
-      hunks: options.hunks,
-    });
-  } catch (error) {
-    return {
-      ok: false,
-      merge: "error",
-      reason: error instanceof Error ? error.message : String(error),
-    };
-  }
-
   const topRes = await runGitWithEnv(
     ["rev-parse", "--show-toplevel"],
     options.targetCwd,
@@ -1200,6 +1462,36 @@ export async function prepareCounterfactualTrial(options: {
     };
   }
   const targetRoot = fs.realpathSync.native(firstLine(topRes.stdout));
+  let targetSubdir: string | undefined;
+  try {
+    const realTargetCwd = fs.realpathSync.native(options.targetCwd);
+    const relSub = path.relative(targetRoot, realTargetCwd);
+    if (
+      relSub &&
+      relSub !== "." &&
+      !relSub.startsWith("..") &&
+      !path.isAbsolute(relSub)
+    ) {
+      targetSubdir = relSub;
+    }
+  } catch {
+    targetSubdir = undefined;
+  }
+
+  let filtered: ReturnType<typeof filterUnifiedDiff>;
+  try {
+    filtered = filterUnifiedDiff(options.patchText, {
+      paths: options.paths,
+      hunks: options.hunks,
+      subdir: targetSubdir,
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      merge: "error",
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
 
   return withTargetApplyLock(targetRoot, async () => {
     options.signal?.throwIfAborted();
@@ -1213,6 +1505,19 @@ export async function prepareCounterfactualTrial(options: {
           touchedPaths: filtered.touchedPaths,
         };
       }
+    }
+    const patchSymCheck = validatePatchSymlinkSafety(
+      targetRoot,
+      filtered.sections,
+      filtered.touchedPaths,
+    );
+    if (!patchSymCheck.ok) {
+      return {
+        ok: false,
+        merge: "error",
+        reason: patchSymCheck.reason,
+        touchedPaths: filtered.touchedPaths,
+      };
     }
 
     const captured = await captureWorkspaceSnapshotTree({
@@ -1244,73 +1549,115 @@ export async function prepareCounterfactualTrial(options: {
         GIT_INDEX_FILE: tmpIdx,
         GIT_LITERAL_PATHSPECS: "1",
       };
-      const applied = await runGitWithEnv(
-        ["apply", "-p1", "--cached", "--3way", tmpPatchPath],
-        targetRoot,
-        { env: trialEnv },
+      const seedCopyForProbe = path.join(
+        captured.worktreesDir,
+        `.tmp-trial-seed-${randomBytes(5).toString("hex")}.idx`,
       );
-      if (applied.code !== 0) {
-        return {
-          ok: false,
-          merge: "conflict",
-          reason:
-            "3-way trial merge detected a conflict against current parent workspace (0 files modified).",
-          conflicts: (applied.stderr || applied.stdout).trim().slice(0, 2048),
-          touchedPaths: filtered.touchedPaths,
-        };
+      if (
+        filtered.selectedHunks.length >= 2 &&
+        filtered.selectedHunks.length <= 24 &&
+        fs.existsSync(tmpIdx)
+      ) {
+        copyIndexPreservingMtime(tmpIdx, seedCopyForProbe);
       }
-      const unmerged = await runGitWithEnv(["ls-files", "-u"], targetRoot, {
-        env: trialEnv,
-      });
-      if (unmerged.code !== 0 || unmerged.stdout.trim().length > 0) {
-        return {
-          ok: false,
-          merge: "conflict",
-          reason:
-            "3-way trial merge left unmerged index stages against current parent workspace.",
-          conflicts: unmerged.stdout.trim().slice(0, 2048),
+      try {
+        const applied = await runGitWithEnv(
+          ["apply", "-p1", "--cached", "--3way", tmpPatchPath],
+          targetRoot,
+          { env: trialEnv },
+        );
+        if (applied.code !== 0) {
+          const hunkHint = await localizeConflictingHunks({
+            fullPatchText: options.patchText,
+            candidateHunks: filtered.selectedHunks,
+            seedIndexPath: seedCopyForProbe,
+            scratchDir: captured.worktreesDir,
+            targetRoot,
+          });
+          return {
+            ok: false,
+            merge: "conflict",
+            reason:
+              "3-way trial merge detected a conflict against current parent workspace (0 files modified).",
+            conflicts: `${(applied.stderr || applied.stdout).trim().slice(0, 1800)}${hunkHint}`,
+            touchedPaths: filtered.touchedPaths,
+          };
+        }
+        const written = await runGitWithEnv(["write-tree"], targetRoot, {
+          env: trialEnv,
+        });
+        if (written.code !== 0 || !firstLine(written.stdout)) {
+          const unmerged = await runGitWithEnv(["ls-files", "-u"], targetRoot, {
+            env: trialEnv,
+          });
+          if (unmerged.code === 0 && unmerged.stdout.trim().length > 0) {
+            const hunkHint = await localizeConflictingHunks({
+              fullPatchText: options.patchText,
+              candidateHunks: filtered.selectedHunks,
+              seedIndexPath: seedCopyForProbe,
+              scratchDir: captured.worktreesDir,
+              targetRoot,
+            });
+            return {
+              ok: false,
+              merge: "conflict",
+              reason:
+                "3-way trial merge left unmerged index stages against current parent workspace.",
+              conflicts: `${unmerged.stdout.trim().slice(0, 1800)}${hunkHint}`,
+              touchedPaths: filtered.touchedPaths,
+            };
+          }
+          return {
+            ok: false,
+            merge: "error",
+            reason:
+              firstLine(written.stderr) ||
+              "git write-tree failed after trial merge",
+            touchedPaths: filtered.touchedPaths,
+          };
+        }
+        const mergedTreeSha = firstLine(written.stdout);
+        rememberVerifiedMergedTree(
+          makeMergedTreeCacheKey({
+            baseTreeSha: captured.treeSha,
+            artifactDigest: options.artifactDigest,
+            touchedPaths: filtered.touchedPaths,
+            selectedHunks: filtered.selectedHunks,
+          }),
+          mergedTreeSha,
+        );
+        const receipt = computeTrialReceipt({
+          parentSessionId: options.parentSessionId,
+          targetRoot,
+          subagentId: options.subagentId,
+          generation: options.generation,
+          artifactDigest: options.artifactDigest,
           touchedPaths: filtered.touchedPaths,
-        };
-      }
-      const written = await runGitWithEnv(["write-tree"], targetRoot, {
-        env: trialEnv,
-      });
-      if (written.code !== 0 || !firstLine(written.stdout)) {
+          selectedHunks: filtered.selectedHunks,
+          baseTreeSha: captured.treeSha,
+          mergedTreeSha,
+          preimages,
+        });
         return {
-          ok: false,
-          merge: "error",
-          reason:
-            firstLine(written.stderr) ||
-            "git write-tree failed after trial merge",
+          ok: true,
+          merge: "clean",
+          repoRoot: targetRoot,
+          worktreesDir: captured.worktreesDir,
+          headSha: captured.headSha,
+          ...(captured.subdir ? { subdir: captured.subdir } : {}),
+          baseTreeSha: captured.treeSha,
+          mergedTreeSha,
           touchedPaths: filtered.touchedPaths,
+          selectedHunks: filtered.selectedHunks,
+          receipt,
         };
+      } finally {
+        try {
+          fs.rmSync(seedCopyForProbe, { force: true });
+        } catch {
+          // Best-effort cleanup
+        }
       }
-      const mergedTreeSha = firstLine(written.stdout);
-      const receipt = computeTrialReceipt({
-        parentSessionId: options.parentSessionId,
-        targetRoot,
-        subagentId: options.subagentId,
-        generation: options.generation,
-        artifactDigest: options.artifactDigest,
-        touchedPaths: filtered.touchedPaths,
-        selectedHunks: filtered.selectedHunks,
-        baseTreeSha: captured.treeSha,
-        mergedTreeSha,
-        preimages,
-      });
-      return {
-        ok: true,
-        merge: "clean",
-        repoRoot: targetRoot,
-        worktreesDir: captured.worktreesDir,
-        headSha: captured.headSha,
-        ...(captured.subdir ? { subdir: captured.subdir } : {}),
-        baseTreeSha: captured.treeSha,
-        mergedTreeSha,
-        touchedPaths: filtered.touchedPaths,
-        selectedHunks: filtered.selectedHunks,
-        receipt,
-      };
     } finally {
       for (const p of [tmpIdx, tmpPatchPath]) {
         try {
@@ -1333,19 +1680,6 @@ export async function applyWorkspaceHandoff(options: {
   readonly signal?: AbortSignal;
 }): Promise<ApplyHandoffResult> {
   options.signal?.throwIfAborted();
-  let filtered: ReturnType<typeof filterUnifiedDiff>;
-  try {
-    filtered = filterUnifiedDiff(options.patchText, {
-      paths: options.paths,
-      hunks: options.hunks,
-    });
-  } catch (error) {
-    return {
-      ok: false,
-      reason: error instanceof Error ? error.message : String(error),
-    };
-  }
-
   const commonDir = await resolveGitCommonDir(options.targetCwd);
   if (!commonDir) {
     return {
@@ -1369,6 +1703,35 @@ export async function applyWorkspaceHandoff(options: {
     idxRes.code === 0 && firstLine(idxRes.stdout)
       ? path.resolve(options.targetCwd, firstLine(idxRes.stdout))
       : path.join(commonDir, "index");
+  let targetSubdir: string | undefined;
+  try {
+    const realTargetCwd = fs.realpathSync.native(options.targetCwd);
+    const relSub = path.relative(targetRoot, realTargetCwd);
+    if (
+      relSub &&
+      relSub !== "." &&
+      !relSub.startsWith("..") &&
+      !path.isAbsolute(relSub)
+    ) {
+      targetSubdir = relSub;
+    }
+  } catch {
+    targetSubdir = undefined;
+  }
+
+  let filtered: ReturnType<typeof filterUnifiedDiff>;
+  try {
+    filtered = filterUnifiedDiff(options.patchText, {
+      paths: options.paths,
+      hunks: options.hunks,
+      subdir: targetSubdir,
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
 
   return withTargetApplyLock(targetRoot, async () => {
     options.signal?.throwIfAborted();
@@ -1382,6 +1745,18 @@ export async function applyWorkspaceHandoff(options: {
         };
       }
     }
+    const patchSymCheck = validatePatchSymlinkSafety(
+      targetRoot,
+      filtered.sections,
+      filtered.touchedPaths,
+    );
+    if (!patchSymCheck.ok) {
+      return {
+        ok: false,
+        reason: patchSymCheck.reason,
+        touchedPaths: filtered.touchedPaths,
+      };
+    }
 
     const scratchDir = path.join(commonDir, ...WORKTREE_DIR_SEGMENTS);
     fs.mkdirSync(scratchDir, { recursive: true });
@@ -1392,7 +1767,7 @@ export async function applyWorkspaceHandoff(options: {
 
     try {
       if (fs.existsSync(targetIndexPath)) {
-        fs.copyFileSync(targetIndexPath, tmpSeedIdx);
+        copyIndexPreservingMtime(targetIndexPath, tmpSeedIdx);
       }
       fs.writeFileSync(tmpPatchPath, filtered.patch, {
         encoding: "utf8",
@@ -1457,7 +1832,7 @@ export async function applyWorkspaceHandoff(options: {
         }
 
         if (fs.existsSync(tmpSeedIdx)) {
-          fs.copyFileSync(tmpSeedIdx, tmpDryIdx);
+          copyIndexPreservingMtime(tmpSeedIdx, tmpDryIdx);
         }
         const dryEnv = {
           ...process.env,
@@ -1471,14 +1846,34 @@ export async function applyWorkspaceHandoff(options: {
           targetRoot,
           { env: dryEnv },
         );
-        if (preflight.code !== 0) {
+        const dryUnmerged =
+          preflight.code === 0
+            ? await runGitWithEnv(["ls-files", "-u"], targetRoot, {
+                env: dryEnv,
+              })
+            : undefined;
+        if (
+          preflight.code !== 0 ||
+          !dryUnmerged ||
+          dryUnmerged.code !== 0 ||
+          dryUnmerged.stdout.trim().length > 0
+        ) {
+          const hunkHint = await localizeConflictingHunks({
+            fullPatchText: options.patchText,
+            candidateHunks: filtered.selectedHunks,
+            seedIndexPath: tmpSeedIdx,
+            scratchDir,
+            targetRoot,
+          });
+          const rawConflict =
+            preflight.code !== 0
+              ? preflight.stderr || preflight.stdout
+              : (dryUnmerged?.stdout ?? "");
           return {
             ok: false,
             reason:
               "3-way patch preflight detected a merge conflict (0 files modified).",
-            conflicts: (preflight.stderr || preflight.stdout)
-              .trim()
-              .slice(0, 2048),
+            conflicts: `${rawConflict.trim().slice(0, 1800)}${hunkHint}`,
             touchedPaths: filtered.touchedPaths,
           };
         }
@@ -1500,34 +1895,45 @@ export async function applyWorkspaceHandoff(options: {
         }
         const casIdx = snapNow.tempIndexPath!;
         try {
+          // CRITICAL: Seed Phase 2's working-tree index (`tmpSeedIdx`) from the exact
+          // pre-merge snapshot index (`casIdx`) BEFORE `casApply` mutates or deletes `casIdx`!
+          if (fs.existsSync(casIdx)) {
+            copyIndexPreservingMtime(casIdx, tmpSeedIdx);
+          }
           const preimagesNow = hashTargetPreimages(
             targetRoot,
             filtered.touchedPaths,
           );
-          const casEnv = {
-            ...process.env,
-            GIT_INDEX_FILE: casIdx,
-            GIT_LITERAL_PATHSPECS: "1",
-          };
-          const casApply = await runGitWithEnv(
-            ["apply", "-p1", "--cached", "--3way", tmpPatchPath],
-            targetRoot,
-            { env: casEnv },
-          );
-          const casUnmerged =
-            casApply.code === 0
-              ? await runGitWithEnv(["ls-files", "-u"], targetRoot, {
-                  env: casEnv,
-                })
-              : undefined;
-          const casTree =
-            casApply.code === 0 &&
-            casUnmerged?.code === 0 &&
-            casUnmerged.stdout.trim().length === 0
-              ? await runGitWithEnv(["write-tree"], targetRoot, { env: casEnv })
-              : undefined;
-          const mergedTreeNow =
-            casTree && casTree.code === 0 ? firstLine(casTree.stdout) : "";
+          const cacheKey = makeMergedTreeCacheKey({
+            baseTreeSha: snapNow.treeSha,
+            artifactDigest: options.expect.artifactDigest,
+            touchedPaths: filtered.touchedPaths,
+            selectedHunks: filtered.selectedHunks,
+          });
+          let mergedTreeNow = verifiedMergedTreeCache.get(cacheKey) ?? "";
+          if (!mergedTreeNow) {
+            const casEnv = {
+              ...process.env,
+              GIT_INDEX_FILE: casIdx,
+              GIT_LITERAL_PATHSPECS: "1",
+            };
+            const casApply = await runGitWithEnv(
+              ["apply", "-p1", "--cached", "--3way", tmpPatchPath],
+              targetRoot,
+              { env: casEnv },
+            );
+            const casTree =
+              casApply.code === 0
+                ? await runGitWithEnv(["write-tree"], targetRoot, {
+                    env: casEnv,
+                  })
+                : undefined;
+            mergedTreeNow =
+              casTree && casTree.code === 0 ? firstLine(casTree.stdout) : "";
+            if (mergedTreeNow) {
+              rememberVerifiedMergedTree(cacheKey, mergedTreeNow);
+            }
+          }
           const actualReceipt = mergedTreeNow
             ? computeTrialReceipt({
                 parentSessionId: options.expect.parentSessionId,
@@ -1567,6 +1973,7 @@ export async function applyWorkspaceHandoff(options: {
         return {
           ok: true,
           dryRun: true,
+          repoRoot: targetRoot,
           touchedPaths: filtered.touchedPaths,
           selectedHunks: filtered.selectedHunks,
         };
@@ -1578,6 +1985,7 @@ export async function applyWorkspaceHandoff(options: {
       const preimages = new Map<
         string,
         | { readonly kind: "absent" }
+        | { readonly kind: "symlink"; readonly target: string }
         | {
             readonly kind: "file";
             readonly data: Buffer;
@@ -1587,7 +1995,12 @@ export async function applyWorkspaceHandoff(options: {
       for (const rel of filtered.touchedPaths) {
         const abs = path.resolve(targetRoot, rel);
         const st = fs.lstatSync(abs, { throwIfNoEntry: false });
-        if (st?.isFile()) {
+        if (st?.isSymbolicLink()) {
+          preimages.set(abs, {
+            kind: "symlink",
+            target: fs.readlinkSync(abs),
+          });
+        } else if (st?.isFile()) {
           preimages.set(abs, {
             kind: "file",
             data: fs.readFileSync(abs),
@@ -1611,6 +2024,10 @@ export async function applyWorkspaceHandoff(options: {
           try {
             if (pre.kind === "absent") {
               fs.rmSync(abs, { force: true });
+            } else if (pre.kind === "symlink") {
+              fs.rmSync(abs, { force: true });
+              fs.mkdirSync(path.dirname(abs), { recursive: true });
+              fs.symlinkSync(pre.target, abs);
             } else {
               fs.mkdirSync(path.dirname(abs), { recursive: true });
               fs.writeFileSync(abs, pre.data, { mode: pre.mode });
@@ -1633,6 +2050,7 @@ export async function applyWorkspaceHandoff(options: {
       return {
         ok: true,
         dryRun: false,
+        repoRoot: targetRoot,
         touchedPaths: filtered.touchedPaths,
         selectedHunks: filtered.selectedHunks,
       };

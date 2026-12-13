@@ -60,6 +60,15 @@ export function stripAnsi(text: string): string {
 
 export function classifyVerificationKind(command: string): VerificationKind {
   const clean = command.trim();
+  // Explicit test-runner tokens win over compound `tsc && vitest` / `eslint && pytest`
+  // so zero-test and all-skipped invariants are never bypassed on compound test runs!
+  if (
+    /\b(?:vitest|jest|pytest|py\.test|mocha|playwright)\b|\bnode\s+(?:[^\n]*\s)?--test\b|\bpython(?:3)?\s+-m\s+(?:pytest|unittest)\b|\b(?:bun|npm|pnpm|yarn|cargo|go|make)\s+(?:run\s+)?test(?::\S+)?(?=\s|$)/iu.test(
+      clean,
+    )
+  ) {
+    return "test";
+  }
   if (
     /\b(?:tsc|mypy|pyright|typecheck)\b|\bcargo\s+check\b|\bgo\s+vet\b/iu.test(
       clean,
@@ -152,15 +161,15 @@ function parseTestCountsAndCases(cleanText: string): {
       continue;
     }
 
-    // 2. Node `node --test` TAP / spec summary lines
+    // 2. Node `node --test` TAP / spec summary lines (accumulate across multi-group invocations!)
     const nodeSummary =
       /^(?:#|ℹ)\s+(tests|pass|fail|skipped|todo)\s+(\d+)$/u.exec(line);
     if (nodeSummary) {
       const key = nodeSummary[1]!;
       const val = Number(nodeSummary[2]);
-      if (key === "tests") nodeTests = val;
-      else if (key === "pass") nodePass = val;
-      else if (key === "fail") nodeFail = val;
+      if (key === "tests") nodeTests = (nodeTests ?? 0) + val;
+      else if (key === "pass") nodePass = (nodePass ?? 0) + val;
+      else if (key === "fail") nodeFail = (nodeFail ?? 0) + val;
       else if (key === "skipped" || key === "todo") nodeSkip += val;
       continue;
     }
@@ -268,14 +277,15 @@ function parseTestCountsAndCases(cleanText: string): {
     }
 
     // 9. Individual case extraction (TAP, Node/Vitest/Jest/Bun/Pytest/Cargo/Go)
-    const tapFail = /^not ok\s+\d+\s*(?:-\s*)?(.+)$/u.exec(line);
+    const tapFail = /^not ok\s+\d+\s*(?:-\s*)?(.*)$/u.exec(line);
     if (tapFail) {
-      if (/#\s*(?:SKIP|TODO)\b/iu.test(tapFail[1]!)) {
+      const desc = tapFail[1] ?? "";
+      if (/#\s*(?:SKIP|TODO)\b/iu.test(desc)) {
         tapSkipCount += 1;
       } else {
         tapFailCount += 1;
         const name = normalizeCaseName(
-          tapFail[1]!.replace(/\s+#\s*(?:SKIP|TODO).*$/iu, ""),
+          desc.replace(/\s+#\s*(?:SKIP|TODO).*$/iu, ""),
         );
         if (name && failingSet.size < 512) {
           failingSet.add(name);
@@ -283,13 +293,14 @@ function parseTestCountsAndCases(cleanText: string): {
       }
       continue;
     }
-    const tapPass = /^ok\s+\d+\s*(?:-\s*)?(.+)$/u.exec(line);
+    const tapPass = /^ok\s+\d+\s*(?:-\s*)?(.*)$/u.exec(line);
     if (tapPass) {
-      if (/#\s*(?:SKIP|TODO)\b/iu.test(tapPass[1]!)) {
+      const desc = tapPass[1] ?? "";
+      if (/#\s*(?:SKIP|TODO)\b/iu.test(desc)) {
         tapSkipCount += 1;
       } else {
         tapPassCount += 1;
-        const name = normalizeCaseName(tapPass[1]!);
+        const name = normalizeCaseName(desc);
         if (name && passingSet.size < 512) passingSet.add(name);
       }
       continue;
@@ -386,7 +397,10 @@ function parseTestCountsAndCases(cleanText: string): {
   const sawZeroBanner =
     EXPLICIT_ZERO_TESTS_RE.test(cleanText) ||
     (goNoTestPackages > 0 && goOkPackages === 0 && goFailPackages === 0) ||
-    (nodeTests === 0 && (nodePass ?? 0) === 0 && (nodeFail ?? 0) === 0);
+    (nodeTests === 0 &&
+      (nodePass ?? 0) === 0 &&
+      (nodeFail ?? 0) === 0 &&
+      nodeSkip === 0);
 
   return {
     ...(sawCounts

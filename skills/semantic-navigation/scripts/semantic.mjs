@@ -39,7 +39,7 @@ const help = {
   blast_radius: {
     operation: "blast_radius",
     root: "absolute project directory",
-    target: "JS/TS module within root",
+    target: "JS/TS or Python module within root",
     maxFiles: "optional integer 1..3000; default 1500",
   },
   limits: {
@@ -602,6 +602,11 @@ const BLAST_SKIP_DIRS = new Set([
   ".pi",
   ".venv",
   "venv",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  ".tox",
 ]);
 const BLAST_SOURCE_EXTS = [
   ".ts",
@@ -612,14 +617,16 @@ const BLAST_SOURCE_EXTS = [
   ".jsx",
   ".cjs",
   ".cts",
+  ".py",
 ];
+const BLAST_JS_SOURCE_EXTS = BLAST_SOURCE_EXTS.filter((ext) => ext !== ".py");
 const BLAST_JS_FALLBACK_MAP = {
   ".js": [".ts", ".tsx", ".js", ".jsx"],
   ".mjs": [".mts", ".mjs"],
   ".cjs": [".cts", ".cjs"],
 };
 const BLAST_LIMITATION =
-  "Static relative ESM/CJS module-graph lower bound within root (up to 4 barrel re-export hops). Path aliases, computed/dynamic specifiers, external packages, and ambient globals are not resolved.";
+  "Static intra-root JS/TS (ESM/CJS) and Python module-graph lower bound (up to 4 barrel/__init__.py re-export hops). Path aliases, computed/dynamic specifiers, external packages, and ambient globals are not resolved.";
 
 function stripTsQuiet(code, sourceUrl) {
   const fn = nodeModule.stripTypeScriptTypes;
@@ -1032,9 +1039,9 @@ function analyzeModuleSource(rawText, relPath) {
     }
   }
 
-  // TypeScript type/interface/enum declaration & type-import/JSX supplement on comment-blanked text.
+  // TypeScript type/interface/enum/namespace declaration & type-import/JSX supplement on comment-blanked text.
   const tsTypeExportRe =
-    /(?:^|\n)\s*export\s+(?:declare\s+)?(?:(interface|type|enum)\s+([A-Za-z_$][\w$]*)|(const\s+enum|(?:abstract\s+)?class|function|const|let|var)\s+([A-Za-z_$][\w$]*))/gu;
+    /(?:^|\n)\s*export\s+(?:declare\s+)?(?:(interface|type|enum)\s+([A-Za-z_$][\w$]*)|(const\s+enum|namespace|(?:abstract\s+)?class|function|const|let|var)\s+([A-Za-z_$][\w$]*))/gu;
   for (const m of clean.matchAll(tsTypeExportRe)) {
     const kind = m[1] ? (m[1] === "enum" ? "value" : "type") : "value";
     const name = m[2] ?? m[4];
@@ -1185,8 +1192,314 @@ function analyzeModuleSource(rawText, relPath) {
   };
 }
 
-function resolveRelativeModule(fromRealFile, specifier, knownFiles) {
-  if (typeof specifier !== "string" || (!specifier.startsWith("./") && !specifier.startsWith("../"))) {
+function blankPythonCommentsAndStringsPreserveLines(src, preserveStringLiterals = false) {
+  const chars = Array.from(src);
+  const n = chars.length;
+  let i = 0;
+  while (i < n) {
+    const ch = chars[i];
+    if (ch === "#") {
+      while (i < n && chars[i] !== "\n") {
+        if (chars[i] !== "\r") chars[i] = " ";
+        i += 1;
+      }
+      continue;
+    }
+    if (
+      (ch === '"' || ch === "'") &&
+      chars[i + 1] === ch &&
+      chars[i + 2] === ch
+    ) {
+      const q = ch;
+      chars[i] = " ";
+      chars[i + 1] = " ";
+      chars[i + 2] = " ";
+      i += 3;
+      while (
+        i < n &&
+        !(chars[i] === q && chars[i + 1] === q && chars[i + 2] === q)
+      ) {
+        if (chars[i] === "\\") {
+          if (chars[i] !== "\n" && chars[i] !== "\r") chars[i] = " ";
+          if (i + 1 < n && chars[i + 1] !== "\n" && chars[i + 1] !== "\r") {
+            chars[i + 1] = " ";
+            i += 2;
+            continue;
+          }
+        }
+        if (chars[i] !== "\n" && chars[i] !== "\r") chars[i] = " ";
+        i += 1;
+      }
+      if (i < n) {
+        chars[i] = " ";
+        if (i + 1 < n) chars[i + 1] = " ";
+        if (i + 2 < n) chars[i + 2] = " ";
+        i += 3;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i += 1;
+      while (i < n && chars[i] !== q && chars[i] !== "\n") {
+        if (chars[i] === "\\") {
+          if (!preserveStringLiterals) {
+            chars[i] = " ";
+            if (i + 1 < n && chars[i + 1] !== "\n" && chars[i + 1] !== "\r") {
+              chars[i + 1] = " ";
+            }
+          }
+          i += 2;
+          continue;
+        }
+        if (!preserveStringLiterals && chars[i] !== "\r") chars[i] = " ";
+        i += 1;
+      }
+      if (i < n && chars[i] === q) i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  return chars.join("");
+}
+
+function analyzePythonModuleSource(rawText, relPath) {
+  const text = rawText.replace(/^\uFEFF/u, "");
+  const cleanWithStrings = blankPythonCommentsAndStringsPreserveLines(text, true);
+  const clean = blankPythonCommentsAndStringsPreserveLines(text, false);
+  const lineStarts = buildLineStarts(clean);
+  const isInitPy = /(?:^|\/)__init__\.py$/iu.test(relPath);
+  const exportsMap = new Map();
+  const imports = [];
+  const reExports = [];
+  const hasDynamicImport = /\b(?:__import__|importlib\.import_module)\s*\(/u.test(clean);
+
+  let explicitAll = null;
+  const allMatch = /(?:^|\n)__all__\s*(?::[^\n=]+)?=\s*(?:\[([^\]]*)\]|\(([^)]*)\))/u.exec(
+    cleanWithStrings,
+  );
+  if (allMatch) {
+    explicitAll = new Set();
+    const body = allMatch[1] ?? allMatch[2] ?? "";
+    for (const sm of body.matchAll(/["']([A-Za-z_]\w*)["']/gu)) {
+      explicitAll.add(sm[1]);
+    }
+  }
+
+  const addExport = (name, line, column = 1, force = false) => {
+    if (!name) return;
+    if (!force) {
+      if (explicitAll ? !explicitAll.has(name) : name.startsWith("_")) return;
+    }
+    if (!exportsMap.has(name)) {
+      exportsMap.set(name, { name, kind: "value", line, column });
+    }
+  };
+
+  for (const m of clean.matchAll(/(?:^|\n)(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/gu)) {
+    const idx = m.index + m[0].lastIndexOf(m[1]);
+    const loc = offsetToLoc(lineStarts, idx);
+    addExport(m[1], loc.line, loc.column);
+  }
+  for (const m of clean.matchAll(/(?:^|\n)class\s+([A-Za-z_]\w*)\b/gu)) {
+    const idx = m.index + m[0].lastIndexOf(m[1]);
+    const loc = offsetToLoc(lineStarts, idx);
+    addExport(m[1], loc.line, loc.column);
+  }
+  for (const m of clean.matchAll(/(?:^|\n)([A-Za-z_]\w*)\s*(?::[^=\n]+)?=(?!=)/gu)) {
+    const name = m[1];
+    if (name === "__all__") continue;
+    const idx = m.index + m[0].indexOf(name);
+    const loc = offsetToLoc(lineStarts, idx);
+    addExport(name, loc.line, loc.column);
+  }
+
+  const parsePyImportBindings = (clause, baseLine) => {
+    const out = [];
+    for (const rawPart of clause.replace(/[()\\]/gu, " ").split(",")) {
+      const part = rawPart.trim();
+      if (!part) continue;
+      if (part === "*") {
+        out.push({ imported: "*", local: "*", kind: "value", line: baseLine });
+        continue;
+      }
+      const asMatch = /^([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)$/u.exec(part);
+      if (asMatch) {
+        out.push({
+          imported: asMatch[1],
+          local: asMatch[2],
+          kind: "value",
+          line: baseLine,
+        });
+      } else if (/^[A-Za-z_]\w*$/u.test(part)) {
+        out.push({
+          imported: part,
+          local: part,
+          kind: "value",
+          line: baseLine,
+        });
+      }
+    }
+    return out;
+  };
+
+  const findIdentifierUsageLines = (
+    localName,
+    declStartLine,
+    _kind = "value",
+    declEndLine = declStartLine,
+  ) => {
+    if (!localName || localName === "*") return [];
+    const escaped = localName.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    const re = new RegExp(`\\b${escaped}\\b`, "gu");
+    const lines = new Set();
+    for (const match of clean.matchAll(re)) {
+      const ln = offsetToLoc(lineStarts, match.index).line;
+      if (ln < declStartLine || ln > declEndLine) lines.add(ln);
+      if (lines.size >= 20) break;
+    }
+    return [...lines].sort((a, b) => a - b);
+  };
+
+  const fromImportRe =
+    /(?:^|\n)([ \t]*)from\s+(\.*)\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)?\s+import\s+(\([\s\S]*?\)|\*|[^\n#;]+(?:\s*\\\r?\n[^\n#;]+)*)/gu;
+  for (const m of clean.matchAll(fromImportRe)) {
+    const indent = m[1] ?? "";
+    const dots = (m[2] ?? "").length;
+    const modPath = m[3] ?? "";
+    if (dots === 0 && !modPath) continue;
+    const loc = offsetToLoc(lineStarts, m.index + m[0].indexOf("from"));
+    const endLoc = offsetToLoc(lineStarts, m.index + m[0].length);
+    const bindings = parsePyImportBindings(m[4] ?? "", loc.line);
+    if (bindings.length === 0) continue;
+    const spec = dots > 0 ? `pyrel:${dots}:${modPath}` : `pyabs:${modPath}`;
+
+    const isTopLevel = indent.length === 0;
+    const reExportedLocals = new Set();
+    let isStarBarrelReExport = false;
+    if (isTopLevel && (isInitPy || explicitAll !== null)) {
+      const hasStar = bindings.some((b) => b.imported === "*");
+      if (hasStar && isInitPy) {
+        isStarBarrelReExport = true;
+        reExports.push({ specifier: spec, line: loc.line, star: true, mappings: [] });
+      } else {
+        const mappings = [];
+        for (const b of bindings) {
+          if (b.imported === "*") continue;
+          const exposed = isInitPy
+            ? explicitAll === null || explicitAll.has(b.local)
+            : explicitAll !== null && explicitAll.has(b.local);
+          if (exposed && (explicitAll !== null || !b.local.startsWith("_"))) {
+            reExportedLocals.add(b.local);
+            mappings.push({ imported: b.imported, exported: b.local, kind: "value" });
+            addExport(b.local, loc.line, loc.column, true);
+          }
+        }
+        if (mappings.length > 0) {
+          reExports.push({ specifier: spec, line: loc.line, star: false, mappings });
+        }
+      }
+    }
+
+    const consumerBindings = isStarBarrelReExport
+      ? []
+      : bindings.filter(
+          (b) =>
+            !reExportedLocals.has(b.local) ||
+            findIdentifierUsageLines(b.local, loc.line, "value", endLoc.line)
+              .length > 0,
+        );
+    if (consumerBindings.length > 0) {
+      imports.push({
+        specifier: spec,
+        line: loc.line,
+        endLine: endLoc.line,
+        bindings: consumerBindings,
+      });
+    }
+
+    // Also emit candidate submodule import edges (`from pkg import submodule as s`)
+    for (const b of consumerBindings) {
+      if (b.imported === "*") continue;
+      const subMod = modPath ? `${modPath}.${b.imported}` : b.imported;
+      const subSpec = dots > 0 ? `pyrel:${dots}:${subMod}` : `pyabs:${subMod}`;
+      imports.push({
+        specifier: subSpec,
+        line: loc.line,
+        endLine: endLoc.line,
+        bindings: [{ imported: "*", local: b.local, kind: "value", line: loc.line }],
+        submoduleCandidate: true,
+      });
+    }
+  }
+
+  const plainImportRe =
+    /(?:^|\n)[ \t]*import\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\s+as\s+[A-Za-z_]\w*)?(?:\s*,\s*[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\s+as\s+[A-Za-z_]\w*)?)*)/gu;
+  for (const m of clean.matchAll(plainImportRe)) {
+    const loc = offsetToLoc(lineStarts, m.index + m[0].indexOf("import"));
+    for (const rawPart of (m[1] ?? "").split(",")) {
+      const part = rawPart.trim();
+      if (!part) continue;
+      const asMatch = /^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s+as\s+([A-Za-z_]\w*)$/u.exec(part);
+      const modPath = asMatch ? asMatch[1] : part;
+      const local = asMatch ? asMatch[2] : modPath.split(".")[0];
+      imports.push({
+        specifier: `pyabs:${modPath}`,
+        line: loc.line,
+        endLine: loc.line,
+        bindings: [{ imported: "*", local, kind: "value", line: loc.line }],
+      });
+    }
+  }
+
+  return {
+    exports: [...exportsMap.values()].sort((a, b) => a.line - b.line || a.name.localeCompare(b.name)),
+    imports,
+    reExports,
+    hasDynamicImport,
+    unparsed: false,
+    findIdentifierUsageLines,
+  };
+}
+
+function resolveRelativeModule(fromRealFile, specifier, knownFiles, realRoot = null) {
+  if (typeof specifier !== "string") return null;
+  if (specifier.startsWith("pyrel:") || specifier.startsWith("pyabs:")) {
+    if (!realRoot) return null;
+    if (specifier.startsWith("pyrel:")) {
+      const firstColon = specifier.indexOf(":", 6);
+      if (firstColon < 0) return null;
+      const dots = Number.parseInt(specifier.slice(6, firstColon), 10);
+      const modPath = specifier.slice(firstColon + 1);
+      if (!Number.isInteger(dots) || dots < 1) return null;
+      let baseDir = dirname(fromRealFile);
+      for (let step = 1; step < dots; step += 1) {
+        baseDir = dirname(baseDir);
+      }
+      const relCheck = relative(realRoot, baseDir);
+      if (relCheck.startsWith("..") || isAbsolute(relCheck)) return null;
+      if (!modPath) {
+        const initCand = join(baseDir, "__init__.py");
+        return knownFiles.has(initCand) ? initCand : null;
+      }
+      const segs = modPath.split(".");
+      const fileCand = `${join(baseDir, ...segs)}.py`;
+      if (knownFiles.has(fileCand)) return fileCand;
+      const pkgCand = join(baseDir, ...segs, "__init__.py");
+      return knownFiles.has(pkgCand) ? pkgCand : null;
+    }
+    const modPath = specifier.slice(6);
+    if (!modPath) return null;
+    const segs = modPath.split(".");
+    for (const pyRoot of [realRoot, join(realRoot, "src"), join(realRoot, "lib")]) {
+      const fileCand = `${join(pyRoot, ...segs)}.py`;
+      if (knownFiles.has(fileCand)) return fileCand;
+      const pkgCand = join(pyRoot, ...segs, "__init__.py");
+      if (knownFiles.has(pkgCand)) return pkgCand;
+    }
+    return null;
+  }
+  if (!specifier.startsWith("./") && !specifier.startsWith("../")) {
     return null;
   }
   const cleanSpec = specifier.split(/[?#]/u, 1)[0];
@@ -1201,10 +1514,10 @@ function resolveRelativeModule(fromRealFile, specifier, knownFiles) {
     }
   }
 
-  for (const candidateExt of BLAST_SOURCE_EXTS) {
+  for (const candidateExt of BLAST_JS_SOURCE_EXTS) {
     if (knownFiles.has(baseAbs + candidateExt)) return baseAbs + candidateExt;
   }
-  for (const candidateExt of BLAST_SOURCE_EXTS) {
+  for (const candidateExt of BLAST_JS_SOURCE_EXTS) {
     const idxCandidate = join(baseAbs, `index${candidateExt}`);
     if (knownFiles.has(idxCandidate)) return idxCandidate;
   }
@@ -1214,7 +1527,8 @@ function resolveRelativeModule(fromRealFile, specifier, knownFiles) {
 function isTestConsumerPath(relPosixPath) {
   return (
     /(?:^|\/)(?:test|tests|__tests__|__mocks__)\//iu.test(relPosixPath) ||
-    /\.(?:test|spec)\.[cm]?[jt]sx?$/iu.test(relPosixPath)
+    /\.(?:test|spec)\.[cm]?[jt]sx?$/iu.test(relPosixPath) ||
+    /(?:^|\/)(?:test_[^/]+\.py|[^/]+_test\.py|conftest\.py)$/iu.test(relPosixPath)
   );
 }
 
@@ -1316,7 +1630,9 @@ async function blastRadius(input) {
     }
     if (raw.includes("\0")) continue;
     const rel = toPosixRel(fileReal);
-    const info = analyzeModuleSource(raw, rel);
+    const info = rel.toLowerCase().endsWith(".py")
+      ? analyzePythonModuleSource(raw, rel)
+      : analyzeModuleSource(raw, rel);
     if (info.unparsed) unparsedFiles += 1;
     if (info.hasDynamicImport) dynamicImportFiles += 1;
     parsedByFile.set(fileReal, info);
@@ -1337,7 +1653,12 @@ async function blastRadius(input) {
     for (const [fileReal, info] of parsedByFile) {
       if (fileReal === targetReal || info.reExports.length === 0) continue;
       for (const reExp of info.reExports) {
-        const resolved = resolveRelativeModule(fileReal, reExp.specifier, parsedByFile);
+        const resolved = resolveRelativeModule(
+          fileReal,
+          reExp.specifier,
+          parsedByFile,
+          realRoot,
+        );
         if (!resolved || !exposedByModule.has(resolved)) continue;
         const upstream = exposedByModule.get(resolved);
         if (upstream.hops >= hop) continue;
@@ -1417,6 +1738,7 @@ async function blastRadius(input) {
         fileReal,
         imp.specifier,
         parsedByFile,
+        realRoot,
       );
       if (!resolved || !exposedByModule.has(resolved)) continue;
       const upstream = exposedByModule.get(resolved);

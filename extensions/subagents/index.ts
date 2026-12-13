@@ -48,7 +48,10 @@ import {
   analyzeVerificationExecution,
   type VerificationOutcome,
 } from "../model-info/verification-evidence.ts";
-import { isVerificationCommand } from "../model-info/verification-guard.ts";
+import {
+  extractToolOutputText,
+  isVerificationCommand,
+} from "../model-info/verification-guard.ts";
 import { restorePlanModeState } from "../plan-mode/persisted-state.ts";
 import {
   createStatusWriter,
@@ -1416,9 +1419,9 @@ export default function (
             worktree.baseSha &&
             worktree.parentHeadSha &&
             worktree.baseSha !== worktree.parentHeadSha
-            ? `Isolated snapshot checkout: parent uncommitted changes are pre-committed at HEAD (${worktree.baseSha.slice(0, 8)}; compare vs parent HEAD via \`git diff ${worktree.parentHeadSha.slice(0, 8)}\`, so \`git status\` starts clean). Edits are auto-sealed on completion; do not \`git reset\` baseline.`
+            ? `Isolated snapshot checkout: parent uncommitted changes are pre-committed at HEAD (${worktree.baseSha.slice(0, 8)}; \`git status\` and \`git diff\` start clean — diff parent HEAD via \`git diff ${worktree.parentHeadSha.slice(0, 8)}\`). Edits are auto-sealed on completion; do not \`git reset\` baseline.`
             : worktree.baseSha
-              ? `Isolated worktree checkout at HEAD (${worktree.baseSha.slice(0, 8)}). Edits are auto-sealed on completion.`
+              ? `Isolated worktree checkout at HEAD (${worktree.baseSha.slice(0, 8)}; working tree starts clean). Edits are auto-sealed on completion.`
               : undefined
           : undefined;
         const appendedSystemPrompts = [
@@ -1974,15 +1977,7 @@ export default function (
                     Number.isFinite(detailsExit)
                   ? detailsExit
                   : undefined;
-            cmdOutputText = Array.isArray(outcome.result.content)
-              ? outcome.result.content
-                  .filter(
-                    (b): b is { type: "text"; text: string } =>
-                      b?.type === "text" && typeof b.text === "string",
-                  )
-                  .map((b) => b.text)
-                  .join("\n")
-              : "";
+            cmdOutputText = extractToolOutputText(outcome.result) ?? "";
           } else {
             // Fallback for direct unit-test execution contexts without `ctx.executeTool`.
             const direct = await new Promise<{
@@ -2067,15 +2062,66 @@ export default function (
             : exitCode !== undefined || cmdIsError
               ? "failed"
               : "unknown";
-        if (verificationStatus === "passed") {
+        if (verifiedEvidence?.outcome === "passed") {
           recordVerifiedTrialReceipt(prep.receipt, trimmedCmd);
         }
-        const boundedOut = truncateHead(cmdOutputText.trim(), {
-          maxBytes: 8_192,
-          maxLines: 120,
-        });
-        const outputSection = boundedOut.content
-          ? `\n\nCommand output:\n${boundedOut.content}${boundedOut.truncated ? "\n[... trial output truncated ...]" : ""}`
+        const trimmedOut = cmdOutputText.trim();
+        let projectedTrialOut = trimmedOut;
+        let trialTruncated = false;
+        if (trimmedOut.length > 0) {
+          const allLines = trimmedOut.split("\n");
+          if (
+            allLines.length > 120 ||
+            Buffer.byteLength(trimmedOut, "utf8") > 8_192
+          ) {
+            trialTruncated = true;
+            const headCount = Math.min(20, allLines.length);
+            const tailStart = Math.max(headCount, allLines.length - 60);
+            const diagMid: string[] = [];
+            const failNeedleRe =
+              /\b(?:error|fail|failed|failing|assertionerror|typeerror|referenceerror|syntaxerror|not\s+ok|panic|exception)\b|^(?:\s*(?:✖|✗|✕|×|FAIL\b|FAILED\b))/iu;
+            let lastIncluded = headCount - 1;
+            for (
+              let li = headCount;
+              li < tailStart && diagMid.length < 40;
+              li++
+            ) {
+              if (!failNeedleRe.test(allLines[li]!)) continue;
+              const hStart = Math.max(headCount, li - 1);
+              const hEnd = Math.min(tailStart - 1, li + 2);
+              if (hStart > lastIncluded + 1) {
+                diagMid.push(
+                  `  [... ${hStart - lastIncluded - 1} passing/intermediate line(s) omitted ...]`,
+                );
+              }
+              for (
+                let hj = Math.max(hStart, lastIncluded + 1);
+                hj <= hEnd && diagMid.length < 40;
+                hj++
+              ) {
+                diagMid.push(allLines[hj]!);
+                lastIncluded = hj;
+              }
+            }
+            if (tailStart > lastIncluded + 1) {
+              diagMid.push(
+                `  [... ${tailStart - lastIncluded - 1} line(s) omitted ...]`,
+              );
+            }
+            const stitched = [
+              ...allLines.slice(0, headCount),
+              ...diagMid,
+              ...allLines.slice(tailStart),
+            ].join("\n");
+            const bounded = truncateHead(stitched, {
+              maxBytes: 8_192,
+              maxLines: 140,
+            });
+            projectedTrialOut = bounded.content;
+          }
+        }
+        const outputSection = projectedTrialOut
+          ? `\n\nCommand output:\n${projectedTrialOut}${trialTruncated ? "\n[... trial output bounded ...]" : ""}`
           : "";
         const anomalyNote = verifiedEvidence?.anomalyNotice
           ? `\n${verifiedEvidence.anomalyNotice}`
@@ -2270,6 +2316,7 @@ export default function (
             target: params.target ?? "parent",
             applied: !applied.dryRun,
             dryRun: applied.dryRun,
+            ...(applied.repoRoot ? { repoRoot: applied.repoRoot } : {}),
             touchedPaths: applied.touchedPaths,
             selectedHunks: applied.selectedHunks,
             ...(verifiedTrialCommand ? { verifiedTrialCommand } : {}),

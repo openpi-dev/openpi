@@ -299,6 +299,75 @@ test("blast_radius traces TS value/type exports across multi-hop barrels (.js->.
       ["tests/pricing.test.ts<-src/core/index.ts"],
     );
 
+    // Python package + __init__.py re-export + pytest consumer blast_radius
+    mkdirSync(join(root, "src", "pypkg"), { recursive: true });
+    writeFileSync(
+      join(root, "src", "pypkg", "rates.py"),
+      [
+        "DEFAULT_BPS = 25",
+        "def compute_fee(amount: int) -> int:",
+        "    return amount * DEFAULT_BPS",
+        "def _private_helper() -> None:",
+        "    pass",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(root, "src", "pypkg", "__init__.py"),
+      ["from .rates import compute_fee, DEFAULT_BPS"].join("\n"),
+    );
+    writeFileSync(
+      join(root, "src", "pypkg", "billing.py"),
+      [
+        "from pypkg import compute_fee as calc_fee",
+        "def bill(total: int) -> int:",
+        "    return total + calc_fee(total)",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(root, "tests", "test_rates.py"),
+      [
+        "from pypkg.rates import compute_fee",
+        "def test_fee():",
+        "    assert compute_fee(10) == 250",
+      ].join("\n"),
+    );
+
+    const pyReport = run({
+      operation: "blast_radius",
+      root,
+      target: "src/pypkg/rates.py",
+    });
+    assert.equal(pyReport.code, 0);
+    assert.equal(pyReport.output.status, "complete");
+    assert.deepEqual(
+      pyReport.output.exports.map((e: { name: string }) => e.name),
+      ["DEFAULT_BPS", "compute_fee"],
+    );
+    assert.deepEqual(
+      pyReport.output.reExportedVia.map(
+        (b: { path: string; hops: number }) => `${b.path}@${b.hops}`,
+      ),
+      ["src/pypkg/__init__.py@1"],
+    );
+    assert.deepEqual(
+      pyReport.output.productionConsumers.map(
+        (c: { path: string; importedVia: string }) =>
+          `${c.path}<-${c.importedVia}`,
+      ),
+      ["src/pypkg/billing.py<-src/pypkg/__init__.py"],
+    );
+    assert.deepEqual(
+      pyReport.output.productionConsumers[0].imports[0].usageLines,
+      [3],
+    );
+    assert.deepEqual(
+      pyReport.output.testConsumers.map(
+        (c: { path: string; importedVia: string }) =>
+          `${c.path}<-${c.importedVia}`,
+      ),
+      ["tests/test_rates.py<-src/pypkg/rates.py"],
+    );
+
     // Out-of-root target & escaping symlink must fail closed with exit code 1.
     writeFileSync(join(outside, "secret.ts"), "export const s = 1;\n");
     symlinkSync(join(outside, "secret.ts"), join(root, "escape.ts"));

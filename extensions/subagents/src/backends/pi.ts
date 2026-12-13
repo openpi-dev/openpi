@@ -701,6 +701,7 @@ const makePiSession = (
             recordChildToolFileObservation({
               ledger: observationLedger,
               checkoutRoot: childCheckoutRoot,
+              toolCwd: task.cwd,
               toolName: event.toolName,
               rawPath: observedRawPath,
             });
@@ -896,26 +897,32 @@ const makePiSession = (
             !activePrompt.lifecycleAborted &&
             task.worktree
           ) {
-            if (task.worktree.baseSha) {
-              activePrompt.handoff = await sealGenerationHandoff({
-                worktree: task.worktree,
-                childSessionId: session.sessionManager.getSessionId?.(),
+            const wt = task.worktree;
+            const [sealedHandoff, checkoutEnd] = await Promise.all([
+              wt.baseSha
+                ? sealGenerationHandoff({
+                    worktree: wt,
+                    childSessionId: session.sessionManager.getSessionId?.(),
+                    generation: activePrompt.generation,
+                    artifactRootDir: getAgentDir(),
+                    sessionScope: task.parent.sessionId,
+                  }).catch(() => undefined)
+                : Promise.resolve(undefined),
+              captureWorkspaceCheckpoint({
+                cwd: wt.path,
                 generation: activePrompt.generation,
-                artifactRootDir: getAgentDir(),
-                sessionScope: task.parent.sessionId,
-              }).catch(() => undefined);
-              if (activePrompt.handoff?.changedPaths) {
-                for (const f of activePrompt.handoff.changedPaths) {
+                extraWatchedPaths: observationLedger.observedDigests.keys(),
+                includeCleanWatchedPaths: true,
+              }).catch(() => undefined),
+            ]);
+            if (sealedHandoff) {
+              activePrompt.handoff = sealedHandoff;
+              if (sealedHandoff.changedPaths) {
+                for (const f of sealedHandoff.changedPaths) {
                   observationLedger.localChangedPaths.add(f);
                 }
               }
             }
-            const checkoutEnd = await captureWorkspaceCheckpoint({
-              cwd: task.worktree.path,
-              generation: activePrompt.generation,
-              extraWatchedPaths: observationLedger.observedDigests.keys(),
-              includeCleanWatchedPaths: true,
-            }).catch(() => undefined);
             if (checkoutEnd) {
               observationLedger.lastCheckoutDigests = checkoutEnd.dirtyDigests;
             }

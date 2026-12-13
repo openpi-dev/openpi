@@ -159,7 +159,10 @@ export function createThrashSensorTracker() {
           : [];
         const verifiedCmd = (details as { verifiedTrialCommand?: unknown })
           .verifiedTrialCommand;
-        if (typeof verifiedCmd === "string" && verifiedCmd.trim().length > 0) {
+        if (
+          typeof verifiedCmd === "string" &&
+          isVerificationCommand(verifiedCmd)
+        ) {
           consecutiveFailedVerifications = 0;
           lastFailedVerificationCmd = undefined;
           lastFailedScopeKey = undefined;

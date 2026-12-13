@@ -126,13 +126,34 @@ export function fingerprintWorkspaceFile(
   }
 }
 
+function findNearestGitRoot(startDir: string): string | null {
+  let cur: string;
+  try {
+    cur = fs.realpathSync.native(startDir);
+  } catch {
+    return null;
+  }
+  for (let depth = 0; depth < 64; depth++) {
+    try {
+      if (fs.existsSync(path.join(cur, ".git"))) return cur;
+    } catch {
+      return null;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
 export function recordChildToolFileObservation(options: {
   readonly ledger: ChildObservationLedger;
   readonly checkoutRoot: string;
+  readonly toolCwd?: string;
   readonly toolName: string;
   readonly rawPath?: string;
 }): void {
-  const { ledger, checkoutRoot, toolName, rawPath } = options;
+  const { ledger, checkoutRoot, toolCwd, toolName, rawPath } = options;
   if (
     toolName === "bash" ||
     toolName === "powershell" ||
@@ -150,7 +171,20 @@ export function recordChildToolFileObservation(options: {
   ) {
     return;
   }
-  const rel = toSafeRepoRelPath(checkoutRoot, rawPath);
+  const effectiveRoot = findNearestGitRoot(checkoutRoot) ?? checkoutRoot;
+  let candidatePath = rawPath;
+  if (toolCwd && toolCwd !== effectiveRoot) {
+    try {
+      const clean = rawPath.replace(/^@+/u, "").trim();
+      if (clean) {
+        const realToolCwd = fs.realpathSync.native(toolCwd);
+        candidatePath = path.resolve(realToolCwd, clean);
+      }
+    } catch {
+      candidatePath = rawPath;
+    }
+  }
+  const rel = toSafeRepoRelPath(effectiveRoot, candidatePath);
   if (!rel) return;
   if (
     !ledger.observedDigests.has(rel) &&
@@ -159,7 +193,7 @@ export function recordChildToolFileObservation(options: {
     ledger.observationPartial = true;
     return;
   }
-  const digest = fingerprintWorkspaceFile(checkoutRoot, rel);
+  const digest = fingerprintWorkspaceFile(effectiveRoot, rel);
   if (digest) {
     ledger.observedDigests.set(rel, digest);
     if (toolName === "edit" || toolName === "write") {

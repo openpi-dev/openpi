@@ -273,8 +273,15 @@ function packageSourceValue(source: PackageSource) {
   return typeof source === "string" ? source : source.source;
 }
 
-const CHILD_DISABLED_OPENPI_EXTENSION =
-  "-extensions/git-info/index.ts" as const;
+export const CHILD_DISABLED_OPENPI_EXTENSIONS = [
+  "-extensions/git-info/index.ts",
+  "-extensions/web-search/index.ts",
+  "-extensions/subagents/index.ts",
+  "-extensions/workflows/index.ts",
+  "-extensions/ask-user/index.ts",
+  "-extensions/setup/index.ts",
+  "-extensions/browser/index.ts",
+] as const;
 
 /**
  * Orchestration skills are parent-only: children get no subagent/workflow
@@ -473,11 +480,13 @@ function openPiPackageSources(
   return sources;
 }
 
-function disablesOpenPiGitInfo(pattern: string) {
+function disablesOpenPiExtensionPattern(
+  pattern: string,
+  disabledPattern: string,
+) {
   return (
     pattern.startsWith("-") &&
-    pattern.slice(1).replace(/^\.\//, "") ===
-      CHILD_DISABLED_OPENPI_EXTENSION.slice(1)
+    pattern.slice(1).replace(/^\.\//, "") === disabledPattern.slice(1)
   );
 }
 
@@ -490,8 +499,14 @@ function disableOpenPiGitInfo(source: PackageSource): PackageSource {
   }
   const configured = typeof source === "string" ? { source } : source;
   const extensions = [...(configured.extensions ?? [])];
-  if (!extensions.some(disablesOpenPiGitInfo)) {
-    extensions.push(CHILD_DISABLED_OPENPI_EXTENSION);
+  for (const disabledPattern of CHILD_DISABLED_OPENPI_EXTENSIONS) {
+    if (
+      !extensions.some((p) =>
+        disablesOpenPiExtensionPattern(p, disabledPattern),
+      )
+    ) {
+      extensions.push(disabledPattern);
+    }
   }
   return { ...configured, extensions };
 }
@@ -832,6 +847,7 @@ export async function createChildResources(options: ChildResourceOptions) {
     cwd: options.cwd,
     agentDir,
     settingsManager,
+    noThemes: true,
     // A child is an SDK session, so it inherits no built-in registry unless
     // this loader passes one (see pi-builtin-extensions.ts). Without it
     // tool_search and codemode are never registered in the child, which is a

@@ -10,6 +10,7 @@ import {
   diagnoseTurnEndPostEdit,
   EDIT_CHAIN_DRIFT_MARKER,
   EDIT_DIAGNOSTIC_MARKER,
+  POST_EDIT_CONTRACT_MARKER,
   POST_EDIT_SYNTAX_MARKER,
   type Turn0SuccessfulMutationObservation,
 } from "./edit-diagnostics.ts";
@@ -128,6 +129,7 @@ const CHARS_PER_ESTIMATED_TOKEN = 4;
 interface ToolCallSignature {
   readonly toolName: string;
   readonly key: string | null;
+  readonly dedupKey: string | null;
   readonly rawCommand?: string;
 }
 
@@ -207,33 +209,56 @@ function normalizeFullReadKey(args: Record<string, unknown>) {
   return `read:${rawPath.trim()}`;
 }
 
+function stableShortArgsKey(record: Record<string, unknown>): string {
+  const entries = Object.entries(record)
+    .filter(([, v]) => v !== undefined && v !== null)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify(entries);
+}
+
 function extractToolCallSignature(
   toolName: string,
   args: unknown,
 ): ToolCallSignature {
   if (!args || typeof args !== "object" || Array.isArray(args)) {
-    return { toolName, key: null };
+    return { toolName, key: null, dedupKey: null };
   }
   const record = args as Record<string, unknown>;
   if (toolName === "bash" || toolName === "powershell") {
+    const key = normalizeCommandKey(record.command, toolName);
     return {
       toolName,
-      key: normalizeCommandKey(record.command, toolName),
+      key,
+      dedupKey: key,
       ...(typeof record.command === "string"
         ? { rawCommand: record.command }
         : {}),
     };
   }
   if (toolName === "codemode") {
+    const key = normalizeCommandKey(record.code, "codemode");
     return {
       toolName,
-      key: normalizeCommandKey(record.code, "codemode"),
+      key,
+      dedupKey: key,
     };
   }
   if (toolName === "read") {
-    return { toolName, key: normalizeFullReadKey(record) };
+    const fullKey = normalizeFullReadKey(record);
+    const rawPath = typeof record.path === "string" ? record.path.trim() : "";
+    const dedupKey = rawPath
+      ? `read:${rawPath}@${record.offset ?? ""}:${record.limit ?? ""}`
+      : null;
+    return { toolName, key: fullKey, dedupKey };
   }
-  return { toolName, key: null };
+  if (toolName === "grep" || toolName === "find" || toolName === "ls") {
+    return {
+      toolName,
+      key: null,
+      dedupKey: `${toolName}:${stableShortArgsKey(record)}`,
+    };
+  }
+  return { toolName, key: null, dedupKey: null };
 }
 
 function extractPureText(content: unknown): string | null {
@@ -559,10 +584,10 @@ export function planTurnEndContextFolding(options: {
     const msg = projected.messages[0]!;
     if (msg.role !== "toolResult") continue;
     const sig = entryCallSignatures[i];
-    if (!sig?.key) continue;
+    if (!sig?.key && !sig?.dedupKey) continue;
 
     if (!currentTurnToolResultIds.has(entryId)) {
-      if (!alreadyEditedTargetIds?.has(entryId)) {
+      if (!alreadyEditedTargetIds?.has(entryId) && sig.dedupKey) {
         const histText = extractPureText(
           (msg as unknown as { content?: unknown }).content,
         );
@@ -576,9 +601,9 @@ export function planTurnEndContextFolding(options: {
           !histText.includes(DEDUPED_OUTPUT_MARKER) &&
           !/\[redacted\b/iu.test(histText)
         ) {
-          const dedupKey = `${sig.key}::${sha256Text(histText)}`;
-          if (!visibleHistoricalIntactByKeyAndHash.has(dedupKey)) {
-            visibleHistoricalIntactByKeyAndHash.set(dedupKey, {
+          const dedupHashKey = `${sig.dedupKey}::${sha256Text(histText)}`;
+          if (!visibleHistoricalIntactByKeyAndHash.has(dedupHashKey)) {
+            visibleHistoricalIntactByKeyAndHash.set(dedupHashKey, {
               index: i,
               entryId,
             });
@@ -587,6 +612,8 @@ export function planTurnEndContextFolding(options: {
       }
       continue;
     }
+
+    if (!sig.key) continue;
 
     if (!msg.isError) {
       if (
@@ -697,19 +724,35 @@ export function planTurnEndContextFolding(options: {
         const sig = entryCallSignatures[i];
         const toolName = msg.toolName ?? sig?.toolName;
 
-        // 3.0a Turn-0 identical `read` deduplication against an intact visible earlier entry!
+        // 3.0a Universal Turn-0 byte-identical deduplication against an intact visible earlier entry!
+        const shellObsForDedup =
+          toolName === "bash" ||
+          toolName === "powershell" ||
+          toolName === "codemode"
+            ? turn0ShellObservations?.get(msg.toolCallId)
+            : undefined;
+        const canTurn0Dedup =
+          toolName === "read" ||
+          toolName === "grep" ||
+          toolName === "find" ||
+          toolName === "ls" ||
+          ((toolName === "bash" ||
+            toolName === "powershell" ||
+            toolName === "codemode") &&
+            !shellObsForDedup?.verificationNotice &&
+            !shellObsForDedup?.rescuedHeadBlock);
         if (
-          sig?.key &&
+          sig?.dedupKey &&
           !msg.isError &&
-          toolName === "read" &&
+          canTurn0Dedup &&
           rawText.length >= MIN_TURN0_DEDUP_CHARS
         ) {
           const anchor = visibleHistoricalIntactByKeyAndHash.get(
-            `${sig.key}::${sha256Text(rawText)}`,
+            `${sig.dedupKey}::${sha256Text(rawText)}`,
           );
           if (anchor && anchor.index < i) {
             pinnedHistoricalIndices.add(anchor.index);
-            const dedupedText = `${DEDUPED_OUTPUT_MARKER}read output · byte-identical (${formatKiB(rawText.length)}) to earlier visible session entry ${anchor.entryId} above; raw output in session entry ${entryId}]`;
+            const dedupedText = `${DEDUPED_OUTPUT_MARKER}${toolName} output · byte-identical (${formatKiB(rawText.length)}) to earlier visible session entry ${anchor.entryId} above; raw output in session entry ${entryId}]`;
             const savedChars = rawText.length - dedupedText.length;
             if (savedChars >= 1_024) {
               turn0Candidates.push({
@@ -832,6 +875,7 @@ export function planTurnEndContextFolding(options: {
           cwd &&
           canReadWorkspaceFiles &&
           !rawText.includes(POST_EDIT_SYNTAX_MARKER) &&
+          !rawText.includes(POST_EDIT_CONTRACT_MARKER) &&
           !rawText.includes(EDIT_CHAIN_DRIFT_MARKER)
         ) {
           const postObs = turn0PostEditMutations?.get(msg.toolCallId);

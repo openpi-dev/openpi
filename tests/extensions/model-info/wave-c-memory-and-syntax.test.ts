@@ -19,8 +19,13 @@ import {
   resolveActiveCompactionLedgerXml,
 } from "../../../extensions/model-info/compaction-ledger.ts";
 import {
+  DEDUPED_OUTPUT_MARKER,
+  planTurnEndContextFolding,
+} from "../../../extensions/model-info/context-folding.ts";
+import {
   classifySourceSyntax,
   EDIT_CHAIN_DRIFT_MARKER,
+  POST_EDIT_CONTRACT_MARKER,
   POST_EDIT_SYNTAX_MARKER,
 } from "../../../extensions/model-info/edit-diagnostics.ts";
 import modelInfo from "../../../extensions/model-info/index.ts";
@@ -401,7 +406,7 @@ test("post-edit turn-end sensor catches valid->broken syntax regressions quietly
   process.on("warning", onWarning);
 
   try {
-    // 1. Direct classifier boundaries: TS enum is valid; JSX/tsconfig are unsupported; zero ExperimentalWarnings.
+    // 1. Direct classifier boundaries: TS enum & TSX are valid; broken TSX is syntax_error; .d.ts/tsconfig are unsupported; zero ExperimentalWarnings.
     assert.deepEqual(
       classifySourceSyntax(
         "src/mode.ts",
@@ -412,7 +417,21 @@ test("post-edit turn-end sensor catches valid->broken syntax regressions quietly
     assert.deepEqual(
       classifySourceSyntax(
         "src/view.tsx",
-        "export function View() { return <div>Hello</div>; }\n",
+        "export function View({ label }: { label: string }) { return <div>{label}</div>; }\n",
+      ),
+      { kind: "valid" },
+    );
+    assert.equal(
+      classifySourceSyntax(
+        "src/broken-view.tsx",
+        "export function View() { return <div></span>; }\n",
+      ).kind,
+      "syntax_error",
+    );
+    assert.deepEqual(
+      classifySourceSyntax(
+        "src/ambient.d.ts",
+        "export interface Ambient { readonly ok: boolean; }\n",
       ),
       { kind: "unsupported" },
     );
@@ -1033,4 +1052,334 @@ test("Wave D: template-aware Turn-0 edge compression (-70%+), post-compaction re
     null,
     "CAS-verified apply must satisfy verification-guard without forcing a redundant parent test turn",
   );
+});
+
+test("wave E: canonical passing-test Turn-0 projection, EOF summary-table protection, universal Turn-0 dedup, and cross-file broken contract diagnostics", async () => {
+  // 1. Verbose Node TAP passing test output (~4.5 KiB) compresses >50% while preserving inline warnings & TAP counts.
+  const tapBlocks: string[] = [
+    "TAP version 13",
+    "(node:41200) [DEP0040] DeprecationWarning: The `punycode` module is deprecated.",
+  ];
+  for (let idx = 1; idx <= 28; idx++) {
+    const title =
+      idx === 14
+        ? `handles syntax_error and failed token edge case #${idx}`
+        : `validates request pipeline invariant and schema normalization case #${idx}`;
+    tapBlocks.push(
+      `# Subtest: ${title}`,
+      `ok ${idx} - ${title}`,
+      "  ---",
+      `  duration_ms: 1.${idx}42`,
+      "  type: 'test'",
+      "  ...",
+    );
+  }
+  tapBlocks.push(
+    "1..28",
+    "# tests 28",
+    "# suites 4",
+    "# pass 28",
+    "# fail 0",
+    "# cancelled 0",
+    "# skipped 0",
+    "# duration_ms 48.21",
+  );
+  const rawTap = tapBlocks.join("\n");
+  assert.ok(rawTap.length > 3_500);
+  const projectedTap = projectTurn0ShellOutput({
+    toolName: "bash",
+    rawText: rawTap,
+    entryId: "tap-entry-1",
+    observation: { isError: false, exitCode: 0 },
+  });
+  assert.ok(
+    projectedTap,
+    "passing TAP output >= 2.5 KiB must project at Turn-0",
+  );
+  assert.ok(
+    projectedTap.projectedText.length < rawTap.length * 0.5,
+    `expected >50% compression, got ${projectedTap.projectedText.length} vs ${rawTap.length}`,
+  );
+  assert.match(projectedTap.projectedText, /DeprecationWarning/);
+  assert.match(projectedTap.projectedText, /# pass 28/);
+  assert.match(projectedTap.projectedText, /# fail 0/);
+
+  // 2. EOF 16-row Markdown summary table is NOT omitted even though 16 >= MIN_REPETITIVE_TEMPLATE_RUN (12).
+  const progressLines = Array.from(
+    { length: 260 },
+    (_, idx) =>
+      `[build-step] compiling shard ${idx + 1}/260 -> cached ok (12ms)`,
+  );
+  const eofTable = [
+    "| Shard | Latency | Cache |",
+    "| --- | --- | --- |",
+    ...Array.from(
+      { length: 16 },
+      (_, idx) => `| shard-${idx + 1} | ${10 + idx}ms | HIT |`,
+    ),
+  ];
+  const rawWithTable = [...progressLines, ...eofTable].join("\n");
+  const projectedTable = projectTurn0ShellOutput({
+    toolName: "bash",
+    rawText: rawWithTable,
+    entryId: "table-entry-1",
+    observation: { isError: false, exitCode: 0 },
+  });
+  assert.ok(projectedTable);
+  assert.match(projectedTable.projectedText, /\| shard-1 \| 10ms \| HIT \|/);
+  assert.match(projectedTable.projectedText, /\| shard-16 \| 25ms \| HIT \|/);
+
+  // 3. Universal Turn-0 SHA-256 deduplication deduplicates repeated `read(offset, limit)` and `grep` >= 2 KiB.
+  const largeSlice = Array.from(
+    { length: 70 },
+    (_, i) =>
+      `L${100 + i}: export const CONST_${i} = "payload_${i}_abcdef0123456789";`,
+  ).join("\n");
+  assert.ok(largeSlice.length >= 2_048);
+  const cRead1 = assistantCallEntry("cr1", null, "tc-r1", "read", {
+    path: "src/big.ts",
+    offset: 100,
+    limit: 70,
+  });
+  const rRead1 = toolResultEntry(
+    "tr-r1",
+    "cr1",
+    "tc-r1",
+    "read",
+    largeSlice,
+    false,
+  );
+  const cGrep1 = assistantCallEntry("cg1", "tr-r1", "tc-g1", "grep", {
+    pattern: "CONST_",
+    path: "src",
+  });
+  const rGrep1 = toolResultEntry(
+    "tr-g1",
+    "cg1",
+    "tc-g1",
+    "grep",
+    largeSlice,
+    false,
+  );
+  const cRead2 = assistantCallEntry("cr2", "tr-g1", "tc-r2", "read", {
+    path: "src/big.ts",
+    offset: 100,
+    limit: 70,
+  });
+  const rRead2 = toolResultEntry(
+    "tr-r2",
+    "cr2",
+    "tc-r2",
+    "read",
+    largeSlice,
+    false,
+  );
+  const cGrep2 = assistantCallEntry("cg2", "tr-r2", "tc-g2", "grep", {
+    pattern: "CONST_",
+    path: "src",
+  });
+  const rGrep2 = toolResultEntry(
+    "tr-g2",
+    "cg2",
+    "tc-g2",
+    "grep",
+    largeSlice,
+    false,
+  );
+
+  const dedupPlan = planTurnEndContextFolding({
+    contextEntries: [
+      cRead1,
+      rRead1,
+      cGrep1,
+      rGrep1,
+      cRead2,
+      rRead2,
+      cGrep2,
+      rGrep2,
+    ].map(toProjected),
+    currentTurnToolResultIds: new Set(["tr-r2", "tr-g2"]),
+    alreadyEditedTargetIds: new Set(),
+    canReadWorkspaceFiles: true,
+    contextTokens: 8_000,
+    contextWindow: 128_000,
+    reserveTokens: 16_384,
+    compactionEnabled: true,
+  });
+  assert.equal(dedupPlan.edits.length, 2);
+  for (const edit of dedupPlan.edits) {
+    const txt = (edit.replacement as { content: Array<{ text: string }> })
+      .content[0]!.text;
+    assert.ok(txt.includes(DEDUPED_OUTPUT_MARKER));
+  }
+
+  // 4. Cross-file broken import/export contract diagnostic at Turn-End.
+  const tmpDir = await fs.mkdtemp(
+    path.join(os.tmpdir(), "openpi-wave-e-contract-"),
+  );
+  try {
+    await fs.mkdir(path.join(tmpDir, "src"), { recursive: true });
+    const contractsAbs = path.join(tmpDir, "src/contracts.ts");
+    const checkoutAbs = path.join(tmpDir, "src/checkout.ts");
+    await fs.writeFile(
+      contractsAbs,
+      "export function computeTotal(n: number) { return n * 10; }\nexport const TAX = 0.1;\n",
+      "utf8",
+    );
+    await fs.writeFile(
+      checkoutAbs,
+      'import { computeTotal } from "./contracts.js";\nexport const run = () => computeTotal(3);\n',
+      "utf8",
+    );
+
+    const activeLeaf = { current: "leaf" };
+    const branches = new Map<string, SessionEntry[]>([["leaf", []]]);
+    const harness = createHarness(tmpDir, branches, activeLeaf);
+
+    // Case 4a: Remove `computeTotal` in `src/contracts.ts` WITHOUT updating `src/checkout.ts` -> flags broken consumer!
+    harness.emit("tool_call", {
+      toolCallId: "tc-edit-contracts",
+      toolName: "edit",
+      input: { path: "src/contracts.ts" },
+    });
+    await fs.writeFile(
+      contractsAbs,
+      "export function computeGrandTotal(n: number) { return n * 10; }\nexport const TAX = 0.1;\n",
+      "utf8",
+    );
+    harness.emit("tool_result", {
+      toolCallId: "tc-edit-contracts",
+      toolName: "edit",
+      input: { path: "src/contracts.ts" },
+      content: [{ type: "text", text: "Edited src/contracts.ts." }],
+      isError: false,
+      details: {
+        patch:
+          "@@ -1,1 +1,1 @@\n-export function computeTotal\n+export function computeGrandTotal",
+      },
+    });
+    const ce1 = assistantCallEntry("ce1", null, "tc-edit-contracts", "edit", {
+      path: "src/contracts.ts",
+    });
+    const re1 = toolResultEntry(
+      "tre1",
+      "ce1",
+      "tc-edit-contracts",
+      "edit",
+      "Edited src/contracts.ts.",
+      false,
+    );
+    const turnA = harness.emit("turn_end", {
+      outcome: "completed",
+      turnIndex: 1,
+      toolResults: [{ role: "toolResult", toolCallId: "tc-edit-contracts" }],
+      toolResultEntryIds: ["tre1"],
+      entries: [],
+      context: { contextEntries: [toProjected(ce1), toProjected(re1)] },
+    }) as
+      | {
+          entries: Array<{
+            type: string;
+            targetId?: string;
+            replacement?: { content: Array<{ text: string }> };
+          }>;
+        }
+      | undefined;
+    assert.ok(turnA);
+    const contractMsg = turnA.entries[0]!.replacement!.content[0]!.text;
+    assert.ok(contractMsg.includes(POST_EDIT_CONTRACT_MARKER));
+    assert.match(
+      contractMsg,
+      /src\/checkout\.ts:L1 still imports "computeTotal"/,
+    );
+
+    // Case 4b: Atomic multi-edit in the SAME turn (updating both exporter and consumer) emits ZERO false alarms!
+    harness.emit("turn_start", { turnIndex: 2 });
+    await fs.writeFile(
+      contractsAbs,
+      "export function computeGrandTotal(n: number) { return n * 10; }\nexport const TAX = 0.1;\n",
+      "utf8",
+    );
+    await fs.writeFile(
+      checkoutAbs,
+      'import { computeGrandTotal } from "./contracts.js";\nexport const run = () => computeGrandTotal(3);\n',
+      "utf8",
+    );
+    harness.emit("tool_call", {
+      toolCallId: "tc-atomic-1",
+      toolName: "edit",
+      input: { path: "src/contracts.ts" },
+    });
+    await fs.writeFile(
+      contractsAbs,
+      "export function computeFinalTotal(n: number) { return n * 10; }\nexport const TAX = 0.1;\n",
+      "utf8",
+    );
+    harness.emit("tool_result", {
+      toolCallId: "tc-atomic-1",
+      toolName: "edit",
+      input: { path: "src/contracts.ts" },
+      content: [{ type: "text", text: "Edited src/contracts.ts." }],
+      isError: false,
+      details: {
+        patch: "@@ -1,1 +1,1 @@\n-computeGrandTotal\n+computeFinalTotal",
+      },
+    });
+    harness.emit("tool_call", {
+      toolCallId: "tc-atomic-2",
+      toolName: "edit",
+      input: { path: "src/checkout.ts" },
+    });
+    await fs.writeFile(
+      checkoutAbs,
+      'import { computeFinalTotal } from "./contracts.js";\nexport const run = () => computeFinalTotal(3);\n',
+      "utf8",
+    );
+    harness.emit("tool_result", {
+      toolCallId: "tc-atomic-2",
+      toolName: "edit",
+      input: { path: "src/checkout.ts" },
+      content: [{ type: "text", text: "Edited src/checkout.ts." }],
+      isError: false,
+      details: {
+        patch: "@@ -1,1 +1,1 @@\n-computeGrandTotal\n+computeFinalTotal",
+      },
+    });
+    const reAtomic1 = toolResultEntry(
+      "tre-a1",
+      "ce1",
+      "tc-atomic-1",
+      "edit",
+      "Edited src/contracts.ts.",
+      false,
+    );
+    const reAtomic2 = toolResultEntry(
+      "tre-a2",
+      "ce1",
+      "tc-atomic-2",
+      "edit",
+      "Edited src/checkout.ts.",
+      false,
+    );
+    const turnB = harness.emit("turn_end", {
+      outcome: "completed",
+      turnIndex: 2,
+      toolResults: [
+        { role: "toolResult", toolCallId: "tc-atomic-1" },
+        { role: "toolResult", toolCallId: "tc-atomic-2" },
+      ],
+      toolResultEntryIds: ["tre-a1", "tre-a2"],
+      entries: [],
+      context: {
+        contextEntries: [toProjected(reAtomic1), toProjected(reAtomic2)],
+      },
+    });
+    assert.equal(
+      turnB,
+      undefined,
+      "same-turn coordinated rename across exporter and consumer must emit zero false alarms",
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

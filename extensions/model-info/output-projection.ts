@@ -8,7 +8,16 @@ export const RESCUED_HEAD_MARKER =
   "[rescued first root-cause diagnostic(s) from omitted lines";
 export const MIN_TURN0_PROJECTION_CHARS = 12_288; // 12 KiB
 export const MIN_TURN0_SAVED_CHARS = 6_144; // 6 KiB minimum savings
+export const MIN_TURN0_TEST_PROJECTION_CHARS = 2_560; // 2.5 KiB for verbose passing test suites
+export const MIN_TURN0_TEST_SAVED_CHARS = 1_280; // 1.25 KiB minimum test-suite savings
 export const MAX_TURN0_PROJECTED_RATIO = 0.65;
+const MIN_PASS_UNITS_FOR_FAST_GATE = 12;
+const MIN_CONTIGUOUS_PASS_UNITS_TO_GROUP = 6;
+
+const PASS_UNIT_EXCLUSION_RE =
+  /\b(?:warn|warning|warnings|deprecated|deprecation|skip|skipped|todo|pending|xfail|xpass|flaky|retry|retried|unhandled|leak|leaked|stderr)\b/iu;
+const TAP_CLEAN_YAML_INTERIOR_RE =
+  /^\s*(?:duration_ms:\s*\d+(?:\.\d+)?|type:\s*['"]?(?:test|suite)['"]?)\s*$/u;
 
 const MAX_OFFLOADED_LOG_FILES = 64;
 const MAX_OFFLOADED_LOG_BYTES = 2 * 1024 * 1024;
@@ -507,6 +516,165 @@ export interface Turn0ProjectionResult {
  * - Returns `null` when the output is < 12 KiB, non-repetitive, or does not
  *   save at least 6 KiB and 35% of total size.
  */
+interface CanonicalPassUnit {
+  readonly start: number;
+  readonly endExclusive: number;
+}
+
+/**
+ * Scans ANSI-stripped lines for self-contained passing test records across TAP
+ * (`node --test`), spec/bullet (`✔`/`✓`/`(pass)`), Pytest (`PASSED`), Cargo
+ * (`test ... ok`), and Go (`=== RUN` + `--- PASS`). Any warning, skip, todo,
+ * or console output interspersed between test header and pass line breaks
+ * adjacency so only clean passing units are eligible for grouping.
+ */
+function detectCanonicalPassingTestUnits(
+  rawLines: readonly string[],
+): CanonicalPassUnit[] {
+  const n = rawLines.length;
+  if (n < MIN_CONTIGUOUS_PASS_UNITS_TO_GROUP) return [];
+
+  const clean = new Array<string>(n);
+  let hasTapFraming = false;
+  for (let i = 0; i < n; i++) {
+    const raw = rawLines[i]!;
+    const s = raw.includes("\x1b[") ? raw.replace(ANSI_CSI_RE, "") : raw;
+    clean[i] = s;
+    if (
+      !hasTapFraming &&
+      (/^TAP version \d+\s*$/u.test(s) ||
+        /^\s*1\.\.[1-9]\d*\s*$/u.test(s) ||
+        /^(?:#|ℹ)\s+tests\s+\d+\s*$/u.test(s))
+    ) {
+      hasTapFraming = true;
+    }
+  }
+
+  const units: CanonicalPassUnit[] = [];
+  let i = 0;
+  while (i < n) {
+    const line = clean[i]!;
+    if (!line.trim() || PASS_UNIT_EXCLUSION_RE.test(line)) {
+      i += 1;
+      continue;
+    }
+
+    // 1. TAP Passing Atom (`[# Subtest: X ->] ok N [- X] [--- duration_ms/type ...] [1..K]`)
+    if (hasTapFraming) {
+      let cursor = i;
+      let indent = "";
+      let matchedOk = false;
+      const subMatch = /^(\s*)# Subtest:\s+.+$/u.exec(line);
+      if (subMatch && i + 1 < n) {
+        const nextLine = clean[i + 1]!;
+        const okAfterSub = /^(\s*)ok\s+\d+(?:\s+-\s+.+)?\s*$/u.exec(nextLine);
+        if (
+          okAfterSub &&
+          okAfterSub[1] === subMatch[1] &&
+          !PASS_UNIT_EXCLUSION_RE.test(nextLine) &&
+          !/#\s*(?:SKIP|TODO)\b/iu.test(nextLine)
+        ) {
+          indent = subMatch[1]!;
+          cursor = i + 2;
+          matchedOk = true;
+        }
+      } else {
+        const bareOk = /^(\s*)ok\s+\d+(?:\s+-\s+.+)?\s*$/u.exec(line);
+        if (bareOk && !/#\s*(?:SKIP|TODO)\b/iu.test(line)) {
+          indent = bareOk[1]!;
+          cursor = i + 1;
+          matchedOk = true;
+        }
+      }
+
+      if (matchedOk) {
+        // Optional clean TAP YAML metadata block (`  ---` ... `  ...`)
+        if (cursor < n && clean[cursor] === `${indent}  ---`) {
+          let y = cursor + 1;
+          let cleanYaml = true;
+          let innerCount = 0;
+          while (y < n && clean[y] !== `${indent}  ...` && innerCount <= 6) {
+            if (
+              !TAP_CLEAN_YAML_INTERIOR_RE.test(clean[y]!) ||
+              PASS_UNIT_EXCLUSION_RE.test(clean[y]!)
+            ) {
+              cleanYaml = false;
+              break;
+            }
+            innerCount += 1;
+            y += 1;
+          }
+          if (cleanYaml && y < n && clean[y] === `${indent}  ...`) {
+            cursor = y + 1;
+          } else {
+            // Non-trivial YAML block (e.g. error/diagnostic details) -> NOT a clean pass unit!
+            i += 1;
+            continue;
+          }
+        }
+        // Optional nested non-empty subtest plan line (`    1..3`, never `1..0`)
+        if (
+          cursor < n &&
+          /^\s+1\.\.[1-9]\d*\s*$/u.test(clean[cursor]!) &&
+          clean[cursor]!.startsWith(`${indent}    `)
+        ) {
+          cursor += 1;
+        }
+        units.push({ start: i, endExclusive: cursor });
+        i = cursor;
+        continue;
+      }
+    }
+
+    // 2. Go verbose pass pair (`=== RUN   TestFoo` immediately followed by `--- PASS: TestFoo (0.00s)`)
+    const goRun = /^===\s+RUN\s+(\S+)\s*$/u.exec(line);
+    if (goRun && i + 1 < n) {
+      const nextLine = clean[i + 1]!;
+      const goPass = /^---\s+PASS:\s+(\S+)\s+\(\d+(?:\.\d+)?s\)\s*$/u.exec(
+        nextLine,
+      );
+      if (
+        goPass &&
+        goPass[1] === goRun[1] &&
+        !PASS_UNIT_EXCLUSION_RE.test(nextLine)
+      ) {
+        units.push({ start: i, endExclusive: i + 2 });
+        i += 2;
+        continue;
+      }
+    }
+    if (
+      /^ok\s+[^\d\s]\S*(?:\t|\s{2,}|\s+)(?:\d+(?:\.\d+)?s|\(cached\))\s*$/u.test(
+        line,
+      )
+    ) {
+      units.push({ start: i, endExclusive: i + 1 });
+      i += 1;
+      continue;
+    }
+
+    // 3. Spec / Bullet / Vitest / Jest / Mocha / Bun / Pytest / Cargo single-line pass record
+    if (
+      /^\s*(?:✔|✓)\s+.+\(\d+(?:\.\d+)?\s*(?:ms|s|m|sec)\)\s*$/u.test(line) ||
+      /^\s*(?:✔|✓)\s+\S+\.(?:test|spec)\.[cm]?[jt]sx?\s+\(\d+\s+tests?\)\s+\d+(?:\.\d+)?\s*(?:ms|s)\s*$/u.test(
+        line,
+      ) ||
+      /^\s*\(pass\)\s+.+(?:\[\d+(?:\.\d+)?\s*(?:ms|s)\])?\s*$/u.test(line) ||
+      /^\s*\S+\.py::\S+\s+PASSED(?:\s+\[\s*\d+%\])?\s*$/u.test(line) ||
+      /^\s*PASSED\s+\S+\.py::\S+\s*$/u.test(line) ||
+      /^test\s+\S+\s+\.\.\.\s+ok\s*$/u.test(line)
+    ) {
+      units.push({ start: i, endExclusive: i + 1 });
+      i += 1;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  return units;
+}
+
 export function projectTurn0ShellOutput(options: {
   readonly rawText: string;
   readonly toolName: "bash" | "powershell" | "codemode";
@@ -516,7 +684,7 @@ export function projectTurn0ShellOutput(options: {
 }): Turn0ProjectionResult | null {
   const { rawText, toolName, entryId, observation } = options;
   if (
-    rawText.length < MIN_TURN0_PROJECTION_CHARS ||
+    rawText.length < MIN_TURN0_TEST_PROJECTION_CHARS ||
     rawText.includes(PROJECTED_OUTPUT_MARKER) ||
     rawText.includes("[... folded ")
   ) {
@@ -525,33 +693,60 @@ export function projectTurn0ShellOutput(options: {
 
   const lines = rawText.split("\n");
   const totalLines = lines.length;
+  const detectedPassUnits = detectCanonicalPassingTestUnits(lines);
+  const fastTestMode = detectedPassUnits.length >= MIN_PASS_UNITS_FOR_FAST_GATE;
+
+  if (!fastTestMode && rawText.length < MIN_TURN0_PROJECTION_CHARS) {
+    return null;
+  }
   if (
+    !fastTestMode &&
     totalLines <
-    HEAD_PROTECTED_LINES + TAIL_PROTECTED_LINES + MIN_RUN_LINES_TO_GROUP
+      HEAD_PROTECTED_LINES + TAIL_PROTECTED_LINES + MIN_RUN_LINES_TO_GROUP
   ) {
     return null;
   }
 
+  const inPassUnit = new Uint8Array(totalLines);
+  for (const u of detectedPassUnits) {
+    for (let k = u.start; k < u.endExclusive; k++) {
+      inPassUnit[k] = 1;
+    }
+  }
+
   const templates = new Array<string>(totalLines);
   const templateCounts = new Map<string, number>();
+  const interiorTemplateCounts = new Map<string, number>();
+  const interiorFloor = Math.min(HEAD_PROTECTED_LINES, totalLines);
+  const interiorCeil = Math.max(
+    interiorFloor,
+    totalLines - TAIL_PROTECTED_LINES,
+  );
   for (let i = 0; i < totalLines; i++) {
     const tpl = normalizeLineTemplate(lines[i]!);
     templates[i] = tpl;
     if (tpl.length > 0) {
       templateCounts.set(tpl, (templateCounts.get(tpl) ?? 0) + 1);
+      if (i >= interiorFloor && i < interiorCeil) {
+        interiorTemplateCounts.set(
+          tpl,
+          (interiorTemplateCounts.get(tpl) ?? 0) + 1,
+        );
+      }
     }
   }
 
-  // Template-aware edge protection: preserve non-repetitive headers and footers
-  // (`templateCounts < MIN_TEMPLATE_TOTAL_OCCURRENCES`), while allowing repetitive
-  // template floods that start at line 0 or extend to EOF to collapse down to
-  // `RUN_KEEP_HEAD_EXAMPLES` (2) + anomalies + `RUN_KEEP_TAIL_EXAMPLES` (1).
+  // Template-aware edge protection using `interiorTemplateCounts`:
+  // - 12–24 row final summary tables that appear ONLY in the head or tail stay 100% protected!
+  // - Body floods (>= 12 interior occurrences) that start at line 0 or extend to EOF collapse cleanly,
+  //   and canonical passing-test units are exempted from edge pinning so passing test runs compress cleanly.
   const protectedLine = new Uint8Array(totalLines);
   for (let i = 0; i < Math.min(HEAD_PROTECTED_LINES, totalLines); i++) {
+    if (inPassUnit[i] === 1) continue;
     const tpl = templates[i]!;
     if (
       tpl.length === 0 ||
-      (templateCounts.get(tpl) ?? 0) < MIN_TEMPLATE_TOTAL_OCCURRENCES
+      (interiorTemplateCounts.get(tpl) ?? 0) < MIN_TEMPLATE_TOTAL_OCCURRENCES
     ) {
       protectedLine[i] = 1;
     }
@@ -561,21 +756,39 @@ export function projectTurn0ShellOutput(options: {
     i < totalLines;
     i++
   ) {
+    if (inPassUnit[i] === 1) continue;
     const tpl = templates[i]!;
     if (
       tpl.length === 0 ||
-      (templateCounts.get(tpl) ?? 0) < MIN_TEMPLATE_TOTAL_OCCURRENCES
+      (interiorTemplateCounts.get(tpl) ?? 0) < MIN_TEMPLATE_TOTAL_OCCURRENCES
     ) {
       protectedLine[i] = 1;
     }
   }
 
   for (let i = 0; i < totalLines; i++) {
+    // Passing test titles like `ok 3 - handles syntax_error` must not self-trigger diagnostic halos!
+    if (inPassUnit[i] === 1) continue;
     if (!isHighSignalDiagnosticLine(lines[i]!)) continue;
     const start = Math.max(0, i - DIAGNOSTIC_HALO_LINES);
     const end = Math.min(totalLines - 1, i + DIAGNOSTIC_HALO_LINES);
     for (let j = start; j <= end; j++) {
       protectedLine[j] = 1;
+    }
+  }
+
+  // Cancel any passing-test unit overlapping a genuine non-unit diagnostic halo.
+  const passUnitAtStart = new Map<number, CanonicalPassUnit>();
+  for (const u of detectedPassUnits) {
+    let overlapsHalo = false;
+    for (let k = u.start; k < u.endExclusive; k++) {
+      if (protectedLine[k] === 1) {
+        overlapsHalo = true;
+        break;
+      }
+    }
+    if (!overlapsHalo) {
+      passUnitAtStart.set(u.start, u);
     }
   }
 
@@ -594,8 +807,42 @@ export function projectTurn0ShellOutput(options: {
 
   const outputLines: string[] = [];
   let groupedLineCount = 0;
+  let groupedPassUnitCount = 0;
   let i = 0;
   while (i < totalLines) {
+    const firstPassUnit = passUnitAtStart.get(i);
+    if (firstPassUnit) {
+      const unitRun: CanonicalPassUnit[] = [firstPassUnit];
+      let nextIdx = firstPassUnit.endExclusive;
+      while (nextIdx < totalLines) {
+        const nextUnit = passUnitAtStart.get(nextIdx);
+        if (!nextUnit) break;
+        unitRun.push(nextUnit);
+        nextIdx = nextUnit.endExclusive;
+      }
+      if (unitRun.length >= MIN_CONTIGUOUS_PASS_UNITS_TO_GROUP) {
+        for (const kept of unitRun.slice(0, 2)) {
+          for (let k = kept.start; k < kept.endExclusive; k++) {
+            outputLines.push(lines[k]!);
+          }
+        }
+        const midUnits = unitRun.slice(2, -1);
+        let midLines = 0;
+        for (const mu of midUnits) midLines += mu.endExclusive - mu.start;
+        groupedPassUnitCount += midUnits.length;
+        groupedLineCount += midLines;
+        outputLines.push(
+          `${GROUPED_LINES_MARKER}${midUnits.length} passing test records (${midLines} lines) ...]`,
+        );
+        const lastKept = unitRun.at(-1)!;
+        for (let k = lastKept.start; k < lastKept.endExclusive; k++) {
+          outputLines.push(lines[k]!);
+        }
+        i = nextIdx;
+        continue;
+      }
+    }
+
     const startTemplate = templates[i]!;
     if (
       protectedLine[i] === 1 ||
@@ -693,9 +940,13 @@ export function projectTurn0ShellOutput(options: {
   const footer = `${PROJECTED_OUTPUT_MARKER}${toolName} output · ${statusTag} · ${groupedLineCount} repetitive lines grouped (${formatKiB(rawText.length)} -> ${formatKiB(projectedApproxBytes)})${pathNote}; raw output in session entry ${entryId}]`;
   const projectedText = `${body}\n${footer}`;
 
+  const minSavedNeeded =
+    groupedPassUnitCount > 0
+      ? MIN_TURN0_TEST_SAVED_CHARS
+      : MIN_TURN0_SAVED_CHARS;
   const savedChars = rawText.length - projectedText.length;
   if (
-    savedChars < MIN_TURN0_SAVED_CHARS ||
+    savedChars < minSavedNeeded ||
     projectedText.length >
       Math.floor(rawText.length * MAX_TURN0_PROJECTED_RATIO)
   ) {

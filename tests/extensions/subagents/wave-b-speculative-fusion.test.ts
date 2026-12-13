@@ -534,3 +534,281 @@ test("waitFor(mode='any') returns first-settled racer without dropping sibling d
     await rt.dispose();
   }
 });
+
+test("wave E: Racy-Git same-second dirty snapshot immunity, sequential sibling CAS apply(expect), symlink/forced-secret isolation, and hunk conflict localization", async () => {
+  const repoDir = await fs.mkdtemp(
+    path.join(os.tmpdir(), "openpi-wave-e-fusion-"),
+  );
+  const artifactRoot = await fs.mkdtemp(
+    path.join(os.tmpdir(), "openpi-wave-e-art-"),
+  );
+  let wt1: Awaited<ReturnType<typeof createSnapshotWorktree>> | undefined;
+  let wt2: Awaited<ReturnType<typeof createSnapshotWorktree>> | undefined;
+  try {
+    git(repoDir, ["init"]);
+    git(repoDir, ["config", "user.email", "test@openpi.local"]);
+    git(repoDir, ["config", "user.name", "OpenPI Test"]);
+    await fs.mkdir(path.join(repoDir, "src"), { recursive: true });
+    const rateAbs = path.join(repoDir, "src/rate.ts");
+    const siblingAbs = path.join(repoDir, "src/sibling.ts");
+    await fs.writeFile(
+      rateAbs,
+      "export const DEFAULT_WINDOW_MS = 1000;\nexport const LIMIT = 10;\n",
+      "utf8",
+    );
+    await fs.writeFile(
+      siblingAbs,
+      "export const SIBLING = 'v1';\n" +
+        Array.from(
+          { length: 18 },
+          (_, i) => `export const PAD_${i} = ${i};`,
+        ).join("\n") +
+        "\nexport const TAIL = 'orig';\n",
+      "utf8",
+    );
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "init"]);
+
+    // 1. Simulate macOS 1-second Racy-Git collision: same byte size ("1000" -> "5000") AND mtime pinned to .git/index!
+    await fs.writeFile(
+      rateAbs,
+      "export const DEFAULT_WINDOW_MS = 5000;\nexport const LIMIT = 10;\n",
+      "utf8",
+    );
+    const indexStat = await fs.stat(path.join(repoDir, ".git/index"));
+    await fs.utimes(rateAbs, indexStat.atime, indexStat.mtime);
+    // Also create a new untracked parent file before snapshotting.
+    await fs.writeFile(
+      path.join(repoDir, "src/untracked.ts"),
+      "export const HELPER = 1;\n",
+      "utf8",
+    );
+
+    wt1 = await createSnapshotWorktree({
+      cwd: repoDir,
+      label: "sa-1",
+      id: "1",
+      sessionScope: "sess-wave-e",
+    });
+    assert.equal(wt1.ok, true);
+    if (!wt1.ok) return;
+
+    wt2 = await createSnapshotWorktree({
+      cwd: repoDir,
+      label: "sa-2",
+      id: "2",
+      sessionScope: "sess-wave-e",
+    });
+    assert.equal(wt2.ok, true);
+    if (!wt2.ok) return;
+
+    // Both snapshot worktrees MUST immediately see the dirty 5000ms edit despite identical mtime & byte size!
+    const snapRate = await fs.readFile(
+      path.join(wt1.worktree.path, "src/rate.ts"),
+      "utf8",
+    );
+    assert.match(snapRate, /DEFAULT_WINDOW_MS = 5000/);
+
+    const { parseWorkspaceHandoffArtifact } = await import(
+      "../../../extensions/shared/workspace-handoff.ts"
+    );
+
+    // 2. Child 1 edits `src/sibling.ts` AND attempts `git add -f .env` + escaping symlink `/etc/hosts` (P1 Security Bug #3).
+    await fs.writeFile(
+      path.join(wt1.worktree.path, "src/sibling.ts"),
+      (
+        await fs.readFile(
+          path.join(wt1.worktree.path, "src/sibling.ts"),
+          "utf8",
+        )
+      ).replace("SIBLING = 'v1'", "SIBLING = 'v2-from-sa1'"),
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(wt1.worktree.path, ".env"),
+      "SECRET_TOKEN=leaked\n",
+      "utf8",
+    );
+    git(wt1.worktree.path, ["add", "-f", ".env"]);
+    await fs.symlink(
+      "/etc/hosts",
+      path.join(wt1.worktree.path, "src/escape-link"),
+    );
+
+    const sealed1 = await sealGenerationHandoff({
+      worktree: { ...wt1.worktree, repoCwd: repoDir },
+      childSessionId: "child-1",
+      generation: 1,
+      artifactRootDir: artifactRoot,
+      sessionScope: "sess-wave-e",
+    });
+    assert.ok(sealed1?.artifactPath);
+    const artifact1 = parseWorkspaceHandoffArtifact(
+      await fs.readFile(sealed1.artifactPath!, "utf8"),
+    );
+    assert.deepEqual(
+      sealed1.files,
+      ["M src/sibling.ts (+1/-1)"],
+      "sealGenerationHandoff must strip git add -f .env and escaping symlinks from index & diff",
+    );
+    assert.ok(!artifact1.patch.includes("SECRET_TOKEN"));
+    assert.ok(!artifact1.patch.includes("120000"));
+
+    // Apply Child 1 (`P -> P'`)
+    const app1 = await applyWorkspaceHandoff({
+      patchText: artifact1.patch,
+      targetCwd: repoDir,
+    });
+    assert.equal(app1.ok, true);
+
+    // 3. Child 2 edits both the dirty tracked file `src/rate.ts` AND the untracked file `src/untracked.ts`.
+    await fs.writeFile(
+      path.join(wt2.worktree.path, "src/rate.ts"),
+      "export const DEFAULT_WINDOW_MS = 5000;\nexport const LIMIT = 25;\n",
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(wt2.worktree.path, "src/untracked.ts"),
+      "export const HELPER = 42;\n",
+      "utf8",
+    );
+    const sealed2 = await sealGenerationHandoff({
+      worktree: { ...wt2.worktree, repoCwd: repoDir },
+      childSessionId: "child-2",
+      generation: 1,
+      artifactRootDir: artifactRoot,
+      sessionScope: "sess-wave-e",
+    });
+    assert.ok(sealed2?.artifactPath && sealed2.artifactDigest);
+    const artifact2 = parseWorkspaceHandoffArtifact(
+      await fs.readFile(sealed2.artifactPath!, "utf8"),
+    );
+
+    // Run `trial` on `P'` (which already has `sa-1` applied + dirty `rate.ts` + untracked `untracked.ts`), then CAS `apply(expect)`!
+    const trial2 = await prepareCounterfactualTrial({
+      patchText: artifact2.patch,
+      targetCwd: repoDir,
+      parentSessionId: "sess-wave-e",
+      subagentId: "sa-2",
+      generation: 1,
+      artifactDigest: sealed2.artifactDigest!,
+    });
+    assert.equal(trial2.ok, true);
+    if (!trial2.ok) return;
+
+    const app2 = await applyWorkspaceHandoff({
+      patchText: artifact2.patch,
+      targetCwd: repoDir,
+      expect: {
+        receipt: trial2.receipt,
+        parentSessionId: "sess-wave-e",
+        subagentId: "sa-2",
+        generation: 1,
+        artifactDigest: sealed2.artifactDigest!,
+      },
+    });
+    assert.equal(
+      app2.ok,
+      true,
+      `sequential sibling CAS apply(expect) must seed working-tree 3way index cleanly, got: ${JSON.stringify(app2)}`,
+    );
+    assert.match(await fs.readFile(rateAbs, "utf8"), /LIMIT = 25/);
+    assert.match(
+      await fs.readFile(path.join(repoDir, "src/untracked.ts"), "utf8"),
+      /HELPER = 42/,
+    );
+    assert.match(
+      await fs.readFile(siblingAbs, "utf8"),
+      /SIBLING = 'v2-from-sa1'/,
+    );
+
+    // 4. Reject forged symlink patch (`120000` escaping repo root) fail-closed.
+    const maliciousPatch = [
+      "diff --git a/evil-link b/evil-link",
+      "new file mode 120000",
+      "index 0000000..1111111",
+      "--- /dev/null",
+      "+++ b/evil-link",
+      "@@ -0,0 +1 @@",
+      "+../../etc/passwd",
+      "\\ No newline at end of file",
+      "",
+    ].join("\n");
+    const evilApply = await applyWorkspaceHandoff({
+      patchText: maliciousPatch,
+      targetCwd: repoDir,
+    });
+    assert.equal(evilApply.ok, false);
+    if (!evilApply.ok) {
+      assert.match(evilApply.reason, /symbolic link|symlink/i);
+    }
+
+    // 5. Partial 2-hunk conflict produces zero-mutation hunk-level conflict localization!
+    await fs.writeFile(
+      siblingAbs,
+      (await fs.readFile(siblingAbs, "utf8")).replace(
+        "TAIL = 'orig'",
+        "TAIL = 'parent-conflicting-edit'",
+      ),
+      "utf8",
+    );
+    const baseSiblingLines = [
+      "export const SIBLING = 'v2-from-sa1';",
+      ...Array.from({ length: 18 }, (_, i) => `export const PAD_${i} = ${i};`),
+      "export const TAIL = 'orig';",
+    ];
+    await fs.writeFile(
+      path.join(wt1.worktree.path, "src/sibling.ts"),
+      baseSiblingLines
+        .map((l) =>
+          l === "export const PAD_2 = 2;"
+            ? "export const PAD_2 = 222;"
+            : l === "export const TAIL = 'orig';"
+              ? "export const TAIL = 'child-conflicting-edit';"
+              : l,
+        )
+        .join("\n") + "\n",
+      "utf8",
+    );
+    // Clean up the test `.env` / `escape-link` created earlier in wt1 so only `src/sibling.ts` is in generation 2
+    await fs.rm(path.join(wt1.worktree.path, ".env"), { force: true });
+    await fs.rm(path.join(wt1.worktree.path, "src/escape-link"), {
+      force: true,
+    });
+    const sealedConflict = await sealGenerationHandoff({
+      worktree: { ...wt1.worktree, repoCwd: repoDir },
+      childSessionId: "child-1",
+      generation: 2,
+      artifactRootDir: artifactRoot,
+      sessionScope: "sess-wave-e",
+    });
+    assert.ok(sealedConflict?.artifactPath);
+    const conflictArtifact = parseWorkspaceHandoffArtifact(
+      await fs.readFile(sealedConflict.artifactPath!, "utf8"),
+    );
+    const beforeSibling = await fs.readFile(siblingAbs, "utf8");
+    const conflictRes = await applyWorkspaceHandoff({
+      patchText: conflictArtifact.patch,
+      targetCwd: repoDir,
+    });
+    assert.equal(conflictRes.ok, false);
+    if (!conflictRes.ok) {
+      assert.match(
+        conflictRes.conflicts ?? "",
+        /\[Hunk localization: conflicting hunks/,
+      );
+    }
+    assert.equal(
+      await fs.readFile(siblingAbs, "utf8"),
+      beforeSibling,
+      "conflicted apply must leave working tree 100% untouched",
+    );
+  } finally {
+    if (wt1?.ok)
+      await reclaimWorktree(repoDir, wt1.worktree).catch(() => undefined);
+    if (wt2?.ok)
+      await reclaimWorktree(repoDir, wt2.worktree).catch(() => undefined);
+    await fs.rm(repoDir, { recursive: true, force: true });
+    await fs.rm(artifactRoot, { recursive: true, force: true });
+  }
+});

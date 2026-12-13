@@ -246,12 +246,22 @@ export function isSensitiveUntrackedPath(relPath: string): boolean {
   return segments.includes(".aws") || segments.includes(".ssh");
 }
 
+export function copyIndexPreservingMtime(srcPath: string, dstPath: string) {
+  fs.copyFileSync(srcPath, dstPath);
+  try {
+    const st = fs.statSync(srcPath);
+    fs.utimesSync(dstPath, st.atime, st.mtime);
+  } catch {
+    // Best-effort mtime preservation for Racy-Git stat-cache accuracy.
+  }
+}
+
 function validatePathInsideRoot(
   repoRoot: string,
   relPath: string,
   maxBytes: number,
 ):
-  | { readonly ok: true; readonly size: number }
+  | { readonly ok: true; readonly size: number; readonly exists: boolean }
   | { readonly ok: false; readonly reason: string } {
   const absPath = path.resolve(repoRoot, relPath);
   if (absPath !== repoRoot && !absPath.startsWith(`${repoRoot}${path.sep}`)) {
@@ -262,7 +272,7 @@ function validatePathInsideRoot(
     st = fs.lstatSync(absPath);
   } catch {
     // Deleted tracked path in working tree is valid (`size = 0`).
-    return { ok: true, size: 0 };
+    return { ok: true, size: 0, exists: false };
   }
   if (
     st.isFIFO() ||
@@ -294,7 +304,7 @@ function validatePathInsideRoot(
         reason: `unreadable symlink in workspace (${relPath})`,
       };
     }
-    return { ok: true, size: 0 };
+    return { ok: true, size: 0, exists: true };
   }
   if (st.isDirectory()) {
     // Embedded git repository or submodule directory
@@ -315,7 +325,7 @@ function validatePathInsideRoot(
       reason: `dirty file "${relPath}" (${Math.round(st.size / 1024)} KiB) exceeds snapshot safety cap (${Math.round(maxBytes / 1024)} KiB)`,
     };
   }
-  return { ok: true, size: st.size };
+  return { ok: true, size: st.size, exists: true };
 }
 
 /**
@@ -326,6 +336,8 @@ function validatePathInsideRoot(
 async function checkSnapshotAdmission(repoRoot: string): Promise<
   | {
       readonly ok: true;
+      readonly dirtyTrackedToAdd: readonly string[];
+      readonly dirtyTrackedToRemove: readonly string[];
       readonly untrackedPaths: readonly string[];
     }
   | {
@@ -378,6 +390,8 @@ async function checkSnapshotAdmission(repoRoot: string): Promise<
   }
 
   const tokens = statusRes.stdout.split("\0");
+  const dirtyTrackedToAdd: string[] = [];
+  const dirtyTrackedToRemove: string[] = [];
   const untrackedPaths: string[] = [];
   let totalDirtyBytes = 0;
   let i = 0;
@@ -408,9 +422,10 @@ async function checkSnapshotAdmission(repoRoot: string): Promise<
         cursor = next + 1;
       }
       const relPath = record.slice(cursor);
+      let origPath: string | undefined;
       if (tag === "2") {
         // Consume `<origPath>` token
-        i += 1;
+        origPath = tokens[i++];
       }
       const checked = validatePathInsideRoot(
         repoRoot,
@@ -419,6 +434,24 @@ async function checkSnapshotAdmission(repoRoot: string): Promise<
       );
       if (!checked.ok) return checked;
       totalDirtyBytes += checked.size;
+      if (checked.exists) {
+        dirtyTrackedToAdd.push(relPath);
+      } else {
+        dirtyTrackedToRemove.push(relPath);
+      }
+      if (origPath && origPath !== relPath) {
+        const origChecked = validatePathInsideRoot(
+          repoRoot,
+          origPath,
+          SNAPSHOT_MAX_TRACKED_FILE_BYTES,
+        );
+        if (!origChecked.ok) return origChecked;
+        if (!origChecked.exists) {
+          dirtyTrackedToRemove.push(origPath);
+        } else {
+          dirtyTrackedToAdd.push(origPath);
+        }
+      }
     } else if (tag === "?") {
       const relPath = record.slice(2);
       if (relPath.endsWith("/")) {
@@ -449,7 +482,12 @@ async function checkSnapshotAdmission(repoRoot: string): Promise<
       };
     }
   }
-  return { ok: true, untrackedPaths };
+  return {
+    ok: true,
+    dirtyTrackedToAdd,
+    dirtyTrackedToRemove,
+    untrackedPaths,
+  };
 }
 
 const SNAPSHOT_DEDUPE_CACHE_MAX = 64;
@@ -582,39 +620,87 @@ export async function captureWorkspaceSnapshotTree(options: {
   | ({ readonly ok: true } & CapturedWorkspaceTree)
   | { readonly ok: false; readonly reason: string }
 > {
-  const resolvedGitDir = await resolveGitCommonDir(options.cwd);
-  const gitDir = resolvedGitDir
-    ? path.resolve(options.cwd, resolvedGitDir)
-    : undefined;
-  if (!gitDir) {
-    return { ok: false, reason: `not a git repository: ${options.cwd}` };
-  }
+  // Single-subprocess rev-parse fast path (falling back to granular errors on unborn HEAD or non-repo).
+  const batchRev = await runGit(
+    [
+      "rev-parse",
+      "--git-common-dir",
+      "--show-toplevel",
+      "--git-path",
+      "index",
+      "HEAD",
+      "HEAD^{tree}",
+    ],
+    options.cwd,
+  );
+  let gitDir: string | undefined;
+  let repoRoot: string;
+  let headSha: string;
+  let headTreeSha: string;
+  let parentIndexPath: string;
+  let subdir: string | undefined;
 
-  const [topRes, idxRes, headRes, headTreeRes, subdir] = await Promise.all([
-    runGit(["rev-parse", "--show-toplevel"], options.cwd),
-    runGit(["rev-parse", "--git-path", "index"], options.cwd),
-    runGit(["rev-parse", "--verify", "HEAD"], options.cwd),
-    runGit(["rev-parse", "--verify", "HEAD^{tree}"], options.cwd),
-    resolveRelativeSubdir(options.cwd),
-  ]);
-
-  if (topRes.code !== 0 || !firstLine(topRes.stdout)) {
-    return { ok: false, reason: "could not resolve git repository root" };
+  const batchLines =
+    batchRev.code === 0 ? batchRev.stdout.trim().split(/\r?\n/u) : [];
+  if (
+    batchRev.code === 0 &&
+    batchLines.length === 5 &&
+    /^[0-9a-f]{40,64}$/iu.test(batchLines[3]!) &&
+    /^[0-9a-f]{40,64}$/iu.test(batchLines[4]!)
+  ) {
+    gitDir = path.resolve(options.cwd, batchLines[0]!);
+    repoRoot = fs.realpathSync.native(batchLines[1]!);
+    parentIndexPath = path.resolve(options.cwd, batchLines[2]!);
+    headSha = batchLines[3]!;
+    headTreeSha = batchLines[4]!;
+    try {
+      const realCwd = fs.realpathSync.native(options.cwd);
+      const rel = path.relative(repoRoot, realCwd);
+      if (
+        rel &&
+        rel !== "." &&
+        !rel.startsWith("..") &&
+        !path.isAbsolute(rel)
+      ) {
+        subdir = rel;
+      }
+    } catch {
+      subdir = undefined;
+    }
+  } else {
+    const resolvedGitDir = await resolveGitCommonDir(options.cwd);
+    gitDir = resolvedGitDir
+      ? path.resolve(options.cwd, resolvedGitDir)
+      : undefined;
+    if (!gitDir) {
+      return { ok: false, reason: `not a git repository: ${options.cwd}` };
+    }
+    const [topRes, idxRes, headRes, headTreeRes, resolvedSub] =
+      await Promise.all([
+        runGit(["rev-parse", "--show-toplevel"], options.cwd),
+        runGit(["rev-parse", "--git-path", "index"], options.cwd),
+        runGit(["rev-parse", "--verify", "HEAD"], options.cwd),
+        runGit(["rev-parse", "--verify", "HEAD^{tree}"], options.cwd),
+        resolveRelativeSubdir(options.cwd),
+      ]);
+    if (topRes.code !== 0 || !firstLine(topRes.stdout)) {
+      return { ok: false, reason: "could not resolve git repository root" };
+    }
+    if (headRes.code !== 0 || !firstLine(headRes.stdout)) {
+      return {
+        ok: false,
+        reason: firstLine(headRes.stderr) || "repository has no valid HEAD",
+      };
+    }
+    repoRoot = fs.realpathSync.native(firstLine(topRes.stdout));
+    headSha = firstLine(headRes.stdout);
+    headTreeSha = headTreeRes.code === 0 ? firstLine(headTreeRes.stdout) : "";
+    parentIndexPath =
+      idxRes.code === 0 && firstLine(idxRes.stdout)
+        ? path.resolve(options.cwd, firstLine(idxRes.stdout))
+        : path.join(gitDir, "index");
+    subdir = resolvedSub;
   }
-  if (headRes.code !== 0 || !firstLine(headRes.stdout)) {
-    return {
-      ok: false,
-      reason: firstLine(headRes.stderr) || "repository has no valid HEAD",
-    };
-  }
-  const repoRoot = fs.realpathSync.native(firstLine(topRes.stdout));
-  const headSha = firstLine(headRes.stdout);
-  const headTreeSha =
-    headTreeRes.code === 0 ? firstLine(headTreeRes.stdout) : "";
-  const parentIndexPath =
-    idxRes.code === 0 && firstLine(idxRes.stdout)
-      ? path.resolve(options.cwd, firstLine(idxRes.stdout))
-      : path.join(gitDir, "index");
 
   // Phase 1: Fail-closed admission gate BEFORE writing any git objects.
   const admission = await checkSnapshotAdmission(repoRoot);
@@ -625,9 +711,54 @@ export async function captureWorkspaceSnapshotTree(options: {
     };
   }
 
-  // Phase 2: Private ephemeral GIT_INDEX_FILE seeded from parent index.
   const worktreesDir = path.join(gitDir, ...WORKTREE_DIR_SEGMENTS);
   fs.mkdirSync(worktreesDir, { recursive: true });
+
+  const pathsToAdd = [
+    ...new Set([...admission.dirtyTrackedToAdd, ...admission.untrackedPaths]),
+  ];
+  const pathsToRemove = [...new Set(admission.dirtyTrackedToRemove)];
+
+  // Clean workspace fast-path: skip index mutations and write-tree completely!
+  if (
+    pathsToAdd.length === 0 &&
+    pathsToRemove.length === 0 &&
+    headTreeSha.length > 0
+  ) {
+    if (!options.retainTempIndex) {
+      return {
+        ok: true,
+        gitDir,
+        repoRoot,
+        headSha,
+        headTreeSha,
+        treeSha: headTreeSha,
+        worktreesDir,
+        ...(subdir ? { subdir } : {}),
+      };
+    }
+    const cleanTmpIdx = path.join(
+      worktreesDir,
+      `.tmp-snap-${randomBytes(6).toString("hex")}.idx`,
+    );
+    if (fs.existsSync(parentIndexPath)) {
+      copyIndexPreservingMtime(parentIndexPath, cleanTmpIdx);
+    }
+    return {
+      ok: true,
+      gitDir,
+      repoRoot,
+      headSha,
+      headTreeSha,
+      treeSha: headTreeSha,
+      worktreesDir,
+      ...(subdir ? { subdir } : {}),
+      tempIndexPath: cleanTmpIdx,
+    };
+  }
+
+  // Phase 2: Private ephemeral GIT_INDEX_FILE updated via O(|dirty|) `update-index --add --replace`
+  // (100% immune to macOS 1-second Racy-Git stat-cache skips!).
   const tmpIndexPath = path.join(
     worktreesDir,
     `.tmp-snap-${randomBytes(6).toString("hex")}.idx`,
@@ -636,43 +767,46 @@ export async function captureWorkspaceSnapshotTree(options: {
   let keepTempIndex = false;
   try {
     if (fs.existsSync(parentIndexPath)) {
-      fs.copyFileSync(parentIndexPath, tmpIndexPath);
+      copyIndexPreservingMtime(parentIndexPath, tmpIndexPath);
     }
     const snapEnv = {
       ...process.env,
       GIT_INDEX_FILE: tmpIndexPath,
       GIT_LITERAL_PATHSPECS: "1",
     };
-    const trackedUpdate = await runGitWithEnv(
-      ["add", "-u", "--", "."],
-      repoRoot,
-      {
-        env: snapEnv,
-      },
-    );
-    if (trackedUpdate.code !== 0) {
-      return {
-        ok: false,
-        reason:
-          firstLine(trackedUpdate.stderr) ||
-          "git add -u failed in ephemeral snapshot",
-      };
-    }
-    if (admission.untrackedPaths.length > 0) {
-      const untrackedUpdate = await runGitWithEnv(
-        ["update-index", "--add", "-z", "--stdin"],
+    if (pathsToAdd.length > 0) {
+      const addUpdate = await runGitWithEnv(
+        ["update-index", "--add", "--replace", "-z", "--stdin"],
         repoRoot,
         {
           env: snapEnv,
-          input: `${admission.untrackedPaths.join("\0")}\0`,
+          input: `${pathsToAdd.join("\0")}\0`,
         },
       );
-      if (untrackedUpdate.code !== 0) {
+      if (addUpdate.code !== 0) {
         return {
           ok: false,
           reason:
-            firstLine(untrackedUpdate.stderr) ||
-            "git update-index failed in ephemeral snapshot",
+            firstLine(addUpdate.stderr) ||
+            "git update-index --add failed in ephemeral snapshot",
+        };
+      }
+    }
+    if (pathsToRemove.length > 0) {
+      const rmUpdate = await runGitWithEnv(
+        ["update-index", "--force-remove", "-z", "--stdin"],
+        repoRoot,
+        {
+          env: snapEnv,
+          input: `${pathsToRemove.join("\0")}\0`,
+        },
+      );
+      if (rmUpdate.code !== 0) {
+        return {
+          ok: false,
+          reason:
+            firstLine(rmUpdate.stderr) ||
+            "git update-index --force-remove failed in ephemeral snapshot",
         };
       }
     }
@@ -890,19 +1024,10 @@ export async function createSnapshotWorktree(options: {
       }
     }
 
-    const scopeSlug = worktreeSlug(options.sessionScope ?? "session", "s", 36);
     recordSessionRefGitDir(options.sessionScope, gitDir);
-    await runGit(
-      [
-        "update-ref",
-        `refs/openpi/snapshots/${scopeSlug}/${snapshotSha.slice(0, 12)}`,
-        snapshotSha,
-      ],
-      repoRoot,
-    );
   }
 
-  // Phase 4: Checkout isolated worktree at `snapshotSha`.
+  // Phase 4: Checkout isolated worktree at `snapshotSha` (in parallel with snapshot ref pin).
   const name = [
     "snap",
     worktreeSlug(options.label, "agent", 24),
@@ -915,19 +1040,34 @@ export async function createSnapshotWorktree(options: {
   const hookArgs = options.disableHooks
     ? ["-c", "core.hooksPath=/dev/null"]
     : [];
-  const added = await runGit(
-    [
-      ...hookArgs,
-      "worktree",
-      "add",
-      "--quiet",
-      "-b",
-      branch,
-      worktreePath,
-      snapshotSha,
-    ],
-    repoRoot,
-  );
+  const scopeSlug = worktreeSlug(options.sessionScope ?? "session", "s", 36);
+  const [added] = await Promise.all([
+    runGit(
+      [
+        ...hookArgs,
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        branch,
+        worktreePath,
+        snapshotSha,
+      ],
+      repoRoot,
+    ),
+    ...(treeSha !== headTreeSha
+      ? [
+          runGit(
+            [
+              "update-ref",
+              `refs/openpi/snapshots/${scopeSlug}/${snapshotSha.slice(0, 12)}`,
+              snapshotSha,
+            ],
+            repoRoot,
+          ),
+        ]
+      : []),
+  ]);
   if (added.code !== 0) {
     return {
       ok: false,

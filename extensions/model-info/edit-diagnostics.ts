@@ -2,9 +2,12 @@ import * as fs from "node:fs";
 import * as nodeModule from "node:module";
 import * as path from "node:path";
 import * as acorn from "acorn";
+import { createJiti, type Jiti } from "jiti";
 
 export const EDIT_DIAGNOSTIC_MARKER = "[edit diagnostic";
 export const POST_EDIT_SYNTAX_MARKER = "[edit diagnostic: syntax regression";
+export const POST_EDIT_CONTRACT_MARKER =
+  "[edit diagnostic: broken import/export";
 export const EDIT_CHAIN_DRIFT_MARKER = "[edit-chain drift:";
 const MAX_SYNTAX_CHECK_BYTES = 512 * 1024;
 const MAX_DIAGNOSTIC_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB
@@ -382,11 +385,101 @@ export interface Turn0SuccessfulMutationObservation {
   readonly absPath: string;
   readonly preSyntax: SyntaxCheckResult["kind"];
   readonly preLineCount: number | null;
+  readonly preExports?: ReadonlySet<string>;
+  readonly preCompleteStaticExports?: boolean;
+  readonly preUnresolvedSpecifiers?: ReadonlySet<string>;
+  readonly preMissingImportedSymbols?: ReadonlySet<string>;
   readonly turnEditCountOnFile: number;
   readonly runEditCountSinceFullRead: number;
   readonly cumulativeLineDeltaSinceRead: number;
   readonly lastCallLineDelta?: number;
   readonly hunks: readonly UnifiedHunkSpan[];
+}
+
+let cachedSyntaxJiti: Jiti | undefined;
+const JITI_ERROR_MARKER = "exports.__JITI_ERROR__ = ";
+
+function getSyntaxJiti(): Jiti {
+  cachedSyntaxJiti ??= createJiti(import.meta.url, {
+    fsCache: false,
+    moduleCache: false,
+    tryNative: false,
+    jsx: { throwIfNamespace: false },
+  });
+  return cachedSyntaxJiti;
+}
+
+function parseWithJiti(
+  source: string,
+  filename: string,
+  options: { readonly ts: boolean; readonly jsx: boolean },
+): SyntaxCheckResult {
+  try {
+    const out = getSyntaxJiti().transform({
+      source,
+      filename,
+      ts: options.ts,
+      jsx: options.jsx ? { throwIfNamespace: false } : false,
+      retainLines: true,
+    });
+    const markerIdx = out.indexOf(JITI_ERROR_MARKER);
+    if (markerIdx >= 0) {
+      const jsonStart = markerIdx + JITI_ERROR_MARKER.length;
+      const lineEnd = out.indexOf("\n", jsonStart);
+      const jsonSlice = (
+        lineEnd >= 0 ? out.slice(jsonStart, lineEnd) : out.slice(jsonStart)
+      )
+        .trim()
+        .replace(/;$/u, "");
+      try {
+        const parsed = JSON.parse(jsonSlice) as {
+          line?: unknown;
+          column?: unknown;
+          message?: unknown;
+        };
+        const rawMsg =
+          typeof parsed.message === "string"
+            ? parsed.message
+            : "Invalid JSX/TypeScript syntax";
+        const cleanMsg = rawMsg
+          .replace(/\s*\(\d+:\d+\)\s*$/u, "")
+          .trim()
+          .slice(0, 140);
+        return {
+          kind: "syntax_error",
+          ...(typeof parsed.line === "number" && parsed.line >= 1
+            ? { line: parsed.line }
+            : {}),
+          ...(typeof parsed.column === "number" && parsed.column >= 0
+            ? { column: parsed.column + 1 }
+            : {}),
+          message: cleanMsg || "Invalid JSX/TypeScript syntax",
+        };
+      } catch {
+        return {
+          kind: "syntax_error",
+          message: "Invalid JSX/TypeScript syntax",
+        };
+      }
+    }
+    return { kind: "valid" };
+  } catch (err) {
+    const loc = (
+      err as { loc?: { line?: number; column?: number }; message?: string }
+    ).loc;
+    const rawMsg =
+      err instanceof Error ? err.message : "Invalid JSX/TypeScript syntax";
+    const cleanMsg = rawMsg
+      .replace(/\s*\(\d+:\d+\)\s*$/u, "")
+      .trim()
+      .slice(0, 140);
+    return {
+      kind: "syntax_error",
+      ...(typeof loc?.line === "number" ? { line: loc.line } : {}),
+      ...(typeof loc?.column === "number" ? { column: loc.column + 1 } : {}),
+      message: cleanMsg || "Invalid JSX/TypeScript syntax",
+    };
+  }
 }
 
 function callStripTypeScriptTypesQuiet(
@@ -486,11 +579,23 @@ export function classifySourceSyntax(
   const base = path.posix.basename(lower.replace(/\\/g, "/"));
 
   if (
-    lower.endsWith(".tsx") ||
-    lower.endsWith(".jsx") ||
-    lower.endsWith(".d.ts")
+    lower.endsWith(".d.ts") ||
+    lower.endsWith(".d.mts") ||
+    lower.endsWith(".d.cts")
   ) {
     return { kind: "unsupported" };
+  }
+
+  if (
+    lower.endsWith(".tsx") ||
+    lower.endsWith(".jsx") ||
+    lower.endsWith(".mtsx") ||
+    lower.endsWith(".ctsx")
+  ) {
+    return parseWithJiti(text, base || "file.tsx", {
+      ts: !lower.endsWith(".jsx"),
+      jsx: true,
+    });
   }
 
   if (lower.endsWith(".json")) {
@@ -567,6 +672,9 @@ export function classifySourceSyntax(
           return { kind: "valid" };
         } catch (txErr) {
           const txCode = (txErr as { code?: string }).code;
+          if (txCode === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") {
+            return parseWithJiti(text, sourceUrl, { ts: true, jsx: false });
+          }
           if (txCode !== "ERR_INVALID_TYPESCRIPT_SYNTAX") {
             return { kind: "unsupported" };
           }
@@ -678,7 +786,16 @@ export function diagnoseTurnEndPostEdit(
 
   if (postSyntax.kind === "syntax_error") return null;
 
-  // Priority 2: Edit-chain line-number drift sensor (0 tokens on small single edits!).
+  // Priority 2: Cross-file broken relative import / removed export contract sensor.
+  const contractDiagnostic = diagnoseModuleContractBreakage(
+    obs,
+    relDisplay,
+    rawText,
+    cwd,
+  );
+  if (contractDiagnostic) return contractDiagnostic;
+
+  // Priority 3: Edit-chain line-number drift sensor (0 tokens on small single edits!).
   const turnNetDelta =
     obs.preLineCount !== null
       ? postLines.length - obs.preLineCount
@@ -717,4 +834,768 @@ export function diagnoseTurnEndPostEdit(
       ? `; lines below L${anchorNewLine} shifted by ${fmtSigned(tailShiftDelta)}`
       : "";
   return `${EDIT_CHAIN_DRIFT_MARKER} ${relDisplay} now ${postLines.length} lines (net ${fmtSigned(obs.cumulativeLineDeltaSinceRead)} across ${obs.runEditCountSinceFullRead} edit(s) since last full read${belowNote} — re-anchor line numbers before offset reads)]`;
+}
+
+const CONTRACT_SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "build",
+  ".next",
+  ".turbo",
+  "coverage",
+  ".cache",
+  "out",
+  "vendor",
+  ".pi",
+  ".venv",
+  "venv",
+]);
+
+const CONTRACT_SOURCE_EXTS = [
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+] as const;
+
+const CONTRACT_DISK_EXT_CANDIDATES = [
+  ...CONTRACT_SOURCE_EXTS,
+  ".d.ts",
+  ".d.mts",
+  ".d.cts",
+  ".json",
+] as const;
+
+const CONTRACT_JS_FALLBACK_MAP: Readonly<Record<string, readonly string[]>> = {
+  ".js": [".ts", ".tsx", ".d.ts", ".js", ".jsx"],
+  ".jsx": [".tsx", ".jsx"],
+  ".mjs": [".mts", ".d.mts", ".mjs"],
+  ".cjs": [".cts", ".d.cts", ".cjs"],
+};
+
+const MAX_CONTRACT_CONSUMER_SCAN_FILES = 400;
+const MAX_CONTRACT_CONSUMER_SCAN_MS = 30;
+
+export interface LocalModuleImportEdge {
+  readonly specifier: string;
+  readonly line: number;
+  readonly importedSymbols: readonly string[];
+  readonly isStarReExport: boolean;
+  readonly reExportMap: ReadonlyMap<string, string>;
+}
+
+export interface StaticModuleContract {
+  readonly exports: ReadonlySet<string>;
+  readonly completeStaticExports: boolean;
+  readonly hasDynamicExports: boolean;
+  readonly localImports: readonly LocalModuleImportEdge[];
+}
+
+export interface PreEditModuleContractSample {
+  readonly preExports?: ReadonlySet<string>;
+  readonly preCompleteStaticExports?: boolean;
+  readonly preUnresolvedSpecifiers?: ReadonlySet<string>;
+  readonly preMissingImportedSymbols?: ReadonlySet<string>;
+}
+
+function isStaticJsTsModulePath(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+  if (
+    lower.endsWith(".d.ts") ||
+    lower.endsWith(".d.mts") ||
+    lower.endsWith(".d.cts")
+  ) {
+    return false;
+  }
+  return CONTRACT_SOURCE_EXTS.some((ext) => lower.endsWith(ext));
+}
+
+function blankCommentsAndTemplatesPreserveLines(src: string): string {
+  const chars = Array.from(src);
+  const n = chars.length;
+  let i = 0;
+  let prevNonWs = "";
+  let prevKeyword = "";
+  const regexKeywords = new Set([
+    "return",
+    "case",
+    "throw",
+    "typeof",
+    "void",
+    "delete",
+    "in",
+    "of",
+    "instanceof",
+    "new",
+    "yield",
+    "await",
+    "else",
+  ]);
+  const canStartRegex = () =>
+    !prevNonWs ||
+    "([{:;,=!?&|+-%*^~<>".includes(prevNonWs) ||
+    regexKeywords.has(prevKeyword);
+
+  while (i < n) {
+    const ch = chars[i]!;
+    const next = chars[i + 1];
+    if (ch === "/" && next === "/") {
+      chars[i] = " ";
+      chars[i + 1] = " ";
+      i += 2;
+      while (i < n && chars[i] !== "\n") {
+        if (chars[i] !== "\r") chars[i] = " ";
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      chars[i] = " ";
+      chars[i + 1] = " ";
+      i += 2;
+      while (i < n && !(chars[i] === "*" && chars[i + 1] === "/")) {
+        if (chars[i] !== "\n" && chars[i] !== "\r") chars[i] = " ";
+        i += 1;
+      }
+      if (i < n) {
+        chars[i] = " ";
+        if (i + 1 < n) chars[i + 1] = " ";
+        i += 2;
+      }
+      continue;
+    }
+    if (ch === "/" && canStartRegex()) {
+      i += 1;
+      let inClass = false;
+      while (i < n && chars[i] !== "\n" && chars[i] !== "\r") {
+        const rc = chars[i]!;
+        if (rc === "\\") {
+          chars[i] = " ";
+          if (i + 1 < n && chars[i + 1] !== "\n" && chars[i + 1] !== "\r") {
+            chars[i + 1] = " ";
+            i += 2;
+            continue;
+          }
+          i += 1;
+          continue;
+        }
+        if (rc === "[") inClass = true;
+        else if (rc === "]") inClass = false;
+        else if (rc === "/" && !inClass) {
+          i += 1;
+          while (i < n && /[A-Za-z]/u.test(chars[i]!)) i += 1;
+          break;
+        }
+        chars[i] = " ";
+        i += 1;
+      }
+      prevNonWs = "/";
+      prevKeyword = "";
+      continue;
+    }
+    if (ch === "`") {
+      // Blank template literal interiors so embedded code snippets never masquerade as imports/exports.
+      i += 1;
+      while (i < n && chars[i] !== "`") {
+        if (chars[i] === "\\") {
+          chars[i] = " ";
+          if (i + 1 < n && chars[i + 1] !== "\n" && chars[i + 1] !== "\r") {
+            chars[i + 1] = " ";
+            i += 2;
+            continue;
+          }
+          i += 1;
+          continue;
+        }
+        if (chars[i] !== "\n" && chars[i] !== "\r") chars[i] = " ";
+        i += 1;
+      }
+      if (i < n) i += 1;
+      prevNonWs = "`";
+      prevKeyword = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      i += 1;
+      while (i < n && chars[i] !== q && chars[i] !== "\n") {
+        if (chars[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        i += 1;
+      }
+      if (i < n && chars[i] === q) i += 1;
+      prevNonWs = q;
+      prevKeyword = "";
+      continue;
+    }
+    if (/[A-Za-z_$]/u.test(ch)) {
+      let word = ch;
+      i += 1;
+      while (i < n && /[\w$]/u.test(chars[i]!)) {
+        word += chars[i]!;
+        i += 1;
+      }
+      prevNonWs = word[word.length - 1]!;
+      prevKeyword = word;
+      continue;
+    }
+    if (!/\s/u.test(ch)) {
+      prevNonWs = ch;
+      prevKeyword = "";
+    }
+    i += 1;
+  }
+  return chars.join("");
+}
+
+function buildLineStarts(text: string): number[] {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\n") starts.push(i + 1);
+  }
+  return starts;
+}
+
+function offsetToLine(lineStarts: readonly number[], offset: number): number {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if ((lineStarts[mid] ?? 0) <= offset) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return Math.max(0, hi) + 1;
+}
+
+function parseBraceClausePairs(
+  clauseText: string,
+): Array<{ readonly orig: string; readonly alias: string }> {
+  const out: Array<{ readonly orig: string; readonly alias: string }> = [];
+  for (const rawPart of clauseText.split(",")) {
+    let part = rawPart.trim();
+    if (!part) continue;
+    if (/^type\s+/u.test(part)) {
+      part = part.replace(/^type\s+/u, "").trim();
+    }
+    const asMatch = /^([A-Za-z_$][\w$]*|\*)\s+as\s+([A-Za-z_$][\w$]*)$/u.exec(
+      part,
+    );
+    if (asMatch) {
+      out.push({ orig: asMatch[1]!, alias: asMatch[2]! });
+    } else if (/^[A-Za-z_$][\w$]*$/u.test(part)) {
+      out.push({ orig: part, alias: part });
+    }
+  }
+  return out;
+}
+
+export function extractStaticModuleContract(
+  rawContent: string,
+): StaticModuleContract {
+  const clean = blankCommentsAndTemplatesPreserveLines(
+    rawContent.replace(/^\uFEFF/u, "").replace(/\r\n/gu, "\n"),
+  );
+  const lineStarts = buildLineStarts(clean);
+  const exports = new Set<string>();
+  const localImports: LocalModuleImportEdge[] = [];
+  let hasStarReExport = false;
+  let hasDynamicExports =
+    /\b(?:module\.exports|exports\.[A-Za-z_$]|Object\.defineProperty\s*\(\s*exports\b)/u.test(
+      clean,
+    );
+
+  if (/(?:^|\n)\s*export\s+default\b/u.test(clean)) {
+    exports.add("default");
+  }
+
+  const directDeclRe =
+    /(?:^|\n)\s*export\s+(?:declare\s+)?(?:async\s+)?(?:function\s*\*?|const\s+enum|enum|interface|type|namespace|(?:abstract\s+)?class)\s+([A-Za-z_$][\w$]*)/gu;
+  for (const m of clean.matchAll(directDeclRe)) {
+    if (m[1]) exports.add(m[1]);
+  }
+
+  const varDeclStmtRe =
+    /(?:^|\n)\s*export\s+(?:declare\s+)?(?:const|let|var)\s+(?!enum\b)([^\n;]+)/gu;
+  for (const m of clean.matchAll(varDeclStmtRe)) {
+    const head = (m[1] ?? "").trim();
+    if (head.startsWith("{") || head.startsWith("[")) {
+      hasDynamicExports = true;
+      continue;
+    }
+    const identMatch = /^([A-Za-z_$][\w$]*)/u.exec(head);
+    if (identMatch?.[1]) {
+      exports.add(identMatch[1]);
+    }
+    // Conservative guard on multi-declarator `export const a = 1, b = 2`
+    const beforeEq = head.split("=")[0] ?? "";
+    if (
+      beforeEq.includes(",") ||
+      /,\s*[A-Za-z_$][\w$]*\s*(?:=|:)/u.test(head)
+    ) {
+      for (const extra of head.matchAll(/,\s*([A-Za-z_$][\w$]*)\s*(?:=|:)/gu)) {
+        if (extra[1]) exports.add(extra[1]);
+      }
+    }
+  }
+
+  const localExportClauseRe =
+    /(?:^|\n)\s*export\s+(?:type\s+)?\{([^}]*)\}(?!\s*from\b)/gu;
+  for (const m of clean.matchAll(localExportClauseRe)) {
+    for (const pair of parseBraceClausePairs(m[1] ?? "")) {
+      if (pair.alias && pair.alias !== "*") exports.add(pair.alias);
+    }
+  }
+
+  const reExportStmtRe =
+    /(?:^|\n)\s*export\s+(?:type\s+)?(?:\*(?:\s+as\s+([A-Za-z_$][\w$]*))?|\{([^}]*)\})\s*from\s*["']([^"']+)["']/gu;
+  for (const m of clean.matchAll(reExportStmtRe)) {
+    const starAlias = m[1];
+    const namedClause = m[2];
+    const specifier = m[3] ?? "";
+    const line = offsetToLine(lineStarts, m.index + m[0].indexOf("export"));
+    const isRelative =
+      specifier.startsWith("./") || specifier.startsWith("../");
+
+    if (namedClause !== undefined) {
+      const pairs = parseBraceClausePairs(namedClause);
+      const importedSymbols: string[] = [];
+      const reExportMap = new Map<string, string>();
+      for (const p of pairs) {
+        if (p.alias && p.alias !== "*") exports.add(p.alias);
+        if (p.orig && p.orig !== "*") {
+          importedSymbols.push(p.orig);
+          reExportMap.set(p.alias, p.orig);
+        }
+      }
+      if (isRelative) {
+        localImports.push({
+          specifier,
+          line,
+          importedSymbols,
+          isStarReExport: false,
+          reExportMap,
+        });
+      }
+    } else if (starAlias) {
+      exports.add(starAlias);
+      if (isRelative) {
+        localImports.push({
+          specifier,
+          line,
+          importedSymbols: [],
+          isStarReExport: false,
+          reExportMap: new Map(),
+        });
+      }
+    } else {
+      hasStarReExport = true;
+      if (isRelative) {
+        localImports.push({
+          specifier,
+          line,
+          importedSymbols: [],
+          isStarReExport: true,
+          reExportMap: new Map(),
+        });
+      }
+    }
+  }
+
+  const sideEffectImportRe = /(?:^|\n)\s*import\s*["'](\.\.?\/[^"']+)["']/gu;
+  for (const m of clean.matchAll(sideEffectImportRe)) {
+    localImports.push({
+      specifier: m[1]!,
+      line: offsetToLine(lineStarts, m.index + m[0].indexOf("import")),
+      importedSymbols: [],
+      isStarReExport: false,
+      reExportMap: new Map(),
+    });
+  }
+
+  const importStmtRe =
+    /(?:^|\n)\s*import\s+(?:type\s+)?([\s\S]*?)\s+from\s*["'](\.\.?\/[^"']+)["']/gu;
+  for (const m of clean.matchAll(importStmtRe)) {
+    const clause = (m[1] ?? "").trim();
+    if (!clause || clause.includes(";") || /\bimport\s/u.test(clause)) continue;
+    const specifier = m[2]!;
+    const line = offsetToLine(lineStarts, m.index + m[0].indexOf("import"));
+    const importedSymbols: string[] = [];
+    const braceStart = clause.indexOf("{");
+    const braceEnd = clause.lastIndexOf("}");
+    if (braceStart >= 0 && braceEnd > braceStart) {
+      const prefix = clause.slice(0, braceStart).replace(/,\s*$/u, "").trim();
+      if (prefix && /^[A-Za-z_$][\w$]*$/u.test(prefix)) {
+        importedSymbols.push("default");
+      }
+      for (const pair of parseBraceClausePairs(
+        clause.slice(braceStart + 1, braceEnd),
+      )) {
+        if (pair.orig && pair.orig !== "*") {
+          importedSymbols.push(pair.orig);
+        }
+      }
+    } else if (!/^\*\s+as\s+[A-Za-z_$][\w$]*$/u.test(clause)) {
+      if (/^[A-Za-z_$][\w$]*$/u.test(clause)) {
+        importedSymbols.push("default");
+      }
+    }
+    localImports.push({
+      specifier,
+      line,
+      importedSymbols,
+      isStarReExport: false,
+      reExportMap: new Map(),
+    });
+  }
+
+  const dynamicLocalImportRe =
+    /\b(?:import|require)\s*\(\s*["'](\.\.?\/[^"']+)["']\s*\)/gu;
+  for (const m of clean.matchAll(dynamicLocalImportRe)) {
+    localImports.push({
+      specifier: m[1]!,
+      line: offsetToLine(lineStarts, m.index),
+      importedSymbols: [],
+      isStarReExport: false,
+      reExportMap: new Map(),
+    });
+  }
+
+  return {
+    exports,
+    completeStaticExports: !hasStarReExport && !hasDynamicExports,
+    hasDynamicExports,
+    localImports,
+  };
+}
+
+function resolveLocalModuleOnDisk(
+  fromAbsFile: string,
+  specifier: string,
+  realCwd: string,
+): string | null {
+  if (!specifier.startsWith("./") && !specifier.startsWith("../")) return null;
+  const cleanSpec = specifier.split(/[?#]/u, 1)[0] ?? "";
+  if (!cleanSpec) return null;
+  const baseAbs = path.resolve(path.dirname(fromAbsFile), cleanSpec);
+
+  const checkFile = (candidate: string): string | null => {
+    try {
+      const st = fs.statSync(candidate);
+      if (!st.isFile()) return null;
+      const real = fs.realpathSync.native(candidate);
+      if (real !== realCwd && !real.startsWith(`${realCwd}${path.sep}`)) {
+        return null;
+      }
+      return real;
+    } catch {
+      return null;
+    }
+  };
+
+  const direct = checkFile(baseAbs);
+  if (direct) return direct;
+
+  const ext = path.extname(baseAbs).toLowerCase();
+  const fallbacks = ext ? CONTRACT_JS_FALLBACK_MAP[ext] : undefined;
+  if (fallbacks) {
+    const stem = baseAbs.slice(0, -ext.length);
+    for (const candExt of fallbacks) {
+      const hit = checkFile(stem + candExt);
+      if (hit) return hit;
+    }
+  }
+
+  for (const candExt of CONTRACT_DISK_EXT_CANDIDATES) {
+    const hit = checkFile(baseAbs + candExt);
+    if (hit) return hit;
+  }
+  for (const candExt of CONTRACT_DISK_EXT_CANDIDATES) {
+    if (candExt === ".json") continue;
+    const hit = checkFile(path.join(baseAbs, `index${candExt}`));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function collectResolvedModuleExports(
+  absFile: string,
+  realCwd: string,
+  depth = 0,
+  visited = new Set<string>(),
+): { readonly exports: ReadonlySet<string>; readonly complete: boolean } {
+  if (depth > 3 || visited.has(absFile) || !isStaticJsTsModulePath(absFile)) {
+    return { exports: new Set(), complete: false };
+  }
+  visited.add(absFile);
+  let raw: string;
+  try {
+    const st = fs.statSync(absFile);
+    if (!st.isFile() || st.size > MAX_SYNTAX_CHECK_BYTES) {
+      return { exports: new Set(), complete: false };
+    }
+    raw = fs.readFileSync(absFile, "utf8");
+  } catch {
+    return { exports: new Set(), complete: false };
+  }
+  const contract = extractStaticModuleContract(raw);
+  const exports = new Set(contract.exports);
+  let complete = !contract.hasDynamicExports;
+  for (const imp of contract.localImports) {
+    if (!imp.isStarReExport) continue;
+    const subAbs = resolveLocalModuleOnDisk(absFile, imp.specifier, realCwd);
+    if (!subAbs) {
+      complete = false;
+      continue;
+    }
+    const sub = collectResolvedModuleExports(
+      subAbs,
+      realCwd,
+      depth + 1,
+      visited,
+    );
+    for (const sym of sub.exports) {
+      if (sym !== "default") exports.add(sym);
+    }
+    if (!sub.complete) complete = false;
+  }
+  return { exports, complete };
+}
+
+export function samplePreEditModuleContract(
+  filePath: string,
+  absPath: string,
+  rawContent: string,
+  cwd: string,
+): PreEditModuleContractSample {
+  if (!isStaticJsTsModulePath(filePath)) return {};
+  let realCwd: string;
+  try {
+    realCwd = fs.realpathSync.native(cwd);
+  } catch {
+    return {};
+  }
+  const contract = extractStaticModuleContract(rawContent);
+  const unresolvedSpecifiers = new Set<string>();
+  const missingImportedSymbols = new Set<string>();
+  for (const imp of contract.localImports) {
+    const resolved = resolveLocalModuleOnDisk(absPath, imp.specifier, realCwd);
+    if (!resolved) {
+      unresolvedSpecifiers.add(imp.specifier);
+      continue;
+    }
+    if (imp.importedSymbols.length > 0 && isStaticJsTsModulePath(resolved)) {
+      const targetExports = collectResolvedModuleExports(resolved, realCwd);
+      if (targetExports.complete) {
+        for (const sym of imp.importedSymbols) {
+          if (!targetExports.exports.has(sym)) {
+            missingImportedSymbols.add(`${imp.specifier}::${sym}`);
+          }
+        }
+      }
+    }
+  }
+  return {
+    preExports: contract.exports,
+    preCompleteStaticExports: contract.completeStaticExports,
+    preUnresolvedSpecifiers: unresolvedSpecifiers,
+    preMissingImportedSymbols: missingImportedSymbols,
+  };
+}
+
+function diagnoseModuleContractBreakage(
+  obs: Turn0SuccessfulMutationObservation,
+  relDisplay: string,
+  rawText: string,
+  cwd: string,
+): string | null {
+  if (!isStaticJsTsModulePath(relDisplay)) return null;
+  let realCwd: string;
+  let realTarget: string;
+  try {
+    realCwd = fs.realpathSync.native(cwd);
+    realTarget = fs.realpathSync.native(obs.absPath);
+  } catch {
+    return null;
+  }
+
+  const postContract = extractStaticModuleContract(rawText);
+
+  // Check A: Newly broken outgoing relative imports in the mutated module itself.
+  for (const imp of postContract.localImports) {
+    const resolved = resolveLocalModuleOnDisk(
+      realTarget,
+      imp.specifier,
+      realCwd,
+    );
+    if (!resolved) {
+      if (!obs.preUnresolvedSpecifiers?.has(imp.specifier)) {
+        return `${POST_EDIT_CONTRACT_MARKER} in ${relDisplay} at L${imp.line} — relative import "${imp.specifier}" does not resolve on disk]`;
+      }
+      continue;
+    }
+    if (imp.importedSymbols.length > 0 && isStaticJsTsModulePath(resolved)) {
+      const targetExports = collectResolvedModuleExports(resolved, realCwd);
+      if (targetExports.complete) {
+        for (const sym of imp.importedSymbols) {
+          const key = `${imp.specifier}::${sym}`;
+          if (
+            !targetExports.exports.has(sym) &&
+            !obs.preMissingImportedSymbols?.has(key)
+          ) {
+            const avail = [...targetExports.exports].sort().slice(0, 8);
+            const availNote =
+              avail.length > 0
+                ? ` (exported: ${avail.join(", ")}${targetExports.exports.size > avail.length ? ", …" : ""})`
+                : "";
+            return `${POST_EDIT_CONTRACT_MARKER} in ${relDisplay} at L${imp.line} — "${sym}" is not exported by "${imp.specifier}"${availNote}]`;
+          }
+        }
+      }
+    }
+  }
+
+  // Check B: Removed direct exports still imported by another workspace file at turn end.
+  if (
+    !obs.preExports ||
+    !obs.preCompleteStaticExports ||
+    !postContract.completeStaticExports
+  ) {
+    return null;
+  }
+  const removedExports = [...obs.preExports].filter(
+    (sym) => !postContract.exports.has(sym),
+  );
+  if (removedExports.length === 0) return null;
+
+  const deadline = performance.now() + MAX_CONTRACT_CONSUMER_SCAN_MS;
+  const brokenSites: string[] = [];
+  let scannedFiles = 0;
+
+  const queue: string[] = [realCwd];
+  const seenDirs = new Set<string>();
+
+  while (
+    queue.length > 0 &&
+    scannedFiles < MAX_CONTRACT_CONSUMER_SCAN_FILES &&
+    performance.now() < deadline &&
+    brokenSites.length < 4
+  ) {
+    const dir = queue.shift()!;
+    if (seenDirs.has(dir)) continue;
+    seenDirs.add(dir);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (
+        scannedFiles >= MAX_CONTRACT_CONSUMER_SCAN_FILES ||
+        performance.now() >= deadline ||
+        brokenSites.length >= 4
+      ) {
+        break;
+      }
+      if (CONTRACT_SKIP_DIRS.has(entry.name)) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        queue.push(fullPath);
+        continue;
+      }
+      if (!entry.isFile() || !isStaticJsTsModulePath(entry.name)) continue;
+      let realFile: string;
+      let rawConsumer: string;
+      try {
+        realFile = fs.realpathSync.native(fullPath);
+        if (realFile === realTarget) continue;
+        if (
+          realFile !== realCwd &&
+          !realFile.startsWith(`${realCwd}${path.sep}`)
+        ) {
+          continue;
+        }
+        const st = fs.statSync(realFile);
+        if (!st.isFile() || st.size > MAX_SYNTAX_CHECK_BYTES) continue;
+        scannedFiles += 1;
+        rawConsumer = fs.readFileSync(realFile, "utf8");
+      } catch {
+        continue;
+      }
+
+      if (!removedExports.some((sym) => rawConsumer.includes(sym))) continue;
+      const consumerContract = extractStaticModuleContract(rawConsumer);
+      for (const imp of consumerContract.localImports) {
+        const hitSym = imp.importedSymbols.find((s) =>
+          removedExports.includes(s),
+        );
+        if (!hitSym) continue;
+        const resolved = resolveLocalModuleOnDisk(
+          realFile,
+          imp.specifier,
+          realCwd,
+        );
+        if (!resolved) continue;
+        let reachesTarget = resolved === realTarget;
+        if (!reachesTarget && isStaticJsTsModulePath(resolved)) {
+          // Check 1-hop barrel (`export * from` or `export { sym } from` pointing to realTarget)
+          try {
+            const barrelRaw = fs.readFileSync(resolved, "utf8");
+            const barrelContract = extractStaticModuleContract(barrelRaw);
+            if (!barrelContract.exports.has(hitSym)) {
+              for (const bImp of barrelContract.localImports) {
+                if (
+                  bImp.isStarReExport &&
+                  resolveLocalModuleOnDisk(
+                    resolved,
+                    bImp.specifier,
+                    realCwd,
+                  ) === realTarget
+                ) {
+                  reachesTarget = true;
+                  break;
+                }
+              }
+            } else {
+              for (const bImp of barrelContract.localImports) {
+                if (
+                  bImp.reExportMap.get(hitSym) === hitSym &&
+                  resolveLocalModuleOnDisk(
+                    resolved,
+                    bImp.specifier,
+                    realCwd,
+                  ) === realTarget
+                ) {
+                  reachesTarget = true;
+                  break;
+                }
+              }
+            }
+          } catch {
+            // ignore unreadable barrel
+          }
+        }
+        if (reachesTarget) {
+          const consumerRel = path
+            .relative(realCwd, realFile)
+            .split(path.sep)
+            .join("/");
+          brokenSites.push(
+            `${consumerRel}:L${imp.line} still imports "${hitSym}"`,
+          );
+          if (brokenSites.length >= 4) break;
+        }
+      }
+    }
+  }
+
+  if (brokenSites.length === 0) return null;
+  return `${POST_EDIT_CONTRACT_MARKER} after editing ${relDisplay} — ${brokenSites.join("; ")}]`;
 }

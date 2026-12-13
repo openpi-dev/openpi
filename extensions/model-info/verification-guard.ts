@@ -324,7 +324,7 @@ export function createStaleVerificationTracker() {
         }
         if (
           typeof details.verifiedTrialCommand === "string" &&
-          details.verifiedTrialCommand.trim().length > 0
+          isVerificationCommand(details.verifiedTrialCommand)
         ) {
           hasPassingVerification = true;
           attemptedUpToMutationSeq = Math.max(
@@ -335,6 +335,12 @@ export function createStaleVerificationTracker() {
             verifiedUpToMutationSeq,
             mutationSeq,
           );
+          lastVerificationCommand = summarizeCommand(
+            details.verifiedTrialCommand,
+          );
+          for (const [label, seq] of mutatedPaths) {
+            if (seq <= verifiedUpToMutationSeq) mutatedPaths.delete(label);
+          }
         }
       }
       return;
