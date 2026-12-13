@@ -53,6 +53,7 @@ import {
   type Turn0SuccessfulMutationObservation,
 } from "./edit-diagnostics.ts";
 import {
+  diagnoseShellFailureEnvironment,
   rescueTruncatedShellHead,
   type Turn0ShellObservation,
 } from "./output-projection.ts";
@@ -114,6 +115,8 @@ export default function modelInfo(pi: ExtensionAPI) {
       hadWindowedRead: boolean;
     }
   >();
+  const sessionMutatedAbsPaths = new Set<string>();
+  let emittedShellManifestFacts = false;
   const pendingPreEditSnapshots = new Map<
     string,
     {
@@ -200,6 +203,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0ShellObservations.clear();
     turn0FailedEdits.clear();
     fileDriftByAbsPath.clear();
+    sessionMutatedAbsPaths.clear();
+    emittedShellManifestFacts = false;
     pendingPreEditSnapshots.clear();
     turnPreEditSampledByPath.clear();
     turnEditCountByPath.clear();
@@ -245,11 +250,12 @@ export default function modelInfo(pi: ExtensionAPI) {
     staleVerification.reset();
     thrashSensor.reset();
     if (
-      isBoundChildSessionManager(ctx.sessionManager) &&
       event.systemPromptOptions &&
       !event.systemPromptOptions.customPrompt &&
       event.systemPromptOptions.forceSystemPrompt === undefined
     ) {
+      // Compact Pi's verbose built-in SDK docs section for BOTH parent and child sessions
+      // (saves ~330 tokens/turn on every ordinary repo while preserving exact docs discovery path).
       if (
         event.systemPromptOptions.sections &&
         event.systemPromptOptions.sections.docs === undefined
@@ -257,7 +263,10 @@ export default function modelInfo(pi: ExtensionAPI) {
         const pkgDir = getPackageDir();
         event.systemPromptOptions.sections.docs = `For Pi/SDK tasks, read README.md and docs/ under ${pkgDir}.`;
       }
-      if (Array.isArray(event.systemPromptOptions.skills)) {
+      if (
+        isBoundChildSessionManager(ctx.sessionManager) &&
+        Array.isArray(event.systemPromptOptions.skills)
+      ) {
         const triggerPrompt =
           "prompt" in event && typeof event.prompt === "string"
             ? event.prompt
@@ -513,6 +522,7 @@ export default function modelInfo(pi: ExtensionAPI) {
               hadWindowedRead: prevDrift.hadWindowedRead,
             };
       fileDriftByAbsPath.set(preEditSnap.absPath, nextDrift);
+      sessionMutatedAbsPaths.add(preEditSnap.absPath);
       const nextTurnCount =
         (turnEditCountByPath.get(preEditSnap.absPath) ?? 0) + 1;
       turnEditCountByPath.set(preEditSnap.absPath, nextTurnCount);
@@ -567,7 +577,9 @@ export default function modelInfo(pi: ExtensionAPI) {
             : ctx.cwd;
         for (const tp of details.touchedPaths) {
           if (typeof tp === "string") {
-            fileDriftByAbsPath.delete(path.resolve(baseDir, tp));
+            const abs = path.resolve(baseDir, tp);
+            fileDriftByAbsPath.delete(abs);
+            sessionMutatedAbsPaths.add(abs);
           }
         }
       }
@@ -640,12 +652,34 @@ export default function modelInfo(pi: ExtensionAPI) {
               fullOutputPath,
             }) ?? undefined;
         }
+        let shellFailureNotice: string | undefined;
+        if (
+          ctx?.cwd &&
+          (event.toolName === "bash" || event.toolName === "powershell") &&
+          (Boolean(event.isError) || (exitCode !== undefined && exitCode !== 0))
+        ) {
+          const envDiag = diagnoseShellFailureEnvironment({
+            cwd: ctx.cwd,
+            exitCode,
+            isError: Boolean(event.isError),
+            rawOutput: extractToolOutputText(event) ?? "",
+            mutatedAbsPaths: sessionMutatedAbsPaths,
+            alreadyEmittedManifestFacts: emittedShellManifestFacts,
+          });
+          if (envDiag.emittedManifestFacts) {
+            emittedShellManifestFacts = true;
+          }
+          shellFailureNotice = envDiag.notice;
+        }
+        const combinedNotice = [verificationNotice, shellFailureNotice]
+          .filter(Boolean)
+          .join("\n");
         turn0ShellObservations.set(event.toolCallId, {
           isError: Boolean(event.isError),
           ...(exitCode !== undefined ? { exitCode } : {}),
           ...(rescuedHeadBlock ? { rescuedHeadBlock } : {}),
           ...(fullOutputPath ? { fullOutputPath } : {}),
-          ...(verificationNotice ? { verificationNotice } : {}),
+          ...(combinedNotice ? { verificationNotice: combinedNotice } : {}),
         });
       }
     } else if (
@@ -1207,6 +1241,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0ShellObservations.clear();
     turn0FailedEdits.clear();
     fileDriftByAbsPath.clear();
+    sessionMutatedAbsPaths.clear();
+    emittedShellManifestFacts = false;
     pendingPreEditSnapshots.clear();
     turnPreEditSampledByPath.clear();
     turnEditCountByPath.clear();

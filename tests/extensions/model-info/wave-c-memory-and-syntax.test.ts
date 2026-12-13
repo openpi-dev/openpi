@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -26,16 +27,22 @@ import {
   classifySourceSyntax,
   EDIT_CHAIN_DRIFT_MARKER,
   POST_EDIT_CONTRACT_MARKER,
+  POST_EDIT_IGNORED_MARKER,
   POST_EDIT_SYNTAX_MARKER,
 } from "../../../extensions/model-info/edit-diagnostics.ts";
 import modelInfo from "../../../extensions/model-info/index.ts";
 import {
+  diagnoseShellFailureEnvironment,
   projectTurn0ShellOutput,
   rescueTruncatedShellHead,
 } from "../../../extensions/model-info/output-projection.ts";
 import { createThrashSensorTracker } from "../../../extensions/model-info/thrash-sensor.ts";
 import { analyzeVerificationExecution } from "../../../extensions/model-info/verification-evidence.ts";
-import { createStaleVerificationTracker } from "../../../extensions/model-info/verification-guard.ts";
+import {
+  createStaleVerificationTracker,
+  isCodeOrConfigPath,
+  isVerificationCommand,
+} from "../../../extensions/model-info/verification-guard.ts";
 
 const TS = "2026-12-13T00:00:00.000Z";
 
@@ -1464,5 +1471,188 @@ test("wave E: canonical passing-test Turn-0 projection, EOF summary-table protec
     assert.match(clippedGrep.projectedText, /\/tmp\/full-grep\.log/);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("wave G: parent docs compaction, grep file-coverage projection, git-ignored edit & stale build artifact sensors, failure-triggered manifest facts, and thrash/guard false-positive fixes", async () => {
+  // 1. G2: Wide unique-hit grep output (>=12 KiB across 5 files) groups by file coverage.
+  const uniqueHits: string[] = [];
+  for (let f = 1; f <= 5; f++) {
+    for (let ln = 1; ln <= 36; ln++) {
+      uniqueHits.push(
+        `src/module_${f}/handler.ts:${ln * 10}: export function processUniqueVariant_${f}_${ln}(ctx: Context${f}) { return ctx.field_${ln}; }`,
+      );
+    }
+  }
+  const rawGrepFlood = uniqueHits.join("\n");
+  assert.ok(rawGrepFlood.length >= 14_000);
+  const groupedGrep = projectTurn0ShellOutput({
+    toolName: "grep",
+    rawText: rawGrepFlood,
+    entryId: "grep-cov-1",
+    fullOutputPath: "/tmp/grep-cov.log",
+  });
+  assert.ok(groupedGrep, "wide unique-hit grep must project by file coverage");
+  assert.match(
+    groupedGrep.projectedText,
+    /\[search coverage: 180 matches across 5 files\]/,
+  );
+  assert.ok(groupedGrep.projectedText.length < rawGrepFlood.length * 0.45);
+
+  // 2. G4: verification-guard ignores scratch `reproduce.py` & recognizes Django `./tests/runtests.py`;
+  //        thrash-sensor ignores 2 distinct pre-fix reproduction failures with zero edits in between.
+  assert.equal(isCodeOrConfigPath("reproduce.py"), false);
+  assert.equal(isCodeOrConfigPath("/tmp/repro_bug.py"), false);
+  assert.equal(isCodeOrConfigPath("src/core/parser.py"), true);
+  assert.equal(
+    isVerificationCommand(
+      "./tests/runtests.py --verbosity 2 expressions.tests",
+    ),
+    true,
+  );
+
+  const thrash = createThrashSensorTracker();
+  thrash.observeToolCall({
+    toolCallId: "p1",
+    toolName: "bash",
+    input: { command: "pytest -k test_case_a" },
+  });
+  thrash.observeToolResult({
+    toolCallId: "p1",
+    toolName: "bash",
+    isError: true,
+    details: { exitCode: 1 },
+    content: [{ type: "text", text: "FAILED test_case_a\n1 failed" }],
+  });
+  thrash.observeToolCall({
+    toolCallId: "p2",
+    toolName: "bash",
+    input: { command: "pytest -k test_case_b" },
+  });
+  thrash.observeToolResult({
+    toolCallId: "p2",
+    toolName: "bash",
+    isError: true,
+    details: { exitCode: 1 },
+    content: [{ type: "text", text: "FAILED test_case_b\n1 failed" }],
+  });
+  assert.equal(
+    thrash.evaluateAtTurnEnd({ turnIndex: 2, canUseAgentTool: true }),
+    null,
+    "distinct pre-fix reproduction runs with zero code mutations must not trigger thrash nudge",
+  );
+
+  // 3. G1, G3a, G3b & G5 in a real git temp repo
+  const tmpRepo = await fs.mkdtemp(path.join(os.tmpdir(), "openpi-wave-g-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: tmpRepo });
+    await fs.writeFile(path.join(tmpRepo, ".gitignore"), "dist/\n", "utf8");
+    await fs.mkdir(path.join(tmpRepo, "packages/parser/src"), {
+      recursive: true,
+    });
+    await fs.mkdir(path.join(tmpRepo, "packages/parser/lib"), {
+      recursive: true,
+    });
+    await fs.mkdir(path.join(tmpRepo, "dist"), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpRepo, "package.json"),
+      JSON.stringify({ scripts: { build: "gulp build", test: "jest" } }),
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(tmpRepo, "Makefile"),
+      "build:\n\tyarn build\ntest:\n\tyarn test\n",
+      "utf8",
+    );
+
+    const activeLeaf = { current: "leaf" };
+    const branches = new Map<string, SessionEntry[]>([["leaf", []]]);
+    const harness = createHarness(tmpRepo, branches, activeLeaf);
+
+    // G1: Parent before_agent_start compacts sections.docs
+    const sysOpts: { sections: { docs?: string } } = { sections: {} };
+    harness.emit("before_agent_start", {
+      systemPrompt: "base",
+      systemPromptOptions: sysOpts,
+    });
+    assert.ok(
+      typeof sysOpts.sections.docs === "string" &&
+        sysOpts.sections.docs.includes("README.md and docs/"),
+      "parent session must compact Pi SDK docs section",
+    );
+
+    // G3a: Editing git-ignored `dist/bundle.js` emits POST_EDIT_IGNORED_MARKER
+    const distAbs = path.join(tmpRepo, "dist/bundle.js");
+    await fs.writeFile(distAbs, "export const v = 1;\n", "utf8");
+    harness.emit("tool_call", {
+      toolCallId: "tc-ign",
+      toolName: "edit",
+      input: { path: "dist/bundle.js" },
+    });
+    await fs.writeFile(distAbs, "export const v = 2;\n", "utf8");
+    harness.emit("tool_result", {
+      toolCallId: "tc-ign",
+      toolName: "edit",
+      input: { path: "dist/bundle.js" },
+      content: [{ type: "text", text: "Edited dist/bundle.js" }],
+      isError: false,
+    });
+    const reIgn = toolResultEntry(
+      "tr-ign",
+      null,
+      "tc-ign",
+      "edit",
+      "Edited dist/bundle.js",
+      false,
+    );
+    const turnIgn = harness.emit("turn_end", {
+      outcome: "completed",
+      turnIndex: 1,
+      toolResults: [{ role: "toolResult", toolCallId: "tc-ign" }],
+      toolResultEntryIds: ["tr-ign"],
+      entries: [],
+      context: { contextEntries: [toProjected(reIgn)] },
+    }) as
+      | {
+          entries: Array<{
+            replacement?: { content: Array<{ text: string }> };
+          }>;
+        }
+      | undefined;
+    assert.ok(turnIgn);
+    assert.ok(
+      turnIgn.entries[0]!.replacement!.content[0]!.text.includes(
+        POST_EDIT_IGNORED_MARKER,
+      ),
+    );
+
+    // G3b & G5: Stale compiled lib artifact + failure-triggered manifest facts
+    const libAbs = path.join(tmpRepo, "packages/parser/lib/index.js");
+    const srcAbs = path.join(tmpRepo, "packages/parser/src/index.js");
+    await fs.writeFile(libAbs, "exports.old = 1;\n", "utf8");
+    const past = new Date(Date.now() - 60_000);
+    await fs.utimes(libAbs, past, past);
+    await fs.writeFile(srcAbs, "export const fresh = 2;\n", "utf8");
+
+    const envDiag = diagnoseShellFailureEnvironment({
+      cwd: tmpRepo,
+      exitCode: 127,
+      isError: true,
+      rawOutput:
+        "sh: 1: jest: command not found\n    at parse (packages/parser/lib/index.js:12:4)\n",
+      mutatedAbsPaths: new Set([srcAbs]),
+      alreadyEmittedManifestFacts: false,
+    });
+    assert.equal(envDiag.emittedManifestFacts, true);
+    assert.match(
+      envDiag.notice ?? "",
+      /\[build artifact stale: packages\/parser\/lib\/index\.js/,
+    );
+    assert.match(
+      envDiag.notice ?? "",
+      /\[repo facts: package\.json scripts: build, test/,
+    );
+  } finally {
+    await fs.rm(tmpRepo, { recursive: true, force: true });
   }
 });

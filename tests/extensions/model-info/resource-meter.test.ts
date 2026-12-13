@@ -43,10 +43,25 @@ test("short low-context turns emit zero resource meter noise", () => {
 test("crossing a token or window threshold emits once per cycle and resets on compaction", () => {
   const tracker = createResourceMeterTracker();
 
+  // On >=200K windows, 34k (7%) is premature noise and stays silent.
+  assert.equal(
+    tracker.observe({
+      contextTokens: 26_000,
+      toolResultsTokens: estimateToolResultsTokens([textToolResult(32_000)]),
+      contextWindow: 500_000,
+      turnIndex: 3,
+      cachePercent: 88.4,
+      cost: 0.145,
+      elapsedMs: 18_200,
+    }),
+    null,
+  );
+
+  // On smaller (<200K) windows, crossing 32k emits once.
   const first = tracker.observe({
     contextTokens: 26_000,
     toolResultsTokens: estimateToolResultsTokens([textToolResult(32_000)]), // +8k -> 34k >= 32k
-    contextWindow: 500_000,
+    contextWindow: 128_000,
     turnIndex: 3,
     cachePercent: 88.4,
     cost: 0.145,
@@ -54,14 +69,14 @@ test("crossing a token or window threshold emits once per cycle and resets on co
   });
   assert.equal(
     first,
-    "[resources] context ~34k/500k (7%) · turn 4 · cached 88% · branch ~$0.14 · elapsed 18s",
+    "[resources] context ~34k/128k (27%) · turn 4 · cached 88% · branch ~$0.14 · elapsed 18s",
   );
 
   // Staying between 32k and 64k does not re-emit on subsequent turns.
   const duplicate = tracker.observe({
     contextTokens: 45_000,
     toolResultsTokens: 2_000,
-    contextWindow: 500_000,
+    contextWindow: 128_000,
     turnIndex: 4,
     cachePercent: 91,
     cost: 0.19,
@@ -69,29 +84,29 @@ test("crossing a token or window threshold emits once per cycle and resets on co
   });
   assert.equal(duplicate, null);
 
-  // Crossing 50% on a smaller window emits once.
+  // Crossing 50% on a large 500K window emits cleanly.
   const pctCross = tracker.observe({
-    contextTokens: 52_000,
+    contextTokens: 260_000,
     toolResultsTokens: 0,
-    contextWindow: 100_000,
+    contextWindow: 500_000,
     turnIndex: 5,
     cachePercent: null,
     cost: 0,
     elapsedMs: 500,
   });
-  assert.equal(pctCross, "[resources] context ~52k/100k (52%) · turn 6");
+  assert.equal(pctCross, "[resources] context ~260k/500k (52%) · turn 6");
 
   // Resetting after compaction allows re-triggering if context grows large again.
   tracker.reset();
   const afterCompact = tracker.observe({
     contextTokens: 33_000,
-    contextWindow: 500_000,
+    contextWindow: 128_000,
     turnIndex: 8,
     cachePercent: 75,
     cost: 0.3,
     elapsedMs: 42_000,
   });
-  assert.ok(afterCompact?.includes("context ~33k/500k"));
+  assert.ok(afterCompact?.includes("context ~33k/128k"));
 });
 
 test("model-info turn_end does not double-count trailing toolResult tokens already included by Pi getContextUsage", async () => {
@@ -132,7 +147,7 @@ test("model-info turn_end does not double-count trailing toolResult tokens alrea
       provider: "openai",
       id: "test",
       name: "Test",
-      contextWindow: 500_000,
+      contextWindow: 128_000,
       reasoning: true,
     },
     sessionManager: {
@@ -142,8 +157,8 @@ test("model-info turn_end does not double-count trailing toolResult tokens alrea
     },
     getContextUsage: () => ({
       tokens: reportedTokens,
-      contextWindow: 500_000,
-      percent: ((reportedTokens ?? 0) / 500_000) * 100,
+      contextWindow: 128_000,
+      percent: ((reportedTokens ?? 0) / 128_000) * 100,
     }),
   };
 
@@ -179,5 +194,5 @@ test("model-info turn_end does not double-count trailing toolResult tokens alrea
 
   assert.equal(crossed?.entries?.length, 1);
   assert.equal(crossed?.entries?.[0]?.customType, RESOURCE_METER_CUSTOM_TYPE);
-  assert.match(crossed?.entries?.[0]?.content ?? "", /context ~33k\/500k/);
+  assert.match(crossed?.entries?.[0]?.content ?? "", /context ~33k\/128k/);
 });

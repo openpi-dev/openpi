@@ -11,6 +11,7 @@ import {
   EDIT_CHAIN_DRIFT_MARKER,
   EDIT_DIAGNOSTIC_MARKER,
   POST_EDIT_CONTRACT_MARKER,
+  POST_EDIT_IGNORED_MARKER,
   POST_EDIT_SYNTAX_MARKER,
   type Turn0SuccessfulMutationObservation,
 } from "./edit-diagnostics.ts";
@@ -876,6 +877,7 @@ export function planTurnEndContextFolding(options: {
           cwd &&
           canReadWorkspaceFiles &&
           !rawText.includes(POST_EDIT_SYNTAX_MARKER) &&
+          !rawText.includes(POST_EDIT_IGNORED_MARKER) &&
           !rawText.includes(POST_EDIT_CONTRACT_MARKER) &&
           !rawText.includes(EDIT_CHAIN_DRIFT_MARKER)
         ) {

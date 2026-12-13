@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as nodeModule from "node:module";
 import * as path from "node:path";
@@ -6,6 +7,7 @@ import { createJiti, type Jiti } from "jiti";
 
 export const EDIT_DIAGNOSTIC_MARKER = "[edit diagnostic";
 export const POST_EDIT_SYNTAX_MARKER = "[edit diagnostic: syntax regression";
+export const POST_EDIT_IGNORED_MARKER = "[edit diagnostic: git-ignored target";
 export const POST_EDIT_CONTRACT_MARKER =
   "[edit diagnostic: broken import/export";
 export const EDIT_CHAIN_DRIFT_MARKER = "[edit-chain drift:";
@@ -786,6 +788,11 @@ export function diagnoseTurnEndPostEdit(
   }
 
   if (postSyntax.kind === "syntax_error") return null;
+
+  // Priority 1.5: Git-ignored target provenance guard (prevents editing dist/lib/build artifacts silently omitted from git diff).
+  if (isGitIgnoredTarget(obs.absPath, cwd)) {
+    return `${POST_EDIT_IGNORED_MARKER} — ${relDisplay} is matched by .gitignore; edit tracked source files instead or git diff will not include this change]`;
+  }
 
   // Priority 2: Cross-file broken relative import / removed export contract sensor.
   const contractDiagnostic = diagnoseModuleContractBreakage(
@@ -1593,4 +1600,47 @@ function diagnoseModuleContractBreakage(
 
   if (brokenSites.length === 0) return null;
   return `${POST_EDIT_CONTRACT_MARKER} after editing ${relDisplay} — ${brokenSites.join("; ")}]`;
+}
+
+const GIT_IGNORE_CACHE_MAX = 256;
+const gitIgnoreCache = new Map<string, boolean>();
+
+function isGitIgnoredTarget(absPath: string, cwd: string): boolean {
+  let rel: string;
+  try {
+    const realCwd = fs.realpathSync.native(cwd);
+    const realTarget = fs.realpathSync.native(absPath);
+    if (
+      realTarget === realCwd ||
+      !realTarget.startsWith(`${realCwd}${path.sep}`)
+    ) {
+      return false;
+    }
+    rel = path.relative(realCwd, realTarget).split(path.sep).join("/");
+  } catch {
+    return false;
+  }
+  if (!rel || rel.startsWith(".git/")) return false;
+  const cacheKey = `${cwd}\0${rel}`;
+  const cached = gitIgnoreCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  let ignored = false;
+  try {
+    execFileSync("git", ["check-ignore", "-q", "--", rel], {
+      cwd,
+      stdio: "ignore",
+      timeout: 150,
+    });
+    ignored = true;
+  } catch {
+    // Exit 1 = not ignored; exit 128 = not a git repo; timeout = fail open.
+    ignored = false;
+  }
+  if (gitIgnoreCache.size >= GIT_IGNORE_CACHE_MAX) {
+    const oldest = gitIgnoreCache.keys().next().value;
+    if (oldest !== undefined) gitIgnoreCache.delete(oldest);
+  }
+  gitIgnoreCache.set(cacheKey, ignored);
+  return ignored;
 }

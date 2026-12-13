@@ -777,7 +777,29 @@ export function projectTurn0ShellOutput(options: {
         HEAD_PROTECTED_LINES + TAIL_PROTECTED_LINES + MIN_RUN_LINES_TO_GROUP)
   ) {
     if (monsterClipMode) {
-      return buildProjectedResult(lines.join("\n"), 0, 0);
+      const clippedBody = lines.join("\n");
+      const grepGrouped =
+        clippedBody.length >= MIN_TURN0_PROJECTION_CHARS
+          ? projectGrepCoverageByFile(lines, toolName)
+          : null;
+      if (grepGrouped) {
+        return buildProjectedResult(
+          grepGrouped.body,
+          grepGrouped.omittedLines,
+          0,
+        );
+      }
+      return buildProjectedResult(clippedBody, 0, 0);
+    }
+    if (toolName === "grep" && rawText.length >= MIN_TURN0_PROJECTION_CHARS) {
+      const grepGrouped = projectGrepCoverageByFile(lines, toolName);
+      if (grepGrouped) {
+        return buildProjectedResult(
+          grepGrouped.body,
+          grepGrouped.omittedLines,
+          0,
+        );
+      }
     }
     return null;
   }
@@ -995,11 +1017,301 @@ export function projectTurn0ShellOutput(options: {
     i = runEnd;
   }
 
-  if (groupedLineCount === 0 && !monsterClipMode) return null;
+  if (groupedLineCount === 0 && !monsterClipMode) {
+    // Fallback for wide unique-hit `rg`/`grep` floods (`> 12 KiB`, >=75% `path:line:...` rows).
+    const grepGrouped = projectGrepCoverageByFile(lines, toolName);
+    if (grepGrouped) {
+      return buildProjectedResult(
+        grepGrouped.body,
+        grepGrouped.omittedLines,
+        0,
+      );
+    }
+    return null;
+  }
 
   return buildProjectedResult(
     outputLines.join("\n"),
     groupedLineCount,
     groupedPassUnitCount,
   );
+}
+
+const GREP_HIT_LINE_RE =
+  /^([A-Za-z0-9_./@+-][^\n:]{0,220}):(\d+)(?::\d+)?:(.*)$/u;
+
+/**
+ * Groups wide `rg`/`grep` outputs (>= 12 KiB of mostly unique `file:line:text` hits)
+ * by file so the model sees full file coverage + top sample lines without carrying
+ * 30 KiB of redundant match context across subsequent turns.
+ */
+function projectGrepCoverageByFile(
+  lines: readonly string[],
+  toolName: "bash" | "powershell" | "codemode" | "grep",
+): { readonly body: string; readonly omittedLines: number } | null {
+  if (lines.length < 40) return null;
+  const nonEmpty = lines.filter((l) => l.trim().length > 0);
+  if (nonEmpty.length < 40) return null;
+
+  const byFile = new Map<string, string[]>();
+  let matchedCount = 0;
+  for (const line of nonEmpty) {
+    const clean = line.includes("\x1b[") ? line.replace(ANSI_CSI_RE, "") : line;
+    const m = GREP_HIT_LINE_RE.exec(clean);
+    if (!m) continue;
+    const file = m[1]!;
+    // Reject timestamps (`12:34:56`) or URLs (`https:`)
+    if (file.includes(" ") || /^https?$/iu.test(file) || /^\d+$/u.test(file)) {
+      continue;
+    }
+    matchedCount += 1;
+    let bucket = byFile.get(file);
+    if (!bucket) {
+      bucket = [];
+      byFile.set(file, bucket);
+    }
+    bucket.push(clean);
+  }
+
+  const ratio = matchedCount / nonEmpty.length;
+  if (
+    matchedCount < 40 ||
+    byFile.size < 3 ||
+    (toolName !== "grep" && ratio < 0.72)
+  ) {
+    return null;
+  }
+
+  const ranked = [...byFile.entries()].sort(
+    (a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]),
+  );
+  const maxFilesShown = 12;
+  const maxSamplesPerFile = 3;
+  const out: string[] = [
+    `[search coverage: ${matchedCount} matches across ${ranked.length} files]`,
+  ];
+  let keptHits = 0;
+
+  for (const [file, hits] of ranked.slice(0, maxFilesShown)) {
+    out.push(
+      `• ${file} (${hits.length} match${hits.length === 1 ? "" : "es"})`,
+    );
+    for (const sample of hits.slice(0, maxSamplesPerFile)) {
+      const clipped = sample.length > 220 ? `${sample.slice(0, 219)}…` : sample;
+      out.push(`  ${clipped}`);
+      keptHits += 1;
+    }
+    if (hits.length > maxSamplesPerFile) {
+      out.push(`  ... (+${hits.length - maxSamplesPerFile} more in ${file})`);
+    }
+  }
+
+  if (ranked.length > maxFilesShown) {
+    const rest = ranked.slice(maxFilesShown);
+    const restHits = rest.reduce((sum, [, h]) => sum + h.length, 0);
+    const previewNames = rest
+      .slice(0, 8)
+      .map(([f, h]) => `${f} (${h.length})`)
+      .join(", ");
+    out.push(
+      `... (+${rest.length} more file(s), ${restHits} match(es): ${previewNames}${rest.length > 8 ? ", …" : ""})`,
+    );
+  }
+
+  const omittedLines = Math.max(0, matchedCount - keptHits);
+  if (omittedLines < 20) return null;
+  return { body: out.join("\n"), omittedLines };
+}
+
+const MISSING_COMMAND_OR_MODULE_RE =
+  /\b(?:command not found|not recognized as an internal|No module named|Cannot find module|ERR_MODULE_NOT_FOUND|ModuleNotFoundError)\b/iu;
+
+const ARTIFACT_PATH_RE =
+  /(?:^|[\s("'`])((?:[A-Za-z0-9_.@-]+\/)*(?:dist|lib|build|out)\/[A-Za-z0-9_./@-]+\.(?:[cm]?js|so|pyd))\b/gu;
+
+/**
+ * Zero-cost failure-only shell environment diagnostic:
+ * 1. Stale compiled artifact detection (e.g. failed test stack trace hits `lib/index.js`
+ *    whose mtime is older than a mutated source file in `src/`).
+ * 2. Failure-triggered manifest command facts (only on exit 127 / missing command / missing module,
+ *    emitted at most once per session).
+ */
+export function diagnoseShellFailureEnvironment(options: {
+  readonly cwd: string;
+  readonly exitCode?: number;
+  readonly isError: boolean;
+  readonly rawOutput: string;
+  readonly mutatedAbsPaths: ReadonlySet<string>;
+  readonly alreadyEmittedManifestFacts: boolean;
+}): {
+  readonly notice?: string;
+  readonly emittedManifestFacts?: boolean;
+} {
+  const { cwd, exitCode, isError, rawOutput, mutatedAbsPaths } = options;
+  if (!isError && (exitCode === undefined || exitCode === 0)) {
+    return {};
+  }
+
+  const notes: string[] = [];
+
+  // 1. Stale compiled build artifact check
+  if (mutatedAbsPaths.size > 0 && rawOutput) {
+    let latestSrcMtime = 0;
+    let latestSrcRel = "";
+    const mutatedBasenames = new Set<string>();
+    for (const abs of mutatedAbsPaths) {
+      try {
+        const st = fs.statSync(abs);
+        if (st.mtimeMs > latestSrcMtime) {
+          latestSrcMtime = st.mtimeMs;
+          latestSrcRel = path.relative(cwd, abs).split(path.sep).join("/");
+        }
+        mutatedBasenames.add(
+          path.basename(abs, path.extname(abs)).toLowerCase(),
+        );
+      } catch {
+        // ignore deleted paths
+      }
+    }
+    if (latestSrcMtime > 0) {
+      const seenArtifacts = new Set<string>();
+      ARTIFACT_PATH_RE.lastIndex = 0;
+      let m = ARTIFACT_PATH_RE.exec(rawOutput);
+      while (m !== null && seenArtifacts.size < 6) {
+        const candRel = m[1]!;
+        m = ARTIFACT_PATH_RE.exec(rawOutput);
+        if (seenArtifacts.has(candRel)) continue;
+        seenArtifacts.add(candRel);
+        const candAbs = path.resolve(cwd, candRel);
+        if (mutatedAbsPaths.has(candAbs)) continue;
+        try {
+          const st = fs.statSync(candAbs);
+          if (!st.isFile()) continue;
+          const artBase = path
+            .basename(candAbs, path.extname(candAbs))
+            .toLowerCase();
+          const artParentPkg = candRel.split(/\/(?:dist|lib|build|out)\//u)[0];
+          const samePackageMutated = [...mutatedAbsPaths].some((srcAbs) => {
+            const srcRel = path.relative(cwd, srcAbs).split(path.sep).join("/");
+            return artParentPkg
+              ? srcRel.startsWith(`${artParentPkg}/`)
+              : mutatedBasenames.has(artBase);
+          });
+          if (samePackageMutated && st.mtimeMs + 50 < latestSrcMtime) {
+            notes.push(
+              `[build artifact stale: ${candRel} is older than modified ${latestSrcRel} — rebuild before re-running tests]`,
+            );
+            break;
+          }
+        } catch {
+          // ignore missing candidate
+        }
+      }
+    }
+  }
+
+  // 2. Failure-triggered manifest command facts (once per session, 0 tokens on normal runs)
+  let emittedManifestFacts = false;
+  if (
+    !options.alreadyEmittedManifestFacts &&
+    (exitCode === 127 || MISSING_COMMAND_OR_MODULE_RE.test(rawOutput))
+  ) {
+    const facts = collectRepoManifestFacts(cwd);
+    if (facts) {
+      notes.push(facts);
+      emittedManifestFacts = true;
+    }
+  }
+
+  if (notes.length === 0) return {};
+  return {
+    notice: notes.join("\n"),
+    ...(emittedManifestFacts ? { emittedManifestFacts: true } : {}),
+  };
+}
+
+function collectRepoManifestFacts(cwd: string): string | null {
+  const parts: string[] = [];
+
+  try {
+    const pkgPath = path.join(cwd, "package.json");
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+        scripts?: Record<string, unknown>;
+      };
+      if (pkg?.scripts && typeof pkg.scripts === "object") {
+        const keys = Object.keys(pkg.scripts)
+          .filter((k) =>
+            /^(?:build|test|check|lint|typecheck|compile|dev)/iu.test(k),
+          )
+          .slice(0, 10);
+        if (keys.length > 0) {
+          parts.push(`package.json scripts: ${keys.join(", ")}`);
+        }
+      }
+    }
+  } catch {
+    // ignore malformed package.json
+  }
+
+  try {
+    const binDir = path.join(cwd, "node_modules", ".bin");
+    if (fs.existsSync(binDir)) {
+      const runners = [
+        "jest",
+        "vitest",
+        "mocha",
+        "karma",
+        "tsc",
+        "gulp",
+        "rollup",
+        "vite",
+        "biome",
+      ].filter((name) => fs.existsSync(path.join(binDir, name)));
+      if (runners.length > 0) {
+        parts.push(`node_modules/.bin: ${runners.join(", ")}`);
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  try {
+    const mkPath = path.join(cwd, "Makefile");
+    if (fs.existsSync(mkPath)) {
+      const mk = fs.readFileSync(mkPath, "utf8").slice(0, 16_384);
+      const targets: string[] = [];
+      for (const m of mk.matchAll(/^([A-Za-z0-9_.-]+)\s*:/gmu)) {
+        const t = m[1]!;
+        if (
+          /^(?:build|test|check|lint|all|compile|dev)/iu.test(t) &&
+          !targets.includes(t)
+        ) {
+          targets.push(t);
+          if (targets.length >= 8) break;
+        }
+      }
+      if (targets.length > 0) {
+        parts.push(`Makefile targets: ${targets.join(", ")}`);
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const pyMarkers = [
+    "tests/runtests.py",
+    "pytest.ini",
+    "pyproject.toml",
+    "tox.ini",
+    "Cargo.toml",
+    "go.mod",
+  ].filter((rel) => fs.existsSync(path.join(cwd, rel)));
+  if (pyMarkers.length > 0) {
+    parts.push(`manifests: ${pyMarkers.join(", ")}`);
+  }
+
+  if (parts.length === 0) return null;
+  const joined = `[repo facts: ${parts.join(" · ")}]`;
+  return joined.length > 520 ? `${joined.slice(0, 517)}...]` : joined;
 }

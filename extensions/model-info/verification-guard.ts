@@ -9,10 +9,13 @@ const MAX_REMINDERS_PER_PROMPT = 2;
 const DOC_ONLY_PATH_RE =
   /(?:^|[\\/])(?:LICENSE|CHANGELOG|NOTICE)(?:\.[a-z0-9]+)?$|\.(?:md|mdx|txt|rst)$/iu;
 
+const SCRATCH_REPRO_PATH_RE =
+  /^(?:\/tmp\/|\/private\/tmp\/|\/var\/tmp\/)|(?:^|[\\/])(?:repro(?:duce)?(?:[_-][^\\/]+)?|tmp[_-][^\\/]+|scratch[_-][^\\/]+)\.[a-z0-9]+$/iu;
+
 const ENV_ASSIGNMENT_PREFIX_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/u;
 
 const ANCHORED_VERIFICATION_SEGMENT_RE =
-  /^(?:(?:bun|npm|pnpm|yarn)\s+(?:(?:test|check|typecheck|lint|verify)(?=\s|$)|run\s+(?:test|check|typecheck|lint|verify)(?::\S+)?(?=\s|$))|(?:npx|bunx|pnpm\s+exec|yarn(?:\s+exec)?)\s+(?:vitest|jest|tsc|biome|eslint|playwright|mocha)(?=\s|$)|python(?:3)?\s+-m\s+(?:pytest|mypy|unittest)(?=\s|$)|(?:uv|poetry)\s+run\s+(?:pytest|mypy|ruff)(?=\s|$)|(?:vitest|jest|pytest|py\.test|eslint|mypy|pyright)(?=\s|$)|cargo\s+(?:test|check|clippy)(?=\s|$)|go\s+(?:test|vet)(?=\s|$)|node\s+(?:[^\n]*\s)?--test(?=\s|$)|tsc(?:\s+[^\n]*)?\s+(?:--noEmit|-p|--build)(?=\s|$)|biome\s+(?:check|lint|ci)(?=\s|$)|ruff\s+check(?=\s|$)|make\s+(?:test|check)(?=\s|$))/u;
+  /^(?:(?:bun|npm|pnpm|yarn)\s+(?:(?:test|check|typecheck|lint|verify)(?=\s|$)|run\s+(?:test|check|typecheck|lint|verify)(?::\S+)?(?=\s|$))|(?:npx|bunx|pnpm\s+exec|yarn(?:\s+exec)?)\s+(?:vitest|jest|tsc|biome|eslint|playwright|mocha|karma)(?=\s|$)|python(?:3)?\s+(?:-m\s+(?:pytest|mypy|unittest)|(?:\.\/)?tests\/runtests\.py)(?=\s|$)|(?:\.\/)?tests\/runtests\.py(?=\s|$)|(?:uv|poetry)\s+run\s+(?:pytest|mypy|ruff)(?=\s|$)|(?:vitest|jest|pytest|py\.test|eslint|mypy|pyright)(?=\s|$)|cargo\s+(?:test|check|clippy)(?=\s|$)|go\s+(?:test|vet)(?=\s|$)|node\s+(?:[^\n]*\s)?--test(?=\s|$)|tsc(?:\s+[^\n]*)?\s+(?:--noEmit|-p|--build)(?=\s|$)|biome\s+(?:check|lint|ci)(?=\s|$)|ruff\s+check(?=\s|$)|make\s+(?:test|check)(?=\s|$))/u;
 
 /**
  * Splits a shell command into top-level `;` / `\n` clauses and returns the
@@ -125,7 +128,9 @@ export function isCodeOrConfigPath(filePath: unknown): filePath is string {
   if (typeof filePath !== "string") return false;
   const trimmed = filePath.trim();
   if (!trimmed) return false;
-  return !DOC_ONLY_PATH_RE.test(trimmed);
+  return (
+    !DOC_ONLY_PATH_RE.test(trimmed) && !SCRATCH_REPRO_PATH_RE.test(trimmed)
+  );
 }
 
 export function extractShellExitCode(event: {

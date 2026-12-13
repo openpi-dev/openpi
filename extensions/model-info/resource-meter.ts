@@ -117,10 +117,13 @@ export function createResourceMeterTracker() {
       }
     }
 
-    for (const threshold of RESOURCE_METER_TOKEN_THRESHOLDS) {
-      if (estimatedTokens >= threshold && !crossedTokens.has(threshold)) {
-        crossedTokens.add(threshold);
-        triggered = true;
+    // On large context windows (>=200K), absolute 32K/64K alerts are premature noise; rely on percentage thresholds.
+    if (input.contextWindow <= 0 || input.contextWindow < 200_000) {
+      for (const threshold of RESOURCE_METER_TOKEN_THRESHOLDS) {
+        if (estimatedTokens >= threshold && !crossedTokens.has(threshold)) {
+          crossedTokens.add(threshold);
+          triggered = true;
+        }
       }
     }
 

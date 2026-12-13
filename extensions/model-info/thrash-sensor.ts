@@ -51,6 +51,7 @@ export function createThrashSensorTracker() {
   let lastFailedCount: number | undefined;
   let lastFailureFingerprint: string | undefined;
   let madeProgressOnLatestFail = false;
+  let mutatedSinceLastFailedVerification = false;
   const mutationsSincePassByPath = new Map<string, number>();
   const failedEditsByPath = new Map<string, number>();
   let nudgesEmitted = 0;
@@ -64,6 +65,7 @@ export function createThrashSensorTracker() {
     lastFailedCount = undefined;
     lastFailureFingerprint = undefined;
     madeProgressOnLatestFail = false;
+    mutatedSinceLastFailedVerification = false;
     mutationsSincePassByPath.clear();
     failedEditsByPath.clear();
     nudgesEmitted = 0;
@@ -130,6 +132,7 @@ export function createThrashSensorTracker() {
         failedEditsByPath.set(target, (failedEditsByPath.get(target) ?? 0) + 1);
       } else if (!event.isError) {
         failedEditsByPath.delete(target);
+        mutatedSinceLastFailedVerification = true;
         mutationsSincePassByPath.set(
           target,
           (mutationsSincePassByPath.get(target) ?? 0) + 1,
@@ -175,6 +178,7 @@ export function createThrashSensorTracker() {
         for (const p of touched) {
           const clean = p.trim();
           if (!clean) continue;
+          mutatedSinceLastFailedVerification = true;
           mutationsSincePassByPath.set(
             clean,
             (mutationsSincePassByPath.get(clean) ?? 0) + 1,
@@ -204,6 +208,7 @@ export function createThrashSensorTracker() {
         lastFailedCount = undefined;
         lastFailureFingerprint = undefined;
         madeProgressOnLatestFail = false;
+        mutatedSinceLastFailedVerification = false;
         mutationsSincePassByPath.clear();
       } else if (evidence.outcome === "failed") {
         const currFailCount =
@@ -218,7 +223,22 @@ export function createThrashSensorTracker() {
           currFailCount !== undefined &&
           currFailCount > 0 &&
           currFailCount < lastFailedCount;
-        consecutiveFailedVerifications += 1;
+        // Distinct pre-fix reproduction probes (with zero code mutations in between) are normal
+        // diagnosis, not thrashing. Only count repeated failures after a mutation or an identical
+        // unchanged failure on the same scope.
+        const sameUnchangedFailure =
+          lastFailedScopeKey === evidence.scopeKey &&
+          (lastFailureFingerprint === undefined ||
+            evidence.failureFingerprint === undefined ||
+            lastFailureFingerprint === evidence.failureFingerprint);
+        if (
+          consecutiveFailedVerifications === 0 ||
+          mutatedSinceLastFailedVerification ||
+          sameUnchangedFailure
+        ) {
+          consecutiveFailedVerifications += 1;
+        }
+        mutatedSinceLastFailedVerification = false;
         lastFailedVerificationCmd = shortCommand(cmd);
         lastFailedScopeKey = evidence.scopeKey;
         lastFailedCount = currFailCount;
