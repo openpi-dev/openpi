@@ -82,6 +82,60 @@ import {
 const CHARS_PER_ESTIMATED_TOKEN = 4;
 const LIVE_UPDATE_INTERVAL_MS = 200;
 
+const OPENPI_BUNDLED_SKILLS_ROOT = (() => {
+  try {
+    return fs.realpathSync.native(
+      path.resolve(import.meta.dirname, "..", "..", "skills"),
+    );
+  } catch {
+    return null;
+  }
+})();
+
+function buildCompactBundledSkillsSection(
+  skills: readonly {
+    readonly name: string;
+    readonly description: string;
+    readonly filePath?: string;
+    readonly disableModelInvocation?: boolean;
+  }[],
+): string | null {
+  if (!OPENPI_BUNDLED_SKILLS_ROOT || skills.length === 0) return null;
+  const visible = skills.filter((s) => !s.disableModelInvocation);
+  if (visible.length === 0) return null;
+
+  const entries: { name: string; description: string }[] = [];
+  for (const skill of visible) {
+    if (!skill.filePath) return null;
+    let realFile: string;
+    try {
+      realFile = fs.realpathSync.native(skill.filePath);
+    } catch {
+      return null;
+    }
+    const expectedFile = path.join(
+      OPENPI_BUNDLED_SKILLS_ROOT,
+      skill.name,
+      "SKILL.md",
+    );
+    if (realFile !== expectedFile) {
+      // Any third-party, user, or project skill present -> preserve native Pi skill rendering.
+      return null;
+    }
+    entries.push({
+      name: skill.name,
+      description: skill.description.trim().replace(/\s+/gu, " "),
+    });
+  }
+
+  const rootDisplay = OPENPI_BUNDLED_SKILLS_ROOT.replace(/\\/gu, "/");
+  const lines = [
+    `Read matching SKILL.md (${rootDisplay}/<name>/SKILL.md); resolve relative paths from its dir:`,
+    ...entries.map((e) => `- ${e.name}: ${e.description}`),
+  ];
+  return lines.join("\n");
+}
+
 function estimateContentTokens(characters: number) {
   return Math.ceil(characters / CHARS_PER_ESTIMATED_TOKEN);
 }
@@ -275,6 +329,28 @@ export default function modelInfo(pi: ExtensionAPI) {
           event.systemPromptOptions.skills,
           { cwd: ctx.cwd, prompt: triggerPrompt },
         );
+      }
+      // Compact pure OpenPI bundled skills into a single root-anchored directory
+      // (saves ~150 tokens/turn while falling back to native Pi XML if any third-party/project skill is present).
+      const selectedToolsForSkills = event.systemPromptOptions.selectedTools;
+      const hasSkillReader =
+        !Array.isArray(selectedToolsForSkills) ||
+        selectedToolsForSkills.includes("read") ||
+        selectedToolsForSkills.includes("bash");
+      if (
+        hasSkillReader &&
+        event.systemPromptOptions.sections &&
+        event.systemPromptOptions.sections.skills === undefined &&
+        Array.isArray(event.systemPromptOptions.skills) &&
+        event.systemPromptOptions.skills.length > 0
+      ) {
+        const compactSkills = buildCompactBundledSkillsSection(
+          event.systemPromptOptions.skills,
+        );
+        if (compactSkills) {
+          event.systemPromptOptions.skills = [];
+          event.systemPromptOptions.sections.skills = compactSkills;
+        }
       }
     }
     const selectedTools = event.systemPromptOptions.selectedTools ?? [];

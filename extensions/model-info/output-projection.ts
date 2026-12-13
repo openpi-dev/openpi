@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -6,16 +7,25 @@ export const PROJECTED_OUTPUT_MARKER = "[projected ";
 export const GROUPED_LINES_MARKER = "[... grouped ";
 export const RESCUED_HEAD_MARKER =
   "[rescued first root-cause diagnostic(s) from omitted lines";
+export const EDIT_ATTRIBUTION_MARKER = "[edit attribution]";
 export const MIN_TURN0_PROJECTION_CHARS = 12_288; // 12 KiB
 export const MIN_TURN0_SAVED_CHARS = 6_144; // 6 KiB minimum savings
 export const MIN_TURN0_TEST_PROJECTION_CHARS = 2_560; // 2.5 KiB for verbose passing test suites
 export const MIN_TURN0_TEST_SAVED_CHARS = 1_280; // 1.25 KiB minimum test-suite savings
+export const MIN_TURN0_LOSSLESS_GREP_CHARS = 2_048; // 2 KiB for lossless file-grouped grep hits
+export const MIN_TURN0_LOSSLESS_GREP_SAVED_CHARS = 512;
+export const MIN_TURN0_TEMPLATE_DOMINANT_CHARS = 4_096; // 4 KiB when >=60% lines share one template
+export const MIN_TURN0_TEMPLATE_DOMINANT_SAVED_CHARS = 2_048;
 export const MAX_TURN0_SINGLE_LINE_CHARS = 1_200; // Clip minified JS / .js.map / huge single-line blobs
-export const CLIPPED_LINE_PREVIEW_CHARS = 280;
+export const CLIPPED_LINE_PREVIEW_CHARS = 200;
+export const CLIPPED_LINE_TAIL_CHARS = 160;
 export const MIN_MONSTER_LINE_SAVED_CHARS = 4_096; // 4 KiB minimum savings for monster-line clipping
 export const MAX_TURN0_PROJECTED_RATIO = 0.65;
 const MIN_PASS_UNITS_FOR_FAST_GATE = 12;
 const MIN_CONTIGUOUS_PASS_UNITS_TO_GROUP = 6;
+
+const MONSTER_LINE_DIAGNOSTIC_RE =
+  /\b(?:FATAL|ERROR|Exception|AssertionError|TypeError|SyntaxError|ReferenceError|panic|FAILED)\b/u;
 
 const PASS_UNIT_EXCLUSION_RE =
   /\b(?:warn|warning|warnings|deprecated|deprecation|skip|skipped|todo|pending|xfail|xpass|flaky|retry|retried|unhandled|leak|leaked|stderr)\b/iu;
@@ -687,7 +697,7 @@ export function projectTurn0ShellOutput(options: {
 }): Turn0ProjectionResult | null {
   const { rawText, toolName, entryId, observation } = options;
   if (
-    rawText.length < MIN_TURN0_TEST_PROJECTION_CHARS ||
+    rawText.length < MIN_TURN0_LOSSLESS_GREP_CHARS ||
     rawText.includes(PROJECTED_OUTPUT_MARKER) ||
     rawText.includes("[... folded ")
   ) {
@@ -697,13 +707,27 @@ export function projectTurn0ShellOutput(options: {
   const rawLines = rawText.split("\n");
 
   // Stage 0 (OpenCode / Codex-inspired): Clip monster single lines (minified JS, .js.map, giant JSON blobs)
-  // even when total line count is small (e.g. 27 grep hits hitting dist/*.js.map).
+  // while preserving BOTH head and tail (plus any interior fatal/error snippet) so trailing errors never vanish.
   let clippedLineCount = 0;
   let monsterSavedChars = 0;
   const lines = rawLines.map((line) => {
     if (line.length <= MAX_TURN0_SINGLE_LINE_CHARS) return line;
-    const omitted = line.length - CLIPPED_LINE_PREVIEW_CHARS;
-    const replacement = `${line.slice(0, CLIPPED_LINE_PREVIEW_CHARS)}… [clipped ${omitted} chars on single line]`;
+    const head = line.slice(0, CLIPPED_LINE_PREVIEW_CHARS);
+    const tail = line.slice(-CLIPPED_LINE_TAIL_CHARS);
+    const interior = line.slice(
+      CLIPPED_LINE_PREVIEW_CHARS,
+      line.length - CLIPPED_LINE_TAIL_CHARS,
+    );
+    const diagMatch = MONSTER_LINE_DIAGNOSTIC_RE.exec(interior);
+    let midNote = "";
+    if (diagMatch && diagMatch.index !== undefined) {
+      const s = Math.max(0, diagMatch.index - 24);
+      const e = Math.min(interior.length, diagMatch.index + 120);
+      midNote = ` … ${interior.slice(s, e)} …`;
+    }
+    const keptLen = head.length + tail.length + midNote.length;
+    const omitted = Math.max(0, line.length - keptLen);
+    const replacement = `${head}… [clipped ${omitted} chars on single line]${midNote} …${tail}`;
     const delta = line.length - replacement.length;
     if (delta <= 0) return line;
     clippedLineCount += 1;
@@ -714,9 +738,40 @@ export function projectTurn0ShellOutput(options: {
   const totalLines = lines.length;
   const detectedPassUnits =
     toolName === "grep" ? [] : detectCanonicalPassingTestUnits(lines);
-  const fastTestMode = detectedPassUnits.length >= MIN_PASS_UNITS_FOR_FAST_GATE;
+  const fastTestMode =
+    rawText.length >= MIN_TURN0_TEST_PROJECTION_CHARS &&
+    detectedPassUnits.length >= MIN_PASS_UNITS_FOR_FAST_GATE;
   const monsterClipMode =
     clippedLineCount > 0 && monsterSavedChars >= MIN_MONSTER_LINE_SAVED_CHARS;
+
+  // Detect template-dominant medium logs (4-12 KiB, >=60% non-empty lines sharing one structural template,
+  // e.g. Cargo `Compiling ...` or pip download streams) so they can use the existing template grouper safely.
+  let templateDominantMode = false;
+  if (
+    toolName !== "grep" &&
+    !fastTestMode &&
+    rawText.length >= MIN_TURN0_TEMPLATE_DOMINANT_CHARS &&
+    rawText.length < MIN_TURN0_PROJECTION_CHARS &&
+    totalLines >=
+      HEAD_PROTECTED_LINES + TAIL_PROTECTED_LINES + MIN_RUN_LINES_TO_GROUP
+  ) {
+    const quickCounts = new Map<string, number>();
+    let nonEmptyCount = 0;
+    let maxTplCount = 0;
+    for (const line of lines) {
+      if (line.trim().length === 0) continue;
+      nonEmptyCount += 1;
+      const tpl = normalizeLineTemplate(line);
+      if (tpl.length > 0) {
+        const next = (quickCounts.get(tpl) ?? 0) + 1;
+        quickCounts.set(tpl, next);
+        if (next > maxTplCount) maxTplCount = next;
+      }
+    }
+    if (nonEmptyCount >= 30 && maxTplCount / nonEmptyCount >= 0.6) {
+      templateDominantMode = true;
+    }
+  }
 
   const buildProjectedResult = (
     outputBody: string,
@@ -750,9 +805,11 @@ export function projectTurn0ShellOutput(options: {
     const minSavedNeeded =
       groupedPassUnitCount > 0
         ? MIN_TURN0_TEST_SAVED_CHARS
-        : monsterClipMode && groupedLineCount === 0
-          ? MIN_MONSTER_LINE_SAVED_CHARS
-          : MIN_TURN0_SAVED_CHARS;
+        : templateDominantMode
+          ? MIN_TURN0_TEMPLATE_DOMINANT_SAVED_CHARS
+          : monsterClipMode && groupedLineCount === 0
+            ? MIN_MONSTER_LINE_SAVED_CHARS
+            : MIN_TURN0_SAVED_CHARS;
     const savedChars = rawText.length - projectedText.length;
     if (
       savedChars < minSavedNeeded ||
@@ -769,9 +826,35 @@ export function projectTurn0ShellOutput(options: {
     };
   };
 
+  // Fast lossless path for medium (2-12 KiB) grep-shaped outputs: group repeated file paths into headers
+  // with zero information loss (all match bodies and all non-match diagnostic lines preserved verbatim).
+  if (
+    !monsterClipMode &&
+    !fastTestMode &&
+    rawText.length >= MIN_TURN0_LOSSLESS_GREP_CHARS &&
+    rawText.length < MIN_TURN0_PROJECTION_CHARS
+  ) {
+    const lossless = projectLosslessGrepGrouping(lines, toolName);
+    if (lossless) {
+      const savedChars = rawText.length - lossless.length;
+      if (
+        savedChars >= MIN_TURN0_LOSSLESS_GREP_SAVED_CHARS &&
+        savedChars / rawText.length >= 0.18
+      ) {
+        return {
+          projectedText: lossless,
+          savedChars,
+          groupedLineCount: 0,
+        };
+      }
+    }
+  }
+
   if (
     toolName === "grep" ||
-    (!fastTestMode && rawText.length < MIN_TURN0_PROJECTION_CHARS) ||
+    (!fastTestMode &&
+      !templateDominantMode &&
+      rawText.length < MIN_TURN0_PROJECTION_CHARS) ||
     (!fastTestMode &&
       totalLines <
         HEAD_PROTECTED_LINES + TAIL_PROTECTED_LINES + MIN_RUN_LINES_TO_GROUP)
@@ -1041,9 +1124,72 @@ const GREP_HIT_LINE_RE =
   /^([A-Za-z0-9_./@+-][^\n:]{0,220}):(\d+)(?::\d+)?:(.*)$/u;
 
 /**
+ * Losslessly factors repeated `file:line:text` prefixes into `file\n  line:text` blocks
+ * for medium-sized search outputs (2-12 KiB). Preserves 100% of match content and 100% of
+ * non-match / error / footer lines in original order.
+ */
+function projectLosslessGrepGrouping(
+  lines: readonly string[],
+  toolName: "bash" | "powershell" | "codemode" | "grep",
+): string | null {
+  const nonEmpty = lines.filter((l) => l.trim().length > 0);
+  if (nonEmpty.length < 16) return null;
+
+  let matchedCount = 0;
+  let repeatedPathCount = 0;
+  let lastFile: string | null = null;
+  const out: string[] = [];
+
+  for (const rawLine of lines) {
+    if (rawLine.trim().length === 0) {
+      lastFile = null;
+      out.push(rawLine);
+      continue;
+    }
+    const clean = rawLine.includes("\x1b[")
+      ? rawLine.replace(ANSI_CSI_RE, "")
+      : rawLine;
+    const m = GREP_HIT_LINE_RE.exec(clean);
+    if (
+      !m ||
+      m[1]!.includes(" ") ||
+      /^https?$/iu.test(m[1]!) ||
+      /^\d+$/u.test(m[1]!)
+    ) {
+      lastFile = null;
+      out.push(rawLine);
+      continue;
+    }
+    const file = m[1]!;
+    const lineNo = m[2]!;
+    const rest = m[3]!;
+    matchedCount += 1;
+    if (file === lastFile) {
+      repeatedPathCount += 1;
+      out.push(`  ${lineNo}:${rest}`);
+    } else {
+      lastFile = file;
+      out.push(file);
+      out.push(`  ${lineNo}:${rest}`);
+    }
+  }
+
+  const ratio = matchedCount / nonEmpty.length;
+  if (
+    matchedCount < 16 ||
+    repeatedPathCount < 8 ||
+    (toolName !== "grep" && ratio < 0.7)
+  ) {
+    return null;
+  }
+  return out.join("\n");
+}
+
+/**
  * Groups wide `rg`/`grep` outputs (>= 12 KiB of mostly unique `file:line:text` hits)
  * by file so the model sees full file coverage + top sample lines without carrying
  * 30 KiB of redundant match context across subsequent turns.
+ * Always preserves non-match diagnostic/error/footer lines (e.g. trailing `FATAL:` or exit errors).
  */
 function projectGrepCoverageByFile(
   lines: readonly string[],
@@ -1054,14 +1200,19 @@ function projectGrepCoverageByFile(
   if (nonEmpty.length < 40) return null;
 
   const byFile = new Map<string, string[]>();
+  const nonMatchLines: string[] = [];
   let matchedCount = 0;
   for (const line of nonEmpty) {
     const clean = line.includes("\x1b[") ? line.replace(ANSI_CSI_RE, "") : line;
     const m = GREP_HIT_LINE_RE.exec(clean);
-    if (!m) continue;
+    if (!m) {
+      nonMatchLines.push(clean);
+      continue;
+    }
     const file = m[1]!;
     // Reject timestamps (`12:34:56`) or URLs (`https:`)
     if (file.includes(" ") || /^https?$/iu.test(file) || /^\d+$/u.test(file)) {
+      nonMatchLines.push(clean);
       continue;
     }
     matchedCount += 1;
@@ -1116,6 +1267,27 @@ function projectGrepCoverageByFile(
     out.push(
       `... (+${rest.length} more file(s), ${restHits} match(es): ${previewNames}${rest.length > 8 ? ", …" : ""})`,
     );
+  }
+
+  // Evidence preservation: keep high-signal diagnostic/error non-match lines + final non-match tail lines.
+  if (nonMatchLines.length > 0) {
+    const preserved = new Set<string>();
+    for (const nm of nonMatchLines) {
+      if (
+        isHighSignalDiagnosticLine(nm) ||
+        /^Command exited with code /u.test(nm)
+      ) {
+        preserved.add(nm);
+        if (preserved.size >= 12) break;
+      }
+    }
+    for (const tailNm of nonMatchLines.slice(-3)) {
+      if (preserved.size >= 15) break;
+      preserved.add(tailNm);
+    }
+    for (const kept of preserved) {
+      out.push(kept);
+    }
   }
 
   const omittedLines = Math.max(0, matchedCount - keptHits);
@@ -1213,6 +1385,18 @@ export function diagnoseShellFailureEnvironment(options: {
           // ignore missing candidate
         }
       }
+    }
+  }
+
+  // 1.5. Traceback ∩ Diff attribution: highlight when a failing frame lies inside lines edited in this session.
+  if (mutatedAbsPaths.size > 0 && rawOutput) {
+    const attribution = attributeFailureFramesToEditedLines(
+      cwd,
+      rawOutput,
+      mutatedAbsPaths,
+    );
+    if (attribution) {
+      notes.push(attribution);
     }
   }
 
@@ -1326,4 +1510,129 @@ function collectRepoManifestFacts(cwd: string): string | null {
   if (parts.length === 0) return null;
   const joined = `[repo facts: ${parts.join(" · ")}]`;
   return joined.length > 520 ? `${joined.slice(0, 517)}...]` : joined;
+}
+
+const PY_FRAME_RE = /File\s+"([^"\n]+)",\s+line\s+(\d+)/gu;
+const GENERIC_FRAME_RE =
+  /(?:^|[\s("'`])([A-Za-z0-9_./@-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|rs|go)):(\d+)(?::\d+)?\b/gu;
+const DIFF_NEW_RANGE_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gmu;
+
+function attributeFailureFramesToEditedLines(
+  cwd: string,
+  rawOutput: string,
+  mutatedAbsPaths: ReadonlySet<string>,
+): string | null {
+  if (mutatedAbsPaths.size === 0 || rawOutput.length === 0) return null;
+  const scanText =
+    rawOutput.length > 32_768 ? rawOutput.slice(-32_768) : rawOutput;
+
+  // Map normalized relative paths of mutated files to their absolute paths
+  const relByNorm = new Map<string, string>();
+  for (const abs of mutatedAbsPaths) {
+    const rel = path.relative(cwd, abs).split(path.sep).join("/");
+    if (!rel || rel.startsWith("..")) continue;
+    relByNorm.set(rel, rel);
+  }
+  if (relByNorm.size === 0) return null;
+
+  const candidateFrames: { rel: string; line: number }[] = [];
+  const seenFrame = new Set<string>();
+  const addFrame = (rawFile: string, lineStr: string) => {
+    const line = Number(lineStr);
+    if (!Number.isFinite(line) || line <= 0) return;
+    const normalized = rawFile.replace(/\\/gu, "/").replace(/^\.\//u, "");
+    let matchedRel = relByNorm.get(normalized);
+    if (!matchedRel) {
+      const absFromCwd = path.resolve(cwd, normalized);
+      const relFromCwd = path
+        .relative(cwd, absFromCwd)
+        .split(path.sep)
+        .join("/");
+      matchedRel = relByNorm.get(relFromCwd);
+    }
+    if (!matchedRel) {
+      for (const rel of relByNorm.values()) {
+        if (normalized.endsWith(`/${rel}`)) {
+          matchedRel = rel;
+          break;
+        }
+      }
+    }
+    if (!matchedRel) return;
+    const key = `${matchedRel}:${line}`;
+    if (seenFrame.has(key)) return;
+    seenFrame.add(key);
+    candidateFrames.push({ rel: matchedRel, line });
+  };
+
+  PY_FRAME_RE.lastIndex = 0;
+  let m = PY_FRAME_RE.exec(scanText);
+  while (m !== null && candidateFrames.length < 16) {
+    addFrame(m[1]!, m[2]!);
+    m = PY_FRAME_RE.exec(scanText);
+  }
+  GENERIC_FRAME_RE.lastIndex = 0;
+  m = GENERIC_FRAME_RE.exec(scanText);
+  while (m !== null && candidateFrames.length < 24) {
+    addFrame(m[1]!, m[2]!);
+    m = GENERIC_FRAME_RE.exec(scanText);
+  }
+
+  if (candidateFrames.length === 0) return null;
+
+  // Query git diff -U0 HEAD for just the candidate mutated files (bounded 100ms timeout)
+  const filesToDiff = [...new Set(candidateFrames.map((f) => f.rel))].slice(
+    0,
+    8,
+  );
+  let diffOut = "";
+  try {
+    diffOut = execFileSync(
+      "git",
+      ["diff", "-U0", "HEAD", "--", ...filesToDiff],
+      {
+        cwd,
+        encoding: "utf8",
+        timeout: 120,
+        maxBuffer: 256 * 1024,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+  } catch {
+    return null;
+  }
+  if (!diffOut) return null;
+
+  const editedRangesByFile = new Map<string, Array<[number, number]>>();
+  let currentFile: string | null = null;
+  for (const line of diffOut.split("\n")) {
+    if (line.startsWith("+++ b/")) {
+      currentFile = line.slice(6).trim();
+      continue;
+    }
+    if (currentFile && line.startsWith("@@ ")) {
+      DIFF_NEW_RANGE_RE.lastIndex = 0;
+      const hm = DIFF_NEW_RANGE_RE.exec(line);
+      if (hm) {
+        const start = Number(hm[1]);
+        const count = hm[2] !== undefined ? Number(hm[2]) : 1;
+        const end = start + Math.max(0, count - 1);
+        let list = editedRangesByFile.get(currentFile);
+        if (!list) {
+          list = [];
+          editedRangesByFile.set(currentFile, list);
+        }
+        list.push([Math.max(1, start - 3), end + 3]);
+      }
+    }
+  }
+
+  for (const frame of candidateFrames) {
+    const ranges = editedRangesByFile.get(frame.rel);
+    if (!ranges) continue;
+    if (ranges.some(([lo, hi]) => frame.line >= lo && frame.line <= hi)) {
+      return `${EDIT_ATTRIBUTION_MARKER} failing frame ${frame.rel}:${frame.line} lies inside your edited lines — not a pre-existing failure`;
+    }
+  }
+  return null;
 }

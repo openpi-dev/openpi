@@ -1,6 +1,6 @@
 ---
 name: semantic-navigation
-description: LSP definition/references/diagnostics and zero-daemon JS/TS/Python blast_radius import/export graph analysis.
+description: LSP defs/refs/diagnostics and zero-daemon JS/TS/Python blast_radius before editing shared symbols.
 ---
 
 # Semantic navigation

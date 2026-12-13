@@ -206,15 +206,23 @@ function parseTestCountsAndCases(cleanText: string): {
     }
 
     // 5. Pytest summary banner (`=== 2 failed, 10 passed, 1 skipped in 0.42s ===`)
-    if (/^=+.+\bin\s+\d+(?:\.\d+)?s\b.*=+$/u.test(line)) {
+    //    AND quiet pytest summary without `===` (`1 skipped in 0.03s`, `1 passed, 72 deselected in 0.1s`, `1 xfailed in 0.1s`).
+    if (
+      /^=+.+\bin\s+\d+(?:\.\d+)?s\b.*=+$/u.test(line) ||
+      /^\d+\s+(?:passed|failed|error|errors|skipped|xfailed|xpassed|deselected|warnings?)\b.*\bin\s+\d+(?:\.\d+)?s\b/iu.test(
+        line,
+      )
+    ) {
       const p = /(\d+)\s+passed\b/iu.exec(line);
       const f = /(\d+)\s+(?:failed|error|errors)\b/iu.exec(line);
       const s = /(\d+)\s+skipped\b/iu.exec(line);
-      if (p || f || s) {
+      const xf = /(\d+)\s+xfailed\b/iu.exec(line);
+      const xp = /(\d+)\s+xpassed\b/iu.exec(line);
+      if (p || f || s || xf || xp) {
         sawCounts = true;
-        totalPassed += p ? Number(p[1]) : 0;
+        totalPassed += (p ? Number(p[1]) : 0) + (xp ? Number(xp[1]) : 0);
         totalFailed += f ? Number(f[1]) : 0;
-        totalSkipped += s ? Number(s[1]) : 0;
+        totalSkipped += (s ? Number(s[1]) : 0) + (xf ? Number(xf[1]) : 0);
         continue;
       }
     }
@@ -325,6 +333,17 @@ function parseTestCountsAndCases(cleanText: string): {
     if (pytestCase) {
       const name = normalizeCaseName(pytestCase[2]!);
       if (pytestCase[1] === "FAILED") {
+        if (failingSet.size < 512) failingSet.add(name);
+      } else if (passingSet.size < 512) {
+        passingSet.add(name);
+      }
+      continue;
+    }
+    // Pytest verbose line order (`testing/test_foo.py::test_bar PASSED [100%]`)
+    const pytestVerboseCase = /^(\S+::\S+)\s+(PASSED|FAILED)\b/u.exec(line);
+    if (pytestVerboseCase) {
+      const name = normalizeCaseName(pytestVerboseCase[1]!);
+      if (pytestVerboseCase[2] === "FAILED") {
         if (failingSet.size < 512) failingSet.add(name);
       } else if (passingSet.size < 512) {
         passingSet.add(name);
@@ -673,9 +692,19 @@ const MAX_TRACKED_SCOPES = 8;
  */
 export function createVerificationDeltaTracker() {
   const historyByScope = new Map<string, VerificationEvidence>();
+  const passedCaseLedger = new Set<string>();
+  const MAX_PASSED_LEDGER_CASES = 1_024;
 
   const reset = () => {
     historyByScope.clear();
+    passedCaseLedger.clear();
+  };
+
+  const recordPassingCases = (cases: readonly string[]) => {
+    for (const c of cases) {
+      if (passedCaseLedger.size >= MAX_PASSED_LEDGER_CASES) break;
+      passedCaseLedger.add(c);
+    }
   };
 
   const observe = (current: VerificationEvidence): string | undefined => {
@@ -702,6 +731,12 @@ export function createVerificationDeltaTracker() {
       return current.anomalyNotice;
     }
 
+    // Check cross-scope regressions against cases already observed passing earlier in this session
+    const crossScopeRegressed = current.failingCases.filter((c) =>
+      passedCaseLedger.has(c),
+    );
+    recordPassingCases(current.passingCases);
+
     // Refresh LRU position for valid passed/failed run
     historyByScope.delete(current.scopeKey);
     historyByScope.set(current.scopeKey, current);
@@ -711,6 +746,12 @@ export function createVerificationDeltaTracker() {
     }
 
     if (!previous) {
+      if (crossScopeRegressed.length > 0) {
+        const base = `[test Δ] cross-scope regression (${crossScopeRegressed.length}): ${crossScopeRegressed.slice(0, 2).join("; ")} passed earlier in this session`;
+        return current.anomalyNotice
+          ? `${current.anomalyNotice}\n${base}`
+          : base;
+      }
       return current.anomalyNotice;
     }
 

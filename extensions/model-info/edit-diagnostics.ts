@@ -10,6 +10,7 @@ export const POST_EDIT_SYNTAX_MARKER = "[edit diagnostic: syntax regression";
 export const POST_EDIT_IGNORED_MARKER = "[edit diagnostic: git-ignored target";
 export const POST_EDIT_CONTRACT_MARKER =
   "[edit diagnostic: broken import/export";
+export const POST_EDIT_IMPACT_MARKER = "[impact]";
 export const EDIT_CHAIN_DRIFT_MARKER = "[edit-chain drift:";
 const MAX_SYNTAX_CHECK_BYTES = 512 * 1024;
 const MAX_DIAGNOSTIC_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB
@@ -802,6 +803,15 @@ export function diagnoseTurnEndPostEdit(
     cwd,
   );
   if (contractDiagnostic) return contractDiagnostic;
+
+  // Priority 2.5: Zero-resident-cost changed-symbol impact sensor (cross-file callers & related tests).
+  const impactDiagnostic = diagnoseChangedSymbolImpact(
+    obs,
+    relDisplay,
+    postLines,
+    cwd,
+  );
+  if (impactDiagnostic) return impactDiagnostic;
 
   // Priority 3: Edit-chain line-number drift sensor (only on incremental `edit` of files read with windowed `offset`/`limit`
   // after substantial accumulated drift — silent on normal content-anchored edits and full-file reads).
@@ -1668,4 +1678,191 @@ function isGitIgnoredTarget(absPath: string, cwd: string): boolean {
   }
   gitIgnoreCache.set(cacheKey, ignored);
   return ignored;
+}
+
+const IMPACT_CODE_EXT_RE = /\.(?:py|js|mjs|cjs|ts|tsx|jsx|rs|go)$/iu;
+const IMPACT_TEST_PATH_RE =
+  /(?:^|\/)(?:tests?|testing|spec|specs|__tests__)\/|(?:^|\/)test_[^/]+\.py$|\.(?:test|spec)\.[^./]+$|_test\.go$/iu;
+const IMPACT_COMMON_SYMBOL_NAMES = new Set([
+  "main",
+  "init",
+  "setup",
+  "teardown",
+  "render",
+  "parse",
+  "format",
+  "helper",
+  "index",
+  "value",
+  "error",
+  "close",
+  "start",
+  "create",
+  "build",
+  "update",
+  "delete",
+  "handle",
+  "apply",
+  "check",
+  "write",
+  "fetch",
+  "reset",
+  "clear",
+  "clone",
+  "match",
+  "merge",
+  "split",
+  "default",
+  "constructor",
+  "toString",
+  "valueOf",
+]);
+
+const IMPACT_ENCLOSING_PATTERNS: readonly RegExp[] = [
+  /^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]{4,})\s*\(/u,
+  /^\s*class\s+([A-Za-z_][A-Za-z0-9_]{4,})\b/u,
+  /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]{4,})\s*\(/u,
+  /^\s*(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]{4,})\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>/u,
+  /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]{4,})\b/u,
+  /^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]{4,})\s*\(/u,
+];
+
+const IMPACT_EMITTED_CACHE_MAX = 256;
+const impactEmittedCache = new Set<string>();
+
+export function resetChangedSymbolImpactCacheForTests(): void {
+  impactEmittedCache.clear();
+}
+
+function extractEditedEnclosingSymbols(
+  postLines: readonly string[],
+  hunks: readonly UnifiedHunkSpan[],
+): string[] {
+  const symbols: string[] = [];
+  const seen = new Set<string>();
+  for (const hunk of hunks) {
+    const startIdx = Math.min(
+      postLines.length - 1,
+      Math.max(0, hunk.newStart - 1),
+    );
+    const minIdx = Math.max(0, startIdx - 45);
+    for (let i = startIdx; i >= minIdx; i--) {
+      const line = postLines[i]!;
+      let matched: string | null = null;
+      for (const re of IMPACT_ENCLOSING_PATTERNS) {
+        const m = re.exec(line);
+        if (m?.[1]) {
+          matched = m[1];
+          break;
+        }
+      }
+      if (!matched) continue;
+      const lower = matched.toLowerCase();
+      if (
+        matched.startsWith("__") ||
+        lower.startsWith("test_") ||
+        matched.startsWith("Test") ||
+        IMPACT_COMMON_SYMBOL_NAMES.has(lower) ||
+        IMPACT_COMMON_SYMBOL_NAMES.has(matched)
+      ) {
+        break;
+      }
+      if (!seen.has(matched)) {
+        seen.add(matched);
+        symbols.push(matched);
+      }
+      break;
+    }
+    if (symbols.length >= 2) break;
+  }
+  return symbols;
+}
+
+function diagnoseChangedSymbolImpact(
+  obs: Turn0SuccessfulMutationObservation,
+  relDisplay: string,
+  postLines: readonly string[],
+  cwd: string,
+): string | null {
+  if (!IMPACT_CODE_EXT_RE.test(relDisplay)) return null;
+  if (IMPACT_TEST_PATH_RE.test(relDisplay)) return null;
+  if (!obs.hunks || obs.hunks.length === 0) return null;
+
+  const symbols = extractEditedEnclosingSymbols(postLines, obs.hunks);
+  if (symbols.length === 0) return null;
+
+  let selfRel = relDisplay.replace(/\\/gu, "/").replace(/^\.\//u, "");
+  try {
+    const realCwd = fs.realpathSync.native(cwd);
+    const realTarget = fs.realpathSync.native(obs.absPath);
+    if (realTarget.startsWith(`${realCwd}${path.sep}`)) {
+      selfRel = path.relative(realCwd, realTarget).split(path.sep).join("/");
+    }
+  } catch {
+    // keep relDisplay
+  }
+
+  for (const sym of symbols) {
+    const cacheKey = `${cwd}\0${selfRel}\0${sym}`;
+    if (impactEmittedCache.has(cacheKey)) continue;
+
+    let grepOut = "";
+    try {
+      grepOut = execFileSync("git", ["grep", "-l", "-w", "-F", "--", sym], {
+        cwd,
+        encoding: "utf8",
+        timeout: 120,
+        maxBuffer: 128 * 1024,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      // Exit 1 = no matches, exit 128 = not a git repo, timeout = fail open.
+      continue;
+    }
+
+    const refs = grepOut
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(
+        (l) =>
+          l.length > 0 &&
+          l !== selfRel &&
+          !l.startsWith(".git/") &&
+          !l.includes("/node_modules/") &&
+          !l.includes("/dist/") &&
+          !l.includes("/build/"),
+      );
+
+    // Record once per session whether or not it crosses thresholds so we don't re-grep repeatedly.
+    if (impactEmittedCache.size >= IMPACT_EMITTED_CACHE_MAX) {
+      const oldest = impactEmittedCache.values().next().value;
+      if (oldest !== undefined) impactEmittedCache.delete(oldest);
+    }
+    impactEmittedCache.add(cacheKey);
+
+    if (refs.length === 0 || refs.length > 25) continue;
+
+    const testRefs: string[] = [];
+    const prodRefs: string[] = [];
+    for (const r of refs) {
+      if (IMPACT_TEST_PATH_RE.test(r)) testRefs.push(r);
+      else prodRefs.push(r);
+    }
+    if (prodRefs.length === 0 && testRefs.length === 0) continue;
+
+    const parts: string[] = [];
+    if (prodRefs.length > 0) {
+      const shown = prodRefs.slice(0, 3).join(", ");
+      const more = prodRefs.length > 3 ? ` (+${prodRefs.length - 3})` : "";
+      parts.push(`callers: ${shown}${more}`);
+    }
+    if (testRefs.length > 0) {
+      const shown = testRefs.slice(0, 3).join(", ");
+      const more = testRefs.length > 3 ? ` (+${testRefs.length - 3})` : "";
+      parts.push(`tests: ${shown}${more}`);
+    }
+    return `${POST_EDIT_IMPACT_MARKER} edited ${sym} (${selfRel}) — ${parts.join("; ")} (static refs)`;
+  }
+
+  return null;
 }

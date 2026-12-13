@@ -12,10 +12,12 @@ import {
   EDIT_DIAGNOSTIC_MARKER,
   POST_EDIT_CONTRACT_MARKER,
   POST_EDIT_IGNORED_MARKER,
+  POST_EDIT_IMPACT_MARKER,
   POST_EDIT_SYNTAX_MARKER,
   type Turn0SuccessfulMutationObservation,
 } from "./edit-diagnostics.ts";
 import {
+  EDIT_ATTRIBUTION_MARKER,
   PROJECTED_OUTPUT_MARKER,
   persistOffloadedToolOutput,
   projectTurn0ShellOutput,
@@ -28,7 +30,7 @@ import { isVerificationCommand } from "./verification-guard.ts";
 export const FOLDED_OUTPUT_MARKER = "[... folded ";
 export const DEDUPED_OUTPUT_MARKER = "[deduped ";
 export const MIN_HISTORICAL_FOLD_OCCUPANCY = 0.5;
-export const MIN_TURN0_DEDUP_CHARS = 2_048;
+export const MIN_TURN0_DEDUP_CHARS = 1_024;
 export const RESCUED_HEAD_SEPARATOR =
   "\n--- [retained tail output below] ---\n";
 export const OPENPI_FOLD_PROVENANCE_ENTRY_TYPE = "openpi-fold-provenance";
@@ -103,6 +105,10 @@ export function isVerifiedOpenPiFoldReplacement(
   }
   if (
     repText.includes(POST_EDIT_SYNTAX_MARKER) ||
+    repText.includes(POST_EDIT_IGNORED_MARKER) ||
+    repText.includes(POST_EDIT_CONTRACT_MARKER) ||
+    repText.includes(POST_EDIT_IMPACT_MARKER) ||
+    repText.includes(EDIT_ATTRIBUTION_MARKER) ||
     repText.includes(EDIT_CHAIN_DRIFT_MARKER) ||
     repText.includes(EDIT_DIAGNOSTIC_MARKER)
   ) {
@@ -247,8 +253,9 @@ function extractToolCallSignature(
   if (toolName === "read") {
     const fullKey = normalizeFullReadKey(record);
     const rawPath = typeof record.path === "string" ? record.path.trim() : "";
-    const dedupKey = rawPath
-      ? `read:${rawPath}@${record.offset ?? ""}:${record.limit ?? ""}`
+    const normPath = rawPath.replace(/^@+/u, "").replace(/^\.\//u, "");
+    const dedupKey = normPath
+      ? `read:${normPath}@${record.offset ?? ""}:${record.limit ?? ""}`
       : null;
     return { toolName, key: fullKey, dedupKey };
   }
@@ -578,6 +585,22 @@ export function planTurnEndContextFolding(options: {
     string,
     { readonly index: number; readonly entryId: string }
   >();
+  // Cross-tool content-addressed dedup index (catches `./a.py` vs `a.py`, `read` vs `cat`, and same-turn duplicates).
+  const visibleIntactByHash = new Map<
+    string,
+    { readonly index: number; readonly entryId: string }
+  >();
+  // Track intact visible reads per normalized path so a subsequent read slice completely contained in an earlier
+  // unmodified visible read can be losslessly deduplicated without breaking KV-cache or risking recovery loops.
+  const visibleIntactReadsByNormPath = new Map<
+    string,
+    { readonly index: number; readonly entryId: string; readonly text: string }
+  >();
+  const extractNormReadPath = (dedupKey: string | null): string | null => {
+    if (!dedupKey || !dedupKey.startsWith("read:")) return null;
+    const atIdx = dedupKey.lastIndexOf("@");
+    return atIdx > 5 ? dedupKey.slice(5, atIdx) : null;
+  };
   for (let i = 0; i < contextEntries.length; i++) {
     const projected = contextEntries[i]!;
     const entryId = projected.sourceEntry.id;
@@ -585,6 +608,10 @@ export function planTurnEndContextFolding(options: {
     const msg = projected.messages[0]!;
     if (msg.role !== "toolResult") continue;
     const sig = entryCallSignatures[i];
+    // Any mutation on a path invalidates earlier visible read anchors for slice containment.
+    if ((msg.toolName === "edit" || msg.toolName === "write") && !msg.isError) {
+      visibleIntactReadsByNormPath.clear();
+    }
     if (!sig?.key && !sig?.dedupKey) continue;
 
     if (!currentTurnToolResultIds.has(entryId)) {
@@ -602,12 +629,27 @@ export function planTurnEndContextFolding(options: {
           !histText.includes(DEDUPED_OUTPUT_MARKER) &&
           !/\[redacted\b/iu.test(histText)
         ) {
-          const dedupHashKey = `${sig.dedupKey}::${sha256Text(histText)}`;
+          const digest = sha256Text(histText);
+          const dedupHashKey = `${sig.dedupKey}::${digest}`;
           if (!visibleHistoricalIntactByKeyAndHash.has(dedupHashKey)) {
             visibleHistoricalIntactByKeyAndHash.set(dedupHashKey, {
               index: i,
               entryId,
             });
+          }
+          if (!visibleIntactByHash.has(digest)) {
+            visibleIntactByHash.set(digest, { index: i, entryId });
+          }
+          const normReadPath = extractNormReadPath(sig.dedupKey);
+          if (normReadPath && histText.length >= MIN_TURN0_DEDUP_CHARS) {
+            const prev = visibleIntactReadsByNormPath.get(normReadPath);
+            if (!prev || histText.length >= prev.text.length) {
+              visibleIntactReadsByNormPath.set(normReadPath, {
+                index: i,
+                entryId,
+                text: histText,
+              });
+            }
           }
         }
       }
@@ -743,19 +785,22 @@ export function planTurnEndContextFolding(options: {
             !shellObsForDedup?.verificationNotice &&
             !shellObsForDedup?.rescuedHeadBlock);
         if (
-          sig?.dedupKey &&
           !msg.isError &&
           canTurn0Dedup &&
           rawText.length >= MIN_TURN0_DEDUP_CHARS
         ) {
-          const anchor = visibleHistoricalIntactByKeyAndHash.get(
-            `${sig.dedupKey}::${sha256Text(rawText)}`,
-          );
-          if (anchor && anchor.index < i) {
-            pinnedHistoricalIndices.add(anchor.index);
-            const dedupedText = `${DEDUPED_OUTPUT_MARKER}${toolName} output · byte-identical (${formatKiB(rawText.length)}) to earlier visible session entry ${anchor.entryId} above; raw output in session entry ${entryId}]`;
+          const digest = sha256Text(rawText);
+          const exactAnchor =
+            (sig?.dedupKey
+              ? visibleHistoricalIntactByKeyAndHash.get(
+                  `${sig.dedupKey}::${digest}`,
+                )
+              : undefined) ?? visibleIntactByHash.get(digest);
+          if (exactAnchor && exactAnchor.index < i) {
+            pinnedHistoricalIndices.add(exactAnchor.index);
+            const dedupedText = `${DEDUPED_OUTPUT_MARKER}${toolName} output · byte-identical (${formatKiB(rawText.length)}) to earlier visible session entry ${exactAnchor.entryId} above; raw output in session entry ${entryId}]`;
             const savedChars = rawText.length - dedupedText.length;
-            if (savedChars >= 1_024) {
+            if (savedChars >= 512) {
               turn0Candidates.push({
                 index: i,
                 entryId,
@@ -768,6 +813,57 @@ export function planTurnEndContextFolding(options: {
                 superseded: true,
               });
               continue;
+            }
+          }
+
+          // Contained read-slice deduplication: if a windowed `read(path, offset, limit)` is an exact
+          // contiguous substring of an earlier intact visible read of the same unmodified file, dedup it.
+          const normReadPath =
+            toolName === "read" && sig?.dedupKey
+              ? extractNormReadPath(sig.dedupKey)
+              : null;
+          if (normReadPath) {
+            const readAnchor = visibleIntactReadsByNormPath.get(normReadPath);
+            if (
+              readAnchor &&
+              readAnchor.index < i &&
+              readAnchor.text.length > rawText.length &&
+              readAnchor.text.includes(rawText)
+            ) {
+              pinnedHistoricalIndices.add(readAnchor.index);
+              const dedupedText = `${DEDUPED_OUTPUT_MARKER}read slice (${formatKiB(rawText.length)}) · identical to earlier visible read in session entry ${readAnchor.entryId} above; raw output in session entry ${entryId}]`;
+              const savedChars = rawText.length - dedupedText.length;
+              if (savedChars >= 512) {
+                turn0Candidates.push({
+                  index: i,
+                  entryId,
+                  foldedContent: {
+                    content: [{ type: "text" as const, text: dedupedText }],
+                  },
+                  replacementText: dedupedText,
+                  savedChars,
+                  savedTokens: Math.trunc(
+                    savedChars / CHARS_PER_ESTIMATED_TOKEN,
+                  ),
+                  superseded: true,
+                });
+                continue;
+              }
+            }
+          }
+
+          // Register this intact current-turn entry as a visible anchor for any later duplicate in the SAME turn batch!
+          if (!visibleIntactByHash.has(digest)) {
+            visibleIntactByHash.set(digest, { index: i, entryId });
+          }
+          if (normReadPath) {
+            const prev = visibleIntactReadsByNormPath.get(normReadPath);
+            if (!prev || rawText.length >= prev.text.length) {
+              visibleIntactReadsByNormPath.set(normReadPath, {
+                index: i,
+                entryId,
+                text: rawText,
+              });
             }
           }
         }
@@ -879,6 +975,7 @@ export function planTurnEndContextFolding(options: {
           !rawText.includes(POST_EDIT_SYNTAX_MARKER) &&
           !rawText.includes(POST_EDIT_IGNORED_MARKER) &&
           !rawText.includes(POST_EDIT_CONTRACT_MARKER) &&
+          !rawText.includes(POST_EDIT_IMPACT_MARKER) &&
           !rawText.includes(EDIT_CHAIN_DRIFT_MARKER)
         ) {
           const postObs = turn0PostEditMutations?.get(msg.toolCallId);

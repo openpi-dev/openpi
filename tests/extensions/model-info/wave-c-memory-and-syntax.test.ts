@@ -29,16 +29,22 @@ import {
   EDIT_CHAIN_DRIFT_MARKER,
   POST_EDIT_CONTRACT_MARKER,
   POST_EDIT_IGNORED_MARKER,
+  POST_EDIT_IMPACT_MARKER,
   POST_EDIT_SYNTAX_MARKER,
+  resetChangedSymbolImpactCacheForTests,
 } from "../../../extensions/model-info/edit-diagnostics.ts";
 import modelInfo from "../../../extensions/model-info/index.ts";
 import {
   diagnoseShellFailureEnvironment,
+  EDIT_ATTRIBUTION_MARKER,
   projectTurn0ShellOutput,
   rescueTruncatedShellHead,
 } from "../../../extensions/model-info/output-projection.ts";
 import { createThrashSensorTracker } from "../../../extensions/model-info/thrash-sensor.ts";
-import { analyzeVerificationExecution } from "../../../extensions/model-info/verification-evidence.ts";
+import {
+  analyzeVerificationExecution,
+  createVerificationDeltaTracker,
+} from "../../../extensions/model-info/verification-evidence.ts";
 import {
   createStaleVerificationTracker,
   isCodeOrConfigPath,
@@ -1705,4 +1711,235 @@ test("wave G: parent docs compaction, grep file-coverage projection, git-ignored
   } finally {
     await fs.rm(tmpRepo, { recursive: true, force: true });
   }
+});
+
+test("wave I: verification quiet-skip & cross-scope ledger, evidence preservation, lossless grep, impact & attribution, and read-slice dedup", async () => {
+  // I-2a: pytest quiet summary without === must NOT false-pass on all-skipped / xfailed
+  const qSkip = analyzeVerificationExecution({
+    command: "pytest -q tests/test_win.py",
+    scopeKey: "bash:pytest -q tests/test_win.py",
+    isError: false,
+    exitCode: 0,
+    rawOutput: "s\n1 skipped in 0.03s\n",
+  });
+  assert.equal(qSkip.outcome, "all-skipped");
+
+  const qXfail = analyzeVerificationExecution({
+    command: "pytest -q tests/test_x.py",
+    scopeKey: "bash:pytest -q tests/test_x.py",
+    isError: false,
+    exitCode: 0,
+    rawOutput: "x\n1 xfailed in 0.10s\n",
+  });
+  assert.equal(qXfail.outcome, "all-skipped");
+
+  // Reversed verbose pytest lines + cross-scope regression ledger
+  const tracker = createVerificationDeltaTracker();
+  const run1 = analyzeVerificationExecution({
+    command: "pytest -v testing/test_conftest.py",
+    scopeKey: "bash:pytest -v testing/test_conftest.py",
+    isError: false,
+    exitCode: 0,
+    rawOutput:
+      "testing/test_conftest.py::test_subdirs PASSED [100%]\n1 passed in 0.12s\n",
+  });
+  assert.equal(run1.outcome, "passed");
+  assert.ok(
+    run1.passingCases.includes("testing/test_conftest.py::test_subdirs"),
+  );
+  assert.equal(tracker.observe(run1), undefined);
+
+  const run2 = analyzeVerificationExecution({
+    command: "pytest -v testing/test_conftest.py -k subdirs",
+    scopeKey: "bash:pytest -v testing/test_conftest.py -k subdirs",
+    isError: true,
+    exitCode: 1,
+    rawOutput:
+      "testing/test_conftest.py::test_subdirs FAILED [100%]\n1 failed in 0.15s\n",
+  });
+  const crossDelta = tracker.observe(run2);
+  assert.match(crossDelta ?? "", /cross-scope regression/i);
+  assert.match(crossDelta ?? "", /test_subdirs/);
+
+  // I-4 Evidence preservation: wide grep keeps trailing FATAL line; monster-line keeps tail ERROR
+  const wideHits = Array.from(
+    { length: 180 },
+    (_, idx) =>
+      `src/mod${idx % 4}.ts:${idx + 1}: const value_${idx} = compute(${idx});`,
+  );
+  wideHits.push("FATAL: EVIDENCE_ABC");
+  const wideProj = projectTurn0ShellOutput({
+    rawText: wideHits.join("\n"),
+    toolName: "bash",
+    entryId: "tr-wide-fatal",
+    observation: { exitCode: 1, isError: true },
+  });
+  assert.ok(wideProj);
+  assert.ok(
+    wideProj.projectedText.includes("FATAL: EVIDENCE_ABC"),
+    "wide grep projection must preserve trailing FATAL line",
+  );
+
+  const monsterWithTailErr = `${"x".repeat(5_800)} ERROR: DATA_END`;
+  const monsterProj = projectTurn0ShellOutput({
+    rawText: monsterWithTailErr,
+    toolName: "bash",
+    entryId: "tr-monster-err",
+    observation: { exitCode: 1, isError: true },
+  });
+  assert.ok(monsterProj);
+  assert.ok(
+    monsterProj.projectedText.includes("ERROR: DATA_END"),
+    "monster-line clipping must preserve trailing error",
+  );
+
+  // I-4a Lossless medium grep grouping (2-12 KiB) preserves 100% of match bodies & non-match lines
+  const medGrep = Array.from(
+    { length: 45 },
+    (_, idx) =>
+      `packages/core/src/deep/nested/resolver_module.ts:${idx + 10}: return resolveSymbol_${idx}(ctx);`,
+  );
+  medGrep.push("Command exited with code 0");
+  const medRaw = medGrep.join("\n");
+  assert.ok(medRaw.length > 2_048 && medRaw.length < 12_288);
+  const medProj = projectTurn0ShellOutput({
+    rawText: medRaw,
+    toolName: "bash",
+    entryId: "tr-med-grep",
+    observation: { exitCode: 0, isError: false },
+  });
+  assert.ok(medProj);
+  assert.ok(
+    medProj.projectedText.includes(
+      "packages/core/src/deep/nested/resolver_module.ts\n  10:",
+    ),
+  );
+  assert.ok(medProj.projectedText.includes("resolveSymbol_44(ctx);"));
+  assert.ok(medProj.projectedText.includes("Command exited with code 0"));
+
+  // I-2b Changed-symbol impact sensor + traceback-diff attribution in a real git tmp repo
+  resetChangedSymbolImpactCacheForTests();
+  const tmpRepo = await fs.mkdtemp(path.join(os.tmpdir(), "openpi-wavei-"));
+  try {
+    await fs.mkdir(path.join(tmpRepo, "src"), { recursive: true });
+    await fs.mkdir(path.join(tmpRepo, "testing"), { recursive: true });
+    const pathLibAbs = path.join(tmpRepo, "src/pathlib.py");
+    const cfgAbs = path.join(tmpRepo, "src/config.py");
+    const testAbs = path.join(tmpRepo, "testing/test_conftest.py");
+    await fs.writeFile(
+      pathLibAbs,
+      "def unique_path(p):\n    return str(p).lower()\n",
+      "utf8",
+    );
+    await fs.writeFile(
+      cfgAbs,
+      "from pathlib import unique_path\ndef load(p):\n    return unique_path(p)\n",
+      "utf8",
+    );
+    await fs.writeFile(
+      testAbs,
+      "from pathlib import unique_path\ndef test_subdirs():\n    assert unique_path('A') == 'a'\n",
+      "utf8",
+    );
+    execFileSync("git", ["init", "-q"], { cwd: tmpRepo });
+    execFileSync("git", ["config", "user.email", "t@example.com"], {
+      cwd: tmpRepo,
+    });
+    execFileSync("git", ["config", "user.name", "T"], { cwd: tmpRepo });
+    execFileSync("git", ["add", "."], { cwd: tmpRepo });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: tmpRepo });
+
+    await fs.writeFile(
+      pathLibAbs,
+      "def unique_path(p):\n    return str(p)\n",
+      "utf8",
+    );
+    const impact = diagnoseTurnEndPostEdit(
+      {
+        toolCallId: "tc-impact",
+        toolName: "edit",
+        rawPath: "src/pathlib.py",
+        absPath: pathLibAbs,
+        preSyntax: "valid",
+        preLineCount: 2,
+        hunks: [{ oldStart: 2, oldCount: 1, newStart: 2, newCount: 1 }],
+        turnEditCountOnFile: 1,
+        runEditCountSinceFullRead: 1,
+        cumulativeLineDeltaSinceRead: 0,
+        hadWindowedRead: false,
+      },
+      tmpRepo,
+    );
+    assert.ok(impact?.includes(POST_EDIT_IMPACT_MARKER));
+    assert.ok(impact?.includes("unique_path"));
+    assert.ok(impact?.includes("src/config.py"));
+    assert.ok(impact?.includes("testing/test_conftest.py"));
+
+    // Traceback ∩ diff attribution
+    const attr = diagnoseShellFailureEnvironment({
+      cwd: tmpRepo,
+      exitCode: 1,
+      isError: true,
+      rawOutput:
+        'Traceback (most recent call last):\n  File "src/pathlib.py", line 2, in unique_path\nAssertionError: boom\n',
+      mutatedAbsPaths: new Set([pathLibAbs]),
+      alreadyEmittedManifestFacts: true,
+    });
+    assert.ok(attr.notice?.includes(EDIT_ATTRIBUTION_MARKER));
+    assert.ok(attr.notice?.includes("src/pathlib.py:2"));
+  } finally {
+    await fs.rm(tmpRepo, { recursive: true, force: true });
+  }
+
+  // I-3 Read-slice containment & cross-tool content-addressed dedup (Turn-0 only)
+  const fullReadBody = Array.from(
+    { length: 60 },
+    (_, i) =>
+      `line ${i + 1}: export const item_${i + 1} = "payload_${i + 1}_padding";`,
+  ).join("\n");
+  const sliceBody = fullReadBody.split("\n").slice(10, 35).join("\n");
+  assert.ok(sliceBody.length >= 1_024);
+
+  const a1 = assistantCallEntry("a1", null, "c1", "read", {
+    path: "src/app.ts",
+  });
+  const r1 = toolResultEntry("r1", "a1", "c1", "read", fullReadBody, false);
+  const a2 = assistantCallEntry("a2", "r1", "c2", "read", {
+    path: "./src/app.ts",
+    offset: 11,
+    limit: 25,
+  });
+  const r2 = toolResultEntry("r2", "a2", "c2", "read", sliceBody, false);
+  const a3 = assistantCallEntry("a3", "r2", "c3", "bash", {
+    command: "cat src/app.ts",
+  });
+  const r3 = toolResultEntry("r3", "a3", "c3", "bash", fullReadBody, false);
+
+  const foldPlan = planTurnEndContextFolding({
+    contextEntries: [a1, r1, a2, r2, a3, r3].map(toProjected),
+    currentTurnToolResultIds: new Set(["r2", "r3"]),
+    contextTokens: 4_000,
+    contextWindow: 200_000,
+  });
+  const editsByTarget = new Map(
+    foldPlan.edits.map((e) => {
+      const first =
+        e.replacement && Array.isArray(e.replacement.content)
+          ? e.replacement.content[0]
+          : undefined;
+      const text =
+        first && typeof first === "object" && "text" in first
+          ? String(first.text)
+          : "";
+      return [e.targetId, text] as const;
+    }),
+  );
+  assert.ok(
+    editsByTarget.get("r2")?.startsWith(DEDUPED_OUTPUT_MARKER),
+    "contained read slice should dedup against earlier intact visible read",
+  );
+  assert.ok(
+    editsByTarget.get("r3")?.startsWith(DEDUPED_OUTPUT_MARKER),
+    "cross-tool byte-identical bash cat should dedup against earlier visible read",
+  );
 });
