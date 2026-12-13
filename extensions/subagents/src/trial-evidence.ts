@@ -9,6 +9,8 @@ const VALID_VERIFICATION_OUTCOMES = new Set<string>([
   "failed",
   "zero-tests",
   "all-skipped",
+  "collection-only",
+  "cancelled",
   "unknown",
 ]);
 

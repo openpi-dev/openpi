@@ -251,6 +251,7 @@ export function createThrashSensorTracker() {
   const evaluateAtTurnEnd = (options: {
     readonly turnIndex: number;
     readonly canUseAgentTool: boolean;
+    readonly codemodeOnly?: boolean;
     readonly currentModelKey?: string;
     readonly roleModels?: SubagentRoleModels;
     readonly getRoleModels?: () => SubagentRoleModels | undefined;
@@ -305,7 +306,8 @@ export function createThrashSensorTracker() {
       !triggeredByRepeatedTestFail &&
       !triggeredByFileChurn
     ) {
-      return `[thrash-sensor] Observed ${failedEditHotspot.count} consecutive failed edits on \`${failedEditHotspot.path}\`; run \`read\` with offset/limit around the target lines before retrying.`;
+      const readHint = options.codemodeOnly ? "`tools.read`" : "`read`";
+      return `[thrash-sensor] Observed ${failedEditHotspot.count} consecutive failed edits on \`${failedEditHotspot.path}\` (inspect target lines via ${readHint} with offset/limit).`;
     }
 
     const resolvedRoleModels = options.roleModels ?? options.getRoleModels?.();
@@ -315,10 +317,10 @@ export function createThrashSensorTracker() {
       ? `${criticModel.provider}/${criticModel.model}`
       : undefined;
     const criticRole = resolvedRoleModels?.reviewer ? "reviewer" : "advisor";
-    const heteroCriticHint =
+    const heteroCriticFact =
       criticKey && criticKey !== options.currentModelKey
-        ? ` or spawn a blind cross-model ${criticRole} (${criticKey})`
-        : " or spawn a blind reviewer/advisor";
+        ? ` Configured cross-model ${criticRole}: ${criticKey}.`
+        : "";
 
     const unchangedNote = lastFailureFingerprint
       ? ` [unchanged: ${lastFailureFingerprint.slice(0, 96)}]`
@@ -328,7 +330,7 @@ export function createThrashSensorTracker() {
         ? `${churnHotspot.count} unverified edits on \`${churnHotspot.path}\` with ${consecutiveFailedVerifications} failing check(s)${unchangedNote}`
         : `${consecutiveFailedVerifications} consecutive verification failures without error reduction${lastFailedVerificationCmd ? ` (\`${lastFailedVerificationCmd}\`)` : ""}${unchangedNote}`;
 
-    return `[thrash-sensor] Observed ${symptom}. If stuck in a local hypothesis, step back and inspect root invariants, test an alternate fix in agent({ op: "spawn", isolation: "snapshot" }),${heteroCriticHint}.`;
+    return `[thrash-sensor] Observed ${symptom}.${heteroCriticFact}`;
   };
 
   return {

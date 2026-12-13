@@ -677,7 +677,10 @@ test("compaction-ledger tracks sequential codemode nestedCalls and redacts omitt
   });
   assert.match(ledger.xml, /mutated_files: \[redacted\], src\/shard\.ts/);
   assert.doesNotMatch(ledger.xml, /secret-key\.ts/);
-  assert.match(ledger.xml, /last_verification: `bun test` -> PASS \[fresh\]/);
+  assert.match(
+    ledger.xml,
+    /last_verification: `bun test` -> UNCERTAIN \[UNCERTAIN \(nested check output not persisted; re-verify if unsure\)\]/,
+  );
 
   // Inline multi-occurrence substring detection in diagnoseFailedEdit
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "openpi-inline-dup-"));

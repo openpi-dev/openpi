@@ -25,6 +25,8 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("tool_result", (event) => {
     if (!injected.delete(event.toolCallId)) return;
+    // Never append prose to nested tool results (e.g. codemode tools.bash); scripts consume the text directly.
+    if (event.parentToolCallId !== undefined) return;
     const timedOut =
       event.isError &&
       event.content.some(

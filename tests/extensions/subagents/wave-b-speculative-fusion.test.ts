@@ -975,4 +975,54 @@ test("wave J2: trial evidence restores across session branches, compares multi-c
     }),
     undefined,
   );
+
+  // Wave K1 P0 replay guard: a later collection-only or cancelled trial on the same receipt
+  // MUST override an earlier passed record on restore instead of being silently dropped.
+  const replayRecords = new Map();
+  restoreTrialRecordsFromBranch(
+    [
+      {
+        type: "custom",
+        customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+        data: {
+          receipt: "r-same",
+          subagentId: "sa-2",
+          generation: 1,
+          command: "pytest -q",
+          status: "passed",
+          exitCode: 0,
+          durationMs: 400,
+          touchedFileCount: 1,
+          sideEffectCount: 0,
+          recordedAt: 1000,
+        },
+      },
+      {
+        type: "custom",
+        customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+        data: {
+          receipt: "r-same",
+          subagentId: "sa-2",
+          generation: 1,
+          command: "pytest --collect-only",
+          status: "collection-only",
+          exitCode: 0,
+          durationMs: 120,
+          touchedFileCount: 1,
+          sideEffectCount: 0,
+          recordedAt: 2000,
+        },
+      },
+    ],
+    replayRecords,
+  );
+  assert.equal(replayRecords.get("r-same")?.status, "collection-only");
+  assert.equal(
+    resolveVerifiedTrialForApply(replayRecords, {
+      dryRun: false,
+      expect: "r-same",
+    }),
+    undefined,
+    "later collection-only trial must not resurrect earlier passed record on restore",
+  );
 });

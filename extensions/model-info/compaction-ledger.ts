@@ -263,7 +263,6 @@ export function buildCompactionLedger(options: {
   let stepCounter = 0;
   let lastMutationStep = -1;
   let lastMutationTurn = -1;
-  let lastMutationWasNested = false;
   let lastVerification:
     | {
         readonly command: string;
@@ -278,11 +277,7 @@ export function buildCompactionLedger(options: {
   const subagentRecords = new Map<string, SubagentHandoffRecord>();
   const claimedMilestones: string[] = [];
 
-  const recordMutatedPath = (
-    filePath: string,
-    turn: number,
-    fromNested = false,
-  ) => {
+  const recordMutatedPath = (filePath: string, turn: number) => {
     if (!filePath) return;
     if (mutatedSeen.has(filePath)) {
       const existingIdx = mutatedFiles.indexOf(filePath);
@@ -293,7 +288,6 @@ export function buildCompactionLedger(options: {
     mutatedFiles.push(filePath);
     lastMutationStep = stepCounter;
     lastMutationTurn = turn;
-    lastMutationWasNested = fromNested;
   };
 
   for (let i = 0; i < endIdx; i++) {
@@ -469,31 +463,40 @@ export function buildCompactionLedger(options: {
               (nested.name === "edit" || nested.name === "write")
             ) {
               if (isSuppressed) {
-                recordMutatedPath("[redacted]", callTurn, true);
+                recordMutatedPath("[redacted]", callTurn);
               } else if (typeof nArgs.path === "string") {
                 const norm = normalizeRelPath(nArgs.path, cwd);
                 if (isCodeOrConfigPath(norm)) {
-                  recordMutatedPath(norm, callTurn, true);
+                  recordMutatedPath(norm, callTurn);
                 }
               } else {
-                recordMutatedPath(`(codemode ${nested.name})`, callTurn, true);
+                recordMutatedPath(`(codemode ${nested.name})`, callTurn);
               }
             } else if (
               (nested.name === "bash" || nested.name === "powershell") &&
               isVerificationCommand(nArgs.command)
             ) {
-              const evidence = analyzeVerificationExecution({
+              // Pi's bounded `nestedCalls` omits raw child stdout/stderr; never fabricate a passing
+              // verification from `nested.status === "ok"` alone (could be 0 tests or all-skipped).
+              const flagProbe = analyzeVerificationExecution({
                 command: nArgs.command,
                 scopeKey: `${nested.name}:${nArgs.command.trim()}`,
                 isError: nested.status !== "ok",
-                exitCode: nested.status === "ok" ? 0 : 1,
                 aborted: nested.status === "unfinished",
               });
+              const nestedOutcome =
+                nested.status === "unfinished"
+                  ? "cancelled"
+                  : nested.status !== "ok"
+                    ? "failed"
+                    : flagProbe.outcome === "collection-only"
+                      ? "collection-only"
+                      : "unknown";
               lastVerification = {
                 command: isSuppressed
                   ? "verification command"
                   : singleLine(sanitizeEchoedCommand(nArgs.command), 56),
-                outcome: evidence.outcome,
+                outcome: nestedOutcome,
                 step: stepCounter,
                 turn: callTurn,
                 fromNested: true,
@@ -587,11 +590,8 @@ export function buildCompactionLedger(options: {
 
   if (lastVerification) {
     const stale = lastMutationStep > lastVerification.step;
-    const sequentialWithinSameCodemode =
-      Boolean(lastVerification.fromNested) && lastMutationWasNested;
     const parallelOverlap =
       !stale &&
-      !sequentialWithinSameCodemode &&
       lastMutationTurn > 0 &&
       lastMutationTurn === lastVerification.turn;
     const statusLabel =
@@ -616,9 +616,12 @@ export function buildCompactionLedger(options: {
         ? "STALE (files edited after this check; re-verify)"
         : lastVerification.nestedIncomplete
           ? "UNCERTAIN (incomplete nested call log; re-verify)"
-          : parallelOverlap
-            ? "UNCERTAIN (ran in same parallel batch as file edits; re-verify)"
-            : "fresh";
+          : lastVerification.fromNested &&
+              lastVerification.outcome === "unknown"
+            ? "UNCERTAIN (nested check output not persisted; re-verify if unsure)"
+            : parallelOverlap
+              ? "UNCERTAIN (ran in same parallel batch as file edits; re-verify)"
+              : "fresh";
     observedLines.push(
       `- last_verification: \`${lastVerification.command}\` -> ${statusLabel} [${freshness}]`,
     );

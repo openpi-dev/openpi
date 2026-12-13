@@ -12,7 +12,6 @@ import {
   EDIT_DIAGNOSTIC_MARKER,
   POST_EDIT_CONTRACT_MARKER,
   POST_EDIT_IGNORED_MARKER,
-  POST_EDIT_IMPACT_MARKER,
   POST_EDIT_SYNTAX_MARKER,
   type Turn0SuccessfulMutationObservation,
 } from "./edit-diagnostics.ts";
@@ -107,7 +106,6 @@ export function isVerifiedOpenPiFoldReplacement(
     repText.includes(POST_EDIT_SYNTAX_MARKER) ||
     repText.includes(POST_EDIT_IGNORED_MARKER) ||
     repText.includes(POST_EDIT_CONTRACT_MARKER) ||
-    repText.includes(POST_EDIT_IMPACT_MARKER) ||
     repText.includes(EDIT_ATTRIBUTION_MARKER) ||
     repText.includes(EDIT_CHAIN_DRIFT_MARKER) ||
     repText.includes(EDIT_DIAGNOSTIC_MARKER)
@@ -243,11 +241,12 @@ function extractToolCallSignature(
     };
   }
   if (toolName === "codemode") {
-    const key = normalizeCommandKey(record.code, "codemode");
+    // JavaScript scripts are not shell commands and can observe mutable external state;
+    // do not semantically supersede earlier codemode results by normalized code text.
     return {
       toolName,
-      key,
-      dedupKey: key,
+      key: null,
+      dedupKey: null,
     };
   }
   if (toolName === "read") {
@@ -494,6 +493,7 @@ export function planTurnEndContextFolding(options: {
     string,
     Turn0SuccessfulMutationObservation
   >;
+  readonly turn0NestedNoticesByRoot?: ReadonlyMap<string, readonly string[]>;
   readonly cwd?: string;
   readonly offloadRootDir?: string;
   readonly sessionScope?: string;
@@ -511,6 +511,7 @@ export function planTurnEndContextFolding(options: {
     turn0ShellObservations,
     turn0FailedEdits,
     turn0PostEditMutations,
+    turn0NestedNoticesByRoot,
     cwd,
     offloadRootDir,
     sessionScope,
@@ -868,10 +869,44 @@ export function planTurnEndContextFolding(options: {
           }
         }
 
-        if (
+        if (toolName === "codemode") {
+          // Identity projection for codemode output by default: the script already selected
+          // what to return. Preserve all original content blocks and append at most one bounded
+          // trailing factual notice block rolled up from nested leaf calls.
+          const nestedNotices = turn0NestedNoticesByRoot?.get(msg.toolCallId);
+          const filteredNotices = nestedNotices?.filter(
+            (n) => n.trim().length > 0 && !rawText.includes(n),
+          );
+          if (filteredNotices && filteredNotices.length > 0) {
+            const joined = filteredNotices.join("\n");
+            const capped =
+              joined.length > 1_600 ? `${joined.slice(0, 1_597)}...` : joined;
+            const existingBlocks = Array.isArray(msg.content)
+              ? msg.content
+              : rawText
+                ? [{ type: "text" as const, text: rawText }]
+                : [];
+            const appendedContent = [
+              ...existingBlocks,
+              { type: "text" as const, text: capped },
+            ];
+            const replacementText = rawText ? `${rawText}\n${capped}` : capped;
+            const savedChars = rawText.length - replacementText.length;
+            turn0Candidates.push({
+              index: i,
+              entryId,
+              foldedContent: {
+                content: appendedContent,
+              },
+              replacementText,
+              savedChars,
+              savedTokens: Math.trunc(savedChars / CHARS_PER_ESTIMATED_TOKEN),
+              superseded: true,
+            });
+          }
+        } else if (
           toolName === "bash" ||
           toolName === "powershell" ||
-          toolName === "codemode" ||
           toolName === "grep"
         ) {
           const observation = turn0ShellObservations?.get(msg.toolCallId) ?? {
@@ -975,7 +1010,6 @@ export function planTurnEndContextFolding(options: {
           !rawText.includes(POST_EDIT_SYNTAX_MARKER) &&
           !rawText.includes(POST_EDIT_IGNORED_MARKER) &&
           !rawText.includes(POST_EDIT_CONTRACT_MARKER) &&
-          !rawText.includes(POST_EDIT_IMPACT_MARKER) &&
           !rawText.includes(EDIT_CHAIN_DRIFT_MARKER)
         ) {
           const postObs = turn0PostEditMutations?.get(msg.toolCallId);

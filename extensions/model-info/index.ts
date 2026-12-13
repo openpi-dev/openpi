@@ -46,6 +46,9 @@ import {
 } from "./context-folding.ts";
 import {
   classifySourceSyntax,
+  diagnoseFailedEdit,
+  diagnoseTurnEndPostEdit,
+  POST_EDIT_SYNTAX_MARKER,
   type PreEditModuleContractSample,
   parseUnifiedPatchHunks,
   type SyntaxCheckResult,
@@ -159,8 +162,21 @@ export default function modelInfo(pi: ExtensionAPI) {
   const thrashSensor = createThrashSensorTracker();
   const verificationDelta = createVerificationDeltaTracker();
   const pendingShellCommands = new Map<string, string>();
+  const turnCallAncestry = new Map<
+    string,
+    {
+      readonly toolName: string;
+      readonly rootToolCallId: string;
+      readonly underAgent: boolean;
+    }
+  >();
   const turn0ShellObservations = new Map<string, Turn0ShellObservation>();
   const turn0FailedEdits = new Map<string, Turn0EditFailureObservation>();
+  const turn0NestedFailedEditsByRoot = new Map<
+    string,
+    Map<string, Turn0EditFailureObservation>
+  >();
+  const turn0NestedVerificationsByRoot = new Map<string, Map<string, string>>();
   const fileDriftByAbsPath = new Map<
     string,
     {
@@ -190,8 +206,22 @@ export default function modelInfo(pi: ExtensionAPI) {
   const turnEditCountByPath = new Map<string, number>();
   const turn0LatestMutationByPath = new Map<
     string,
-    Turn0SuccessfulMutationObservation
+    Turn0SuccessfulMutationObservation & {
+      readonly ownerToolCallId: string;
+      readonly fromNested: boolean;
+    }
   >();
+
+  const isPathWithinWorkspace = (absPath: string, cwd: string): boolean => {
+    try {
+      const realCwd = fs.realpathSync(cwd);
+      const realTarget = fs.realpathSync(absPath);
+      const rel = path.relative(realCwd, realTarget);
+      return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+    } catch {
+      return false;
+    }
+  };
   let pendingBranchLessons: PendingBranchLessons | undefined;
   const cachedBranchLessons = new Map<string, string>();
   let runStartedAt: number | null = null;
@@ -254,8 +284,11 @@ export default function modelInfo(pi: ExtensionAPI) {
     thrashSensor.reset();
     verificationDelta.reset();
     pendingShellCommands.clear();
+    turnCallAncestry.clear();
     turn0ShellObservations.clear();
     turn0FailedEdits.clear();
+    turn0NestedFailedEditsByRoot.clear();
+    turn0NestedVerificationsByRoot.clear();
     fileDriftByAbsPath.clear();
     sessionMutatedAbsPaths.clear();
     emittedShellManifestFacts = false;
@@ -336,7 +369,8 @@ export default function modelInfo(pi: ExtensionAPI) {
       const hasSkillReader =
         !Array.isArray(selectedToolsForSkills) ||
         selectedToolsForSkills.includes("read") ||
-        selectedToolsForSkills.includes("bash");
+        selectedToolsForSkills.includes("bash") ||
+        selectedToolsForSkills.includes("codemode");
       if (
         hasSkillReader &&
         event.systemPromptOptions.sections &&
@@ -474,6 +508,24 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("tool_call", (event, ctx) => {
+    const parentAnc = event.parentToolCallId
+      ? turnCallAncestry.get(event.parentToolCallId)
+      : undefined;
+    const rootToolCallId =
+      parentAnc?.rootToolCallId ?? event.parentToolCallId ?? event.toolCallId;
+    const underAgent =
+      parentAnc !== undefined
+        ? parentAnc.underAgent || parentAnc.toolName === "agent"
+        : false;
+    turnCallAncestry.set(event.toolCallId, {
+      toolName: event.toolName,
+      rootToolCallId,
+      underAgent,
+    });
+    // Descendants of `agent` (e.g. `agent.trial` executing bash in an ephemeral checkout)
+    // must never be attributed to the parent workspace.
+    if (underAgent) return undefined;
+
     staleVerification.observeToolCall(event);
     thrashSensor.observeToolCall(event, ctx?.cwd);
     if (
@@ -487,7 +539,6 @@ export default function modelInfo(pi: ExtensionAPI) {
         (event.input as { command: string }).command,
       );
     } else if (
-      event.parentToolCallId === undefined &&
       (event.toolName === "edit" || event.toolName === "write") &&
       ctx?.cwd &&
       event.input &&
@@ -499,17 +550,21 @@ export default function modelInfo(pi: ExtensionAPI) {
       let sampled = turnPreEditSampledByPath.get(absPath);
       if (!sampled) {
         try {
-          const st = fs.statSync(absPath);
-          if (st.isFile() && st.size <= 512 * 1024) {
-            const raw = fs.readFileSync(absPath, "utf8");
-            sampled = {
-              preSyntax: classifySourceSyntax(rawPath, raw).kind,
-              preLineCount: raw
-                .replace(/^\uFEFF/u, "")
-                .replace(/\r\n/gu, "\n")
-                .split("\n").length,
-              ...samplePreEditModuleContract(rawPath, absPath, raw, ctx.cwd),
-            };
+          if (isPathWithinWorkspace(absPath, ctx.cwd)) {
+            const st = fs.statSync(absPath);
+            if (st.isFile() && st.size <= 512 * 1024) {
+              const raw = fs.readFileSync(absPath, "utf8");
+              sampled = {
+                preSyntax: classifySourceSyntax(rawPath, raw).kind,
+                preLineCount: raw
+                  .replace(/^\uFEFF/u, "")
+                  .replace(/\r\n/gu, "\n")
+                  .split("\n").length,
+                ...samplePreEditModuleContract(rawPath, absPath, raw, ctx.cwd),
+              };
+            } else {
+              sampled = { preSyntax: "unsupported", preLineCount: null };
+            }
           } else {
             sampled = { preSyntax: "unsupported", preLineCount: null };
           }
@@ -528,13 +583,18 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("tool_result", (event, ctx) => {
+    const anc = turnCallAncestry.get(event.toolCallId);
+    const rootToolCallId =
+      anc?.rootToolCallId ?? event.parentToolCallId ?? event.toolCallId;
+    const isNested = event.parentToolCallId !== undefined;
     const shellCmd = pendingShellCommands.get(event.toolCallId);
     pendingShellCommands.delete(event.toolCallId);
     const preEditSnap = pendingPreEditSnapshots.get(event.toolCallId);
     pendingPreEditSnapshots.delete(event.toolCallId);
 
+    if (anc?.underAgent) return undefined;
+
     if (
-      event.parentToolCallId === undefined &&
       event.toolName === "read" &&
       !event.isError &&
       ctx?.cwd &&
@@ -548,7 +608,18 @@ export default function modelInfo(pi: ExtensionAPI) {
       };
       if (typeof inp.path === "string") {
         const abs = path.resolve(ctx.cwd, inp.path.replace(/^@+/u, ""));
-        if (inp.offset == null && inp.limit == null) {
+        const readTruncated =
+          (
+            event.details as
+              | { truncation?: { truncated?: unknown } }
+              | undefined
+          )?.truncation?.truncated === true;
+        if (
+          !isNested &&
+          inp.offset == null &&
+          inp.limit == null &&
+          !readTruncated
+        ) {
           fileDriftByAbsPath.delete(abs);
         } else {
           const prev = fileDriftByAbsPath.get(abs) ?? {
@@ -560,7 +631,6 @@ export default function modelInfo(pi: ExtensionAPI) {
         }
       }
     } else if (
-      event.parentToolCallId === undefined &&
       (event.toolName === "edit" || event.toolName === "write") &&
       !event.isError &&
       preEditSnap
@@ -604,6 +674,8 @@ export default function modelInfo(pi: ExtensionAPI) {
       turnEditCountByPath.set(preEditSnap.absPath, nextTurnCount);
       turn0LatestMutationByPath.set(preEditSnap.absPath, {
         toolCallId: event.toolCallId,
+        ownerToolCallId: rootToolCallId,
+        fromNested: isNested,
         toolName: event.toolName,
         rawPath: preEditSnap.rawPath,
         absPath: preEditSnap.absPath,
@@ -624,12 +696,18 @@ export default function modelInfo(pi: ExtensionAPI) {
         lastCallLineDelta: callLineDelta,
         hunks,
       });
-    } else if (
-      event.parentToolCallId === undefined &&
-      event.toolName === "agent" &&
-      !event.isError &&
-      ctx?.cwd
-    ) {
+      // Mark any earlier failed nested edit on the same path as overwritten in this turn.
+      if (isNested) {
+        const nestedFailed = turn0NestedFailedEditsByRoot.get(rootToolCallId);
+        if (nestedFailed?.has(preEditSnap.absPath)) {
+          const prevFailed = nestedFailed.get(preEditSnap.absPath)!;
+          nestedFailed.set(preEditSnap.absPath, {
+            ...prevFailed,
+            overwrittenInSameTurn: true,
+          });
+        }
+      }
+    } else if (event.toolName === "agent" && !event.isError && ctx?.cwd) {
       const details = event.details as
         | {
             op?: unknown;
@@ -676,8 +754,14 @@ export default function modelInfo(pi: ExtensionAPI) {
         exitCode: extractShellExitCode(event),
         rawOutput: extractToolOutputText(event),
       });
-      if (event.parentToolCallId === undefined) {
-        verificationNotice = verificationDelta.observe(verificationEvidence);
+      verificationNotice = verificationDelta.observe(verificationEvidence);
+      if (isNested && verificationNotice) {
+        let byScope = turn0NestedVerificationsByRoot.get(rootToolCallId);
+        if (!byScope) {
+          byScope = new Map<string, string>();
+          turn0NestedVerificationsByRoot.set(rootToolCallId, byScope);
+        }
+        byScope.set(scopeKey, verificationNotice);
       }
     }
 
@@ -758,11 +842,7 @@ export default function modelInfo(pi: ExtensionAPI) {
           ...(combinedNotice ? { verificationNotice: combinedNotice } : {}),
         });
       }
-    } else if (
-      event.parentToolCallId === undefined &&
-      event.toolName === "edit" &&
-      event.isError
-    ) {
+    } else if (event.toolName === "edit" && event.isError) {
       const errorText = Array.isArray(event.content)
         ? event.content
             .filter(
@@ -773,10 +853,25 @@ export default function modelInfo(pi: ExtensionAPI) {
             .join("\n")
         : "";
       if (errorText && event.input && typeof event.input === "object") {
-        turn0FailedEdits.set(event.toolCallId, {
+        const obs: Turn0EditFailureObservation = {
           input: event.input as Record<string, unknown>,
           errorText,
-        });
+        };
+        if (!isNested) {
+          turn0FailedEdits.set(event.toolCallId, obs);
+        } else if (ctx?.cwd) {
+          const rawPath = (event.input as { path?: unknown }).path;
+          const key =
+            typeof rawPath === "string"
+              ? path.resolve(ctx.cwd, rawPath.replace(/^@+/u, ""))
+              : event.toolCallId;
+          let byPath = turn0NestedFailedEditsByRoot.get(rootToolCallId);
+          if (!byPath) {
+            byPath = new Map<string, Turn0EditFailureObservation>();
+            turn0NestedFailedEditsByRoot.set(rootToolCallId, byPath);
+          }
+          byPath.set(key, obs);
+        }
       }
     } else if (
       event.parentToolCallId === undefined &&
@@ -924,7 +1019,10 @@ export default function modelInfo(pi: ExtensionAPI) {
         typeof pi.getActiveTools === "function"
           ? pi.getActiveTools()
           : ["read"];
-      const canReadWorkspaceFiles = activeTools.includes("read");
+      const canReadWorkspaceFiles =
+        activeTools.includes("read") || activeTools.includes("codemode");
+      const isCodemodeOnly =
+        !activeTools.includes("read") && activeTools.includes("codemode");
       const canUseAgentTool =
         !isBoundChildSessionManager(ctx.sessionManager) &&
         activeTools.includes("agent");
@@ -948,8 +1046,67 @@ export default function modelInfo(pi: ExtensionAPI) {
         string,
         Turn0SuccessfulMutationObservation
       >();
+      const turn0NestedNoticesByRoot = new Map<string, string[]>();
+      const nestedBucketsByRoot = new Map<
+        string,
+        {
+          syntax: string[];
+          failedEdit: string[];
+          verification: string[];
+          otherEdit: string[];
+        }
+      >();
+      const ensureBucket = (rootId: string) => {
+        let b = nestedBucketsByRoot.get(rootId);
+        if (!b) {
+          b = { syntax: [], failedEdit: [], verification: [], otherEdit: [] };
+          nestedBucketsByRoot.set(rootId, b);
+        }
+        return b;
+      };
       for (const obs of turn0LatestMutationByPath.values()) {
-        turn0PostEditMutations.set(obs.toolCallId, obs);
+        if (!obs.fromNested) {
+          turn0PostEditMutations.set(obs.toolCallId, obs);
+        } else if (ctx.cwd && canReadWorkspaceFiles) {
+          const postDiag = diagnoseTurnEndPostEdit(obs, ctx.cwd);
+          if (postDiag) {
+            const b = ensureBucket(obs.ownerToolCallId);
+            if (postDiag.includes(POST_EDIT_SYNTAX_MARKER)) {
+              b.syntax.push(postDiag);
+            } else {
+              b.otherEdit.push(postDiag);
+            }
+          }
+        }
+      }
+      if (ctx.cwd && canReadWorkspaceFiles) {
+        for (const [rootId, byPath] of turn0NestedFailedEditsByRoot) {
+          for (const failed of byPath.values()) {
+            const diag = diagnoseFailedEdit({
+              cwd: ctx.cwd,
+              input: failed.input,
+              errorText: failed.errorText,
+              overwrittenInSameTurn: failed.overwrittenInSameTurn,
+            });
+            if (diag) ensureBucket(rootId).failedEdit.push(diag);
+          }
+        }
+      }
+      for (const [rootId, byScope] of turn0NestedVerificationsByRoot) {
+        for (const notice of byScope.values()) {
+          ensureBucket(rootId).verification.push(notice);
+        }
+      }
+      for (const [rootId, b] of nestedBucketsByRoot) {
+        const prioritized = [
+          ...b.syntax,
+          ...b.failedEdit,
+          ...b.verification,
+          ...b.otherEdit,
+        ].slice(0, 3);
+        if (prioritized.length > 0) {
+          turn0NestedNoticesByRoot.set(rootId, prioritized);
+        }
       }
 
       const folding =
@@ -963,6 +1120,7 @@ export default function modelInfo(pi: ExtensionAPI) {
               turn0ShellObservations,
               turn0FailedEdits,
               turn0PostEditMutations,
+              turn0NestedNoticesByRoot,
               cwd: ctx.cwd,
               offloadRootDir: canReadWorkspaceFiles ? getAgentDir() : undefined,
               sessionScope: ctx.sessionManager?.getSessionId?.(),
@@ -982,6 +1140,9 @@ export default function modelInfo(pi: ExtensionAPI) {
             };
       turn0ShellObservations.clear();
       turn0FailedEdits.clear();
+      turn0NestedFailedEditsByRoot.clear();
+      turn0NestedVerificationsByRoot.clear();
+      turnCallAncestry.clear();
       turnPreEditSampledByPath.clear();
       turnEditCountByPath.clear();
       turn0LatestMutationByPath.clear();
@@ -1003,6 +1164,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       const thrashLine = thrashSensor.evaluateAtTurnEnd({
         turnIndex: event.turnIndex,
         canUseAgentTool,
+        codemodeOnly: isCodemodeOnly,
         currentModelKey: modelKey,
         getRoleModels: canUseAgentTool
           ? () => loadSetupConfig().subagents.roleModels
@@ -1130,6 +1292,9 @@ export default function modelInfo(pi: ExtensionAPI) {
     thrashSensor.reset();
     verificationDelta.reset();
     pendingShellCommands.clear();
+    turnCallAncestry.clear();
+    turn0NestedFailedEditsByRoot.clear();
+    turn0NestedVerificationsByRoot.clear();
     fileDriftByAbsPath.clear();
     cachedLedger = undefined;
     cachedBranchLessons.clear();
@@ -1314,8 +1479,11 @@ export default function modelInfo(pi: ExtensionAPI) {
     thrashSensor.reset();
     verificationDelta.reset();
     pendingShellCommands.clear();
+    turnCallAncestry.clear();
     turn0ShellObservations.clear();
     turn0FailedEdits.clear();
+    turn0NestedFailedEditsByRoot.clear();
+    turn0NestedVerificationsByRoot.clear();
     fileDriftByAbsPath.clear();
     sessionMutatedAbsPaths.clear();
     emittedShellManifestFacts = false;

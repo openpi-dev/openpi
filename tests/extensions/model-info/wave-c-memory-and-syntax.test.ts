@@ -29,9 +29,7 @@ import {
   EDIT_CHAIN_DRIFT_MARKER,
   POST_EDIT_CONTRACT_MARKER,
   POST_EDIT_IGNORED_MARKER,
-  POST_EDIT_IMPACT_MARKER,
   POST_EDIT_SYNTAX_MARKER,
-  resetChangedSymbolImpactCacheForTests,
 } from "../../../extensions/model-info/edit-diagnostics.ts";
 import modelInfo from "../../../extensions/model-info/index.ts";
 import {
@@ -1817,28 +1815,14 @@ test("wave I: verification quiet-skip & cross-scope ledger, evidence preservatio
   assert.ok(medProj.projectedText.includes("resolveSymbol_44(ctx);"));
   assert.ok(medProj.projectedText.includes("Command exited with code 0"));
 
-  // I-2b Changed-symbol impact sensor + traceback-diff attribution in a real git tmp repo
-  resetChangedSymbolImpactCacheForTests();
+  // I-2b Traceback-diff attribution in a real git tmp repo (automatic synchronous git-grep impact pruned in Wave K2)
   const tmpRepo = await fs.mkdtemp(path.join(os.tmpdir(), "openpi-wavei-"));
   try {
     await fs.mkdir(path.join(tmpRepo, "src"), { recursive: true });
-    await fs.mkdir(path.join(tmpRepo, "testing"), { recursive: true });
     const pathLibAbs = path.join(tmpRepo, "src/pathlib.py");
-    const cfgAbs = path.join(tmpRepo, "src/config.py");
-    const testAbs = path.join(tmpRepo, "testing/test_conftest.py");
     await fs.writeFile(
       pathLibAbs,
       "def unique_path(p):\n    return str(p).lower()\n",
-      "utf8",
-    );
-    await fs.writeFile(
-      cfgAbs,
-      "from pathlib import unique_path\ndef load(p):\n    return unique_path(p)\n",
-      "utf8",
-    );
-    await fs.writeFile(
-      testAbs,
-      "from pathlib import unique_path\ndef test_subdirs():\n    assert unique_path('A') == 'a'\n",
       "utf8",
     );
     execFileSync("git", ["init", "-q"], { cwd: tmpRepo });
@@ -1854,28 +1838,8 @@ test("wave I: verification quiet-skip & cross-scope ledger, evidence preservatio
       "def unique_path(p):\n    return str(p)\n",
       "utf8",
     );
-    const impact = diagnoseTurnEndPostEdit(
-      {
-        toolCallId: "tc-impact",
-        toolName: "edit",
-        rawPath: "src/pathlib.py",
-        absPath: pathLibAbs,
-        preSyntax: "valid",
-        preLineCount: 2,
-        hunks: [{ oldStart: 2, oldCount: 1, newStart: 2, newCount: 1 }],
-        turnEditCountOnFile: 1,
-        runEditCountSinceFullRead: 1,
-        cumulativeLineDeltaSinceRead: 0,
-        hadWindowedRead: false,
-      },
-      tmpRepo,
-    );
-    assert.ok(impact?.includes(POST_EDIT_IMPACT_MARKER));
-    assert.ok(impact?.includes("unique_path"));
-    assert.ok(impact?.includes("src/config.py"));
-    assert.ok(impact?.includes("testing/test_conftest.py"));
 
-    // Traceback ∩ diff attribution
+    // Traceback ∩ diff attribution (neutral overlap fact, no causal overclaim)
     const attr = diagnoseShellFailureEnvironment({
       cwd: tmpRepo,
       exitCode: 1,
@@ -1887,6 +1851,7 @@ test("wave I: verification quiet-skip & cross-scope ledger, evidence preservatio
     });
     assert.ok(attr.notice?.includes(EDIT_ATTRIBUTION_MARKER));
     assert.ok(attr.notice?.includes("src/pathlib.py:2"));
+    assert.ok(attr.notice?.includes("overlaps lines changed vs HEAD"));
   } finally {
     await fs.rm(tmpRepo, { recursive: true, force: true });
   }
@@ -1942,4 +1907,254 @@ test("wave I: verification quiet-skip & cross-scope ledger, evidence preservatio
     editsByTarget.get("r3")?.startsWith(DEDUPED_OUTPUT_MARKER),
     "cross-tool byte-identical bash cat should dedup against earlier visible read",
   );
+});
+
+test("wave K: codemode-only skill compaction, nested sensor rollup preserving identity projection, and agent.trial isolation", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "openpi-wavek-"));
+  try {
+    const fileAbs = path.join(tmpDir, "calc.js");
+    await fs.writeFile(
+      fileAbs,
+      "export function add(a, b) { return a + b; }\n",
+      "utf8",
+    );
+
+    const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
+    const piStub = {
+      on(event: string, fn: (...args: unknown[]) => unknown) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      events: {
+        on: () => () => undefined,
+        emit: () => undefined,
+      },
+      getActiveTools: () => ["codemode", "agent"],
+      getThinkingLevel: () => "medium",
+      getSettings: () => ({}),
+      appendEntry: () => undefined,
+    };
+    modelInfo(piStub as never);
+
+    const ctx = {
+      cwd: tmpDir,
+      model: {
+        provider: "openai-codex",
+        id: "gpt-6.3-astra",
+        contextWindow: 400000,
+        reasoning: true,
+      },
+      getContextUsage: () => ({
+        tokens: 2000,
+        contextWindow: 400000,
+        percent: 0.5,
+      }),
+      sessionManager: {
+        getSessionId: () => "sess-k",
+        getBranch: () => [],
+        getLeafId: () => null,
+      },
+    };
+
+    // 1. hasSkillReader must recognize codemode-only (`selectedTools: ["codemode", "agent"]`)
+    const beforeStart = handlers.get("before_agent_start") ?? [];
+    const sysOpts = {
+      selectedTools: ["codemode", "agent"],
+      sections: {} as Record<string, unknown>,
+      skills: [
+        {
+          name: "workflows",
+          description: "Multi-phase workflow skill.",
+          filePath: path.join(process.cwd(), "skills/workflows/SKILL.md"),
+          baseDir: path.join(process.cwd(), "skills/workflows"),
+          sourceInfo: {
+            path: path.join(process.cwd(), "skills/workflows/SKILL.md"),
+            source: "openpi",
+          },
+          disableModelInvocation: false,
+        },
+      ],
+    };
+    for (const fn of beforeStart) {
+      await fn({ systemPrompt: "sys", systemPromptOptions: sysOpts }, ctx);
+    }
+    assert.equal(
+      sysOpts.skills.length,
+      0,
+      "codemode-only must compact pure bundled OpenPI skills",
+    );
+    assert.equal(typeof sysOpts.sections.skills, "string");
+
+    // 2. Nested tools.edit (syntax regression) + nested tools.bash (zero-tests) inside codemode
+    const toolCallHandlers = handlers.get("tool_call") ?? [];
+    const toolResultHandlers = handlers.get("tool_result") ?? [];
+    const turnEndHandlers = handlers.get("turn_end") ?? [];
+
+    for (const fn of toolCallHandlers) {
+      fn(
+        {
+          toolCallId: "cm-1",
+          toolName: "codemode",
+          input: { code: "/* script */" },
+        },
+        ctx,
+      );
+      fn(
+        {
+          toolCallId: "cm-1/1",
+          parentToolCallId: "cm-1",
+          toolName: "edit",
+          input: { path: "calc.js" },
+        },
+        ctx,
+      );
+    }
+    // Mutate file on disk to introduce a syntax error
+    await fs.writeFile(
+      fileAbs,
+      "export function add(a, b) { return a + ; }\n",
+      "utf8",
+    );
+    for (const fn of toolResultHandlers) {
+      fn(
+        {
+          toolCallId: "cm-1/1",
+          parentToolCallId: "cm-1",
+          toolName: "edit",
+          input: { path: "calc.js" },
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+        },
+        ctx,
+      );
+    }
+
+    // Nested bash inside codemode returning zero tests
+    for (const fn of toolCallHandlers) {
+      fn(
+        {
+          toolCallId: "cm-1/2",
+          parentToolCallId: "cm-1",
+          toolName: "bash",
+          input: { command: "pytest -q" },
+        },
+        ctx,
+      );
+    }
+    for (const fn of toolResultHandlers) {
+      fn(
+        {
+          toolCallId: "cm-1/2",
+          parentToolCallId: "cm-1",
+          toolName: "bash",
+          input: { command: "pytest -q" },
+          content: [
+            { type: "text", text: "collected 0 items\nno tests ran in 0.01s" },
+          ],
+          isError: false,
+          details: { exitCode: 0 },
+        },
+        ctx,
+      );
+    }
+
+    // Nested agent.trial -> bash passing inside ephemeral checkout MUST NOT satisfy parent verification
+    for (const fn of toolCallHandlers) {
+      fn(
+        { toolCallId: "ag-1", toolName: "agent", input: { op: "trial" } },
+        ctx,
+      );
+      fn(
+        {
+          toolCallId: "ag-1/1",
+          parentToolCallId: "ag-1",
+          toolName: "bash",
+          input: { command: "pytest -q" },
+        },
+        ctx,
+      );
+    }
+    for (const fn of toolResultHandlers) {
+      fn(
+        {
+          toolCallId: "ag-1/1",
+          parentToolCallId: "ag-1",
+          toolName: "bash",
+          input: { command: "pytest -q" },
+          content: [{ type: "text", text: "3 passed in 0.10s" }],
+          isError: false,
+          details: { exitCode: 0 },
+        },
+        ctx,
+      );
+    }
+
+    const originalCodemodeBlocks = [
+      { type: "text", text: "custom script header" },
+      { type: "text", text: "exact metric=0.987654321\n".repeat(400) },
+    ];
+    const cmResultMsg = {
+      role: "toolResult",
+      toolCallId: "cm-1",
+      toolName: "codemode",
+      content: originalCodemodeBlocks,
+      isError: false,
+      timestamp: 1,
+    };
+    let turnEndRes:
+      | {
+          entries?: Array<{
+            type: string;
+            targetId?: string;
+            replacement?: { content?: Array<{ text?: string }> };
+          }>;
+        }
+      | undefined;
+    for (const fn of turnEndHandlers) {
+      const res = fn(
+        {
+          outcome: "completed",
+          turnIndex: 1,
+          toolResults: [cmResultMsg],
+          toolResultEntryIds: ["e-cm-1"],
+          entries: [],
+          context: {
+            contextEntries: [
+              {
+                sourceEntry: {
+                  id: "e-cm-1",
+                  type: "message",
+                  message: cmResultMsg,
+                },
+                messages: [cmResultMsg],
+              },
+            ],
+          },
+        },
+        ctx,
+      ) as typeof turnEndRes;
+      if (res?.entries) turnEndRes = res;
+    }
+
+    const cmEdit = turnEndRes?.entries?.find(
+      (e) => e.type === "context_edit" && e.targetId === "e-cm-1",
+    );
+    assert.ok(
+      cmEdit,
+      "expected rolled-up nested notice block on parent codemode entry",
+    );
+    const blocks = cmEdit!.replacement?.content ?? [];
+    assert.equal(
+      blocks.length,
+      3,
+      "must preserve all original codemode blocks intact (identity projection) and append 1 notice block",
+    );
+    assert.equal(blocks[0]!.text, originalCodemodeBlocks[0]!.text);
+    assert.equal(blocks[1]!.text, originalCodemodeBlocks[1]!.text);
+    assert.match(blocks[2]!.text ?? "", /\[edit diagnostic: syntax regression/);
+    assert.match(blocks[2]!.text ?? "", /\[verification.*0 tests/i);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -1385,7 +1385,7 @@ export function diagnoseShellFailureEnvironment(options: {
           });
           if (samePackageMutated && st.mtimeMs + 50 < latestSrcMtime) {
             notes.push(
-              `[build artifact stale: ${candRel} is older than modified ${latestSrcRel} — rebuild before re-running tests]`,
+              `[build artifact stale: ${candRel} is older than modified ${latestSrcRel}]`,
             );
             break;
           }
@@ -1639,7 +1639,7 @@ function attributeFailureFramesToEditedLines(
     const ranges = editedRangesByFile.get(frame.rel);
     if (!ranges) continue;
     if (ranges.some(([lo, hi]) => frame.line >= lo && frame.line <= hi)) {
-      return `${EDIT_ATTRIBUTION_MARKER} failing frame ${frame.rel}:${frame.line} lies inside your edited lines — not a pre-existing failure`;
+      return `${EDIT_ATTRIBUTION_MARKER} failing frame ${frame.rel}:${frame.line} overlaps lines changed vs HEAD`;
     }
   }
   return null;

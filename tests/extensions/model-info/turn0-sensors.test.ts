@@ -377,8 +377,8 @@ test("Turn-0 file-backed lossless offloading & ThrashSensor: persists >12KiB bas
             timestamp: "2026-12-13T00:00:00Z",
             message: {
               role: "toolResult",
-              toolCallId: "tc-cm-1",
-              toolName: "codemode",
+              toolCallId: "tc-bash-1",
+              toolName: "bash",
               content: [{ type: "text", text: rawText }],
               isError: false,
               timestamp: 1,
@@ -387,8 +387,8 @@ test("Turn-0 file-backed lossless offloading & ThrashSensor: persists >12KiB bas
           messages: [
             {
               role: "toolResult",
-              toolCallId: "tc-cm-1",
-              toolName: "codemode",
+              toolCallId: "tc-bash-1",
+              toolName: "bash",
               content: [{ type: "text", text: rawText }],
               isError: false,
               timestamp: 1,
@@ -452,7 +452,8 @@ test("Turn-0 file-backed lossless offloading & ThrashSensor: persists >12KiB bas
     });
     assert.ok(nudge);
     assert.match(nudge, /2 consecutive verification failures/);
-    assert.match(nudge, /isolation: "snapshot"/);
+    assert.match(nudge, /Configured cross-model reviewer/);
+    assert.doesNotMatch(nudge, /isolation: "snapshot"/);
     assert.match(nudge, /openai-codex\/gpt-6\.2-astra/);
 
     // Cooldown prevents spamming on turn 3

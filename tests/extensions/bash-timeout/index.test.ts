@@ -111,3 +111,14 @@ test("a successful injected call returns nothing", () => {
   const result = h.toolResult(bashResult("tc-1", "done", false));
   assert.equal(result, undefined);
 });
+
+test("nested bash calls (codemode) do not append prose to timed-out results", () => {
+  const h = harness();
+  const call = { ...bashCall("tc-cm/1"), parentToolCallId: "tc-cm" };
+  h.toolCall(call, { mode: "json" });
+  const result = h.toolResult({
+    ...bashResult("tc-cm/1", `partial\n${TIMED_OUT}`, true),
+    parentToolCallId: "tc-cm",
+  });
+  assert.equal(result, undefined);
+});
