@@ -795,7 +795,9 @@ export function diagnoseTurnEndPostEdit(
   );
   if (contractDiagnostic) return contractDiagnostic;
 
-  // Priority 3: Edit-chain line-number drift sensor (0 tokens on small single edits!).
+  // Priority 3: Edit-chain line-number drift sensor (only on incremental `edit`; full-file `write` already starts at L1).
+  if (obs.toolName !== "edit") return null;
+
   const turnNetDelta =
     obs.preLineCount !== null
       ? postLines.length - obs.preLineCount

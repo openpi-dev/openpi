@@ -1379,6 +1379,56 @@ test("wave E: canonical passing-test Turn-0 projection, EOF summary-table protec
       undefined,
       "same-turn coordinated rename across exporter and consumer must emit zero false alarms",
     );
+
+    // Case 4c: Full-file `write` growing a file by >= 20 lines must NOT emit `[edit-chain drift]` (only incremental `edit` can drift).
+    harness.emit("turn_start", { turnIndex: 3 });
+    harness.emit("tool_call", {
+      toolCallId: "tc-full-write",
+      toolName: "write",
+      input: { path: "src/contracts.ts" },
+    });
+    await fs.writeFile(
+      contractsAbs,
+      [
+        "export function computeFinalTotal(n: number) { return n * 10; }",
+        "export const TAX = 0.1;",
+        ...Array.from(
+          { length: 24 },
+          (_, idx) => `export const EXTRA_${idx} = ${idx};`,
+        ),
+      ].join("\n"),
+      "utf8",
+    );
+    harness.emit("tool_result", {
+      toolCallId: "tc-full-write",
+      toolName: "write",
+      input: { path: "src/contracts.ts" },
+      content: [
+        { type: "text", text: "Successfully wrote to src/contracts.ts" },
+      ],
+      isError: false,
+    });
+    const reWrite = toolResultEntry(
+      "tre-w1",
+      "ce1",
+      "tc-full-write",
+      "write",
+      "Successfully wrote to src/contracts.ts",
+      false,
+    );
+    const turnC = harness.emit("turn_end", {
+      outcome: "completed",
+      turnIndex: 3,
+      toolResults: [{ role: "toolResult", toolCallId: "tc-full-write" }],
+      toolResultEntryIds: ["tre-w1"],
+      entries: [],
+      context: { contextEntries: [toProjected(reWrite)] },
+    });
+    assert.equal(
+      turnC,
+      undefined,
+      "full-file write must not trigger edit-chain drift noise",
+    );
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
