@@ -1635,7 +1635,13 @@ function isGitIgnoredTarget(absPath: string, cwd: string): boolean {
     return false;
   }
   if (!rel || rel.startsWith(".git/")) return false;
-  const cacheKey = `${cwd}\0${rel}`;
+  let gitIgnoreMtime = 0;
+  try {
+    gitIgnoreMtime = fs.statSync(path.join(cwd, ".gitignore")).mtimeMs;
+  } catch {
+    gitIgnoreMtime = 0;
+  }
+  const cacheKey = `${cwd}\0${gitIgnoreMtime}\0${rel}`;
   const cached = gitIgnoreCache.get(cacheKey);
   if (cached !== undefined) return cached;
 

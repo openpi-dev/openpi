@@ -2125,7 +2125,7 @@ export default function (
             const tailStart = Math.max(headCount, allLines.length - 60);
             const diagMid: string[] = [];
             const failNeedleRe =
-              /\b(?:error|fail|failed|failing|assertionerror|typeerror|referenceerror|syntaxerror|not\s+ok|panic|exception)\b|^(?:\s*(?:✖|✗|✕|×|FAIL\b|FAILED\b))/iu;
+              /\b(?:error|fail|failed|failing|assertionerror|typeerror|referenceerror|syntaxerror|not\s+ok|panic|exception)\b|\b(?:p50|p90|p95|p99(?:\.9)?|throughput|rps|qps|ops\/s|req\/s|accuracy|pass@1|f1|rmse|mae)\b\s*[:=]\s*\d|^(?:\s*(?:✖|✗|✕|×|FAIL\b|FAILED\b))/iu;
             let lastIncluded = headCount - 1;
             for (
               let li = headCount;

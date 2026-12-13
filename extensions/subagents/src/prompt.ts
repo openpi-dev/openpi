@@ -222,6 +222,8 @@ export interface RoleDirectoryItem {
   readonly model: string | "inherit";
   readonly modelAvailable: boolean;
   readonly reasoningEffort: string | "inherit";
+  readonly maxTurns?: number;
+  readonly timeoutSec?: number;
   readonly description: string;
 }
 
@@ -268,8 +270,13 @@ export function formatRoleDirectory(snapshot: RoleDirectorySnapshot): string {
       r.declaredTools === "inherit"
         ? `inherit (${r.effectiveTools.length} active)`
         : r.effectiveTools.join(",") || "none";
+    const budgetParts: string[] = [];
+    if (r.maxTurns !== undefined) budgetParts.push(`${r.maxTurns}t`);
+    if (r.timeoutSec !== undefined) budgetParts.push(`${r.timeoutSec}s`);
+    const budgetNote =
+      budgetParts.length > 0 ? ` budget=${budgetParts.join("/")}` : "";
     lines.push(
-      `- ${sanitizeTerminalText(r.name)} [${r.source} · ${r.capability}] model=${sanitizeTerminalText(modelNote)} effort=${r.reasoningEffort} tools=${toolsNote} — ${sanitizeTerminalText(r.description)}`,
+      `- ${sanitizeTerminalText(r.name)} [${r.source} · ${r.capability}] model=${sanitizeTerminalText(modelNote)} effort=${r.reasoningEffort}${budgetNote} tools=${toolsNote} — ${sanitizeTerminalText(r.description)}`,
     );
   }
   if (snapshot.nextOffset !== undefined) {
@@ -340,15 +347,7 @@ export function buildRoleDirectory(options: {
         agentType,
         roleModelForAgentType(agentType, options.roleModels ?? {}),
       ) ?? "inherit";
-    const builtInDefaultEffort =
-      agentType.reasoningEffort ??
-      (agentType.name === "explorer"
-        ? "medium"
-        : agentType.name === "implementer"
-          ? "high"
-          : agentType.name === "reviewer" || agentType.name === "advisor"
-            ? "high"
-            : "inherit");
+    const declaredEffort = agentType.reasoningEffort ?? "inherit";
     return {
       name: agentType.name,
       source: classifyRoleSource(agentType.source, options.cwd),
@@ -361,7 +360,13 @@ export function buildRoleDirectory(options: {
         selectedModel === "inherit" ||
         !hasRegistry ||
         availableModelKeys.has(selectedModel),
-      reasoningEffort: builtInDefaultEffort,
+      reasoningEffort: declaredEffort,
+      ...(agentType.maxTurns !== undefined
+        ? { maxTurns: agentType.maxTurns }
+        : {}),
+      ...(agentType.timeoutMs !== undefined
+        ? { timeoutSec: Math.round(agentType.timeoutMs / 1000) }
+        : {}),
       description: boundedPurpose(agentType.description),
     };
   });

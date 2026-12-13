@@ -2436,4 +2436,28 @@ test("wave N: lossless grep column preservation, honest thrash-sensor unchanged/
     .join("\n");
   assert.match(cm2Text, /\[edit diagnostic: syntax regression in a\.ts\]/);
   assert.doesNotMatch(cm2Text, /byte-identical/);
+
+  // Wave P: quantitative benchmark percentile/throughput lines (e.g. P99=6.61s) survive
+  // Turn-0 template folding intact rather than being masked into `#` runs.
+  const perfFlood = [
+    ...Array.from({ length: 140 }, (_, i) => `req #${i} ok latency=1.10s`),
+    "summary: p99=6.61s throughput=12400 req/s",
+    ...Array.from(
+      { length: 140 },
+      (_, i) => `req #${i + 140} ok latency=1.12s`,
+    ),
+  ].join("\n");
+  const projectedPerf = projectTurn0ShellOutput({
+    rawText: perfFlood,
+    toolName: "bash",
+    entryId: "e-perf",
+    observation: { isError: false, exitCode: 0 },
+  });
+  assert.ok(projectedPerf, "expected Turn-0 flood projection on perf logs");
+  assert.ok(
+    projectedPerf!.projectedText.includes(
+      "summary: p99=6.61s throughput=12400 req/s",
+    ),
+    "quantitative p99/throughput summary line must survive Turn-0 projection verbatim",
+  );
 });
