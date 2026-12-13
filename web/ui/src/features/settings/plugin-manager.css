@@ -157,7 +157,7 @@
 .dsh-plugin-header-actions {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex: none;
 }
 
@@ -172,7 +172,7 @@
   min-height: 32px;
   padding: 0;
   border: 0.5px solid var(--dsw-alias-border-l3);
-  border-radius: var(--dsw-radius-sm);
+  border-radius: var(--dsw-radius-md);
   background: transparent;
   color: var(--text);
   cursor: pointer;
@@ -217,7 +217,6 @@
   display: flex;
   align-items: center;
   gap: 1px;
-  margin-left: 10px;
   border-radius: var(--dsw-radius-md);
   background: color-mix(in srgb, var(--text) 70%, var(--page));
 }
@@ -386,6 +385,7 @@
 }
 
 .dsh-plugin-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -402,6 +402,22 @@
   font: inherit;
   cursor: pointer;
   transition: background-color var(--ds-transition-duration-fast) ease;
+}
+
+.dsh-plugin-list .dsh-plugin-row + .dsh-plugin-row::before {
+  content: "";
+  position: absolute;
+  top: -2px;
+  left: 8px;
+  right: 8px;
+  height: 0.5px;
+  background: var(--dsw-alias-border-l1);
+  pointer-events: none;
+}
+
+.dsh-plugin-list .dsh-plugin-row:hover::before,
+.dsh-plugin-list .dsh-plugin-row:hover + .dsh-plugin-row::before {
+  opacity: 0;
 }
 
 .dsh-plugin-row:hover {

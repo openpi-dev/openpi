@@ -7,21 +7,21 @@ import {
   ArchiveRestore,
   ArrowDown,
   ArrowUp,
-  ChevronDown,
+  BookOpen,
+  Bot,
   Check,
+  ChevronDown,
   ChevronRight,
   Circle,
   CircleAlert,
+  Clock3,
   Folder,
   FolderOpen,
+  FolderPlus,
+  LayoutGrid,
   ListOrdered,
   LoaderCircle,
   MailOpen,
-  BookOpen,
-  Bot,
-  Clock3,
-  FolderPlus,
-  LayoutGrid,
   MessageCirclePlus,
   PanelLeft,
   PanelLeftOpen,
@@ -48,8 +48,8 @@ import {
 import { useTranslation } from "react-i18next";
 import {
   WEB_MAX_ARCHIVED_SESSION_PAGE,
-  WEB_MAX_ARCHIVED_SESSION_SCAN,
   WEB_MAX_ARCHIVED_SESSION_QUERY,
+  WEB_MAX_ARCHIVED_SESSION_SCAN,
   WEB_TRANSCRIPT_SEARCH_MAX_QUERY_CHARACTERS,
   type WebSessionSummary,
   type WebSidebarPinTarget,
@@ -69,14 +69,14 @@ import type { SettingsSection } from "../settings/ProviderSettingsPage.tsx";
 import { ConversationMenu, captureSidebarFocus } from "./ConversationMenu.tsx";
 import { ManagedWorktreesDialog } from "./ManagedWorktreesDialog.tsx";
 import { stripMarkdownSnippet } from "./markdown-snippet.ts";
+import { ActionMenu } from "./SidebarActionMenu.tsx";
+import { SidebarActivity, type SidebarSession } from "./SidebarActivity.tsx";
 import {
   dropIsAfter,
   droppedItemAnchor,
   movedItemAnchor,
   sessionProject,
 } from "./sidebar-order.ts";
-import { ActionMenu } from "./SidebarActionMenu.tsx";
-import { SidebarActivity, type SidebarSession } from "./SidebarActivity.tsx";
 import { TranscriptSearchDialog } from "./TranscriptSearchDialog.tsx";
 import {
   buildWorkspaceTree,
@@ -372,9 +372,12 @@ export function SessionSidebar(props: SessionSidebarProps) {
   // DSH SettingsRoot.tsx connection indicator timing: connecting >= 800ms, recovered 2s
   const connectionState =
     props.connected === false ? "connecting" : "connected";
+  const hasConnectedOnce = useRef(connectionState === "connected");
   const previousConnectionState = useRef(connectionState);
   const connectingShownAt = useRef<number | undefined>(
-    connectionState === "connecting" ? Date.now() : undefined,
+    connectionState === "connecting" && hasConnectedOnce.current
+      ? Date.now()
+      : undefined,
   );
   const [holdConnecting, setHoldConnecting] = useState(false);
   const [showRecovery, setShowRecovery] = useState(false);
@@ -386,7 +389,9 @@ export function SessionSidebar(props: SessionSidebarProps) {
       setShowRecovery(false);
       return;
     }
-    if (previous !== "connecting") return;
+    const wasConnected = hasConnectedOnce.current;
+    hasConnectedOnce.current = true;
+    if (previous !== "connecting" || !wasConnected) return;
     setShowRecovery(true);
   }, [connectionState]);
 
@@ -401,7 +406,9 @@ export function SessionSidebar(props: SessionSidebarProps) {
 
   useLayoutEffect(() => {
     if (connectionState === "connecting") {
-      connectingShownAt.current = Date.now();
+      if (hasConnectedOnce.current) {
+        connectingShownAt.current = Date.now();
+      }
       return;
     }
     const shownAt = connectingShownAt.current;

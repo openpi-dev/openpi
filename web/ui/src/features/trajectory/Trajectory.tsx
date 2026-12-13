@@ -123,6 +123,19 @@ function stripMarkdown(value: unknown): string {
       .replace(/^[ \t]*(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/gmu, "")
       // Strip horizontal rules.
       .replace(/^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$/gmu, "")
+      // Strip GFM table delimiter rows and normalize pipe-table rows.
+      .replace(
+        /^[ \t]*\|?(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*:?-{3,}:?[ \t]*\|?[ \t]*$/gmu,
+        "",
+      )
+      .replace(/^[ \t]*\|.*$/gmu, (line) =>
+        line
+          .split(/(?<!\\)(?<!\|)\|(?!\|)/u)
+          .map((cell) => cell.trim())
+          .filter(Boolean)
+          .join(" · "),
+      )
+      .replace(/(?<=\S)[ \t]+\|[ \t]+(?=\S)/gu, " · ")
       // Convert Markdown images and links to their readable text.
       .replace(/!\[([^\]]*)\]\((?:[^()\s]+|\([^)]*\))*\)/gu, "$1")
       .replace(/\[([^\]]+)\]\((?:[^()\s]+|\([^)]*\))*\)/gu, "$1")
@@ -2502,8 +2515,10 @@ export const Trajectory = memo(function Trajectory({
                                     : "(tool calls only)"}
                                 </span>
                               ) : (
-                                cleanMarkdownSummary(preview, 220) ||
-                                title(node, t, isZh)
+                                <span className="trajectory-content-summary">
+                                  {cleanMarkdownSummary(preview, 220) ||
+                                    title(node, t, isZh)}
+                                </span>
                               )}
                             </span>
                           )}

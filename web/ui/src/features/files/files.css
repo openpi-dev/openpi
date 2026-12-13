@@ -1307,13 +1307,16 @@
 
 .file-code-toolbar {
   position: sticky;
+  top: 0;
   left: 0;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   padding: 6px 16px;
   border-bottom: 0.5px solid var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-bg-base, var(--page));
   color: var(--subtle);
   font-size: 11.5px;
 }

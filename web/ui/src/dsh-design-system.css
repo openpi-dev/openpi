@@ -226,7 +226,7 @@
   --dsw-specific-selector: var(--dsw-static-neutral-bluish-800);
   --dsw-alias-interactive-bg-hover: rgba(255, 255, 255, 0.08);
   --dsw-alias-interactive-bg-hover-solid: var(--dsw-static-neutral-bluish-800);
-  --dsw-alias-button-elevated-fill: var(--dsw-static-neutral-bluish-750);
+  --dsw-alias-button-elevated-fill: var(--dsw-static-neutral-bluish-850);
   --dsw-alias-button-floating-hover: var(--dsw-static-neutral-bluish-800);
   --dsw-alias-button-info-fill: var(--dsw-static-deepseek-400);
   --dsw-alias-button-info-hover: var(--dsw-static-deepseek-500);
@@ -1433,10 +1433,10 @@ form.composer-m02 .composer-editor textarea {
 }
 
 .dsh-hero-badge {
-  align-self: flex-start;
-  margin: 2px 0 0 -3px;
-  padding: 1px 7px 0;
-  border: 0.5px solid var(--dsw-alias-interactive-bg-hover);
+  align-self: center;
+  margin: 0 0 0 -2px;
+  padding: 1px 7px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
   border-radius: 999px;
   corner-shape: round;
   background: var(--dsw-alias-state-business-tertiary);

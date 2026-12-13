@@ -47,16 +47,10 @@ button.message-attachment:focus-visible {
 
 /* DSH MenuSurface styling for SessionOverview popover */
 .astryx-popover-surface:has(> .session-overview) {
-  border: 0 !important;
-  border-radius: var(--dsw-radius-lg) !important;
-  background: var(--dsw-menu-surface-fill) !important;
-  backdrop-filter: var(--dsw-menu-backdrop-filter);
-  box-shadow: var(--dsw-elevation-panel) !important;
-}
-
-.astryx-popover-surface:has(> .session-overview[data-session-panel-pinned="true"]) {
-  background: var(--dsw-alias-bg-layer-1) !important;
   border: 0.5px solid var(--dsw-alias-border-l3) !important;
+  border-radius: var(--dsw-radius-lg) !important;
+  background: var(--dsw-alias-bg-layer-1) !important;
+  box-shadow: var(--dsw-elevation-panel) !important;
 }
 
 .session-overview.session-overview {
@@ -93,7 +87,6 @@ button.message-attachment:focus-visible {
   margin: 12px calc(var(--panel-edge) + var(--session-scroll-clearance, 0px)) 12px var(--panel-clear);
   box-sizing: border-box;
   border: 0.5px solid var(--dsw-alias-border-l3);
-  border-right: 2px solid transparent;
   border-radius: var(--dsw-radius-lg);
   background: var(--dsw-alias-bg-layer-1);
   box-shadow: var(--dsw-elevation-panel);

@@ -603,7 +603,6 @@ export function SessionOverview({
             {badge}
           </button>
           <span className="session-panel-section-actions">
-            {headerAction}
             {canReorder && (
               <>
                 <span className="session-panel-reorder-controls">
@@ -651,6 +650,7 @@ export function SessionOverview({
                 </span>
               </>
             )}
+            {headerAction}
           </span>
         </div>
         <div
@@ -969,7 +969,7 @@ export function SessionOverview({
           {workspace}
         </p>
         <div className="session-panel-header-actions">
-          {resolvedModelLabel && (
+          {resolvedModelLabel && collapsedSections.has("environment") && (
             <span
               className="session-panel-model-chip"
               title={resolvedModelLabel}

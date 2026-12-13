@@ -5,12 +5,12 @@
   --settings-control-border: var(--dsw-alias-border-l4);
   --settings-soft-surface: var(--dsw-specific-selector);
   --dsw-alias-appearance-selected-fill: #ebeef2;
-  --dsw-alias-appearance-selected-border: #61666b;
+  --dsw-alias-appearance-selected-border: color-mix(in srgb, var(--accent) 55%, var(--dsw-alias-border-l4));
 }
 
 :root:is([data-theme="dark"], [data-theme="pine"]) .dsh-settings-grid {
   --dsw-alias-appearance-selected-fill: #43454a;
-  --dsw-alias-appearance-selected-border: #979da6;
+  --dsw-alias-appearance-selected-border: color-mix(in srgb, var(--accent) 55%, var(--dsw-alias-border-l4));
 }
 
 /* --------------------------------------------------------------------------
@@ -1550,6 +1550,7 @@
 .provider-settings-dialog .provider-settings-surface.dsh-settings-grid .dsh-settings-options-cell {
   padding: 0 24px 24px;
   overflow-y: auto;
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 20px), transparent);
 }
 
 .provider-settings-dialog .provider-settings-surface.dsh-settings-grid .dsh-settings-options-cell :is(.settings-content-page, .settings-general-panel, .settings-configuration-panel) {
@@ -1955,6 +1956,7 @@
   justify-content: center;
   min-width: 72px;
   height: 36px;
+  padding-right: 18px;
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-specific-selector);
 }
@@ -1974,7 +1976,8 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  opacity: 0;
+  opacity: 0.45;
+  transition: opacity 120ms ease;
 }
 
 @media (hover: hover) {

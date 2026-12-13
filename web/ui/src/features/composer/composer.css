@@ -21,7 +21,7 @@
 .composer-dock form.composer.composer-m02:focus-within,
 .landing .composer-dock form.composer.composer-m02:focus-within {
   border-color: transparent;
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  --dsw-elevation-stroke-color: color-mix(in srgb, var(--accent) 42%, var(--dsw-alias-border-l3));
   box-shadow: var(--dsw-elevation-soft);
 }
 
@@ -579,7 +579,6 @@
   max-width: min(100%, 360px) !important;
   min-height: 28px !important;
   height: 28px !important;
-  padding: 0 4px 0 8px !important;
   border: 0 !important;
   border-radius: var(--dsw-radius-sm) !important;
   background: transparent !important;
@@ -590,11 +589,16 @@
   box-shadow: none !important;
 }
 
+.composer-dock form.composer.composer-m02 .model-picker {
+  padding: 0 4px 0 8px !important;
+  gap: 4px !important;
+}
+
 /* A stretched trigger (narrow center column) keeps the label beside its
    chevron instead of centering it in the free space. */
 .composer-dock form.composer.composer-m02 .model-selector > button {
   justify-content: flex-end !important;
-  gap: 4px;
+  padding: 0 !important;
 }
 
 .composer-dock form.composer.composer-m02 .model-picker:hover:not(:disabled),

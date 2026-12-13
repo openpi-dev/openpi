@@ -170,7 +170,7 @@
 
 :root body .conversation .message-row.user > .message-actions time {
   padding-right: 4px;
-  font-size: max(12px, calc(var(--conversation-font-size) - 1px));
+  font-size: max(12px, calc(var(--conversation-font-size) - 2px));
   line-height: 24px;
   color: var(--subtle-text);
   font-variant-numeric: tabular-nums;
@@ -180,6 +180,8 @@
 :root body .conversation .message-row.response > .message-actions {
   justify-content: flex-start;
   gap: 8px;
+  max-width: calc(100% + 6px);
+  width: calc(100% + 6px);
   height: 28px;
   margin-top: 16px;
   margin-left: -6px;
@@ -207,7 +209,7 @@
 :root body .conversation .message-row.response > .message-actions time {
   order: 1;
   margin-left: auto;
-  font-size: max(11px, calc(var(--conversation-font-size) - 2px));
+  font-size: max(12px, calc(var(--conversation-font-size) - 2px));
   line-height: 24px;
   color: var(--subtle-text);
   font-variant-numeric: tabular-nums;
@@ -454,7 +456,7 @@
   display: inline-block;
   width: 1.1em;
   height: 1.1em;
-  margin-inline: 0.25em 0.125em;
+  margin-inline: 0 0.25em;
   vertical-align: calc(0.5cap - 0.55em);
 }
 
@@ -495,7 +497,7 @@
   -webkit-box-decoration-break: clone;
 }
 
-/* CodeBlock (16px radius, borderless DSH surface, sticky top header) */
+/* CodeBlock (16px radius, borderless DSH surface, top header) */
 :root body .markdown .markdown-code-block {
   position: relative;
   max-width: 100%;
@@ -504,7 +506,7 @@
   border-radius: var(--dsw-radius-lg);
   background: var(--dsw-alias-markdown-code-block);
   color: var(--text);
-  overflow: visible;
+  overflow: hidden;
 }
 
 :root body .markdown .markdown-code-block:not(:last-child) {
@@ -512,9 +514,7 @@
 }
 
 :root body .markdown .markdown-code-toolbar {
-  position: sticky;
-  top: 0;
-  z-index: 6;
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -715,7 +715,7 @@
    minimums require scrolling. Short tables and quoted tables fill the text. */
 :root body .markdown table:not(blockquote table):has(tr > :is(th, td):nth-child(4)) {
   width: auto;
-  min-width: 0;
+  min-width: 100%;
 }
 
 :root body .markdown :is(th, td) {

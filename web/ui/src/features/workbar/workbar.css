@@ -649,7 +649,7 @@
 
 .workbar-panel[data-split="true"] .workbar-pane > .workbar-tabbar {
   gap: 2px;
-  padding: 5px 2px;
+  padding: 5px 6px;
 }
 
 .workbar-panel[data-split="true"] .workbar-tabs {
@@ -1942,18 +1942,17 @@
 
 .turn-changes-diff-line {
   display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  min-width: max-content;
 }
 
 .turn-changes-diff-line[data-kind="added"] {
-  background: color-mix(in srgb, oklch(55% 0.15 145) 12%, transparent);
-  color: oklch(42% 0.14 145);
+  background: var(--dsw-alias-file-diff-added-bg);
+  color: var(--success-text);
 }
 
 .turn-changes-diff-line[data-kind="removed"] {
-  background: color-mix(in srgb, var(--error) 12%, transparent);
-  color: var(--error);
+  background: var(--dsw-alias-file-diff-deleted-bg);
+  color: var(--deletion-text);
 }
 
 .turn-changes-diff-line[data-kind="meta"] {
