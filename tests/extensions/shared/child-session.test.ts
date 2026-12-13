@@ -2485,3 +2485,22 @@ test("filterHeadlessChildPromptSkills enforces token boundaries, short-name mark
     "repo-local",
   ]);
 });
+
+test("Wave Q: explicit restricted child allowlist rejects unrequested callable tools even when codemode is included", async () => {
+  const fakeSession = {
+    bindExtensions: async () => undefined,
+    getActiveToolNames: () => ["read", "codemode"],
+    getCallableToolNames: () => ["read", "codemode", "mcp_secret_write"],
+    setActiveToolsByName: () => undefined,
+  };
+  await assert.rejects(
+    () =>
+      bindChildSessionExtensions(
+        fakeSession as unknown as Parameters<
+          typeof bindChildSessionExtensions
+        >[0],
+        ["read", "codemode"],
+      ),
+    /restricted child exposed unrequested callable tool "mcp_secret_write"/,
+  );
+});

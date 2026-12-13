@@ -75,10 +75,10 @@ import {
   type VerificationEvidence,
 } from "./verification-evidence.ts";
 import {
+  classifyVerificationCommand,
   createStaleVerificationTracker,
   extractShellExitCode,
   extractToolOutputText,
-  isVerificationCommand,
   STALE_VERIFICATION_CUSTOM_TYPE,
 } from "./verification-guard.ts";
 
@@ -177,6 +177,14 @@ export default function modelInfo(pi: ExtensionAPI) {
     Map<string, Turn0EditFailureObservation>
   >();
   const turn0NestedVerificationsByRoot = new Map<string, Map<string, string>>();
+  const turn0NestedShellEnvByRoot = new Map<
+    string,
+    Map<
+      string,
+      { readonly notice: string; readonly usesManifestFacts: boolean }
+    >
+  >();
+  const turn0NestedShellEnvProbeCountByRoot = new Map<string, number>();
   const fileDriftByAbsPath = new Map<
     string,
     {
@@ -194,6 +202,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       rawPath: string;
       absPath: string;
       preSyntax: SyntaxCheckResult["kind"];
+      isNewFile?: boolean;
       preLineCount: number | null;
     } & PreEditModuleContractSample
   >();
@@ -201,6 +210,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     string,
     {
       preSyntax: SyntaxCheckResult["kind"];
+      isNewFile?: boolean;
       preLineCount: number | null;
     } & PreEditModuleContractSample
   >();
@@ -290,6 +300,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0FailedEdits.clear();
     turn0NestedFailedEditsByRoot.clear();
     turn0NestedVerificationsByRoot.clear();
+    turn0NestedShellEnvByRoot.clear();
+    turn0NestedShellEnvProbeCountByRoot.clear();
     fileDriftByAbsPath.clear();
     sessionMutatedAbsPaths.clear();
     emittedGitIgnoredPaths.clear();
@@ -400,8 +412,14 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("turn_start", (_event, ctx) => {
+    pendingShellCommands.clear();
+    turnCallAncestry.clear();
     turn0ShellObservations.clear();
     turn0FailedEdits.clear();
+    turn0NestedFailedEditsByRoot.clear();
+    turn0NestedVerificationsByRoot.clear();
+    turn0NestedShellEnvByRoot.clear();
+    turn0NestedShellEnvProbeCountByRoot.clear();
     pendingPreEditSnapshots.clear();
     turnPreEditSampledByPath.clear();
     turnEditCountByPath.clear();
@@ -568,7 +586,18 @@ export default function modelInfo(pi: ExtensionAPI) {
               sampled = { preSyntax: "unsupported", preLineCount: null };
             }
           } else {
-            sampled = { preSyntax: "unsupported", preLineCount: null };
+            const relLex = path.relative(ctx.cwd, absPath);
+            const looksNewInWorkspace =
+              event.toolName === "write" &&
+              relLex !== "" &&
+              !relLex.startsWith("..") &&
+              !path.isAbsolute(relLex) &&
+              !fs.existsSync(absPath);
+            sampled = {
+              preSyntax: "unsupported",
+              ...(looksNewInWorkspace ? { isNewFile: true } : {}),
+              preLineCount: null,
+            };
           }
         } catch {
           sampled = { preSyntax: "unsupported", preLineCount: null };
@@ -617,11 +646,8 @@ export default function modelInfo(pi: ExtensionAPI) {
               | undefined
           )?.truncation?.truncated === true;
         if (inp.offset == null && inp.limit == null && !readTruncated) {
-          if (!isNested) {
-            fileDriftByAbsPath.delete(abs);
-          }
-          // A nested full `tools.read({ path })` inside codemode is not a windowed read;
-          // leave drift state untouched rather than falsely flagging `hadWindowedRead`.
+          // Both direct and nested full `tools.read({ path })` clear windowed-read drift state symmetrically.
+          fileDriftByAbsPath.delete(abs);
         } else {
           const prev = fileDriftByAbsPath.get(abs) ?? {
             editsSinceFullRead: 0,
@@ -681,6 +707,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         rawPath: preEditSnap.rawPath,
         absPath: preEditSnap.absPath,
         preSyntax: preEditSnap.preSyntax,
+        ...(preEditSnap.isNewFile ? { isNewFile: true } : {}),
         preLineCount: preEditSnap.preLineCount,
         ...(preEditSnap.preExports
           ? {
@@ -697,16 +724,10 @@ export default function modelInfo(pi: ExtensionAPI) {
         lastCallLineDelta: callLineDelta,
         hunks,
       });
-      // Mark any earlier failed nested edit on the same path as overwritten in this turn.
-      if (isNested) {
-        const nestedFailed = turn0NestedFailedEditsByRoot.get(rootToolCallId);
-        if (nestedFailed?.has(preEditSnap.absPath)) {
-          const prevFailed = nestedFailed.get(preEditSnap.absPath)!;
-          nestedFailed.set(preEditSnap.absPath, {
-            ...prevFailed,
-            overwrittenInSameTurn: true,
-          });
-        }
+      // A later successful edit/write on the same path recovers any earlier failed nested edit
+      // (e.g. try { tools.edit } catch { tools.edit fallback }) across roots in this turn.
+      for (const nestedFailed of turn0NestedFailedEditsByRoot.values()) {
+        nestedFailed.delete(preEditSnap.absPath);
       }
     } else if (event.toolName === "agent" && !event.isError && ctx?.cwd) {
       const details = event.details as
@@ -744,25 +765,35 @@ export default function modelInfo(pi: ExtensionAPI) {
     let verificationNotice: string | undefined;
     if (
       (event.toolName === "bash" || event.toolName === "powershell") &&
-      shellCmd &&
-      isVerificationCommand(shellCmd)
+      shellCmd
     ) {
-      const scopeKey = `${ctx.cwd ?? ""}::${normalizeCommandKey(shellCmd, event.toolName) ?? shellCmd.trim()}`;
-      verificationEvidence = analyzeVerificationExecution({
-        command: shellCmd,
-        scopeKey,
-        isError: Boolean(event.isError),
-        exitCode: extractShellExitCode(event),
-        rawOutput: extractToolOutputText(event),
-      });
-      verificationNotice = verificationDelta.observe(verificationEvidence);
-      if (isNested && verificationNotice) {
-        let byScope = turn0NestedVerificationsByRoot.get(rootToolCallId);
-        if (!byScope) {
-          byScope = new Map<string, string>();
-          turn0NestedVerificationsByRoot.set(rootToolCallId, byScope);
+      const verifClass = classifyVerificationCommand(shellCmd);
+      if (verifClass.isVerification) {
+        const scopeKey = `${ctx.cwd ?? ""}::${normalizeCommandKey(shellCmd, event.toolName) ?? shellCmd.trim()}`;
+        verificationEvidence = analyzeVerificationExecution({
+          command: shellCmd,
+          scopeKey,
+          isError: Boolean(event.isError),
+          exitCode: extractShellExitCode(event),
+          rawOutput: extractToolOutputText(event),
+          exitCodeReliable: verifClass.exitCodeReliable,
+        });
+        verificationNotice = verificationDelta.observe(verificationEvidence);
+        if (isNested) {
+          if (verificationNotice) {
+            let byScope = turn0NestedVerificationsByRoot.get(rootToolCallId);
+            if (!byScope) {
+              byScope = new Map<string, string>();
+              turn0NestedVerificationsByRoot.set(rootToolCallId, byScope);
+            }
+            byScope.set(scopeKey, verificationNotice);
+          } else if (verificationEvidence.outcome === "passed") {
+            // A clean same-scope pass within the same codemode script clears any stale earlier warning!
+            turn0NestedVerificationsByRoot
+              .get(rootToolCallId)
+              ?.delete(scopeKey);
+          }
         }
-        byScope.set(scopeKey, verificationNotice);
       }
     }
 
@@ -842,6 +873,49 @@ export default function modelInfo(pi: ExtensionAPI) {
           ...(fullOutputPath ? { fullOutputPath } : {}),
           ...(combinedNotice ? { verificationNotice: combinedNotice } : {}),
         });
+      } else if (
+        ctx?.cwd &&
+        (event.toolName === "bash" || event.toolName === "powershell")
+      ) {
+        const shellScopeKey =
+          (shellCmd ? normalizeCommandKey(shellCmd, event.toolName) : null) ??
+          shellCmd?.trim() ??
+          event.toolCallId;
+        if (!event.isError && exitCode === 0) {
+          // Recovered retry inside the same codemode script clears earlier env diagnostic for this command.
+          turn0NestedShellEnvByRoot.get(rootToolCallId)?.delete(shellScopeKey);
+        } else if (
+          event.isError ||
+          (exitCode !== undefined && exitCode !== 0)
+        ) {
+          const probeCount =
+            turn0NestedShellEnvProbeCountByRoot.get(rootToolCallId) ?? 0;
+          if (probeCount < 4) {
+            turn0NestedShellEnvProbeCountByRoot.set(
+              rootToolCallId,
+              probeCount + 1,
+            );
+            const envDiag = diagnoseShellFailureEnvironment({
+              cwd: ctx.cwd,
+              exitCode,
+              isError: Boolean(event.isError),
+              rawOutput: extractToolOutputText(event) ?? "",
+              mutatedAbsPaths: sessionMutatedAbsPaths,
+              alreadyEmittedManifestFacts: emittedShellManifestFacts,
+            });
+            if (envDiag.notice) {
+              let byScope = turn0NestedShellEnvByRoot.get(rootToolCallId);
+              if (!byScope) {
+                byScope = new Map();
+                turn0NestedShellEnvByRoot.set(rootToolCallId, byScope);
+              }
+              byScope.set(shellScopeKey, {
+                notice: envDiag.notice,
+                usesManifestFacts: Boolean(envDiag.emittedManifestFacts),
+              });
+            }
+          }
+        }
       }
     } else if (event.toolName === "edit" && event.isError) {
       const errorText = Array.isArray(event.content)
@@ -1060,13 +1134,23 @@ export default function modelInfo(pi: ExtensionAPI) {
           syntax: string[];
           failedEdit: string[];
           verification: string[];
+          shellEnv: Array<{
+            readonly notice: string;
+            readonly usesManifestFacts: boolean;
+          }>;
           otherEdit: string[];
         }
       >();
       const ensureBucket = (rootId: string) => {
         let b = nestedBucketsByRoot.get(rootId);
         if (!b) {
-          b = { syntax: [], failedEdit: [], verification: [], otherEdit: [] };
+          b = {
+            syntax: [],
+            failedEdit: [],
+            verification: [],
+            shellEnv: [],
+            otherEdit: [],
+          };
           nestedBucketsByRoot.set(rootId, b);
         }
         return b;
@@ -1108,13 +1192,30 @@ export default function modelInfo(pi: ExtensionAPI) {
           ensureBucket(rootId).verification.push(notice);
         }
       }
+      for (const [rootId, byScope] of turn0NestedShellEnvByRoot) {
+        for (const entry of byScope.values()) {
+          ensureBucket(rootId).shellEnv.push(entry);
+        }
+      }
       for (const [rootId, b] of nestedBucketsByRoot) {
-        const prioritized = [
-          ...b.syntax,
-          ...b.failedEdit,
-          ...b.verification,
-          ...b.otherEdit,
+        const prioritizedEntries: Array<{
+          readonly notice: string;
+          readonly usesManifestFacts?: boolean;
+        }> = [
+          ...b.syntax.map((notice) => ({ notice })),
+          ...b.failedEdit.map((notice) => ({ notice })),
+          ...b.verification.map((notice) => ({ notice })),
+          ...b.shellEnv,
+          ...b.otherEdit.map((notice) => ({ notice })),
         ].slice(0, 3);
+        const prioritized: string[] = [];
+        for (const item of prioritizedEntries) {
+          if (item.usesManifestFacts) {
+            if (emittedShellManifestFacts) continue;
+            emittedShellManifestFacts = true;
+          }
+          prioritized.push(item.notice);
+        }
         if (prioritized.length > 0) {
           turn0NestedNoticesByRoot.set(rootId, prioritized);
         }
@@ -1154,6 +1255,8 @@ export default function modelInfo(pi: ExtensionAPI) {
       turn0FailedEdits.clear();
       turn0NestedFailedEditsByRoot.clear();
       turn0NestedVerificationsByRoot.clear();
+      turn0NestedShellEnvByRoot.clear();
+      turn0NestedShellEnvProbeCountByRoot.clear();
       turnCallAncestry.clear();
       turnPreEditSampledByPath.clear();
       turnEditCountByPath.clear();
@@ -1307,6 +1410,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     turnCallAncestry.clear();
     turn0NestedFailedEditsByRoot.clear();
     turn0NestedVerificationsByRoot.clear();
+    turn0NestedShellEnvByRoot.clear();
+    turn0NestedShellEnvProbeCountByRoot.clear();
     fileDriftByAbsPath.clear();
     cachedLedger = undefined;
     cachedBranchLessons.clear();
@@ -1498,6 +1603,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0FailedEdits.clear();
     turn0NestedFailedEditsByRoot.clear();
     turn0NestedVerificationsByRoot.clear();
+    turn0NestedShellEnvByRoot.clear();
+    turn0NestedShellEnvProbeCountByRoot.clear();
     fileDriftByAbsPath.clear();
     sessionMutatedAbsPaths.clear();
     emittedGitIgnoredPaths.clear();

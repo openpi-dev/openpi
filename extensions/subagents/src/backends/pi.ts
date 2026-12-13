@@ -469,6 +469,7 @@ const makePiSession = (
         state.closed ||
         state.activePrompt !== prompt ||
         state.settled ||
+        prompt.lifecycleSettled ||
         prompt.cancelled ||
         prompt.budgetReason !== undefined
       ) {
@@ -623,7 +624,7 @@ const makePiSession = (
       if (state.closed) return;
       const activePrompt = state.activePrompt;
       if (!activePrompt) return;
-      if (activePrompt.cancelled) {
+      if (activePrompt.cancelled || activePrompt.budgetReason !== undefined) {
         if (event.type === "agent_start") {
           // abort() can return during Pi's preflight while prompt() remains
           // pending. If that preflight later enters the agent lifecycle,
@@ -632,10 +633,12 @@ const makePiSession = (
           try {
             void session.abort().catch(() => undefined);
           } catch {
-            // The original interrupt still owns bounded cleanup.
+            // The original interrupt or budget stop still owns bounded cleanup.
           }
         }
-        return;
+        if (activePrompt.cancelled) {
+          return;
+        }
       }
       switch (event.type) {
         case "agent_start":
@@ -672,7 +675,9 @@ const makePiSession = (
           } else if (role === "assistant") {
             const assistant = event.message as AssistantMessage;
             activePrompt.lastAssistant = assistant;
-            activePrompt.assistantTurns += 1;
+            if (assistant.stopReason !== "error") {
+              activePrompt.assistantTurns += 1;
+            }
             const text = assistantText(assistant);
             if (text) activePrompt.finalText = text;
             activePrompt.liveText = "";
@@ -783,6 +788,7 @@ const makePiSession = (
           break;
         case "agent_settled":
           activePrompt.lifecycleSettled = true;
+          clearBudgetTimer(activePrompt);
           activePrompt.lifecycleAborted ||=
             "aborted" in event && event.aborted === true;
           maybeSettle(activePrompt);
@@ -917,13 +923,19 @@ const makePiSession = (
       try {
         prompt = session.prompt(text, {
           preflightResult: (accepted) => {
-            if (accepted && (activePrompt.cancelled || state.closed)) {
+            if (
+              accepted &&
+              (activePrompt.cancelled ||
+                state.closed ||
+                activePrompt.budgetReason !== undefined)
+            ) {
               // This callback runs immediately before Pi enters
               // _runAgentPrompt. Throwing here is the only synchronous seam
-              // that prevents a cancelled preflight from reviving after the
-              // adapter subscription and worktree ownership are gone.
+              // that prevents a cancelled or budget-exhausted preflight from
+              // reviving after the adapter subscription or budget deadline.
               throw new Error(
-                "Subagent prompt was cancelled during preflight.",
+                activePrompt.budgetReason ??
+                  "Subagent prompt was cancelled during preflight.",
               );
             }
           },

@@ -1018,18 +1018,13 @@ export async function bindChildSessionExtensions(
   const missing = [...new Set(requested)].filter((name) => !active.has(name));
   if (missing.length === 0) {
     // Pi 1.10+ allows non-MCP allowlists to retain MCP tools with `codemode`/`deferred`
-    // exposure. For strictly read-only children (read + read-derived tools only, plus
-    // optional structured_output), verify the final callable surface stays inside the
-    // requested allowlist so no extra MCP or write tool can escape.
-    const readOnlyAllowed = new Set<string>([
-      "read",
-      ...CHILD_READ_DERIVED_TOOL_NAMES,
-      "structured_output",
-    ]);
+    // exposure. For every explicit role allowlist (not inherited parent sessions),
+    // verify the final callable surface stays inside the requested allowlist so no
+    // unrequested MCP, deferred, or write tool can escape.
     if (
       session.getCallableToolNames &&
       requested.length > 0 &&
-      requested.every((name) => readOnlyAllowed.has(name))
+      !options?.tolerateInheritedMisses
     ) {
       const requestedSet = new Set(requested);
       const unexpectedCallable = session
@@ -1037,7 +1032,7 @@ export async function bindChildSessionExtensions(
         .filter((name) => !requestedSet.has(name));
       if (unexpectedCallable.length > 0) {
         throw new Error(
-          `Child tool preflight failed: read-only child exposed unrequested callable tool${unexpectedCallable.length === 1 ? "" : "s"} ${boundedToolNames(unexpectedCallable)}.`,
+          `Child tool preflight failed: restricted child exposed unrequested callable tool${unexpectedCallable.length === 1 ? "" : "s"} ${boundedToolNames(unexpectedCallable)}.`,
         );
       }
     }

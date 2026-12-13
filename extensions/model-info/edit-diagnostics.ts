@@ -386,6 +386,7 @@ export interface Turn0SuccessfulMutationObservation {
   readonly rawPath: string;
   readonly absPath: string;
   readonly preSyntax: SyntaxCheckResult["kind"];
+  readonly isNewFile?: boolean;
   readonly preLineCount: number | null;
   readonly preExports?: ReadonlySet<string>;
   readonly preCompleteStaticExports?: boolean;
@@ -767,8 +768,11 @@ export function diagnoseTurnEndPostEdit(
     .split("\n");
   const postSyntax = classifySourceSyntax(relDisplay, rawText);
 
-  // Priority 1: Syntax regression (`valid` -> `syntax_error` ONLY!).
-  if (obs.preSyntax === "valid" && postSyntax.kind === "syntax_error") {
+  // Priority 1: Syntax regression (`valid` -> `syntax_error`, or newly created file with syntax error).
+  if (
+    (obs.preSyntax === "valid" || obs.isNewFile === true) &&
+    postSyntax.kind === "syntax_error"
+  ) {
     const locLabel = postSyntax.line
       ? ` at L${postSyntax.line}${postSyntax.column ? `:${postSyntax.column}` : ""}`
       : "";
@@ -1141,14 +1145,21 @@ export function extractStaticModuleContract(
     if (identMatch?.[1]) {
       exports.add(identMatch[1]);
     }
-    // Conservative guard on multi-declarator `export const a = 1, b = 2`
-    const beforeEq = head.split("=")[0] ?? "";
-    if (
-      beforeEq.includes(",") ||
-      /,\s*[A-Za-z_$][\w$]*\s*(?:=|:)/u.test(head)
-    ) {
-      for (const extra of head.matchAll(/,\s*([A-Za-z_$][\w$]*)\s*(?:=|:)/gu)) {
-        if (extra[1]) exports.add(extra[1]);
+    // Conservative depth-0 scan for multi-declarator `export const a = 1, b = 2`
+    // without mistaking object literal keys `{ a: 1, b: 2 }` for exported names!
+    let depth = 0;
+    for (let i = 0; i < head.length; i++) {
+      const ch = head[i]!;
+      if (ch === "{" || ch === "(" || ch === "[") {
+        depth += 1;
+      } else if (ch === "}" || ch === ")" || ch === "]") {
+        depth = Math.max(0, depth - 1);
+      } else if (ch === "," && depth === 0) {
+        const rest = head.slice(i + 1).trimStart();
+        const extraMatch = /^([A-Za-z_$][\w$]*)\s*(?:=|:|,|$)/u.exec(rest);
+        if (extraMatch?.[1]) {
+          exports.add(extraMatch[1]);
+        }
       }
     }
   }
@@ -1228,10 +1239,16 @@ export function extractStaticModuleContract(
   }
 
   const importStmtRe =
-    /(?:^|\n)\s*import\s+(?:type\s+)?([\s\S]*?)\s+from\s*["'](\.\.?\/[^"']+)["']/gu;
+    /(?:^|[\n;])\s*import\s+(?:type\s+)?([^;"']+?)\s+from\s*["'](\.\.?\/[^"']+)["']/gu;
   for (const m of clean.matchAll(importStmtRe)) {
     const clause = (m[1] ?? "").trim();
-    if (!clause || clause.includes(";") || /\bimport\s/u.test(clause)) continue;
+    if (
+      !clause ||
+      clause.includes(";") ||
+      /\b(?:import|from)\s/u.test(clause)
+    ) {
+      continue;
+    }
     const specifier = m[2]!;
     const line = offsetToLine(lineStarts, m.index + m[0].indexOf("import"));
     const importedSymbols: string[] = [];

@@ -21,6 +21,7 @@ import {
   createVerificationDeltaTracker,
 } from "../../../extensions/model-info/verification-evidence.ts";
 import {
+  classifyVerificationCommand,
   createStaleVerificationTracker,
   isVerificationCommand,
 } from "../../../extensions/model-info/verification-guard.ts";
@@ -706,4 +707,190 @@ test("compaction-ledger tracks sequential codemode nestedCalls and redacts omitt
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("Wave Q: truthful verification evidence, piped checks, unittest summaries, non-executing watermark, and per-root thrash dedup", () => {
+  // 1. D1: crashed or timed-out test run never reports `-resolved` and keeps prior baseline.
+  const delta = createVerificationDeltaTracker();
+  const initialFail = analyzeVerificationExecution({
+    command: "pytest tests/",
+    scopeKey: "repo::bash:pytest tests/",
+    isError: true,
+    exitCode: 1,
+    rawOutput: [
+      "FAILED tests/test_a.py::test_1",
+      "FAILED tests/test_a.py::test_2",
+      "FAILED tests/test_a.py::test_3",
+      "=== 3 failed, 5 passed in 0.4s ===",
+    ].join("\n"),
+  });
+  assert.equal(delta.observe(initialFail), undefined);
+
+  const conftestCrash = analyzeVerificationExecution({
+    command: "pytest tests/",
+    scopeKey: "repo::bash:pytest tests/",
+    isError: true,
+    exitCode: 4,
+    rawOutput:
+      "ImportError while loading conftest '/app/tests/conftest.py': SyntaxError",
+  });
+  const crashDelta = delta.observe(conftestCrash);
+  assert.match(crashDelta ?? "", /failed before reporting test cases/);
+  assert.match(crashDelta ?? "", /prior 3 failure\(s\) still unresolved/);
+  assert.doesNotMatch(crashDelta ?? "", /-resolved/);
+
+  const timedOutRun = analyzeVerificationExecution({
+    command: "pytest tests/",
+    scopeKey: "repo::bash:pytest tests/",
+    isError: true,
+    rawOutput: "Command timed out after 120 seconds",
+  });
+  assert.equal(timedOutRun.outcome, "cancelled");
+  assert.equal(delta.observe(timedOutRun), undefined);
+
+  // Baseline survived both crash and timeout: next run with 2 remaining failures diffs against 3!
+  const partialFix = analyzeVerificationExecution({
+    command: "pytest tests/",
+    scopeKey: "repo::bash:pytest tests/",
+    isError: true,
+    exitCode: 1,
+    rawOutput: [
+      "PASSED tests/test_a.py::test_1",
+      "FAILED tests/test_a.py::test_2",
+      "FAILED tests/test_a.py::test_3",
+      "=== 2 failed, 6 passed in 0.4s ===",
+    ].join("\n"),
+  });
+  assert.match(delta.observe(partialFix) ?? "", /failures 3 -> 2/);
+
+  // 2. Python unittest summaries & piped verification (`| tail`)
+  const skipOnly = analyzeVerificationExecution({
+    command: "python -m unittest discover -s tests",
+    scopeKey: "repo::unittest",
+    isError: false,
+    exitCode: 0,
+    rawOutput: "sss\nRan 3 tests in 0.002s\n\nOK (skipped=3)\n",
+  });
+  assert.equal(skipOnly.outcome, "all-skipped");
+
+  const pipedCmd = "python3 -m unittest discover -s tests 2>&1 | tail -15";
+  const pipedClass = classifyVerificationCommand(pipedCmd);
+  assert.equal(pipedClass.isVerification, true);
+  assert.equal(pipedClass.exitCodeReliable, false);
+  assert.equal(
+    analyzeVerificationExecution({
+      command: pipedCmd,
+      scopeKey: "repo::piped",
+      isError: false,
+      exitCode: 0,
+      rawOutput: "Ran 12 tests in 0.2s\n\nOK\n",
+      exitCodeReliable: false,
+    }).outcome,
+    "passed",
+  );
+  assert.equal(
+    analyzeVerificationExecution({
+      command: pipedCmd,
+      scopeKey: "repo::piped",
+      isError: false,
+      exitCode: 0,
+      rawOutput: "Ran 12 tests in 0.2s\n\nFAILED (failures=2)\n",
+      exitCodeReliable: false,
+    }).outcome,
+    "failed",
+  );
+  assert.equal(
+    analyzeVerificationExecution({
+      command: pipedCmd,
+      scopeKey: "repo::piped",
+      isError: false,
+      exitCode: 0,
+      rawOutput: "some truncated log lines with no summary",
+      exitCodeReliable: false,
+    }).outcome,
+    "unknown",
+  );
+
+  // 3. `--collect-only` with exit 127 is `failed`, and exit-0 `--collect-only` never suppresses stale-verification.
+  assert.equal(
+    analyzeVerificationExecution({
+      command: "pytest --collect-only",
+      scopeKey: "repo::collect",
+      isError: true,
+      exitCode: 127,
+      rawOutput: "sh: 1: pytest: command not found",
+    }).outcome,
+    "failed",
+  );
+  const guard = createStaleVerificationTracker();
+  guard.observeToolCall({
+    toolCallId: "v1",
+    toolName: "bash",
+    input: { command: "pytest tests/" },
+  });
+  guard.observeToolResult({
+    toolCallId: "v1",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+    content: [{ type: "text", text: "=== 4 passed in 0.1s ===" }],
+  });
+  guard.observeToolCall({
+    toolCallId: "e1",
+    toolName: "edit",
+    input: { path: "src/app.py" },
+  });
+  guard.observeToolResult({
+    toolCallId: "e1",
+    toolName: "edit",
+    isError: false,
+  });
+  guard.observeToolCall({
+    toolCallId: "v2",
+    toolName: "bash",
+    input: { command: "pytest --collect-only" },
+  });
+  guard.observeToolResult({
+    toolCallId: "v2",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+    content: [{ type: "text", text: "collected 4 items" }],
+  });
+  assert.match(
+    guard.checkBeforeSettle() ?? "",
+    /src\/app\.py modified after the last passing check/,
+  );
+
+  // 4. Thrash sensor deduplicates identical verification failures within one parent codemode script.
+  const thrash = createThrashSensorTracker();
+  for (const id of ["cm-1/1", "cm-1/2"]) {
+    thrash.observeToolCall({
+      toolCallId: id,
+      parentToolCallId: "cm-1",
+      toolName: "bash",
+      input: { command: "pytest tests/" },
+    });
+    thrash.observeToolResult({
+      toolCallId: id,
+      parentToolCallId: "cm-1",
+      toolName: "bash",
+      isError: true,
+      details: { exitCode: 1 },
+      content: [
+        {
+          type: "text",
+          text: "FAILED tests/test_a.py::test_1\n=== 1 failed in 0.1s ===",
+        },
+      ],
+    });
+  }
+  assert.equal(
+    thrash.evaluateAtTurnEnd({
+      turnIndex: 1,
+      canUseAgentTool: true,
+      codemodeOnly: true,
+    }),
+    null,
+  );
 });

@@ -112,16 +112,125 @@ function splitExitDeterminingAndSegments(command: string): string[] | null {
 const LOG_CAPTURE_WRAPPER_RE =
   /^([^\n;|&]+?)\s*(?:>\s*\S+(?:\s+2>&1)?|2>&1\s*>\s*\S+)\s*;\s*(status|rc|code)=\$\?\s*;\s*(?:(?:tail|head|cat)\b[^;&|\n$=]*;\s*)?exit\s+["']?\$\2["']?\s*$/u;
 
-export function isVerificationCommand(command: unknown): command is string {
-  if (typeof command !== "string" || !command.trim()) return false;
+const READ_ONLY_PIPE_STAGE_RE =
+  /^(?:tail|head|grep|egrep|fgrep|rg|tee|cat)(?=\s|$)/u;
+
+function splitFinalClauseReadOnlyPipe(command: string): string | null {
+  const sequentialClauses: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+        current += ch + command[++i]!;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s|;|&/u.test(command[i - 1]!))) {
+      const nl = command.indexOf("\n", i);
+      if (nl < 0) break;
+      i = nl - 1;
+      continue;
+    }
+    if (ch === ";" || ch === "\n") {
+      if (current.trim()) sequentialClauses.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (quote !== null) return null;
+  if (current.trim()) sequentialClauses.push(current.trim());
+  const finalClause = sequentialClauses.at(-1);
+  if (!finalClause) return null;
+
+  const stages: string[] = [];
+  let stage = "";
+  quote = null;
+  for (let i = 0; i < finalClause.length; i++) {
+    const ch = finalClause[i]!;
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && i + 1 < finalClause.length) {
+        stage += ch + finalClause[++i]!;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      stage += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      stage += ch;
+      continue;
+    }
+    if (ch === "|") {
+      if (finalClause[i + 1] === "|") return null; // Reject `||` fallback completely
+      if (stage.trim()) stages.push(stage.trim());
+      stage = "";
+      continue;
+    }
+    stage += ch;
+  }
+  if (quote !== null) return null;
+  if (stage.trim()) stages.push(stage.trim());
+  if (stages.length < 2) return null;
+  const downstream = stages.slice(1);
+  if (
+    !downstream.every((s) =>
+      READ_ONLY_PIPE_STAGE_RE.test(
+        s.replace(ENV_ASSIGNMENT_PREFIX_RE, "").trim(),
+      ),
+    )
+  ) {
+    return null;
+  }
+  return stages[0]!;
+}
+
+export function classifyVerificationCommand(command: unknown): {
+  readonly isVerification: boolean;
+  readonly exitCodeReliable: boolean;
+} {
+  if (typeof command !== "string" || !command.trim()) {
+    return { isVerification: false, exitCodeReliable: true };
+  }
   const captured = command.trim().match(LOG_CAPTURE_WRAPPER_RE);
   const unwrapped = captured?.[1] ? captured[1].trim() : command;
   const segments = splitExitDeterminingAndSegments(unwrapped);
-  if (!segments || segments.length === 0) return false;
-  return segments.some((segment) => {
-    const stripped = segment.replace(ENV_ASSIGNMENT_PREFIX_RE, "").trim();
-    return ANCHORED_VERIFICATION_SEGMENT_RE.test(stripped);
-  });
+  if (segments && segments.length > 0) {
+    const matched = segments.some((segment) => {
+      const stripped = segment.replace(ENV_ASSIGNMENT_PREFIX_RE, "").trim();
+      return ANCHORED_VERIFICATION_SEGMENT_RE.test(stripped);
+    });
+    if (matched) return { isVerification: true, exitCodeReliable: true };
+  }
+  // Support single-clause read-only output inspection pipes (`pytest ... 2>&1 | tail -n 40`).
+  // Exit code is unreliable because `tail`/`grep` controls the pipeline exit status.
+  const upstream = splitFinalClauseReadOnlyPipe(unwrapped);
+  if (upstream) {
+    const upSegments = splitExitDeterminingAndSegments(upstream);
+    if (upSegments && upSegments.length > 0) {
+      const matched = upSegments.some((segment) => {
+        const stripped = segment.replace(ENV_ASSIGNMENT_PREFIX_RE, "").trim();
+        return ANCHORED_VERIFICATION_SEGMENT_RE.test(stripped);
+      });
+      if (matched) return { isVerification: true, exitCodeReliable: false };
+    }
+  }
+  return { isVerification: false, exitCodeReliable: true };
+}
+
+export function isVerificationCommand(command: unknown): command is string {
+  return classifyVerificationCommand(command).isVerification;
 }
 
 export function isCodeOrConfigPath(filePath: unknown): filePath is string {
@@ -391,8 +500,8 @@ export function createStaleVerificationTracker() {
         sawShellExecution = true;
         executedUpToMutationSeq = Math.max(executedUpToMutationSeq, coveredSeq);
       }
-      if (!isVerificationCommand(command)) return;
-      attemptedUpToMutationSeq = Math.max(attemptedUpToMutationSeq, coveredSeq);
+      const verifClass = classifyVerificationCommand(command);
+      if (!verifClass.isVerification || typeof command !== "string") return;
       const evidence =
         precomputedEvidence ??
         analyzeVerificationExecution({
@@ -401,7 +510,17 @@ export function createStaleVerificationTracker() {
           isError: event.isError,
           exitCode,
           rawOutput: extractToolOutputText(event),
+          exitCodeReliable: verifClass.exitCodeReliable,
         });
+      // Only genuine executed test/check outcomes (`passed` or `failed`) satisfy the
+      // attempted verification watermark. Non-executing runs (`collection-only`, `zero-tests`,
+      // `all-skipped`, `cancelled`, `unknown`) must never suppress stale verification!
+      if (evidence.outcome === "passed" || evidence.outcome === "failed") {
+        attemptedUpToMutationSeq = Math.max(
+          attemptedUpToMutationSeq,
+          coveredSeq,
+        );
+      }
       if (evidence.outcome === "passed") {
         hasPassingVerification = true;
         verifiedUpToMutationSeq = Math.max(verifiedUpToMutationSeq, coveredSeq);

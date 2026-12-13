@@ -1854,4 +1854,47 @@ test("runtime maxTurns and timeoutMs budgets abort runaway children and preserve
       },
     ],
   );
+
+  // 4. Wave Q: agent_settled clears the budget timer so delayed prompt resolution never flips Completed -> Failed,
+  //    and retried provider `stopReason: "error"` messages do not consume maxTurns budget.
+  const settledTimerFixtures = harnessFactory(() => ({}));
+  const settledTimerBackend = makePiBackend({
+    sessionFactory: settledTimerFixtures.factory,
+    shutdownTimeoutMs: 50,
+  });
+  const keepAlive2 = setTimeout(() => {}, 2_000);
+  let settledTimerEvents: Awaited<ReturnType<typeof spawnDirect>>;
+  try {
+    settledTimerEvents = await spawnDirect(
+      settledTimerBackend,
+      { ...task("fast settle slow resolve"), maxTurns: 1, timeoutMs: 35 },
+      () => {
+        const harness = settledTimerFixtures.harnesses[0];
+        assert.ok(harness);
+        harness.setStreaming(true);
+        harness.emit({ type: "agent_start" });
+        // Provider error retry must NOT count against maxTurns: 1
+        harness.emitAssistant("", {
+          stopReason: "error",
+          errorMessage: "transient 529",
+        });
+        harness.emitAssistant("Clean final report", { stopReason: "stop" });
+        harness.setStreaming(false);
+        harness.emit({ type: "agent_settled", ...{ aborted: false } });
+        // Delay prompt resolution past timeoutMs=35ms to simulate worktree handoff sealing
+        setTimeout(() => {
+          assert.equal(harness.calls.aborts, 0);
+          harness.resolvePrompt();
+        }, 75);
+      },
+    );
+  } finally {
+    clearTimeout(keepAlive2);
+  }
+  assert.deepEqual(
+    settledTimerEvents
+      .filter((event) => event._tag === "RunSettled")
+      .map((event) => event.outcome),
+    [{ _tag: "Completed", finalText: "Clean final report" }],
+  );
 });

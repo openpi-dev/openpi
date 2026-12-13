@@ -5,6 +5,7 @@ import {
   type VerificationEvidence,
 } from "./verification-evidence.ts";
 import {
+  classifyVerificationCommand,
   extractShellExitCode,
   extractToolOutputText,
   isCodeOrConfigPath,
@@ -56,6 +57,7 @@ export function createThrashSensorTracker() {
   const mutationsSincePassByPath = new Map<string, number>();
   const failedEditsByPath = new Map<string, number>();
   const failedEditCountedForRootPath = new Set<string>();
+  const failedVerificationCountedForRootScope = new Set<string>();
   let nudgesEmitted = 0;
   let lastNudgeTurnIndex = -999;
 
@@ -72,6 +74,7 @@ export function createThrashSensorTracker() {
     mutationsSincePassByPath.clear();
     failedEditsByPath.clear();
     failedEditCountedForRootPath.clear();
+    failedVerificationCountedForRootScope.clear();
     nudgesEmitted = 0;
     lastNudgeTurnIndex = -999;
   };
@@ -198,7 +201,8 @@ export function createThrashSensorTracker() {
 
     if (event.toolName === "bash" || event.toolName === "powershell") {
       const cmd = pending?.command;
-      if (!isVerificationCommand(cmd)) return;
+      const verifClass = classifyVerificationCommand(cmd);
+      if (!verifClass.isVerification || typeof cmd !== "string") return;
       const exitCode = extractShellExitCode(event);
       const evidence =
         precomputedEvidence ??
@@ -208,6 +212,7 @@ export function createThrashSensorTracker() {
           isError: event.isError,
           exitCode,
           rawOutput: extractToolOutputText(event),
+          exitCodeReliable: verifClass.exitCodeReliable,
         });
       if (evidence.outcome === "passed") {
         consecutiveFailedVerifications = 0;
@@ -220,6 +225,18 @@ export function createThrashSensorTracker() {
         mutatedSinceLastFailedVerification = false;
         mutationsSincePassByPath.clear();
       } else if (evidence.outcome === "failed") {
+        // Count at most one identical failed verification per (parentToolCallId, scopeKey, fingerprint)
+        // so scripted retries within a single codemode turn don't falsely escalate to multi-turn thrash.
+        const nestedRepeatKey =
+          event.parentToolCallId !== undefined
+            ? `${event.parentToolCallId}\0${evidence.scopeKey}\0${evidence.failureFingerprint ?? ""}`
+            : undefined;
+        const alreadyCountedInParent =
+          nestedRepeatKey !== undefined &&
+          failedVerificationCountedForRootScope.has(nestedRepeatKey);
+        if (nestedRepeatKey !== undefined) {
+          failedVerificationCountedForRootScope.add(nestedRepeatKey);
+        }
         const currFailCount =
           evidence.counts?.failed ??
           (evidence.failingCases.length > 0
@@ -246,9 +263,10 @@ export function createThrashSensorTracker() {
             evidence.failureFingerprint === undefined ||
             lastFailureFingerprint === evidence.failureFingerprint);
         if (
-          consecutiveFailedVerifications === 0 ||
-          mutatedSinceLastFailedVerification ||
-          sameUnchangedFailure
+          !alreadyCountedInParent &&
+          (consecutiveFailedVerifications === 0 ||
+            mutatedSinceLastFailedVerification ||
+            sameUnchangedFailure)
         ) {
           consecutiveFailedVerifications += 1;
         }

@@ -30,6 +30,7 @@ import {
   POST_EDIT_CONTRACT_MARKER,
   POST_EDIT_IGNORED_MARKER,
   POST_EDIT_SYNTAX_MARKER,
+  samplePreEditModuleContract,
 } from "../../../extensions/model-info/edit-diagnostics.ts";
 import modelInfo from "../../../extensions/model-info/index.ts";
 import {
@@ -2460,4 +2461,294 @@ test("wave N: lossless grep column preservation, honest thrash-sensor unchanged/
     ),
     "quantitative p99/throughput summary line must survive Turn-0 projection verbatim",
   );
+});
+
+test("Wave Q: nested codemode env diagnostics, symmetric full-read drift clear, recovered nested edit/verification cleanup, edit-diagnostics precision, and lossless codemode/anchor dedup", async () => {
+  const tmpRepo = await fs.mkdtemp(path.join(os.tmpdir(), "openpi-waveq-"));
+  try {
+    await fs.writeFile(
+      path.join(tmpRepo, "package.json"),
+      JSON.stringify({ scripts: { test: "vitest run" } }),
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(tmpRepo, "obj.ts"),
+      "export const obj = { a: 1, b: 2 };\n",
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(tmpRepo, "consumer.ts"),
+      'import fs from "node:fs";\nimport { missing } from "./missing-mod";\nexport const y = [fs, missing];\n',
+      "utf8",
+    );
+
+    // 1. `export const obj = { a: 1, b: 2 }` must not fabricate `b` as an export;
+    //    external import preceding a relative import must still catch `./missing-mod`.
+    const consumerAbs = path.join(tmpRepo, "consumer.ts");
+    const preSample = samplePreEditModuleContract(
+      "consumer.ts",
+      consumerAbs,
+      'import fs from "node:fs";\nexport const y = fs;\n',
+      tmpRepo,
+    );
+    const brokenImportDiag = diagnoseTurnEndPostEdit(
+      {
+        toolCallId: "tc-imp",
+        toolName: "edit",
+        rawPath: "consumer.ts",
+        absPath: consumerAbs,
+        preSyntax: "valid",
+        preLineCount: 2,
+        ...preSample,
+        hunks: [{ oldStart: 2, oldCount: 1, newStart: 2, newCount: 2 }],
+        turnEditCountOnFile: 1,
+        runEditCountSinceFullRead: 1,
+        cumulativeLineDeltaSinceRead: 1,
+        hadWindowedRead: false,
+      },
+      tmpRepo,
+    );
+    assert.match(brokenImportDiag ?? "", /\.\/missing-mod/);
+
+    const objAbs = path.join(tmpRepo, "obj.ts");
+    const objSample = samplePreEditModuleContract(
+      "obj.ts",
+      objAbs,
+      "export const obj = { a: 1, b: 2 };\n",
+      tmpRepo,
+    );
+    assert.equal(objSample.preExports?.has("obj"), true);
+    assert.equal(objSample.preExports?.has("b"), false);
+
+    // 2. Brand-new file written with syntax error is caught via `isNewFile: true`.
+    const brokenNewAbs = path.join(tmpRepo, "brand-new.ts");
+    await fs.writeFile(brokenNewAbs, "export function broken( {\n", "utf8");
+    const newFileDiag = diagnoseTurnEndPostEdit(
+      {
+        toolCallId: "tc-new",
+        toolName: "write",
+        rawPath: "brand-new.ts",
+        absPath: brokenNewAbs,
+        preSyntax: "unsupported",
+        isNewFile: true,
+        preLineCount: null,
+        hunks: [],
+        turnEditCountOnFile: 1,
+        runEditCountSinceFullRead: 0,
+        cumulativeLineDeltaSinceRead: 0,
+        hadWindowedRead: false,
+      },
+      tmpRepo,
+    );
+    assert.match(newFileDiag ?? "", /syntax regression in brand-new\.ts/);
+
+    // 3. End-to-end model-info nested codemode parity:
+    //    - nested exit 127 emits [repo facts]
+    //    - nested zero-test warning cleared by later same-scope pass
+    //    - nested failed edit recovered by later edit drops noisy retry notice
+    const activeLeaf = { current: "leaf" };
+    const branches = new Map<string, SessionEntry[]>([["leaf", []]]);
+    const harness = createHarness(tmpRepo, branches, activeLeaf);
+    harness.emit("turn_start", {});
+    harness.emit("tool_call", {
+      toolCallId: "cm-root",
+      toolName: "codemode",
+      input: { code: "..." },
+    });
+    // Nested exit 127
+    harness.emit("tool_call", {
+      toolCallId: "cm-root/1",
+      parentToolCallId: "cm-root",
+      toolName: "bash",
+      input: { command: "jest" },
+    });
+    harness.emit("tool_result", {
+      toolCallId: "cm-root/1",
+      parentToolCallId: "cm-root",
+      toolName: "bash",
+      isError: true,
+      details: { exitCode: 127 },
+      content: [{ type: "text", text: "sh: 1: jest: command not found" }],
+    });
+    // Nested zero-test followed by same-scope genuine pass
+    harness.emit("tool_call", {
+      toolCallId: "cm-root/2",
+      parentToolCallId: "cm-root",
+      toolName: "bash",
+      input: { command: "pytest tests/" },
+    });
+    harness.emit("tool_result", {
+      toolCallId: "cm-root/2",
+      parentToolCallId: "cm-root",
+      toolName: "bash",
+      isError: false,
+      details: { exitCode: 0 },
+      content: [
+        { type: "text", text: "collected 0 items\nno tests ran in 0.01s" },
+      ],
+    });
+    harness.emit("tool_call", {
+      toolCallId: "cm-root/3",
+      parentToolCallId: "cm-root",
+      toolName: "bash",
+      input: { command: "pytest tests/" },
+    });
+    harness.emit("tool_result", {
+      toolCallId: "cm-root/3",
+      parentToolCallId: "cm-root",
+      toolName: "bash",
+      isError: false,
+      details: { exitCode: 0 },
+      content: [{ type: "text", text: "=== 4 passed in 0.10s ===" }],
+    });
+    // Nested failed edit immediately recovered by fallback edit
+    harness.emit("tool_call", {
+      toolCallId: "cm-root/4",
+      parentToolCallId: "cm-root",
+      toolName: "edit",
+      input: { path: "obj.ts", oldText: "missing" },
+    });
+    harness.emit("tool_result", {
+      toolCallId: "cm-root/4",
+      parentToolCallId: "cm-root",
+      toolName: "edit",
+      input: { path: "obj.ts", oldText: "missing" },
+      isError: true,
+      content: [
+        { type: "text", text: "Could not find the exact text in obj.ts." },
+      ],
+    });
+    harness.emit("tool_call", {
+      toolCallId: "cm-root/5",
+      parentToolCallId: "cm-root",
+      toolName: "edit",
+      input: { path: "obj.ts", oldText: "b: 2" },
+    });
+    harness.emit("tool_result", {
+      toolCallId: "cm-root/5",
+      parentToolCallId: "cm-root",
+      toolName: "edit",
+      input: { path: "obj.ts", oldText: "b: 2" },
+      isError: false,
+      content: [{ type: "text", text: "Edited obj.ts" }],
+    });
+    const cmRes = toolResultEntry(
+      "tr-cm",
+      null,
+      "cm-root",
+      "codemode",
+      "Script completed\nWall time 0.2 seconds\nOutput:\ndone",
+      false,
+    );
+    const turnOut = harness.emit("turn_end", {
+      outcome: "completed",
+      turnIndex: 1,
+      toolResults: [{ role: "toolResult", toolCallId: "cm-root" }],
+      toolResultEntryIds: ["tr-cm"],
+      entries: [],
+      context: { contextEntries: [toProjected(cmRes)] },
+    }) as
+      | {
+          entries: Array<{
+            replacement?: { content: Array<{ text: string }> };
+          }>;
+        }
+      | undefined;
+    assert.ok(turnOut);
+    const joined = turnOut.entries[0]!.replacement!.content.map(
+      (b) => b.text,
+    ).join("\n");
+    assert.match(joined, /\[repo facts: package\.json scripts: test/);
+    assert.doesNotMatch(joined, /0 tests executed/);
+    assert.doesNotMatch(joined, /overwrote obj\.ts/);
+
+    // 4. Cross-turn codemode body dedup (ignoring variable Wall time) + clipped shell anchor safety + mixed-content notice preservation.
+    const bigPayload = `${"line-alpha-beta-gamma-0123456789\n".repeat(600)}`;
+    const cm1Text = `Script completed\nWall time 0.4 seconds\nOutput:\n${bigPayload}`;
+    const cm2Text = `Script completed\nWall time 1.9 seconds\nOutput:\n${bigPayload}`;
+    const cmDedupPlan = planTurnEndContextFolding({
+      contextEntries: [
+        toProjected(
+          toolResultEntry("cm-e1", null, "cm-c1", "codemode", cm1Text, false),
+        ),
+        toProjected(
+          toolResultEntry("cm-e2", null, "cm-c2", "codemode", cm2Text, false),
+        ),
+      ],
+      currentTurnToolResultIds: new Set(["cm-e2"]),
+    });
+    const cmDedupEdit = cmDedupPlan.edits.find((e) => e.targetId === "cm-e2");
+    assert.ok(
+      cmDedupEdit,
+      "identical cross-turn codemode body must deduplicate",
+    );
+    const cmDedupText = (
+      cmDedupEdit!.replacement?.content as Array<{ text: string }>
+    )[0]!.text;
+    assert.match(
+      cmDedupText,
+      /^Script completed\nWall time 1\.9 seconds\nOutput:\n\[deduped codemode output/,
+    );
+
+    // Same-turn clipped 1st shell result must NOT become an intact anchor for 2nd identical shell result!
+    const floodText = Array.from(
+      { length: 280 },
+      (_, i) => `req #${i} status=200 latency=1.10s worker=alpha`,
+    ).join("\n");
+    const sameTurnFloodPlan = planTurnEndContextFolding({
+      contextEntries: [
+        toProjected(
+          toolResultEntry("sh-1", null, "tc-sh1", "bash", floodText, false),
+        ),
+        toProjected(
+          toolResultEntry("sh-2", null, "tc-sh2", "bash", floodText, false),
+        ),
+      ],
+      currentTurnToolResultIds: new Set(["sh-1", "sh-2"]),
+    });
+    const sh2Edit = sameTurnFloodPlan.edits.find((e) => e.targetId === "sh-2");
+    assert.ok(sh2Edit);
+    const sh2Text = (
+      sh2Edit!.replacement?.content as Array<{ text: string }>
+    )[0]!.text;
+    assert.doesNotMatch(
+      sh2Text,
+      /byte-identical.*sh-1/,
+      "clipped turn-0 result must not be cited as intact visible anchor",
+    );
+
+    // Mixed-content (text + image) codemode result preserves trailing nested notice.
+    const mixedEntry: SessionEntry = {
+      type: "message",
+      id: "cm-mix",
+      parentId: null,
+      timestamp: "2026-01-01T00:00:00.000Z",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-mix",
+        toolName: "codemode",
+        content: [
+          { type: "text", text: "rendered chart" },
+          { type: "image", data: "AA==", mimeType: "image/png" },
+        ],
+        isError: false,
+        timestamp: 1,
+      },
+    } as SessionEntry;
+    const mixedPlan = planTurnEndContextFolding({
+      contextEntries: [toProjected(mixedEntry)],
+      currentTurnToolResultIds: new Set(["cm-mix"]),
+      turn0NestedNoticesByRoot: new Map([
+        ["tc-mix", ["[repo facts: package.json scripts: test]"]],
+      ]),
+    });
+    const mixedEdit = mixedPlan.edits.find((e) => e.targetId === "cm-mix");
+    assert.ok(
+      mixedEdit,
+      "mixed-content codemode result must keep nested notices",
+    );
+    assert.equal((mixedEdit!.replacement?.content as unknown[]).length, 3);
+  } finally {
+    await fs.rm(tmpRepo, { recursive: true, force: true });
+  }
 });

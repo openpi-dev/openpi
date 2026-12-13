@@ -1598,7 +1598,17 @@ function attributeFailureFramesToEditedLines(
   try {
     diffOut = execFileSync(
       "git",
-      ["diff", "-U0", "HEAD", "--", ...filesToDiff],
+      [
+        "diff",
+        "-U0",
+        "--relative",
+        "--no-color",
+        "--no-ext-diff",
+        "--dst-prefix=b/",
+        "HEAD",
+        "--",
+        ...filesToDiff,
+      ],
       {
         cwd,
         encoding: "utf8",

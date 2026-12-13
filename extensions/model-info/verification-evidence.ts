@@ -141,6 +141,12 @@ function parseTestCountsAndCases(cleanText: string): {
   let tapFailCount = 0;
   let tapSkipCount = 0;
 
+  let unittestRan: number | undefined;
+  let unittestSawStatus = false;
+  let unittestPassed = 0;
+  let unittestFailed = 0;
+  let unittestSkipped = 0;
+
   const failingSet = new Set<string>();
   const passingSet = new Set<string>();
 
@@ -231,6 +237,57 @@ function parseTestCountsAndCases(cleanText: string): {
     if (/^Ran\s+\d+\s+tests?\s+across\s+\d+\s+files?/u.test(line)) {
       sawBunRanBanner = true;
       continue;
+    }
+    // 6b. Python unittest summary (`Ran 12 tests in 0.045s` followed by `OK`, `OK (skipped=3)`, or `FAILED (failures=2, errors=1, skipped=1)`)
+    const unittestRanMatch =
+      /^Ran\s+(\d+)\s+tests?\s+in\s+\d+(?:\.\d+)?s\b/u.exec(line);
+    if (unittestRanMatch) {
+      unittestRan = Number(unittestRanMatch[1]);
+      continue;
+    }
+    const unittestOkMatch = /^OK(?:\s*\(([^)]+)\))?$/u.exec(line);
+    if (unittestOkMatch) {
+      const detail = unittestOkMatch[1] ?? "";
+      const skippedM = /\bskipped=(\d+)\b/iu.exec(detail);
+      const expectedFailM = /\bexpected failures=(\d+)\b/iu.exec(detail);
+      const skippedCount =
+        (skippedM ? Number(skippedM[1]) : 0) +
+        (expectedFailM ? Number(expectedFailM[1]) : 0);
+      if (unittestRan !== undefined || detail.length > 0) {
+        unittestSawStatus = true;
+        unittestSkipped += skippedCount;
+        if (unittestRan !== undefined) {
+          unittestPassed += Math.max(0, unittestRan - skippedCount);
+          unittestRan = undefined;
+        }
+        continue;
+      }
+    }
+    const unittestFailMatch = /^FAILED\s*\(([^)]+)\)$/u.exec(line);
+    if (unittestFailMatch) {
+      const detail = unittestFailMatch[1] ?? "";
+      const failM = /\bfailures=(\d+)\b/iu.exec(detail);
+      const errM = /\berrors=(\d+)\b/iu.exec(detail);
+      const unexpM = /\bunexpected successes=(\d+)\b/iu.exec(detail);
+      const skippedM = /\bskipped=(\d+)\b/iu.exec(detail);
+      const expectedFailM = /\bexpected failures=(\d+)\b/iu.exec(detail);
+      const failCount =
+        (failM ? Number(failM[1]) : 0) +
+        (errM ? Number(errM[1]) : 0) +
+        (unexpM ? Number(unexpM[1]) : 0);
+      const skippedCount =
+        (skippedM ? Number(skippedM[1]) : 0) +
+        (expectedFailM ? Number(expectedFailM[1]) : 0);
+      if (failCount > 0 || skippedCount > 0) {
+        unittestSawStatus = true;
+        unittestFailed += failCount;
+        unittestSkipped += skippedCount;
+        if (unittestRan !== undefined) {
+          unittestPassed += Math.max(0, unittestRan - failCount - skippedCount);
+          unittestRan = undefined;
+        }
+        continue;
+      }
     }
     const bunLine = /^(\d+)\s+(pass|fail|skip|todo)$/u.exec(line);
     if (bunLine) {
@@ -395,6 +452,12 @@ function parseTestCountsAndCases(cleanText: string): {
     totalFailed += mochaFail;
     totalSkipped += mochaPending;
   }
+  if (unittestSawStatus) {
+    sawCounts = true;
+    totalPassed += unittestPassed;
+    totalFailed += unittestFailed;
+    totalSkipped += unittestSkipped;
+  }
   if (
     !sawCounts &&
     (goOkPackages > 0 || goFailPackages > 0 || goNoTestPackages > 0)
@@ -482,11 +545,29 @@ export function analyzeVerificationExecution(options: {
   readonly exitCode?: number;
   readonly rawOutput?: string;
   readonly aborted?: boolean;
+  readonly exitCodeReliable?: boolean;
 }): VerificationEvidence {
-  const { command, scopeKey, isError, exitCode, rawOutput, aborted } = options;
+  const {
+    command,
+    scopeKey,
+    isError,
+    exitCode,
+    rawOutput,
+    aborted,
+    exitCodeReliable = true,
+  } = options;
   const kind = classifyVerificationKind(command);
+  const cleanText = rawOutput !== undefined ? stripAnsi(rawOutput) : undefined;
 
-  if (aborted) {
+  if (
+    aborted ||
+    (isError &&
+      exitCode === undefined &&
+      cleanText !== undefined &&
+      /\b(?:command timed out|timed out after|timeout exceeded)\b/iu.test(
+        cleanText,
+      ))
+  ) {
     return {
       command,
       scopeKey,
@@ -499,7 +580,14 @@ export function analyzeVerificationExecution(options: {
     };
   }
 
-  if (hasNonExecutingVerificationFlag(command, kind)) {
+  const parsed =
+    cleanText !== undefined
+      ? parseTestCountsAndCases(cleanText)
+      : { failingCases: [], passingCases: [], sawZeroBanner: false };
+
+  const collectionExitAllowed =
+    !isError && (exitCode === undefined || exitCode === 0 || exitCode === 5);
+  if (collectionExitAllowed && hasNonExecutingVerificationFlag(command, kind)) {
     return {
       command,
       scopeKey,
@@ -513,12 +601,6 @@ export function analyzeVerificationExecution(options: {
         "[verification] command listed/collected without executing assertions; modified files remain unverified.",
     };
   }
-
-  const cleanText = rawOutput !== undefined ? stripAnsi(rawOutput) : undefined;
-  const parsed =
-    cleanText !== undefined
-      ? parseTestCountsAndCases(cleanText)
-      : { failingCases: [], passingCases: [], sawZeroBanner: false };
 
   // Pytest exit code 5 specifically means "No tests were collected".
   if (
@@ -557,6 +639,99 @@ export function analyzeVerificationExecution(options: {
       failingCases: parsed.failingCases,
       passingCases: parsed.passingCases,
       ...(fingerprint ? { failureFingerprint: fingerprint } : {}),
+    };
+  }
+
+  // Piped verification commands (e.g. `pytest ... 2>&1 | tail -n 40`) have an unreliable
+  // shell exit code (exit 0 comes from `tail`, not `pytest`). Judge strictly from parsed
+  // summary counts; never declare "passed" when counts are missing!
+  if (!exitCodeReliable) {
+    if (parsed.counts) {
+      if (parsed.counts.failed > 0) {
+        const fingerprint =
+          cleanText !== undefined
+            ? buildFailureFingerprint(parsed.failingCases, cleanText)
+            : undefined;
+        return {
+          command,
+          scopeKey,
+          kind,
+          exitCode,
+          isError,
+          outcome: "failed",
+          counts: parsed.counts,
+          failingCases: parsed.failingCases,
+          passingCases: parsed.passingCases,
+          ...(fingerprint ? { failureFingerprint: fingerprint } : {}),
+        };
+      }
+      if (parsed.counts.passed === 0 && parsed.counts.skipped > 0) {
+        return {
+          command,
+          scopeKey,
+          kind,
+          exitCode,
+          isError,
+          outcome: "all-skipped",
+          counts: parsed.counts,
+          failingCases: [],
+          passingCases: [],
+          anomalyNotice: `[verification] 0 passing assertions (${parsed.counts.skipped} skipped/todo); modified files remain unverified.`,
+        };
+      }
+      if (parsed.counts.passed === 0 && parsed.counts.skipped === 0) {
+        return {
+          command,
+          scopeKey,
+          kind,
+          exitCode,
+          isError,
+          outcome: "zero-tests",
+          counts: parsed.counts,
+          failingCases: [],
+          passingCases: [],
+          anomalyNotice:
+            "[verification] 0 tests executed (filter/target matched no cases); modified files remain unverified.",
+        };
+      }
+      return {
+        command,
+        scopeKey,
+        kind,
+        exitCode,
+        isError,
+        outcome: "passed",
+        counts: parsed.counts,
+        failingCases: [],
+        passingCases: parsed.passingCases,
+      };
+    }
+    if (parsed.failingCases.length > 0) {
+      const fingerprint =
+        cleanText !== undefined
+          ? buildFailureFingerprint(parsed.failingCases, cleanText)
+          : undefined;
+      return {
+        command,
+        scopeKey,
+        kind,
+        exitCode,
+        isError,
+        outcome: "failed",
+        failingCases: parsed.failingCases,
+        passingCases: parsed.passingCases,
+        ...(fingerprint ? { failureFingerprint: fingerprint } : {}),
+      };
+    }
+    return {
+      command,
+      scopeKey,
+      kind,
+      exitCode,
+      isError,
+      outcome: "unknown",
+      failingCases: [],
+      passingCases: parsed.passingCases,
     };
   }
 
@@ -727,6 +902,30 @@ export function createVerificationDeltaTracker() {
         const prevFailCount =
           previous.counts?.failed ?? previous.failingCases.length;
         return `${current.anomalyNotice ?? "[verification] 0 assertions executed."} Prior run of this scope had ${prevFailCount} failure(s) — NOT verified fixed.`;
+      }
+      return current.anomalyNotice;
+    }
+
+    // A crashed or aborted-early failed run (e.g. conftest SyntaxError, compile error, exit 4)
+    // that reported zero counts and zero test cases must NEVER overwrite the prior baseline or
+    // falsely claim earlier failures were `-resolved`!
+    if (
+      current.outcome === "failed" &&
+      current.counts === undefined &&
+      current.failingCases.length === 0 &&
+      current.passingCases.length === 0
+    ) {
+      if (
+        previous &&
+        previous.outcome === "failed" &&
+        (previous.failingCases.length > 0 || (previous.counts?.failed ?? 0) > 0)
+      ) {
+        const prevFailTotal =
+          previous.counts?.failed ?? previous.failingCases.length;
+        const crashNote = `[test Δ] run failed before reporting test cases (prior ${prevFailTotal} failure(s) still unresolved)`;
+        return current.anomalyNotice
+          ? `${current.anomalyNotice}\n${crashNote}`
+          : crashNote;
       }
       return current.anomalyNotice;
     }
