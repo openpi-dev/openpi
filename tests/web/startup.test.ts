@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { get } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { describe } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openBrowser } from "../../web/host/browser-launcher.ts";
 import { formatWebReadyScreen } from "../../web/host/terminal-status.ts";
@@ -52,83 +52,87 @@ test("browser launch accepts cancellation", async () => {
   );
 });
 
-for (const outcome of ["timeout", "cancel"] as const) {
-  test(`CLI serves before a stalled browser opener finishes: ${outcome}`, {
-    skip: !unix,
-    timeout: 60000,
-  }, async () => {
-    const root = await mkdtemp(join(tmpdir(), "openpi-startup-test-"));
-    const bin = join(root, "bin");
-    await mkdir(bin);
-    // exec keeps the stalled process owned by execFile, with no descendant to leak.
-    await writeFile(
-      join(bin, process.platform === "darwin" ? "open" : "xdg-open"),
-      `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' -e 'setInterval(() => {}, 1000)'\n`,
-      { mode: 0o755 },
-    );
-    const child = spawn(
-      process.execPath,
-      [
-        fileURLToPath(new URL("../../bin/openpi.js", import.meta.url)),
-        "web",
-        "--no-workspace",
-        "--port",
-        "0",
-      ],
-      {
-        env: {
-          ...process.env,
-          PATH: `${bin}:${process.env.PATH ?? ""}`,
-          PI_CODING_AGENT_DIR: join(root, "agent"),
+describe("stalled browser opener startup", {
+  concurrency: process.env.CI || process.platform === "win32" ? 1 : 2,
+}, () => {
+  for (const outcome of ["timeout", "cancel"] as const) {
+    test(`CLI serves before a stalled browser opener finishes: ${outcome}`, {
+      skip: !unix,
+      timeout: 60000,
+    }, async () => {
+      const root = await mkdtemp(join(tmpdir(), "openpi-startup-test-"));
+      const bin = join(root, "bin");
+      await mkdir(bin);
+      // exec keeps the stalled process owned by execFile, with no descendant to leak.
+      await writeFile(
+        join(bin, process.platform === "darwin" ? "open" : "xdg-open"),
+        `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' -e 'setInterval(() => {}, 1000)'\n`,
+        { mode: 0o755 },
+      );
+      const child = spawn(
+        process.execPath,
+        [
+          fileURLToPath(new URL("../../bin/openpi.js", import.meta.url)),
+          "web",
+          "--no-workspace",
+          "--port",
+          "0",
+        ],
+        {
+          env: {
+            ...process.env,
+            PATH: `${bin}:${process.env.PATH ?? ""}`,
+            PI_CODING_AGENT_DIR: join(root, "agent"),
+          },
+          stdio: ["ignore", "pipe", "pipe"],
         },
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
-    const closed = once(child, "close");
-    let output = "";
-    child.stdout.on("data", (chunk) => {
-      output += String(chunk);
-    });
-    child.stderr.on("data", (chunk) => {
-      output += String(chunk);
-    });
-    const waitFor = async (pattern: RegExp, timeout: number) => {
-      const start = Date.now();
-      while (!pattern.test(output)) {
-        assert.equal(
-          child.exitCode,
-          null,
-          "CLI exited before expected startup state",
-        );
-        assert.ok(
-          Date.now() - start < timeout,
-          "startup state deadline exceeded",
-        );
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-    };
-    try {
-      await waitFor(/Starting OpenPI Web Workbench/u, 5000);
-      await waitFor(/Local\s+(http:\/\/127.0.0.1:\d+)/u, 45000);
-      assert.doesNotMatch(output, /Browser did not open/u);
-      const origin = /Local\s+(http:\/\/127.0.0.1:\d+)/u.exec(output)?.[1];
-      assert.ok(origin);
-      assert.equal(await status(origin), 200);
-      if (outcome === "cancel") {
-        child.kill("SIGTERM");
-        const [code] = await closed;
-        assert.equal(code, 0);
+      );
+      const closed = once(child, "close");
+      let output = "";
+      child.stdout.on("data", (chunk) => {
+        output += String(chunk);
+      });
+      child.stderr.on("data", (chunk) => {
+        output += String(chunk);
+      });
+      const waitFor = async (pattern: RegExp, timeout: number) => {
+        const start = Date.now();
+        while (!pattern.test(output)) {
+          assert.equal(
+            child.exitCode,
+            null,
+            "CLI exited before expected startup state",
+          );
+          assert.ok(
+            Date.now() - start < timeout,
+            "startup state deadline exceeded",
+          );
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+      };
+      try {
+        await waitFor(/Starting OpenPI Web Workbench/u, 5000);
+        await waitFor(/Local\s+(http:\/\/127.0.0.1:\d+)/u, 45000);
         assert.doesNotMatch(output, /Browser did not open/u);
-        return;
+        const origin = /Local\s+(http:\/\/127.0.0.1:\d+)/u.exec(output)?.[1];
+        assert.ok(origin);
+        assert.equal(await status(origin), 200);
+        if (outcome === "cancel") {
+          child.kill("SIGTERM");
+          const [code] = await closed;
+          assert.equal(code, 0);
+          assert.doesNotMatch(output, /Browser did not open/u);
+          return;
+        }
+        await waitFor(/Browser did not open/u, 7000);
+        assert.equal(await status(origin), 200);
+      } finally {
+        child.kill("SIGTERM");
+        const kill = setTimeout(() => child.kill("SIGKILL"), 5000);
+        await closed;
+        clearTimeout(kill);
+        await rm(root, { recursive: true, force: true });
       }
-      await waitFor(/Browser did not open/u, 7000);
-      assert.equal(await status(origin), 200);
-    } finally {
-      child.kill("SIGTERM");
-      const kill = setTimeout(() => child.kill("SIGKILL"), 5000);
-      await closed;
-      clearTimeout(kill);
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-}
+    });
+  }
+});

@@ -1,18 +1,13 @@
 // @vitest-environment jsdom
 /// <reference types="vitest/jsdom" />
-import {
-  enterPrompt,
-  readPrompt,
-  promptStart,
-} from "./composer-editor-fixture.ts";
 
 import {
   act,
   cleanup,
   fireEvent,
   render,
+  waitFor as rtlWaitFor,
   screen,
-  waitFor,
   within,
 } from "@testing-library/react";
 import { createElement } from "react";
@@ -32,8 +27,15 @@ import { i18n } from "../../web/ui/src/i18n.ts";
 import { WebClient } from "../../web/ui/src/protocol/client.ts";
 import { createWebStore, webStore } from "../../web/ui/src/store/web-store.ts";
 import { installCheckVisibilityFixture } from "./check-visibility-fixture.ts";
+import {
+  enterPrompt,
+  promptStart,
+  readPrompt,
+} from "./composer-editor-fixture.ts";
 
 installCheckVisibilityFixture();
+const waitFor = <T>(callback: () => T | Promise<T>) =>
+  rtlWaitFor(callback, { interval: 2 });
 const truncation = {
   bytes: 0,
   maxBytes: 4 * 1024 * 1024,
@@ -206,7 +208,7 @@ async function open(tool: "files" | "browser" | "review") {
 // at the same 1s budget; this does not extend it.
 async function paintFrame() {
   await new Promise<void>((resolve) => {
-    setTimeout(resolve, 20);
+    setTimeout(resolve, 0);
   });
   await act(async () => {
     await new Promise<void>((resolve) => {

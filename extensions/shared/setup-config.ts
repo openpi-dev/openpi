@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, type Stats, watch } from "node:fs";
+import { existsSync, readFileSync, type Stats, statSync, watch } from "node:fs";
 import {
   link,
   mkdir,
@@ -1102,7 +1102,80 @@ function readLegacyWebSizes(raw: unknown) {
   return { ...raw, ui: adjusted };
 }
 
+const setupConfigDecoder = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
+
+// Git-style racy-clean margin: only reuse stat-validated cached config when
+// the file's mtime is older than 2s, preventing stale reads across rapid
+// same-length in-place writes on coarse-tick filesystems.
+const SETUP_CONFIG_RACY_CLEAN_MS = 2_000;
+
+interface CachedSetupInspection {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly result: {
+    readonly path: string;
+    readonly source: "missing" | "disk";
+    readonly bytes: string | undefined;
+    readonly raw: unknown;
+    readonly diagnostics: readonly SetupDiagnostic[];
+    readonly writable: boolean;
+    readonly config: MyPiSetupConfig;
+  };
+}
+
+let cachedSetupInspection: CachedSetupInspection | undefined;
+
 export function inspectSetupConfig() {
+  let fileStat:
+    | {
+        dev: bigint;
+        ino: bigint;
+        size: bigint;
+        mtimeNs: bigint;
+        ctimeNs: bigint;
+      }
+    | undefined;
+  let racyClean = false;
+  try {
+    const stats = statSync(SETUP_CONFIG_PATH, { bigint: true });
+    fileStat = stats;
+    const mtimeMs = Number(stats.mtimeNs / 1_000_000n);
+    racyClean = Date.now() - mtimeMs > SETUP_CONFIG_RACY_CLEAN_MS;
+    if (
+      racyClean &&
+      cachedSetupInspection &&
+      cachedSetupInspection.dev === stats.dev &&
+      cachedSetupInspection.ino === stats.ino &&
+      cachedSetupInspection.size === stats.size &&
+      cachedSetupInspection.mtimeNs === stats.mtimeNs &&
+      cachedSetupInspection.ctimeNs === stats.ctimeNs
+    ) {
+      return {
+        ...cachedSetupInspection.result,
+        diagnostics: [...cachedSetupInspection.result.diagnostics],
+      };
+    }
+  } catch (error) {
+    cachedSetupInspection = undefined;
+    if (isErrno(error, "ENOENT")) {
+      return {
+        path: SETUP_CONFIG_PATH,
+        source: "missing" as const,
+        bytes: undefined,
+        raw: undefined,
+        diagnostics: [] as SetupDiagnostic[],
+        writable: true,
+        config: DEFAULT_SETUP_CONFIG,
+      };
+    }
+  }
+
   let bytes: string | undefined;
   let raw: unknown;
   let readable: unknown;
@@ -1111,9 +1184,7 @@ export function inspectSetupConfig() {
   try {
     // Reject malformed bytes before replacement decoding can hide corruption.
     // Retain a BOM so JSON parsing keeps its existing rejection semantics.
-    bytes = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-      readFileSync(SETUP_CONFIG_PATH),
-    );
+    bytes = setupConfigDecoder.decode(readFileSync(SETUP_CONFIG_PATH));
     try {
       raw = JSON.parse(bytes);
       readable = readLegacyWebSizes(raw);
@@ -1137,7 +1208,7 @@ export function inspectSetupConfig() {
   const writable = !diagnostics.some(
     (diagnostic) => diagnostic.severity === "error",
   );
-  return {
+  const result = {
     path: SETUP_CONFIG_PATH,
     source,
     bytes,
@@ -1146,6 +1217,19 @@ export function inspectSetupConfig() {
     writable,
     config: writable ? parseSetupConfig(readable) : DEFAULT_SETUP_CONFIG,
   };
+  if (fileStat && racyClean && source === "disk" && bytes !== undefined) {
+    cachedSetupInspection = {
+      dev: fileStat.dev,
+      ino: fileStat.ino,
+      size: fileStat.size,
+      mtimeNs: fileStat.mtimeNs,
+      ctimeNs: fileStat.ctimeNs,
+      result: { ...result, diagnostics: [...diagnostics] },
+    };
+  } else {
+    cachedSetupInspection = undefined;
+  }
+  return result;
 }
 
 export function formatSetupDiagnostics(result = inspectSetupConfig()) {
@@ -1735,6 +1819,7 @@ async function writeSetupBytes(bytes: string) {
     });
     const identity = await stat(tempPath);
     await rename(tempPath, SETUP_CONFIG_PATH);
+    cachedSetupInspection = undefined;
     return identity;
   } catch (error) {
     await unlink(tempPath).catch(() => undefined);

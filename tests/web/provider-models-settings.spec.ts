@@ -4,8 +4,8 @@ import {
   cleanup,
   fireEvent,
   render,
+  waitFor as rtlWaitFor,
   screen,
-  waitFor,
   within,
 } from "@testing-library/react";
 import { createElement } from "react";
@@ -135,12 +135,16 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
+const waitFor = <T>(callback: () => T | Promise<T>) =>
+  rtlWaitFor(callback, { interval: 2 });
+
 function mount(
   overrides: Partial<Parameters<typeof ProviderSettingsPage>[0]> = {},
 ) {
-  const props = {
+  const props: Parameters<typeof ProviderSettingsPage>[0] = {
     sessionId: "session-a",
     cwd: "/fixture",
+    entry: "models",
     models: [],
     thinkingLevel: "medium",
     theme: "light" as const,
@@ -160,8 +164,6 @@ function mount(
       createElement(ProviderSettingsPage, next),
     );
   const view = render(element());
-  if (!overrides.entry)
-    fireEvent.click(screen.getByRole("tab", { name: i18n.t("modelSettings") }));
   return {
     ...view,
     props,

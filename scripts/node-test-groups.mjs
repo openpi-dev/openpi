@@ -1,4 +1,8 @@
 import { resolve } from "node:path";
+import {
+  getNodeTestWeight,
+  normalizeTestWeightKey,
+} from "./test-shard-weights.mjs";
 
 // This fixture starts a real Pi host in a subprocess with an 8-second bound.
 // Under the Windows parallel suite, cold extension loading can consume that
@@ -34,6 +38,8 @@ const postEditLifecycleTest = resolve(
   "lifecycle.test.ts",
 );
 
+const compareKeys = (left, right) => (left < right ? -1 : left > right ? 1 : 0);
+
 export function partitionNodeTestsByPlatform(
   files,
   platform = process.platform,
@@ -56,6 +62,22 @@ export function partitionNodeTestsByPlatform(
   return { parallel, serial };
 }
 
+// Schedule slowest test files first so parallel workers stay saturated instead
+// of stalling on tail stragglers at the end of alphabetical discovery order.
+export function orderNodeTestsByWeight(files) {
+  return files
+    .map((file) => ({
+      file,
+      key: normalizeTestWeightKey(file),
+      weight: getNodeTestWeight(file),
+    }))
+    .sort((left, right) => {
+      if (right.weight !== left.weight) return right.weight - left.weight;
+      return compareKeys(left.key, right.key);
+    })
+    .map((entry) => entry.file);
+}
+
 export function selectNodeTestShard(files, shard) {
   const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(shard);
   const index = Number(match?.[1]);
@@ -70,5 +92,23 @@ export function selectNodeTestShard(files, shard) {
       "Invalid Node test shard: expected index/total with no empty shards.",
     );
   }
-  return files.filter((_, fileIndex) => fileIndex % total === index - 1);
+
+  // Longest-Processing-Time (LPT) bin-packing balances total shard runtime
+  // deterministically while preserving non-empty shards whenever total <= files.length.
+  const ordered = orderNodeTestsByWeight(files);
+  const loads = new Array(total).fill(0);
+  const buckets = Array.from({ length: total }, () => []);
+
+  for (const file of ordered) {
+    let targetBin = 0;
+    for (let bin = 1; bin < total; bin += 1) {
+      if (loads[bin] < loads[targetBin]) {
+        targetBin = bin;
+      }
+    }
+    buckets[targetBin].push(file);
+    loads[targetBin] += getNodeTestWeight(file);
+  }
+
+  return buckets[index - 1];
 }

@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { CHECK_SCRIPTS } from "./check-all.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const ROW_PATTERN =
@@ -53,13 +54,26 @@ function hasWorkflowCommand(source, command) {
     .some((line) => pattern.test(line));
 }
 
+function expandScriptDependencies(body) {
+  if (hasShellCommand(body, "node scripts/check-all.mjs")) {
+    return CHECK_SCRIPTS.map((name) => `bun run ${name}`).join(" && ");
+  }
+  return body;
+}
+
 function scriptIsWired(name, scripts, workflows, visiting = new Set()) {
   const command = `bun run ${name}`;
   if (hasWorkflowCommand(workflows, command)) return true;
   if (visiting.has(name)) return false;
   visiting.add(name);
   return Object.entries(scripts).some(([candidate, body]) => {
-    if (!hasShellCommand(body, command)) return false;
+    const expanded = expandScriptDependencies(body);
+    if (
+      !hasShellCommand(body, command) &&
+      !hasShellCommand(expanded, command)
+    ) {
+      return false;
+    }
     return scriptIsWired(candidate, scripts, workflows, visiting);
   });
 }
