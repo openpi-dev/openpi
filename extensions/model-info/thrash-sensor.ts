@@ -31,7 +31,7 @@ function normalizeTargetPath(rawPath: string, cwd?: string): string {
   const clean = rawPath.replace(/^@+/u, "").trim();
   if (!clean || !cwd) return clean;
   const abs = path.resolve(cwd, clean);
-  const rel = path.relative(cwd, abs);
+  const rel = path.relative(cwd, abs).split(path.sep).join("/");
   return !rel.startsWith("..") && !path.isAbsolute(rel) ? rel || "." : clean;
 }
 

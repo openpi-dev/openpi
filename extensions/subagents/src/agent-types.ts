@@ -31,8 +31,13 @@ import {
 import {
   CHILD_EXCLUDED_TOOL_NAMES,
   CHILD_SAFE_PACKAGE_TOOL_NAMES,
+  effectiveChildToolAllowlist,
   RETIRED_OPENPI_TOOL_NAMES,
 } from "../../shared/child-session.ts";
+import {
+  planModeAllowsDeclaredTools,
+  planModeChildTools,
+} from "../../shared/plan-mode-state.ts";
 import {
   isSubagentRoleName,
   type SubagentRoleModel,
@@ -109,6 +114,22 @@ export interface AgentType {
   readonly body?: string;
   /** Absolute path this type was loaded from, for diagnostics. */
   readonly source: string;
+}
+
+// Validate the effective definition, including project overrides. A role name
+// alone cannot establish that its prompt is compatible with read-only tools.
+export function agentTypeToolAllowlist(
+  agentType: AgentType | undefined,
+  planning: boolean,
+) {
+  const tools = effectiveChildToolAllowlist(agentType?.tools);
+  if (!planning) return tools;
+  if (agentType && !planModeAllowsDeclaredTools(tools)) {
+    throw new Error(
+      `Plan mode is active: agent type "${agentType.name}" requires a read-only tool list.`,
+    );
+  }
+  return planModeChildTools(tools);
 }
 
 export const READ_ONLY_AGENT_TOOLS = ["read", "grep", "find", "ls"];

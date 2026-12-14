@@ -64,7 +64,6 @@ import {
   sessionChildExecutionAdmission,
 } from "../shared/child-execution-admission.ts";
 import {
-  effectiveChildToolAllowlist,
   inheritedChildToolAllowlist,
   resolveStandaloneChildProjectTrust,
 } from "../shared/child-session.ts";
@@ -85,6 +84,10 @@ import {
   buildModelPalette,
   formatModelPalette,
 } from "../shared/model-palette.ts";
+import {
+  PLAN_MODE_CHANNEL,
+  type PlanModeState,
+} from "../shared/plan-mode-state.ts";
 import {
   allocateResultBudgets,
   type ParentContextUsage,
@@ -125,6 +128,7 @@ import {
   subagentStripEntryKey,
 } from "./navigation.ts";
 import {
+  agentTypeToolAllowlist,
   formatAgentTypeNotices,
   loadAgentTypes,
   roleModelForAgentType,
@@ -1266,6 +1270,19 @@ export default function (
   let worktreeCounter = 0;
 
   /**
+   * Mirror of the session's `/plan` stance, published by plan-mode. Kept here
+   * rather than queried because spawning must not depend on that extension
+   * being loaded: absent it, this stays false and behaviour is unchanged.
+   */
+  let planning = false;
+  pi.events.on(PLAN_MODE_CHANNEL, (state: unknown) => {
+    planning =
+      typeof state === "object" &&
+      state !== null &&
+      (state as PlanModeState).planning === true;
+  });
+
+  /**
    * Session trust is not just persisted trust: Pi may grant it for this
    * session only. Re-registering refreshes both the agent_type enum and its
    * model-facing roster before the parent can call subagent_spawn.
@@ -1346,10 +1363,11 @@ export default function (
           params.name?.trim() ||
           deriveSubagentTitle(params.prompt, fallbackName);
         const title = normalizeSubagentTitle(rawName, fallbackName);
-        const declaredChildTools = effectiveChildToolAllowlist(
-          agentType?.tools,
-        );
-
+        if (planning && params.isolation !== undefined) {
+          throw new Error(
+            "Plan mode is active: omit isolation for read-only delegation.",
+          );
+        }
         const projectTrusted = resolveStandaloneChildProjectTrust({
           parentCwd: ctx.cwd,
           childCwd: cwd,
@@ -1358,7 +1376,7 @@ export default function (
 
         const { tools: childTools, toolSources } = inheritedChildToolAllowlist(
           pi.getActiveTools(),
-          declaredChildTools,
+          agentTypeToolAllowlist(agentType, planning),
           {
             availableTools: pi.getAllTools(),
             cwd: ctx.cwd,

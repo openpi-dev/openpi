@@ -14,6 +14,7 @@ import {
 } from "../../../extensions/shared/child-session.ts";
 import {
   AGENT_TYPE_LIMITS,
+  agentTypeToolAllowlist,
   BUILT_IN_AGENT_TYPES,
   formatAgentTypeNotices,
   loadAgentTypes,
@@ -341,6 +342,13 @@ test("a project agent type overrides the global one of the same name", async () 
 
     assert.equal(agentTypes.size, 4);
     assert.deepEqual(agentTypes.get("explorer")?.tools, ["read"]);
+    const override = agentTypes.get("explorer")!;
+    assert.deepEqual(agentTypeToolAllowlist(override, true), ["read"]);
+    assert.throws(
+      () =>
+        agentTypeToolAllowlist({ ...override, tools: ["read", "edit"] }, true),
+      /read-only tool list/,
+    );
     // Report the final project override, not the superseded global definition.
     assert.equal(diagnostics.length, 1);
     assert.match(

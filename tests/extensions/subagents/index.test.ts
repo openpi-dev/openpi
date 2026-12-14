@@ -28,6 +28,7 @@ import {
   delegationCompletionText,
   projectDelegationCompletion,
 } from "../../../extensions/shared/delegation-completion.ts";
+import { PLAN_MODE_CHANNEL } from "../../../extensions/shared/plan-mode-state.ts";
 import { encodeStructuredResult } from "../../../extensions/shared/structured-output.ts";
 import subagents, {
   createSubagentResultDispatcher,
@@ -1179,6 +1180,26 @@ test("session_start re-registers agent types for its cwd and live trust decision
         ),
       /Unknown or blocked agent_type "session-only"/,
     );
+
+    eventHandlers.get(PLAN_MODE_CHANNEL)!({ planning: true });
+    for (const isolation of ["worktree", "snapshot", undefined]) {
+      await assert.rejects(
+        () =>
+          spawnTools.at(-1)!.execute!(
+            "tc-plan",
+            {
+              op: "spawn",
+              prompt: "inspect",
+              agent_type: "implementer",
+              isolation,
+            },
+            undefined,
+            undefined,
+            untrustedCtx,
+          ),
+        isolation ? /omit isolation/ : /requires a read-only tool list/,
+      );
+    }
   });
 });
 
@@ -1210,6 +1231,11 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
       cwd,
       agentDir,
       settingsManager,
+      additionalExtensionPaths: [
+        fileURLToPath(
+          new URL("../../../extensions/git-read/index.ts", import.meta.url),
+        ),
+      ],
     });
     await loader.reload();
     const { session: parent } = await createAgentSession({
@@ -1347,6 +1373,7 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
 
       // An rpc host stays alive across turns, so it keeps the interactive
       // auto-delivery guidance instead of the non-interactive wait rule.
+      channels.get(PLAN_MODE_CHANNEL)!({ planning: true });
       const rpcSpawn = (await tools
         .get("agent")!
         .execute(
@@ -1368,6 +1395,15 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
           ctx,
         );
       assert.equal(prompts, 3);
+      assert.deepEqual(spawnedTools.at(-1), [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "git_show",
+        "git_diff",
+        "git_log",
+      ]);
     } finally {
       await hooks.get("session_shutdown")?.({}, ctx);
       __setSubagentTestBackends(undefined);

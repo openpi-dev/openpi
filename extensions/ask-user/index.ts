@@ -24,6 +24,10 @@ import {
 } from "@earendil-works/pi-tui";
 import { Cause, Effect, Exit } from "effect";
 import { type Static, Type } from "typebox";
+import {
+  PLAN_MODE_CHANNEL,
+  type PlanModeState,
+} from "../shared/plan-mode-state.ts";
 import { hintLine } from "../shared/screen-chrome.ts";
 import {
   OPENPI_SETUP_EPISODE_CHANNEL,
@@ -362,16 +366,22 @@ export async function showQuestionsWithDialogs(
 }
 
 export default function askUser(pi: ExtensionAPI) {
+  let planning = false;
   let setupActive = false;
   const syncInteractionTools = () =>
-    patchOwnedTools(
-      pi,
-      "interaction",
-      setupActive
+    patchOwnedTools(pi, "interaction", {
+      ...(planning || setupActive
         ? { enable: OPENPI_TOOL_SURFACE.interaction.boundary }
-        : { disable: OPENPI_TOOL_SURFACE.interaction.boundary },
-    );
+        : { disable: OPENPI_TOOL_SURFACE.interaction.boundary }),
+    });
 
+  pi.events.on(PLAN_MODE_CHANNEL, (state: unknown) => {
+    planning =
+      typeof state === "object" &&
+      state !== null &&
+      (state as PlanModeState).planning === true;
+    syncInteractionTools();
+  });
   pi.events.on(OPENPI_SETUP_EPISODE_CHANNEL, (state: unknown) => {
     setupActive =
       typeof state === "object" &&
@@ -380,6 +390,7 @@ export default function askUser(pi: ExtensionAPI) {
     syncInteractionTools();
   });
   pi.on("session_shutdown", () => {
+    planning = false;
     setupActive = false;
     syncInteractionTools();
   });

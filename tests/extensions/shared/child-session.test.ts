@@ -93,7 +93,7 @@ test("effective child allowlists never advertise parent-only tools", () => {
       "context_pivot",
       "openpi_load_tools",
     ]),
-    ["read", "grep", "find"],
+    ["read", "grep", "find", "git_show", "git_diff", "git_log"],
   );
   assert.equal(effectiveChildToolAllowlist(undefined), undefined);
   assert.deepEqual(childToolPolicy(["read", "agent", "subagent_spawn"]), {
@@ -419,7 +419,11 @@ test("child binding restores only requested child-safe package tools after paren
   });
 });
 
-test("retired git-read and plan_ready names in child allowlists drop cleanly without failing preflight", async () => {
+test("real git-read tools stay active in children despite the plan boundary", async () => {
+  // git-read's session_start reconcile disables its tools outside plan mode.
+  // A child never arms plan mode, so the child allowlist — not the boundary —
+  // must be authoritative: preflight and activation happen after extension
+  // startup, restoring the child-safe git tools the reconcile just disabled.
   await withTempDir(async (directory) => {
     const cwd = path.join(directory, "project");
     const agentDir = path.join(directory, "agent");
@@ -450,6 +454,8 @@ test("retired git-read and plan_ready names in child allowlists drop cleanly wit
       return session;
     };
 
+    // Explorer-style allowlist including retired names; preflight must not
+    // fail on them and the git tools must be active after binding.
     const explicit = await create([
       "read",
       "grep",
@@ -458,21 +464,19 @@ test("retired git-read and plan_ready names in child allowlists drop cleanly wit
       "git_show",
       "git_diff",
       "git_log",
-      "plan_ready",
       "fd",
       "rg",
     ]);
-    for (const name of ["read", "grep", "find", "ls"]) {
+    for (const name of ["git_show", "git_diff", "git_log"]) {
       assert.equal(explicit.getActiveToolNames().includes(name), true, name);
     }
-    for (const retired of ["git_show", "git_diff", "git_log", "plan_ready"]) {
-      assert.equal(
-        explicit.getActiveToolNames().includes(retired),
-        false,
-        retired,
-      );
-    }
     await shutdownAndDisposeChildSession(explicit);
+
+    const defaults = await create();
+    for (const name of ["git_show", "git_diff", "git_log"]) {
+      assert.equal(defaults.getActiveToolNames().includes(name), true, name);
+    }
+    await shutdownAndDisposeChildSession(defaults);
   });
 });
 
@@ -662,7 +666,17 @@ test("child resources remove only verified parent-only OpenPI extensions", async
     assert.equal(
       extensions.some((extension) => extension.tools.has("plan_ready")),
       false,
-      "retired plan_ready tool should never exist in the child runtime",
+      "parent-only OpenPI extension should not reach the child runtime",
+    );
+    assert.equal(
+      extensions.some((extension) => extension.tools.has("git_diff")),
+      true,
+      "child-safe OpenPI git-read extension should remain",
+    );
+    assert.equal(
+      extensions.some((extension) => extension.tools.has("git_show")),
+      true,
+      "child-safe OpenPI git-read extension should remain",
     );
     assert.equal(
       extensions.some((extension) => extension.tools.has("subagent_spawn")),
@@ -2274,7 +2288,18 @@ test("child delegation inherits active tools and custom restrictions only narrow
 });
 
 test("role lists derive read-only search tools within the parent's read authority", () => {
-  const names = ["read", "bash", "edit", "write", "grep", "find", "ls"];
+  const names = [
+    "read",
+    "bash",
+    "edit",
+    "write",
+    "grep",
+    "find",
+    "ls",
+    "git_show",
+    "git_diff",
+    "git_log",
+  ];
   const options = {
     cwd: process.cwd(),
     availableTools: names.map((name) => ({
@@ -2283,7 +2308,15 @@ test("role lists derive read-only search tools within the parent's read authorit
     })),
   };
   const parent = ["read", "bash", "edit", "write"];
-  const role = ["read", "grep", "find", "ls"];
+  const role = [
+    "read",
+    "grep",
+    "find",
+    "ls",
+    "git_show",
+    "git_diff",
+    "git_log",
+  ];
   // Parent-active names keep parent order; derived names append in role order.
   assert.deepEqual(
     inheritedChildToolAllowlist(parent, role, options).tools,

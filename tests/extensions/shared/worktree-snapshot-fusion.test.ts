@@ -37,6 +37,7 @@ test("createSnapshotWorktree captures MM + untracked state with zero parent inde
   );
   try {
     git(repo, ["init", "-q"]);
+    git(repo, ["config", "core.autocrlf", "false"]);
     git(repo, ["config", "user.email", "test@openpi.local"]);
     git(repo, ["config", "user.name", "OpenPI Test"]);
 
@@ -320,6 +321,7 @@ test("hardened handoff v2: zero .env git-object leak, >75KiB multi-page chunked 
   );
   try {
     git(repo, ["init", "-q"]);
+    git(repo, ["config", "core.autocrlf", "false"]);
     git(repo, ["config", "user.email", "test@openpi.local"]);
     git(repo, ["config", "user.name", "OpenPI Test"]);
     // Adversarial git config: diff.noprefix=true!
@@ -329,8 +331,10 @@ test("hardened handoff v2: zero .env git-object leak, >75KiB multi-page chunked 
     git(repo, ["add", "base.txt"]);
     git(repo, ["commit", "-qm", "init"]);
 
-    // Dirty untracked pathspec-magic filename in parent workspace!
-    fs.writeFileSync(path.join(repo, ":(bad)magic.txt"), "magic-ok\n", "utf8");
+    // NTFS forbids colons. Keep a literal glob path on Windows.
+    const magicPath =
+      process.platform === "win32" ? "[bad]magic.txt" : ":(bad)magic.txt";
+    fs.writeFileSync(path.join(repo, magicPath), "magic-ok\n", "utf8");
     const snap = await createSnapshotWorktree({
       cwd: repo,
       label: "hardened",
@@ -340,7 +344,7 @@ test("hardened handoff v2: zero .env git-object leak, >75KiB multi-page chunked 
     assert.equal(snap.ok, true);
     if (!snap.ok) return;
     assert.equal(
-      fs.readFileSync(path.join(snap.worktree.path, ":(bad)magic.txt"), "utf8"),
+      fs.readFileSync(path.join(snap.worktree.path, magicPath), "utf8"),
       "magic-ok\n",
     );
 
@@ -486,7 +490,11 @@ test("hardened handoff v2: zero .env git-object leak, >75KiB multi-page chunked 
       path.join(os.tmpdir(), "openpi-outside-"),
     );
     try {
-      fs.symlinkSync(outsideDir, path.join(repo, "symdir"));
+      fs.symlinkSync(
+        outsideDir,
+        path.join(repo, "symdir"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
       const maliciousPatch = [
         "diff --git a/symdir/pwn.txt b/symdir/pwn.txt",
         "new file mode 100644",
@@ -512,7 +520,10 @@ test("hardened handoff v2: zero .env git-object leak, >75KiB multi-page chunked 
   }
 });
 
-test("failed working-tree apply preserves concurrent external edits instead of rolling them back", async () => {
+test("failed working-tree apply preserves concurrent external edits instead of rolling them back", {
+  skip:
+    process.platform === "win32" && "POSIX shell shim cannot intercept git.exe",
+}, async () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-rollback-race-"));
   const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-git-shim-"));
   const realGit = execFileSync("sh", ["-c", "command -v git"], {
@@ -521,6 +532,7 @@ test("failed working-tree apply preserves concurrent external edits instead of r
   const originalPath = process.env.PATH;
   try {
     git(repo, ["init", "-q"]);
+    git(repo, ["config", "core.autocrlf", "false"]);
     git(repo, ["config", "user.email", "test@openpi.local"]);
     git(repo, ["config", "user.name", "OpenPI Test"]);
     fs.writeFileSync(path.join(repo, "a.txt"), "a-original\n", "utf8");

@@ -50,6 +50,8 @@ const extensionPath = (name: string) =>
 const OPENPI_EXTENSION_PATHS = [
   "ask-user",
   "browser",
+  "git-read",
+  "plan-mode",
   "setup",
   "subagents",
   "workflows",
@@ -297,6 +299,77 @@ test("frozen surface: /openpi-setup episode is a user boundary that adds setup t
       assert.ok(setupWireNames.has(name), `setup request must include ${name}`);
     }
 
+    assert.deepEqual(session.getActiveToolNames(), baseline);
+
+    await session.prompt("one more ordinary turn");
+    await session.waitForIdle();
+    const lastRequest = requests.at(-1)!;
+    assert.equal(lastRequest.tools, baselineTools);
+    assert.equal(lastRequest.systemPrompt, baselinePrompt);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("frozen surface: /plan is a user boundary that adds exactly the plan tools", {
+  timeout: 60_000,
+}, async () => {
+  const fixture = await createFrozenFixture({
+    responses: [
+      () => fauxAssistantMessage("Baseline answer."),
+      () => fauxAssistantMessage("Investigating read-only."),
+      () => fauxAssistantMessage("Back to normal."),
+    ],
+  });
+  const { session, requests } = fixture;
+  try {
+    await session.bindExtensions({ mode: "print" });
+    const baseline = session.getActiveToolNames();
+
+    await session.prompt("hello");
+    await session.waitForIdle();
+    assert.deepEqual(session.getActiveToolNames(), baseline);
+    assert.equal(requests.length, 1);
+    const baselineTools = requests[0]!.tools;
+    const baselinePrompt = requests[0]!.systemPrompt;
+
+    // Entering plan mode is the user boundary: exactly the plan-episode tools
+    // are added, and the wire request reflects the new surface exactly once.
+    await session.prompt("/plan investigate the login flow");
+    await session.waitForIdle();
+
+    const planTools = new Set([
+      ...OPENPI_TOOL_SURFACE.gitRead.boundary,
+      ...OPENPI_TOOL_SURFACE.plan.boundary,
+      ...OPENPI_TOOL_SURFACE.interaction.boundary,
+    ]);
+    const duringPlan = session.getActiveToolNames();
+    const added = duringPlan.filter((name) => !baseline.includes(name));
+    assert.deepEqual(
+      [...added].sort(),
+      [...planTools].sort(),
+      "plan entry must add exactly git_*, plan_ready, ask_user, human_handoff",
+    );
+    const removed = baseline.filter((name) => !duringPlan.includes(name));
+    assert.deepEqual(removed, [], "plan entry must not remove tools");
+
+    const planRequest = requests.at(-1)!;
+    assert.notEqual(planRequest.tools, baselineTools);
+    const planWireNames = new Set(
+      (JSON.parse(planRequest.tools) as Array<{ name: string }>).map(
+        (tool) => tool.name,
+      ),
+    );
+    // Older hosts send changed tool declarations separately from prompt text.
+    // The model-visible set must still match the exact native active surface.
+    assert.deepEqual([...planWireNames].sort(), [...duringPlan].sort());
+    for (const name of planTools) {
+      assert.ok(planWireNames.has(name), `plan request must include ${name}`);
+    }
+
+    // Leaving plan mode restores the exact original surface.
+    await session.prompt("/plan off");
+    await session.waitForIdle();
     assert.deepEqual(session.getActiveToolNames(), baseline);
 
     await session.prompt("one more ordinary turn");

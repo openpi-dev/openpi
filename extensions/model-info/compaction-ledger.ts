@@ -114,7 +114,7 @@ function normalizeRelPath(rawPath: string, cwd?: string) {
   if (!trimmed) return "";
   if (!cwd) return trimmed;
   const abs = path.resolve(cwd, trimmed);
-  const rel = path.relative(cwd, abs);
+  const rel = path.relative(cwd, abs).split(path.sep).join("/");
   if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
     return rel || ".";
   }

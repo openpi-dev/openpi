@@ -676,7 +676,11 @@ export function classifySourceSyntax(
           return { kind: "valid" };
         } catch (txErr) {
           const txCode = (txErr as { code?: string }).code;
-          if (txCode === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") {
+          // Node 26 accepts only strip mode and rejects the transform option.
+          if (
+            txCode === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX" ||
+            txCode === "ERR_INVALID_ARG_VALUE"
+          ) {
             return parseWithJiti(text, sourceUrl, { ts: true, jsx: false });
           }
           if (txCode !== "ERR_INVALID_TYPESCRIPT_SYNTAX") {
