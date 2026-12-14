@@ -649,7 +649,7 @@
 
 .workbar-panel[data-split="true"] .workbar-pane > .workbar-tabbar {
   gap: 2px;
-  padding: 5px 6px;
+  padding: 5px 2px;
 }
 
 .workbar-panel[data-split="true"] .workbar-tabs {
