@@ -86,7 +86,9 @@ async function fixture(
   }
 }
 
-describe("worktree handoff", { concurrency: 4 }, () => {
+describe("worktree handoff", {
+  concurrency: process.env.CI || process.platform === "win32" ? 1 : 4,
+}, () => {
   test("handoff captures tracked binary patch plus untracked and ignored inventories", async () => {
     await fixture(async ({ repo, runDir, worktree }) => {
       fs.writeFileSync(path.join(worktree.worktree.path, "a.txt"), "changed\n");

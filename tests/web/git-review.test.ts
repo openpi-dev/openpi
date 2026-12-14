@@ -69,7 +69,9 @@ async function repository() {
   return root;
 }
 
-describe("git review", { concurrency: 4 }, () => {
+describe("git review", {
+  concurrency: process.env.CI || process.platform === "win32" ? 1 : 4,
+}, () => {
   test("Git review combines branch, staged, unstaged, and untracked changes", async () => {
     const root = await repository();
     await git(root, "checkout", "-b", "feature/review");

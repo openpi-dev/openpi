@@ -142,7 +142,9 @@ function replayKey(cwd: string, resourcePath: string, projectTrusted = true) {
   return agentCallKey("inspect", { execution: { replayIdentity: identity } });
 }
 
-describe("workflow replay safety", { concurrency: 4 }, () => {
+describe("workflow replay safety", {
+  concurrency: process.env.CI || process.platform === "win32" ? 1 : 4,
+}, () => {
   test("only provably read-only agent calls are replay-safe", () => {
     assert.equal(
       isReplaySafeAgentCall({

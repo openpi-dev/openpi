@@ -188,7 +188,9 @@ describe("worktree lifecycle", () => {
     return dir;
   }
 
-  describe("isolated worktree operations", { concurrency: 4 }, () => {
+  describe("isolated worktree operations", {
+    concurrency: process.env.CI || process.platform === "win32" ? 1 : 4,
+  }, () => {
     test("creates an isolated checkout that the parent status ignores", async (t) => {
       const repo = makeRepo(t);
       const result = await createWorktree({

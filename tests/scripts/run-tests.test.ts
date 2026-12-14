@@ -105,7 +105,9 @@ function fixture() {
   };
 }
 
-describe("run-tests runner", { concurrency: 4 }, () => {
+describe("run-tests runner", {
+  concurrency: process.env.CI || process.platform === "win32" ? 1 : 4,
+}, () => {
   test("split suite commands together cover the unchanged default command", () => {
     const runner = fixture();
     try {

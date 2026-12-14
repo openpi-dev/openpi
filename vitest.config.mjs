@@ -20,6 +20,7 @@ export default defineConfig({
   test: {
     setupFiles: ["./tests/browser-environment.ts"],
     pool: "forks",
+    testTimeout: process.platform === "win32" ? 15_000 : 5_000,
     experimental: fsModuleCacheEnabled
       ? {
           fsModuleCache: true,

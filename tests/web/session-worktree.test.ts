@@ -278,7 +278,9 @@ test("forks source HEAD detached and copies final tracked, untracked, binary, ex
   assert.match(cleanup.reason ?? "", /changes made after creation/);
 });
 
-describe("isolated session worktree operations", { concurrency: 4 }, () => {
+describe("isolated session worktree operations", {
+  concurrency: process.env.CI || process.platform === "win32" ? 1 : 4,
+}, () => {
   test("copies ignored regular AGENTS.override files and Git-parsed .worktreeinclude selections only", async (t) => {
     const { repo } = fixture(t);
     fs.writeFileSync(

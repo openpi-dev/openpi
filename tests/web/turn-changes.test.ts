@@ -163,7 +163,9 @@ function changes(manager: SessionManager) {
     );
 }
 
-describe("turn changes", { concurrency: 4 }, () => {
+describe("turn changes", {
+  concurrency: process.env.CI || process.platform === "win32" ? 1 : 4,
+}, () => {
   test("recorder finalizes each user prompt before a queued follow-up and survives reload", async () => {
     const root = await repository();
     await writeFile(join(root, "file.txt"), "preexisting\n");

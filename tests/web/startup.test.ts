@@ -52,7 +52,9 @@ test("browser launch accepts cancellation", async () => {
   );
 });
 
-describe("stalled browser opener startup", { concurrency: true }, () => {
+describe("stalled browser opener startup", {
+  concurrency: process.env.CI || process.platform === "win32" ? 1 : 2,
+}, () => {
   for (const outcome of ["timeout", "cancel"] as const) {
     test(`CLI serves before a stalled browser opener finishes: ${outcome}`, {
       skip: !unix,

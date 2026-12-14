@@ -106,7 +106,9 @@ function waitForManagerStatus(
 const isSettledStatus = (status: SubagentStatus | undefined) =>
   status === "done" || status === "error";
 
-describe("subagent manager", { concurrency: 4 }, () => {
+describe("subagent manager", {
+  concurrency: process.env.CI || process.platform === "win32" ? 1 : 4,
+}, () => {
   test("direct transcript eviction releases completed native tool payloads", async () => {
     const ledger = new AgentToolRenderLedger();
     const events: SubagentEvent[] = [{ _tag: "RunStarted" }];

@@ -55,7 +55,9 @@ async function runWithTimeout(
   }
 }
 
-describe("workflow sandbox", { concurrency: 4 }, () => {
+describe("workflow sandbox", {
+  concurrency: process.env.CI || process.platform === "win32" ? 1 : 4,
+}, () => {
   test("a slow sandbox start is outside the synchronous execution deadline", async () => {
     const started = Date.now();
     assert.equal(await run("return 1;", { startDelayMs: 1_500 }), 1);

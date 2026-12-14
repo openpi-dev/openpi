@@ -367,7 +367,7 @@ test("an update patches the document as it is on disk, not as it was read", asyn
 });
 
 describe("setup lock subprocess recovery and concurrency", {
-  concurrency: true,
+  concurrency: process.env.CI || process.platform === "win32" ? 1 : 2,
 }, () => {
   test("concurrent Pi processes preserve every read-modify-write update", async () => {
     const scenarioAgentDir = mkdtempSync(
