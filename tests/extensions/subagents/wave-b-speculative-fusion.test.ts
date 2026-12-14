@@ -1174,3 +1174,98 @@ test("wave R: baseline trial evidence extracts metrics verbatim, round-trips tre
     /baseline \(unpatched parent\): passed · exit=0 · 100ms\n\s+p99_ms=18\n- candidate sa-1 \(gen 1\): passed · exit=0 · 100ms\n\s+p99_ms=9/,
   );
 });
+
+test("wave S: passing trials that rewrote tracked candidate files or lack exit evidence keep their record but transfer no apply verification credit", async () => {
+  const {
+    resolveVerifiedTrialForApply,
+    restoreTrialRecordsFromBranch,
+    summarizeTrialSideEffects,
+    trialCreditBlocker,
+    TRIAL_EVIDENCE_ENTRY_TYPE,
+  } = await import("../../../extensions/subagents/src/trial-evidence.ts");
+
+  // Tracked modifications/deletions count against credit; untracked build output does not.
+  const summary = summarizeTrialSideEffects(
+    " M src/math.mjs\n D src/old.mjs\n?? coverage/out.json\n",
+  );
+  assert.deepEqual(summary.sideEffects, [
+    "src/math.mjs",
+    "src/old.mjs",
+    "coverage/out.json",
+  ]);
+  assert.equal(summary.trackedSideEffectCount, 2);
+  assert.equal(
+    summarizeTrialSideEffects("?? .cache/x\n").trackedSideEffectCount,
+    0,
+  );
+  assert.deepEqual(summarizeTrialSideEffects(""), {
+    sideEffects: [],
+    trackedSideEffectCount: 0,
+  });
+
+  const passing = {
+    subagentId: "sa-1",
+    generation: 1,
+    command: "bun test",
+    status: "passed",
+    durationMs: 100,
+    counts: { passed: 3, failed: 0, skipped: 0 },
+    failingCases: [],
+    touchedFileCount: 1,
+    recordedAt: 1,
+  };
+  const entry = (data: object) => ({
+    type: "custom",
+    customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+    data: { ...passing, ...data },
+  });
+  const records = new Map();
+  restoreTrialRecordsFromBranch(
+    [
+      entry({
+        receipt: "r-clean",
+        exitCode: 0,
+        sideEffectCount: 1,
+        trackedSideEffectCount: 0,
+      }),
+      entry({
+        receipt: "r-mutated",
+        exitCode: 0,
+        sideEffectCount: 2,
+        trackedSideEffectCount: 1,
+      }),
+      entry({ receipt: "r-no-exit", sideEffectCount: 0 }),
+      entry({ receipt: "r-legacy-side", exitCode: 0, sideEffectCount: 1 }),
+      entry({
+        receipt: "r-unverified",
+        exitCode: 0,
+        sideEffectCount: 0,
+        trackedSideEffectCount: 0,
+        sideEffectsUnverified: true,
+      }),
+    ],
+    records,
+  );
+  const credit = (expect: string) =>
+    resolveVerifiedTrialForApply(records, { dryRun: false, expect })?.receipt;
+
+  assert.equal(credit("r-clean"), "r-clean");
+  assert.equal(credit("r-mutated"), undefined);
+  assert.equal(credit("r-no-exit"), undefined);
+  assert.equal(credit("r-legacy-side"), undefined);
+  assert.equal(credit("r-unverified"), undefined);
+
+  // The trial records themselves stay visible with their passing status.
+  assert.equal(records.get("r-mutated")?.status, "passed");
+  assert.equal(records.get("r-mutated")?.trackedSideEffectCount, 1);
+  assert.equal(records.get("r-unverified")?.sideEffectsUnverified, true);
+  assert.match(
+    trialCreditBlocker(records.get("r-mutated")) ?? "",
+    /modified 1 tracked candidate file/,
+  );
+  assert.match(
+    trialCreditBlocker(records.get("r-no-exit")) ?? "",
+    /exit=unknown/,
+  );
+  assert.equal(trialCreditBlocker(records.get("r-clean")), undefined);
+});

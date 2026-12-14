@@ -173,7 +173,9 @@ import {
   restoreTrialRecordsFromBranch,
   TRIAL_EVIDENCE_ENTRY_TYPE,
   TRIAL_METRIC_LINE_RE,
+  summarizeTrialSideEffects,
   type TrialVerificationRecord,
+  trialCreditBlocker,
 } from "./src/trial-evidence.ts";
 import {
   buildRoleDirectory,
@@ -1920,6 +1922,10 @@ export default function (
           let cmdIsError = false;
           let durationMs = 0;
           let sideEffects: string[] = [];
+          // Tracked candidate files the command itself rewrote: the run then verified a
+          // different tree than the one apply would land, so it earns no verification credit.
+          let trackedSideEffectCount = 0;
+          let sideEffectsUnverified = false;
           let cleanupWarning: string | undefined;
 
           try {
@@ -1998,13 +2004,11 @@ export default function (
               checkedOut.worktreePath,
               { timeoutMs: 2_000 },
             );
-            if (sideStatus.code === 0 && sideStatus.stdout.trim()) {
-              sideEffects = sideStatus.stdout
-                .trim()
-                .split("\n")
-                .map((l) => l.slice(3).trim())
-                .filter(Boolean)
-                .slice(0, 12);
+            if (sideStatus.code !== 0) {
+              sideEffectsUnverified = true;
+            } else {
+              ({ sideEffects, trackedSideEffectCount } =
+                summarizeTrialSideEffects(sideStatus.stdout));
             }
           } finally {
             if (quiescent) {
@@ -2025,6 +2029,8 @@ export default function (
             cmdOutputText,
             durationMs,
             sideEffects,
+            trackedSideEffectCount,
+            sideEffectsUnverified,
             cleanupWarning,
           };
         };
@@ -2344,6 +2350,10 @@ export default function (
           failingCases: verifiedEvidence?.failingCases.slice(0, 3) ?? [],
           touchedFileCount: prep.touchedPaths.length,
           sideEffectCount: sideEffects.length,
+          trackedSideEffectCount: run.trackedSideEffectCount,
+          ...(run.sideEffectsUnverified
+            ? { sideEffectsUnverified: true as const }
+            : {}),
           recordedAt: Date.now(),
           baseTreeSha: prep.baseTreeSha,
           metrics,
@@ -2554,9 +2564,19 @@ export default function (
         const casCountNote = verifiedTrialRecord?.counts
           ? `, ${verifiedTrialRecord.counts.passed} passed/${verifiedTrialRecord.counts.failed} failed`
           : "";
+        const expectedTrial =
+          !verifiedTrialRecord && !applied.dryRun && params.expect
+            ? trialRecordByReceipt.get(params.expect.trim())
+            : undefined;
+        const withheldReason =
+          expectedTrial?.status === "passed"
+            ? trialCreditBlocker(expectedTrial)
+            : undefined;
         const casNote = verifiedTrialCommand
           ? ` (CAS-verified in trial via \`${verifiedTrialCommand}\`${casCountNote}, ${verifiedTrialRecord!.durationMs}ms)`
-          : "";
+          : withheldReason
+            ? ` (trial verification credit withheld: ${withheldReason}; re-verify)`
+            : "";
         return {
           content: [
             {

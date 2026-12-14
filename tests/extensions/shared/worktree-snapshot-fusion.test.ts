@@ -511,3 +511,94 @@ test("hardened handoff v2: zero .env git-object leak, >75KiB multi-page chunked 
     fs.rmSync(artifactRoot, { recursive: true, force: true });
   }
 });
+
+test("failed working-tree apply preserves concurrent external edits instead of rolling them back", async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-rollback-race-"));
+  const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-git-shim-"));
+  const realGit = execFileSync("sh", ["-c", "command -v git"], {
+    encoding: "utf8",
+  }).trim();
+  const originalPath = process.env.PATH;
+  try {
+    git(repo, ["init", "-q"]);
+    git(repo, ["config", "user.email", "test@openpi.local"]);
+    git(repo, ["config", "user.name", "OpenPI Test"]);
+    fs.writeFileSync(path.join(repo, "a.txt"), "a-original\n", "utf8");
+    fs.writeFileSync(path.join(repo, "b.txt"), "b-original\n", "utf8");
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-qm", "initial"]);
+    const patchText = [
+      "diff --git a/a.txt b/a.txt",
+      "--- a/a.txt",
+      "+++ b/a.txt",
+      "@@ -1 +1 @@",
+      "-a-original",
+      "+a-from-patch",
+      "diff --git a/b.txt b/b.txt",
+      "--- a/b.txt",
+      "+++ b/b.txt",
+      "@@ -1 +1 @@",
+      "-b-original",
+      "+b-from-patch",
+      "diff --git a/new.txt b/new.txt",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/new.txt",
+      "@@ -0,0 +1 @@",
+      "+new-from-patch",
+      "",
+    ].join("\n");
+
+    // An external writer lands between the clean index-only preflight and the
+    // working-tree apply: it edits a.txt and creates new.txt itself.
+    const shim = path.join(shimDir, "git");
+    fs.writeFileSync(
+      shim,
+      [
+        "#!/bin/sh",
+        'case " $* " in',
+        '  *" --cached "*) ;;',
+        `  *" apply "*"--3way"*) printf 'a-external-user-edit\\n' > a.txt; printf 'new-external-user-file\\n' > new.txt ;;`,
+        "esac",
+        `exec "${realGit}" "$@"`,
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    process.env.PATH = `${shimDir}${path.delimiter}${originalPath ?? ""}`;
+
+    const result = await applyWorkspaceHandoff({
+      patchText,
+      targetCwd: repo,
+    });
+    process.env.PATH = originalPath;
+
+    assert.equal(result.ok, false);
+    assert.ok(!result.ok);
+    assert.deepEqual([...(result.preservedPaths ?? [])].sort(), [
+      "a.txt",
+      "new.txt",
+    ]);
+    assert.match(result.reason, /rollback incomplete: preserved/);
+    assert.match(result.reason, /a\.txt/);
+    assert.match(result.reason, /new\.txt/);
+    // External work survives the failed apply's rollback byte-for-byte.
+    assert.equal(
+      fs.readFileSync(path.join(repo, "a.txt"), "utf8"),
+      "a-external-user-edit\n",
+    );
+    assert.equal(
+      fs.readFileSync(path.join(repo, "new.txt"), "utf8"),
+      "new-external-user-file\n",
+    );
+    // The untouched path stays at its preimage.
+    assert.equal(
+      fs.readFileSync(path.join(repo, "b.txt"), "utf8"),
+      "b-original\n",
+    );
+  } finally {
+    process.env.PATH = originalPath;
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(shimDir, { recursive: true, force: true });
+  }
+});

@@ -451,6 +451,11 @@ export function buildCompactionLedger(options: {
         ).nestedCalls;
         if (nestedCalls && Array.isArray(nestedCalls.calls)) {
           const isComplete = nestedCalls.complete !== false;
+          // A truncated nested log may have dropped mutations (edit/write/agent.apply), so a
+          // prior check can no longer be proven fresh.
+          if (!isComplete && lastVerification) {
+            lastVerification = { ...lastVerification, nestedIncomplete: true };
+          }
           for (const nested of nestedCalls.calls) {
             if (!nested || typeof nested.name !== "string") continue;
             stepCounter += 1;
@@ -471,6 +476,33 @@ export function buildCompactionLedger(options: {
                 }
               } else {
                 recordMutatedPath(`(codemode ${nested.name})`, callTurn);
+              }
+            } else if (
+              nested.name === "agent" &&
+              nArgs.op === "apply" &&
+              nArgs.dry_run !== true &&
+              (nArgs.target === undefined || nArgs.target === "parent") &&
+              // `unfinished` may have mutated the workspace before it was cut off.
+              (nested.status === "ok" || nested.status === "unfinished")
+            ) {
+              // Nested records carry no `details.touchedPaths`; requested `paths` bound the
+              // write set, otherwise assume a workspace-wide handoff mutation.
+              const requested = Array.isArray(nArgs.paths)
+                ? nArgs.paths.filter(
+                    (p): p is string => typeof p === "string" && p.length > 0,
+                  )
+                : [];
+              if (isSuppressed) {
+                recordMutatedPath("[redacted]", callTurn);
+              } else if (requested.length > 0) {
+                for (const p of requested) {
+                  const norm = normalizeRelPath(p, cwd);
+                  if (isCodeOrConfigPath(norm)) {
+                    recordMutatedPath(norm, callTurn);
+                  }
+                }
+              } else {
+                recordMutatedPath("(codemode agent apply)", callTurn);
               }
             } else if (
               (nested.name === "bash" || nested.name === "powershell") &&

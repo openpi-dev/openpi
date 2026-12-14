@@ -1155,6 +1155,8 @@ export type ApplyHandoffResult =
       readonly conflicts?: string;
       readonly stale?: boolean;
       readonly touchedPaths?: readonly string[];
+      /** Paths a failed apply's rollback left untouched because an external writer changed them. */
+      readonly preservedPaths?: readonly string[];
     };
 
 /**
@@ -1670,6 +1672,166 @@ export async function prepareCounterfactualTrial(options: {
   });
 }
 
+type RollbackDiskState =
+  | { readonly kind: "absent" }
+  | { readonly kind: "symlink"; readonly target: string }
+  | { readonly kind: "file"; readonly data: Buffer; readonly mode: number }
+  | { readonly kind: "other" };
+
+function readRollbackDiskState(abs: string): RollbackDiskState {
+  const st = fs.lstatSync(abs, { throwIfNoEntry: false });
+  if (!st) return { kind: "absent" };
+  if (st.isSymbolicLink()) {
+    return { kind: "symlink", target: fs.readlinkSync(abs) };
+  }
+  if (st.isFile()) {
+    return { kind: "file", data: fs.readFileSync(abs), mode: st.mode & 0o777 };
+  }
+  return { kind: "other" };
+}
+
+function sameRollbackDiskState(a: RollbackDiskState, b: RollbackDiskState) {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "symlink" && b.kind === "symlink") {
+    return a.target === b.target;
+  }
+  if (a.kind === "file" && b.kind === "file") return a.data.equals(b.data);
+  return true;
+}
+
+/**
+ * Recomputes (index-only) the blob each touched path would hold after this
+ * patch applied cleanly. `undefined` means the expected result is unknown, so
+ * no changed path can be proven to be ours.
+ */
+async function expectedAppliedEntries(options: {
+  readonly targetRoot: string;
+  readonly preApplyIndexPath: string;
+  readonly patchPath: string;
+  readonly paths: readonly string[];
+}) {
+  const env = {
+    ...process.env,
+    GIT_INDEX_FILE: options.preApplyIndexPath,
+    GIT_LITERAL_PATHSPECS: "1",
+  };
+  const applied = await runGitWithEnv(
+    ["apply", "-p1", "--cached", "--3way", options.patchPath],
+    options.targetRoot,
+    { env },
+  );
+  if (applied.code !== 0) return undefined;
+  const listed = await runGitWithEnv(
+    ["ls-files", "-s", "-z", "--", ...options.paths],
+    options.targetRoot,
+    { env },
+  );
+  if (listed.code !== 0) return undefined;
+  const entries = new Map<
+    string,
+    { readonly oid: string; readonly stage: string }
+  >();
+  for (const record of listed.stdout.split("\0")) {
+    const tab = record.indexOf("\t");
+    if (tab < 0) continue;
+    const [, oid = "", stage = ""] = record.slice(0, tab).split(" ");
+    entries.set(record.slice(tab + 1), { oid, stage });
+  }
+  return entries;
+}
+
+async function hashRollbackDiskState(
+  targetRoot: string,
+  rel: string,
+  state: RollbackDiskState,
+) {
+  if (state.kind === "file") {
+    const res = await runGitWithEnv(
+      ["hash-object", "--stdin-paths"],
+      targetRoot,
+      { input: `${rel}\n` },
+    );
+    return res.code === 0 ? firstLine(res.stdout) : undefined;
+  }
+  if (state.kind === "symlink") {
+    const res = await runGitWithEnv(["hash-object", "--stdin"], targetRoot, {
+      input: state.target,
+    });
+    return res.code === 0 ? firstLine(res.stdout) : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Rolls back a failed working-tree apply WITHOUT clobbering concurrent external
+ * edits: a path is restored only when it still holds its preimage (no-op) or
+ * exactly the content this patch would have produced. Anything else (an
+ * external write, conflict markers merged over external content, unknown
+ * expected result) is preserved and reported.
+ */
+async function rollbackOwnedPaths(options: {
+  readonly targetRoot: string;
+  readonly preimages: ReadonlyMap<string, RollbackDiskState>;
+  readonly preApplyIndexPath: string;
+  readonly patchPath: string;
+}) {
+  const preserved: string[] = [];
+  const failed: string[] = [];
+  const changed: [string, RollbackDiskState, RollbackDiskState][] = [];
+  for (const [rel, pre] of options.preimages) {
+    const current = readRollbackDiskState(
+      path.resolve(options.targetRoot, rel),
+    );
+    if (!sameRollbackDiskState(current, pre)) changed.push([rel, pre, current]);
+  }
+  if (changed.length === 0) return { preserved, failed };
+  const expected = await expectedAppliedEntries({
+    targetRoot: options.targetRoot,
+    preApplyIndexPath: options.preApplyIndexPath,
+    patchPath: options.patchPath,
+    paths: changed.map(([rel]) => rel),
+  });
+  for (const [rel, pre, current] of changed) {
+    const abs = path.resolve(options.targetRoot, rel);
+    let owned = false;
+    if (expected) {
+      const entry = expected.get(rel);
+      if (!entry) {
+        owned = current.kind === "absent";
+      } else if (entry.stage === "0") {
+        const oid = await hashRollbackDiskState(
+          options.targetRoot,
+          rel,
+          current,
+        );
+        owned = oid !== undefined && oid === entry.oid;
+      }
+    }
+    // Re-read right before mutating so a write that landed during hashing is not destroyed.
+    if (!owned || !sameRollbackDiskState(readRollbackDiskState(abs), current)) {
+      preserved.push(rel);
+      continue;
+    }
+    try {
+      if (pre.kind === "absent") {
+        fs.rmSync(abs, { force: true });
+      } else if (pre.kind === "symlink") {
+        fs.rmSync(abs, { force: true });
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.symlinkSync(pre.target, abs);
+      } else if (pre.kind === "file") {
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, pre.data, { mode: pre.mode });
+      } else {
+        failed.push(rel);
+      }
+    } catch {
+      failed.push(rel);
+    }
+  }
+  return { preserved, failed };
+}
+
 export async function applyWorkspaceHandoff(options: {
   readonly patchText: string;
   readonly targetCwd: string;
@@ -1764,6 +1926,7 @@ export async function applyWorkspaceHandoff(options: {
     const tmpSeedIdx = path.join(scratchDir, `.tmp-apply-seed-${token}.idx`);
     const tmpDryIdx = path.join(scratchDir, `.tmp-apply-dry-${token}.idx`);
     const tmpPatchPath = path.join(scratchDir, `.tmp-apply-${token}.patch`);
+    const tmpPreApplyIdx = path.join(scratchDir, `.tmp-apply-pre-${token}.idx`);
 
     try {
       if (fs.existsSync(targetIndexPath)) {
@@ -1982,33 +2145,17 @@ export async function applyWorkspaceHandoff(options: {
       options.signal?.throwIfAborted();
 
       // Snapshot in-memory preimages so any unexpected Phase 2 failure rolls back cleanly.
-      const preimages = new Map<
-        string,
-        | { readonly kind: "absent" }
-        | { readonly kind: "symlink"; readonly target: string }
-        | {
-            readonly kind: "file";
-            readonly data: Buffer;
-            readonly mode: number;
-          }
-      >();
+      const preimages = new Map<string, RollbackDiskState>();
       for (const rel of filtered.touchedPaths) {
-        const abs = path.resolve(targetRoot, rel);
-        const st = fs.lstatSync(abs, { throwIfNoEntry: false });
-        if (st?.isSymbolicLink()) {
-          preimages.set(abs, {
-            kind: "symlink",
-            target: fs.readlinkSync(abs),
-          });
-        } else if (st?.isFile()) {
-          preimages.set(abs, {
-            kind: "file",
-            data: fs.readFileSync(abs),
-            mode: st.mode & 0o777,
-          });
-        } else if (!st) {
-          preimages.set(abs, { kind: "absent" });
-        }
+        preimages.set(
+          rel,
+          readRollbackDiskState(path.resolve(targetRoot, rel)),
+        );
+      }
+      // Keep the pre-apply seed index so a failed Phase 2 can recompute exactly
+      // which post-apply blobs this patch could have produced (rollback ownership).
+      if (fs.existsSync(tmpSeedIdx)) {
+        copyIndexPreservingMtime(tmpSeedIdx, tmpPreApplyIdx);
       }
 
       // Phase 2: Apply 3-way merge to target working tree using ephemeral seed index
@@ -2019,31 +2166,26 @@ export async function applyWorkspaceHandoff(options: {
         { env: seedEnv },
       );
       if (applied.code !== 0) {
-        let rollbackComplete = true;
-        for (const [abs, pre] of preimages) {
-          try {
-            if (pre.kind === "absent") {
-              fs.rmSync(abs, { force: true });
-            } else if (pre.kind === "symlink") {
-              fs.rmSync(abs, { force: true });
-              fs.mkdirSync(path.dirname(abs), { recursive: true });
-              fs.symlinkSync(pre.target, abs);
-            } else {
-              fs.mkdirSync(path.dirname(abs), { recursive: true });
-              fs.writeFileSync(abs, pre.data, { mode: pre.mode });
-            }
-          } catch {
-            rollbackComplete = false;
-          }
-        }
-        const rollbackStatus = rollbackComplete
-          ? "changes rolled back"
-          : "rollback incomplete due to concurrent external modification — check git status";
+        const rollback = await rollbackOwnedPaths({
+          targetRoot,
+          preimages,
+          preApplyIndexPath: tmpPreApplyIdx,
+          patchPath: tmpPatchPath,
+        });
+        const rollbackStatus =
+          rollback.preserved.length > 0
+            ? `rollback incomplete: preserved concurrently modified path(s) ${rollback.preserved.join(", ")} — on-disk content matches neither the preimage nor this patch's result, so it was left untouched; inspect with git status`
+            : rollback.failed.length > 0
+              ? `rollback incomplete: could not restore ${rollback.failed.join(", ")} — check git status`
+              : "changes rolled back";
         return {
           ok: false,
           reason: `git apply --3way failed unexpectedly after clean preflight (${rollbackStatus}).`,
           conflicts: (applied.stderr || applied.stdout).trim().slice(0, 2048),
           touchedPaths: filtered.touchedPaths,
+          ...(rollback.preserved.length > 0
+            ? { preservedPaths: rollback.preserved }
+            : {}),
         };
       }
 
@@ -2055,7 +2197,7 @@ export async function applyWorkspaceHandoff(options: {
         selectedHunks: filtered.selectedHunks,
       };
     } finally {
-      for (const p of [tmpSeedIdx, tmpDryIdx, tmpPatchPath]) {
+      for (const p of [tmpSeedIdx, tmpDryIdx, tmpPreApplyIdx, tmpPatchPath]) {
         try {
           fs.rmSync(p, { force: true });
         } catch {

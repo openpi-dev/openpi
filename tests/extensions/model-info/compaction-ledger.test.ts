@@ -402,3 +402,167 @@ test("buildCompactionLedger tracks agent apply mutations, strips inline env secr
   );
   assert.ok(ledger.xml.endsWith("</execution-ledger>"));
 });
+
+test("buildCompactionLedger invalidates a prior PASS after a nested codemode agent.apply and treats truncated nested logs as uncertain", async () => {
+  const { buildCompactionLedger } = await import(
+    "../../../extensions/model-info/compaction-ledger.ts"
+  );
+  const assistant = (id: string, name: string, args: object, ts: number) => ({
+    role: "assistant" as const,
+    content: [{ type: "toolCall" as const, id, name, arguments: { ...args } }],
+    api: "openai-responses",
+    provider: "openai",
+    model: "fixture",
+    usage: ZERO_USAGE,
+    stopReason: "toolUse" as const,
+    timestamp: ts,
+  });
+  const passingCheck = (manager: SessionManager, ts: number) => {
+    manager.appendMessage(
+      assistant("tc-test", "bash", { command: "bun test" }, ts),
+    );
+    manager.appendMessage({
+      role: "toolResult",
+      toolCallId: "tc-test",
+      toolName: "bash",
+      content: [{ type: "text", text: "12 pass\n0 fail" }],
+      details: { exitCode: 0 },
+      isError: false,
+      timestamp: ts + 1,
+    } as Parameters<typeof manager.appendMessage>[0]);
+  };
+  const codemodeResult = (
+    manager: SessionManager,
+    nestedCalls: object,
+    ts: number,
+  ) => {
+    manager.appendMessage(
+      assistant("tc-cm", "codemode", { code: "await tools.agent(...)" }, ts),
+    );
+    manager.appendMessage({
+      role: "toolResult",
+      toolCallId: "tc-cm",
+      toolName: "codemode",
+      content: [{ type: "text", text: "done" }],
+      nestedCalls,
+      isError: false,
+      timestamp: ts + 1,
+    } as Parameters<typeof manager.appendMessage>[0]);
+  };
+
+  // Baseline: the check alone is fresh.
+  const baseline = SessionManager.inMemory();
+  baseline.appendMessage({ role: "user", content: "go", timestamp: 1 });
+  passingCheck(baseline, 2);
+  assert.match(
+    buildCompactionLedger({ branch: baseline.getBranch(), cwd: "/repo" }).xml,
+    /last_verification: `bun test` -> PASS \[fresh\]/,
+  );
+
+  // Nested agent.apply with explicit paths records those paths and stales the PASS.
+  const withPaths = SessionManager.inMemory();
+  withPaths.appendMessage({ role: "user", content: "go", timestamp: 1 });
+  passingCheck(withPaths, 2);
+  codemodeResult(
+    withPaths,
+    {
+      complete: true,
+      calls: [
+        {
+          id: "tc-cm/1",
+          name: "agent",
+          status: "ok",
+          arguments: { op: "apply", id: "sa-1", paths: ["src/fused.ts"] },
+        },
+      ],
+    },
+    4,
+  );
+  const withPathsXml = buildCompactionLedger({
+    branch: withPaths.getBranch(),
+    cwd: "/repo",
+  }).xml;
+  assert.match(withPathsXml, /mutated_files: src\/fused\.ts/);
+  assert.match(withPathsXml, /PASS \[STALE \(files edited after this check/);
+  assert.doesNotMatch(withPathsXml, /PASS \[fresh\]/);
+
+  // Without paths the whole handoff is conservatively treated as a mutation.
+  const noPaths = SessionManager.inMemory();
+  noPaths.appendMessage({ role: "user", content: "go", timestamp: 1 });
+  passingCheck(noPaths, 2);
+  codemodeResult(
+    noPaths,
+    {
+      complete: true,
+      calls: [
+        {
+          id: "tc-cm/1",
+          name: "agent",
+          status: "ok",
+          arguments: { op: "apply", id: "sa-1" },
+        },
+      ],
+    },
+    4,
+  );
+  const noPathsXml = buildCompactionLedger({
+    branch: noPaths.getBranch(),
+    cwd: "/repo",
+  }).xml;
+  assert.match(noPathsXml, /mutated_files: \(codemode agent apply\)/);
+  assert.match(noPathsXml, /PASS \[STALE/);
+
+  // Dry-run and child-target applies do not mutate the parent workspace.
+  const dryRun = SessionManager.inMemory();
+  dryRun.appendMessage({ role: "user", content: "go", timestamp: 1 });
+  passingCheck(dryRun, 2);
+  codemodeResult(
+    dryRun,
+    {
+      complete: true,
+      calls: [
+        {
+          id: "tc-cm/1",
+          name: "agent",
+          status: "ok",
+          arguments: { op: "apply", id: "sa-1", dry_run: true },
+        },
+        {
+          id: "tc-cm/2",
+          name: "agent",
+          status: "ok",
+          arguments: { op: "apply", id: "sa-1", target: "sa-2" },
+        },
+      ],
+    },
+    4,
+  );
+  assert.match(
+    buildCompactionLedger({ branch: dryRun.getBranch(), cwd: "/repo" }).xml,
+    /PASS \[fresh\]/,
+  );
+
+  // A truncated nested log may have dropped an apply: never report fresh.
+  const truncated = SessionManager.inMemory();
+  truncated.appendMessage({ role: "user", content: "go", timestamp: 1 });
+  passingCheck(truncated, 2);
+  codemodeResult(
+    truncated,
+    {
+      complete: false,
+      calls: [
+        {
+          id: "tc-cm/1",
+          name: "read",
+          status: "ok",
+          arguments: { path: "README.md" },
+        },
+      ],
+    },
+    4,
+  );
+  assert.match(
+    buildCompactionLedger({ branch: truncated.getBranch(), cwd: "/repo" }).xml,
+    /PASS \[UNCERTAIN \(incomplete nested call log; re-verify\)\]/,
+  );
+});

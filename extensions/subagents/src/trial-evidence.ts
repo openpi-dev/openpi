@@ -44,6 +44,10 @@ export interface TrialVerificationRecord {
   readonly failingCases: readonly string[];
   readonly touchedFileCount: number;
   readonly sideEffectCount: number;
+  /** Tracked candidate files the trial command modified (subset of `sideEffectCount`). */
+  readonly trackedSideEffectCount?: number;
+  /** Side effects could not be inspected after the run. */
+  readonly sideEffectsUnverified?: true;
   readonly recordedAt: number;
   /** Parent snapshot tree the trial (candidate or baseline) was measured on. */
   readonly baseTreeSha?: string;
@@ -131,6 +135,13 @@ export function restoreTrialRecordsFromBranch(
         Number.isFinite(d.sideEffectCount)
           ? d.sideEffectCount
           : 0,
+      ...(typeof d.trackedSideEffectCount === "number" &&
+      Number.isFinite(d.trackedSideEffectCount)
+        ? { trackedSideEffectCount: d.trackedSideEffectCount }
+        : {}),
+      ...(d.sideEffectsUnverified === true
+        ? { sideEffectsUnverified: true as const }
+        : {}),
       recordedAt:
         typeof d.recordedAt === "number" && Number.isFinite(d.recordedAt)
           ? d.recordedAt
@@ -251,5 +262,41 @@ export function resolveVerifiedTrialForApply(
   if (rec.receipt.startsWith(BASELINE_RECEIPT_PREFIX)) return undefined;
   if (rec.status !== "passed") return undefined;
   if (!isVerificationCommand(rec.command)) return undefined;
+  if (trialCreditBlocker(rec)) return undefined;
   return rec;
+}
+
+/**
+ * Splits `git status --porcelain=v1` of a finished trial checkout into a capped
+ * path list and the count of tracked (non-`??`) files the command modified.
+ */
+export function summarizeTrialSideEffects(porcelain: string) {
+  const lines = porcelain.split("\n").filter((l) => l.length > 3);
+  return {
+    sideEffects: lines
+      .map((l) => l.slice(3).trim())
+      .filter(Boolean)
+      .slice(0, 12),
+    trackedSideEffectCount: lines.filter((l) => !l.startsWith("??")).length,
+  };
+}
+
+/**
+ * Why a passing trial cannot transfer verification credit to apply: missing
+ * exit evidence, or the command rewrote tracked candidate files (it verified a
+ * different tree than the patch being applied). Records predating the tracked
+ * split fall back to the total side-effect count.
+ */
+export function trialCreditBlocker(rec: TrialVerificationRecord) {
+  if (rec.exitCode !== 0) {
+    return `trial exit=${rec.exitCode ?? "unknown"}`;
+  }
+  if (rec.sideEffectsUnverified) {
+    return "trial side effects could not be inspected";
+  }
+  const tracked = rec.trackedSideEffectCount ?? rec.sideEffectCount;
+  if (tracked > 0) {
+    return `trial command modified ${tracked} tracked candidate file(s)`;
+  }
+  return undefined;
 }
