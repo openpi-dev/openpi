@@ -250,6 +250,7 @@ export interface MyPiSetupConfig {
     readonly model?: SuggestionModelConfig;
   };
   readonly workflows: {
+    readonly enabled: boolean;
     readonly concurrency: number;
     readonly maxAgentCalls: number;
   };
@@ -307,6 +308,7 @@ export const DEFAULT_SETUP_CONFIG: MyPiSetupConfig = {
   webSearch: { enabled: false, modelSupport: [] },
   response: { verbosity: "default", reasoningSummary: "default" },
   workflows: {
+    enabled: false,
     concurrency: DEFAULT_WORKFLOW_CONCURRENCY,
     maxAgentCalls: DEFAULT_WORKFLOW_MAX_AGENT_CALLS,
   },
@@ -746,6 +748,7 @@ export function parseSetupConfig(value: unknown): MyPiSetupConfig {
       ...(model ? { model } : {}),
     },
     workflows: {
+      enabled: workflows.enabled === true,
       concurrency: boundedInteger(
         workflows.concurrency,
         DEFAULT_WORKFLOW_CONCURRENCY,
@@ -907,6 +910,7 @@ const setupShape: ConfigShape = {
   // normalized document drops it on the next write.
   capabilities: () => true,
   workflows: {
+    enabled: booleanValue,
     concurrency: integerBetween(1, MAX_WORKFLOW_CONCURRENCY),
     maxAgentCalls: integerBetween(1, MAX_WORKFLOW_AGENT_CALLS),
   },
@@ -1848,7 +1852,7 @@ export function formatSetupConfig(config = loadSetupConfig()) {
     `Web search: ${config.webSearch.enabled ? "on" : "off"} · current Session model and Pi credentials · unsupported or unknown connections receive no search tool · ${config.webSearch.modelSupport.length} explicit model support declarations · no search-provider fallback`,
     `Response preferences: verbosity ${config.response.verbosity} · reasoning summary ${config.response.reasoningSummary} · Responses APIs only; default preserves Pi's request`,
     `Hidden Web thinking levels: ${config.ui.webHiddenThinkingLevels.join(", ") || "none"} · presentation only; native support and current effort are unchanged`,
-    `Workflows: ${config.workflows.concurrency} concurrent agents · ${config.workflows.maxAgentCalls} total calls`,
+    `Workflows: ${config.workflows.enabled ? "on" : "off"} · ${config.workflows.concurrency} concurrent agents · ${config.workflows.maxAgentCalls} total calls`,
     config.childExecutions.maxActive === undefined
       ? "Session child executions: unbounded (disabled)"
       : `Session child executions: ${config.childExecutions.maxActive} active slots shared by Workflow, Direct Subagent, and BTW`,

@@ -28,6 +28,7 @@ test("completion separates tool returns and model claims from verification/proce
   assert.equal(receipt.workspace.attribution, "unknown");
   assert.equal(receipt.modelClaimed.textRef, facts.textRef);
   assert.equal(JSON.stringify(receipt).includes("tests passed"), false);
+  assert.match(delegationCompletionText(receipt), /tools=bash;/);
 });
 
 test("completion remains bounded and marks partial tool coverage", () => {

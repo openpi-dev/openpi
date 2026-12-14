@@ -170,9 +170,9 @@ Pi is deliberately small: an agent loop, tools, sessions and an extension API. O
 
 Ordinary coding keeps using Pi's native `read`, `bash`, `edit`, `write` — full history, session compaction, tool output bounds, explicit Bash timeouts, and the provider loop. In `pi -p`/`--mode json` runs and in subagent/workflow child sessions — where nobody can interrupt a hung command — a bash call without `timeout` gets a 120-second default; interactive sessions (the terminal and the Web workbench) keep Pi's native behavior with no default. Like Pi, OpenPI adds no deletion guard: `rm` in Bash behaves exactly as Pi does. Long-running processes such as dev servers, watchers, and long test runs go through Pi's Bash directly, e.g. `nohup npm run dev &`.
 
-Every session gets one fixed resident tool set — five subagent tools (`subagent_spawn`, `subagent_wait`, `subagent_cancel`, `subagent_send`, `subagent_check`) and three workflow tools (`workflow`, `workflow_stop`, `workflow_status`) — decided once when the session starts. The list never changes because of prompt keywords or runtime state, so the model-visible surface stays stable and cache-friendly. Only explicit user boundaries add or remove tools: `/plan` adds read-only Git tools, `plan_ready`, and `ask_user`/`human_handoff`; an `/openpi-setup` episode adds `configure_my_pi_setup` and `ask_user`/`human_handoff`; browser control enables `openpi_browser` after authorization.
+Every session gets one fixed resident tool set — five subagent tools (`subagent_spawn`, `subagent_wait`, `subagent_cancel`, `subagent_send`, `subagent_check`) — decided once when the session starts. The list never changes because of prompt keywords or runtime state, so the model-visible surface stays stable and cache-friendly. Only explicit user boundaries add or remove tools: `/plan` adds read-only Git tools, `plan_ready`, and `ask_user`; an `/openpi-setup` episode adds `configure_my_pi_setup` and `ask_user`/`human_handoff`; Workflows (`workflow`, `workflow_stop`, `workflow_status`) and browser control (`openpi_browser`) follow saved `/openpi-setup` opt-in settings.
 
-Installation is quiet: no theme change, no provider or model binding, next-action suggestions off, and no post-edit command. Code Mode (`codemode`) is off by default; opt in via `/openpi-setup`.
+Installation is quiet: no theme change, no provider or model binding, next-action suggestions off, and no post-edit command. Workflows (`workflow_enabled`) and Code Mode (`codemode`) are off by default; opt in via `/openpi-setup`.
 
 | Situation | What the model sees | OpenPI behavior |
 | --- | --- | --- |
@@ -327,6 +327,7 @@ Safety here is a runtime constraint, not a prompt.
 | Web search model support (`web_search_model_support`) | Auto-detected per provider/model/API/base URL |
 | Response verbosity / reasoning summary (`response_verbosity` / `response_reasoning_summary`) | `default` / `default` — preserves Pi's native request |
 | Next-action Suggestion | Off; when enabled, an explicit Registry model and reasoning level |
+| Workflows (`workflow_enabled`) | Off; opt in via `/openpi-setup` |
 | Workflow concurrency / max agent calls | 8 / 128; hard caps 64 / 1024 |
 | Session child execution slots | Off; when set to 1–64, shared by Workflow / Direct / BTW |
 | Browser control (`browser_control` / `browser_embedded` / `browser_default` / `browser_external`) | `false` / `true` / `embedded` / `[]` |
@@ -349,7 +350,7 @@ Safety here is a runtime constraint, not a prompt.
 
 </details>
 
-<!-- config-contract: codeMode.enabled webSearch.enabled webSearch.modelSupport response.verbosity response.reasoningSummary suggestions.enabled suggestions.model workflows.concurrency workflows.maxAgentCalls childExecutions childExecutions.maxActive browser.control browser.embedded browser.defaultBrowser browser.externalBrowsers ui.webTheme ui.webAppearance ui.webChatWidth ui.webChatWidthAuto ui.webSidebarWidth ui.webAuxiliaryWidth ui.webAuxiliaryWidthAuto ui.webChatFontSize ui.webExpandThinking ui.webFollowUpBehavior ui.webHiddenThinkingLevels ui.webPinnedSort ui.webSidebarGrouping ui.webChatsSort ui.webProjectsInRecents ui.showHeader ui.customFooter ui.footerStyle ui.footerLines ui.subagentResultDisplay ui.bashToolDisplay ui.fileMutationDisplay postEdit.command subagents.roleModels -->
+<!-- config-contract: codeMode.enabled webSearch.enabled webSearch.modelSupport response.verbosity response.reasoningSummary suggestions.enabled suggestions.model workflows.enabled workflows.concurrency workflows.maxAgentCalls childExecutions childExecutions.maxActive browser.control browser.embedded browser.defaultBrowser browser.externalBrowsers ui.webTheme ui.webAppearance ui.webChatWidth ui.webChatWidthAuto ui.webSidebarWidth ui.webAuxiliaryWidth ui.webAuxiliaryWidthAuto ui.webChatFontSize ui.webExpandThinking ui.webFollowUpBehavior ui.webHiddenThinkingLevels ui.webPinnedSort ui.webSidebarGrouping ui.webChatsSort ui.webProjectsInRecents ui.showHeader ui.customFooter ui.footerStyle ui.footerLines ui.subagentResultDisplay ui.bashToolDisplay ui.fileMutationDisplay postEdit.command subagents.roleModels -->
 
 Web starts with automatic chat width and automatic tool pane width. An explicit 820px chat or 520px tool pane stays fixed across browsers using the same configuration. Ask `/openpi-setup` to restore either width to auto. Older sidebar and font sizes are adapted [when loading existing settings](SETUP.md) and saved on the next explicit configuration change.
 

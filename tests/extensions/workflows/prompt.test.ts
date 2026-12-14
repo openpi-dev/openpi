@@ -435,7 +435,7 @@ test("the resident workflow prompt stays compact while the Skill carries the ful
   assert.doesNotMatch(WORKFLOW_TOOL_DESCRIPTION, /reliability-review/);
   assert.match(
     WORKFLOW_PROMPT_GUIDELINES.join("\n"),
-    /phase dependencies or dynamic fan-out.*single delegation belongs in subagent_spawn/i,
+    /phase dependencies or dynamic fan-out.*single delegation belongs in agent/i,
   );
 
   const skill = await readFile(

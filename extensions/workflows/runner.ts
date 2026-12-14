@@ -774,6 +774,25 @@ export async function runAgent(
     };
   }
 
+  if (
+    structured === undefined &&
+    assistantSettlement?.stopReason === "length"
+  ) {
+    return {
+      ok: false,
+      output,
+      structured,
+      error:
+        "Agent response was truncated at the model output token limit before completing.",
+      aborted: false,
+      usage,
+      model: modelId,
+      contextWindow,
+      transcript,
+      timing: timingOutcome("failure"),
+    };
+  }
+
   return {
     ok: true,
     output,

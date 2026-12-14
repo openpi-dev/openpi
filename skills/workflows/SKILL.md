@@ -1,11 +1,11 @@
 ---
 name: workflows
-description: Orchestrates multi-agent work with OpenPI's inline JavaScript Workflow DSL. Use when a task needs multi-phase fan-out, pipelines, barriers, structured handoffs, or resumable background orchestration.
+description: Use when a task needs inline JS multi-phase fan-out, pipelines, or barriers.
 ---
 
 # Workflows
 
-Use `workflow` for several dependent or dynamically generated subagent calls. Keep one small delegation in the parent session with `subagent_spawn`.
+Use `workflow` for several dependent or dynamically generated subagent calls. Keep one small delegation in the parent session with `agent`.
 
 ## Quick start
 

@@ -154,7 +154,14 @@ describe("workflow replay safety", {
     );
     assert.equal(isReplaySafeAgentCall({ tools: ["read"] }), true);
     // Git tools observe the index or refs outside the replay fingerprint.
-    for (const tool of ["git_show", "git_diff", "git_log"]) {
+    for (const tool of [
+      "git_show",
+      "git_diff",
+      "git_log",
+      "powershell",
+      "web_search",
+      "codemode",
+    ]) {
       assert.equal(isReplaySafeAgentCall({ tools: ["read", tool] }), false);
     }
 

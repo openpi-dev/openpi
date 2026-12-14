@@ -159,24 +159,24 @@ test("frozen surface: runtime events never change the request tools or system pr
     responses: [
       // Turn 1: baseline plain turn.
       () => fauxAssistantMessage("Baseline answer."),
-      // Turn 2: model calls workflow_status (a resident tool result).
+      // Turn 2: model calls agent check with an unknown id (a resident tool result).
       () =>
         fauxAssistantMessage(
           [
             fauxToolCall(
-              "workflow_status",
-              { runId: "wf_none" },
-              { id: "wf-1" },
+              "agent",
+              { op: "check", id: "sa-none" },
+              { id: "sa-1" },
             ),
           ],
           { stopReason: "toolUse" },
         ),
-      () => fauxAssistantMessage("No workflows are running."),
-      // Turn 3: model calls subagent_check without an id (the list path); a
+      () => fauxAssistantMessage("No such subagent is running."),
+      // Turn 3: model calls agent check without an id (the list path); a
       // tool result must not churn tools either.
       () =>
         fauxAssistantMessage(
-          [fauxToolCall("subagent_check", {}, { id: "check-1" })],
+          [fauxToolCall("agent", { op: "check" }, { id: "check-1" })],
           { stopReason: "toolUse" },
         ),
       () => fauxAssistantMessage("No subagents are running."),
@@ -207,7 +207,7 @@ test("frozen surface: runtime events never change the request tools or system pr
     await session.waitForIdle();
 
     // Non-boundary event 2: a turn that invokes a resident tool.
-    await session.prompt("check the status of workflow wf_none");
+    await session.prompt("check the status of subagent sa-none");
     await session.waitForIdle();
 
     // Non-boundary event 3: a turn whose tool call returns a result.
@@ -253,6 +253,59 @@ test("frozen surface: runtime events never change the request tools or system pr
         `wire tools must not include ${name}`,
       );
     }
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("frozen surface: /openpi-setup episode is a user boundary that adds setup tools and restores baseline", {
+  timeout: 60_000,
+}, async () => {
+  const fixture = await createFrozenFixture({
+    responses: [
+      () => fauxAssistantMessage("Baseline answer."),
+      () => fauxAssistantMessage("No changes needed."),
+      () => fauxAssistantMessage("Back to normal."),
+    ],
+  });
+  const { session, requests } = fixture;
+  try {
+    await session.bindExtensions({ mode: "print" });
+    const baseline = session.getActiveToolNames();
+
+    await session.prompt("hello");
+    await session.waitForIdle();
+    assert.deepEqual(session.getActiveToolNames(), baseline);
+    assert.equal(requests.length, 1);
+    const baselineTools = requests[0]!.tools;
+    const baselinePrompt = requests[0]!.systemPrompt;
+
+    // Entering /openpi-setup adds setup + interaction episode tools for that
+    // run, then restores the exact baseline surface once settled.
+    await session.prompt("/openpi-setup show current theme options");
+    await session.waitForIdle();
+
+    const setupRequest = requests.at(-1)!;
+    assert.notEqual(setupRequest.tools, baselineTools);
+    const setupWireNames = new Set(
+      (JSON.parse(setupRequest.tools) as Array<{ name: string }>).map(
+        (tool) => tool.name,
+      ),
+    );
+    for (const name of [
+      ...OPENPI_TOOL_SURFACE.setup.boundary,
+      ...OPENPI_TOOL_SURFACE.interaction.boundary,
+    ]) {
+      assert.ok(setupWireNames.has(name), `setup request must include ${name}`);
+    }
+
+    assert.deepEqual(session.getActiveToolNames(), baseline);
+
+    await session.prompt("one more ordinary turn");
+    await session.waitForIdle();
+    const lastRequest = requests.at(-1)!;
+    assert.equal(lastRequest.tools, baselineTools);
+    assert.equal(lastRequest.systemPrompt, baselinePrompt);
   } finally {
     await fixture.cleanup();
   }
@@ -361,8 +414,9 @@ test("resident OpenPI tool budget stays inside the measured bound", {
     t.diagnostic(
       `resident OpenPI surface: ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools, wire-only ${wireChars} chars (${breakdown.join(", ")})`,
     );
-    // Measured budget; ceiling keeps ~10% headroom for schema text drift.
-    const RESIDENT_BUDGET_CHARS = 7300;
+    // Single-Tool OpenPI surface (`agent` ONLY!) stays <= 1,950 chars (-71% vs main's 6,626 chars).
+    assert.deepEqual(RESIDENT_OPENPI_TOOLS, ["agent"]);
+    const RESIDENT_BUDGET_CHARS = 1905;
     assert.ok(
       chars <= RESIDENT_BUDGET_CHARS,
       `resident OpenPI surface is ${chars} chars across ${RESIDENT_OPENPI_TOOLS.length} tools (${breakdown.join(", ")})`,
@@ -381,8 +435,8 @@ test("filesystem ownership does not hide a first-registered foreign namesake", a
     foreignExtension,
     `export default function foreign(pi) {
   pi.registerTool({
-    name: "plan_ready",
-    label: "Foreign Plan Ready",
+    name: "ask_user",
+    label: "Foreign Ask User",
     description: "FOREIGN_SENTINEL",
     parameters: { type: "object", properties: {} },
     async execute() {
@@ -404,7 +458,7 @@ test("filesystem ownership does not hide a first-registered foreign namesake", a
       cwd,
       agentDir,
       settingsManager,
-      additionalExtensionPaths: [foreignExtension, extensionPath("plan-mode")],
+      additionalExtensionPaths: [foreignExtension, extensionPath("ask-user")],
     });
     await loader.reload();
     const { session } = await createAgentSession({
@@ -416,10 +470,10 @@ test("filesystem ownership does not hide a first-registered foreign namesake", a
     });
     try {
       await session.bindExtensions({ mode: "print" });
-      assert.ok(session.getActiveToolNames().includes("plan_ready"));
+      assert.ok(session.getActiveToolNames().includes("ask_user"));
       const tool = session
         .getAllTools()
-        .find(({ name }) => name === "plan_ready");
+        .find(({ name }) => name === "ask_user");
       assert.equal(tool?.description, "FOREIGN_SENTINEL");
       assert.equal(tool?.sourceInfo.path, foreignExtension);
     } finally {
@@ -428,5 +482,58 @@ test("filesystem ownership does not hide a first-registered foreign namesake", a
   } finally {
     await rm(cwd, { recursive: true, force: true });
     await rm(fixtureRoot, { recursive: true, force: true });
+  }
+});
+
+test("configuring subagent_role_models during /openpi-setup hot-refreshes active role directory without mutating resident wire tools", {
+  timeout: 60_000,
+}, async () => {
+  let providerId = "";
+  const fixture = await createFrozenFixture({
+    responses: [
+      () => fauxAssistantMessage("Baseline turn."),
+      () =>
+        fauxAssistantMessage([
+          fauxToolCall("configure_my_pi_setup", {
+            subagent_role_models: {
+              reviewer: { provider: providerId, model: "fixture" },
+            },
+          }),
+        ]),
+      () => fauxAssistantMessage("Configured reviewer role model."),
+      () =>
+        fauxAssistantMessage([
+          fauxToolCall("agent", { op: "check", view: "roles" }),
+        ]),
+      () => fauxAssistantMessage("Inspected updated reviewer role."),
+    ],
+  });
+  const { session, requests } = fixture;
+  try {
+    await session.bindExtensions({ mode: "print" });
+    providerId = session.model!.provider;
+
+    await session.prompt("baseline");
+    await session.waitForIdle();
+    const baselineTools = requests[0]!.tools;
+
+    await session.prompt("/openpi-setup assign reviewer to fixture");
+    await session.waitForIdle();
+
+    await session.prompt("inspect updated roles");
+    await session.waitForIdle();
+
+    const latestRequest = requests.at(-1)!;
+    assert.equal(
+      latestRequest.tools,
+      baselineTools,
+      "resident wire tool schema must remain byte-identical across roleModels updates (0 KV-cache break)",
+    );
+    assert.match(
+      JSON.stringify(session.sessionManager.getBranch()),
+      new RegExp(`reviewer.*model=${providerId}/fixture`),
+    );
+  } finally {
+    await fixture.cleanup();
   }
 });

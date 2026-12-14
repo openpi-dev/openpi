@@ -10,6 +10,7 @@ import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { Data } from "effect";
 import type { ChildToolSources } from "../../shared/child-session.ts";
 import type { ToolArgumentPreview } from "../../shared/tool-arguments.ts";
+import type { WorkspaceHandoffSummary } from "../../shared/workspace-handoff.ts";
 
 export const BACKEND_NAMES = ["pi"] as const;
 export type BackendName = (typeof BACKEND_NAMES)[number];
@@ -61,6 +62,8 @@ export interface SpawnTask {
   readonly model?: string;
   /** Thinking level for the child; omitted inherits the parent level. */
   readonly reasoningEffort?: ReasoningEffort;
+  /** True when `reasoning_effort` was explicitly supplied on the spawn call. */
+  readonly explicitReasoningEffort?: boolean;
   /**
    * Agent-type fields, resolved by the tool layer. The backend applies them
    * verbatim; it does not know where they came from.
@@ -82,6 +85,10 @@ export interface SpawnTask {
   readonly agentTypeName?: string;
   /** Optional JSON Schema for one terminating, validated child result. */
   readonly outputSchema?: unknown;
+  /** Optional runtime ceiling on assistant turns for a single run. */
+  readonly maxTurns?: number;
+  /** Optional runtime wall-clock ceiling in milliseconds for a single run. */
+  readonly timeoutMs?: number;
   /**
    * Isolated git worktree this child runs in, created by the tool layer. The
    * backend only reclaims it when the session scope closes; it does not know
@@ -94,14 +101,21 @@ export interface SpawnTask {
     readonly repoCwd: string;
     /** Creation-time commit; reclaim measures "produced nothing" against it. */
     readonly baseSha?: string;
+    readonly mode?: "worktree" | "snapshot";
+    readonly parentHeadSha?: string;
+    readonly subdir?: string;
   };
   readonly parent: ParentContext;
 }
 
 export interface SubagentMeta {
   readonly backend: BackendName;
+  /** Requested model hint when explicitly supplied or configured by role. */
+  readonly requestedModel?: string;
   /** Display label, e.g. "seal/kimi-k3". */
   readonly modelLabel?: string;
+  /** Effective thinking level applied to the child session. */
+  readonly thinkingLevel?: string;
   /** Context window capacity for utilization display, when known. */
   readonly contextWindow?: number;
   /** Native child identity and file, retained for read-only history. */
@@ -192,6 +206,7 @@ export type SubagentEvent =
       readonly outcome: RunOutcome;
       readonly evidence?: DirectEvidenceBinding;
       readonly notStarted?: boolean;
+      readonly keepLease?: boolean;
     }
   // transcript building blocks
   | { readonly _tag: "UserMessage"; readonly text: string }
@@ -266,9 +281,13 @@ export interface SubagentSnapshot {
   readonly outcome?: SubagentOutcome;
   /** Terminal presentation after a stop deadline is not proof of quiescence. */
   readonly executionUncertain?: boolean;
+  readonly worktreePath?: string;
   readonly worktreeBranch?: string;
   readonly worktreeBaseSha?: string;
+  readonly worktreeMode?: "worktree" | "snapshot";
   readonly requestedCwd?: string;
+  /** Parent branch leaf entry active when this subagent was spawned. */
+  readonly parentOriginEntryId?: string | null;
   /** Session-local execution generation; absent on legacy snapshots. */
   readonly runGeneration?: number;
   /** Native boundary before this run; earlier answers remain history, not its result. */
@@ -319,6 +338,7 @@ export interface DirectEvidenceBinding {
     readonly path?: string;
     readonly digest?: string;
   };
+  readonly handoff?: WorkspaceHandoffSummary;
 }
 
 export interface StructuredSubagentResult {

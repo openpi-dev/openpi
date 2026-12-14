@@ -1,8 +1,8 @@
-import type { ConsumableResultDeliveryQueue } from "../../shared/result-delivery.ts";
 import {
   type CompletionOwner,
   createCompletionInbox,
 } from "../../shared/completion-inbox.ts";
+import type { ConsumableResultDeliveryQueue } from "../../shared/result-delivery.ts";
 
 export interface SubagentResultDeliveryOptions<T> {
   /** True only when the parent has no run or queued continuation in flight. */
@@ -32,9 +32,19 @@ export interface SubagentResultDeliveryOptions<T> {
  * before it is delivered, and whichever path claims first prevents duplicate
  * delivery.
  */
-export function createSubagentResultDelivery<T extends { id: string }>(
-  options: SubagentResultDeliveryOptions<T>,
-) {
+export function subagentDeliveryId(id: string, generation?: number): string {
+  return generation !== undefined
+    ? `subagent:${id}:gen:${generation}`
+    : `subagent:${id}`;
+}
+
+export function createSubagentResultDelivery<
+  T extends {
+    id: string;
+    completionGeneration?: number;
+    runGeneration?: number;
+  },
+>(options: SubagentResultDeliveryOptions<T>) {
   const inbox = createCompletionInbox<T>();
   const owner = options.owner ?? (() => ({ sessionId: "test", epoch: 0 }));
 
@@ -57,9 +67,10 @@ export function createSubagentResultDelivery<T extends { id: string }>(
   const queue = {
     defer(result: T) {
       const currentOwner = owner();
+      const generation = result.completionGeneration ?? result.runGeneration;
       inbox.defer(
         {
-          deliveryId: `subagent:${result.id}`,
+          deliveryId: subagentDeliveryId(result.id, generation),
           owner: currentOwner ?? { sessionId: "unowned", epoch: 0 },
           producer: "subagent",
           producerId: result.id,
@@ -74,6 +85,18 @@ export function createSubagentResultDelivery<T extends { id: string }>(
     consume(ids: Iterable<string>) {
       inbox.consume("subagent", ids);
     },
+    consumeGenerations(
+      items: Iterable<{ readonly id: string; readonly generation?: number }>,
+    ) {
+      const deliveryIds: string[] = [];
+      for (const item of items) {
+        deliveryIds.push(subagentDeliveryId(item.id, item.generation));
+        deliveryIds.push(`subagent:${item.id}`);
+      }
+      if (deliveryIds.length > 0) {
+        inbox.consumeDeliveryIds(deliveryIds);
+      }
+    },
     /** Flush at the authoritative parent boundary. */
     parentSettled() {
       flush();
@@ -83,6 +106,12 @@ export function createSubagentResultDelivery<T extends { id: string }>(
     },
     size() {
       return inbox.size();
+    },
+    hasPending(id: string, generation?: number) {
+      return (
+        inbox.hasPending(subagentDeliveryId(id, generation)) ||
+        inbox.hasPending(`subagent:${id}`)
+      );
     },
     inspectDeadLetters: inbox.inspectDeadLetters,
   };

@@ -1,3 +1,5 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
@@ -7,23 +9,17 @@ import { fileURLToPath } from "node:url";
  * processes, context size, prompt content) never change the model-visible
  * tool list or the rebuilt system prompt. `boundary` tools are visible only
  * while a user-explicit boundary is active — plan mode, an `/openpi-setup`
- * episode, or the browser permission granted through setup — and leave when
- * that boundary ends.
+ * episode, opt-in workflows, or browser permission granted through setup —
+ * and leave when that boundary ends.
  */
 export const OPENPI_TOOL_SURFACE = {
   subagents: {
-    resident: [
-      "subagent_spawn",
-      "subagent_wait",
-      "subagent_cancel",
-      "subagent_send",
-      "subagent_check",
-    ],
+    resident: ["agent"],
     boundary: [],
   },
   workflows: {
-    resident: ["workflow", "workflow_stop", "workflow_status"],
-    boundary: [],
+    resident: [],
+    boundary: ["workflow", "workflow_stop", "workflow_status"],
   },
   gitRead: {
     resident: [],
@@ -109,6 +105,22 @@ function ownedToolNames(owner: OpenPiToolOwner) {
   ] as readonly string[];
 }
 
+const realpathCache = new Map<string, string>();
+
+function canonicalSourcePath(rawPath: string): string {
+  const cached = realpathCache.get(rawPath);
+  if (cached !== undefined) return cached;
+  let resolved = path.resolve(rawPath);
+  try {
+    resolved = fs.realpathSync.native(resolved);
+  } catch {
+    // Keep path.resolve fallback for synthetic unit-test paths not on disk.
+  }
+  if (realpathCache.size >= 512) realpathCache.clear();
+  realpathCache.set(rawPath, resolved);
+  return resolved;
+}
+
 function availableOwnedToolNames(
   pi: ActiveToolSurface,
   state: ToolSurfaceState,
@@ -126,12 +138,14 @@ function availableOwnedToolNames(
     );
   }
 
-  const expectedSource = OPENPI_OWNER_SOURCE_PATHS[owner];
+  const expectedSource = canonicalSourcePath(OPENPI_OWNER_SOURCE_PATHS[owner]);
   return new Set(
     reportedTools
       .filter(
         (tool) =>
-          owned.has(tool.name) && tool.sourceInfo?.path === expectedSource,
+          owned.has(tool.name) &&
+          typeof tool.sourceInfo?.path === "string" &&
+          canonicalSourcePath(tool.sourceInfo.path) === expectedSource,
       )
       .map(({ name }) => name),
   );

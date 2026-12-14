@@ -21,13 +21,21 @@ function harness() {
   let tick: (() => void) | undefined;
   let now = 0;
   let idle = true;
+  let contextInvalidated = false;
   let failNextDelivery = false;
   let stopped = 0;
   let advanceOnDeliveryMs = 0;
   const messages: Array<{ message: unknown; options: unknown }> = [];
   const notifications: string[] = [];
   const ctx = {
-    isIdle: () => idle,
+    isIdle: () => {
+      if (contextInvalidated) {
+        throw new Error(
+          "This extension ctx is stale after session replacement",
+        );
+      }
+      return idle;
+    },
     ui: {
       notify(message: string) {
         notifications.push(message);
@@ -79,6 +87,9 @@ function harness() {
     },
     setIdle(value: boolean) {
       idle = value;
+    },
+    invalidateContext() {
+      contextInvalidated = true;
     },
     failNextDelivery() {
       failNextDelivery = true;
@@ -390,3 +401,15 @@ for (const [limit, prompt] of [
     );
   });
 }
+
+test("cron stops its ticker cleanly if a bare session.dispose invalidates ctx without session_shutdown", async () => {
+  const h = harness();
+  await h.emit("session_start");
+  await h.run("every 30s watch build");
+  h.setNow(30_000);
+  h.invalidateContext();
+
+  assert.doesNotThrow(() => h.poll());
+  assert.equal(h.stopped(), 1);
+  assert.equal(h.messages.length, 0);
+});

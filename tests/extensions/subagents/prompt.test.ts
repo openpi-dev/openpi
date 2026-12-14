@@ -5,33 +5,36 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { Value } from "typebox/value";
-import { MAX_RUNNING } from "../../../extensions/subagents/src/manager.ts";
-import {
-  buildAgentTypeParameterDescription,
-  buildSubagentSpawnResult,
-  createSubagentSpawnToolSurface,
-  createAgentTypeParameterSchema,
-  SUBAGENT_SCHEMA_BUDGETS,
-  SUBAGENT_SPAWN_PROMPT_GUIDELINES,
-  SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS,
-  SUBAGENT_SPAWN_TOOL_DESCRIPTION,
-  SUBAGENT_WAIT_TOOL_DESCRIPTION,
-} from "../../../extensions/subagents/src/prompt.ts";
-import {
-  AGENT_TYPE_LIMITS,
-  BUILT_IN_AGENT_TYPES,
-  READ_ONLY_AGENT_TOOLS,
-  type AgentType,
-} from "../../../extensions/subagents/src/agent-types.ts";
 import {
   effectiveChildToolAllowlist,
   inheritedChildToolAllowlist,
 } from "../../../extensions/shared/child-session.ts";
+import {
+  AGENT_TYPE_LIMITS,
+  type AgentType,
+  BUILT_IN_AGENT_TYPES,
+  READ_ONLY_AGENT_TOOLS,
+} from "../../../extensions/subagents/src/agent-types.ts";
+import { MAX_RUNNING } from "../../../extensions/subagents/src/manager.ts";
+import {
+  buildAgentTypeParameterDescription,
+  buildSubagentResultBatchMessage,
+  buildSubagentSendResult,
+  buildSubagentSpawnResult,
+  createAgentTypeParameterSchema,
+  createSubagentSpawnToolSurface,
+  SUBAGENT_RESULT_TRANSPORT_INSTRUCTION,
+  SUBAGENT_SCHEMA_BUDGETS,
+  SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS,
+  SUBAGENT_SPAWN_PROMPT_GUIDELINES,
+  SUBAGENT_SPAWN_TOOL_DESCRIPTION,
+  SUBAGENT_WAIT_TOOL_DESCRIPTION,
+} from "../../../extensions/subagents/src/prompt.ts";
 
 function spawnSurfaceBytes(agentTypes: readonly AgentType[]) {
   const surface = createSubagentSpawnToolSurface(agentTypes);
   return Buffer.byteLength(
-    JSON.stringify({ name: "subagent_spawn", ...surface }),
+    JSON.stringify({ name: "agent", ...surface }),
     "utf8",
   );
 }
@@ -56,7 +59,7 @@ test("the generated agent_type schema exposes a compact, enforced role index", (
   const parentOnlyType: AgentType = {
     name: "parent-only",
     description: "Attempts parent orchestration.",
-    tools: ["read", "subagent_spawn"],
+    tools: ["read", "agent"],
     source: "test",
   };
   const schema = createAgentTypeParameterSchema([
@@ -71,9 +74,13 @@ test("the generated agent_type schema exposes a compact, enforced role index", (
     "advisor",
     "parent-only",
   ]) {
-    assert.equal(Value.Check(schema, name), true, `${name} is in the enum`);
+    assert.equal(
+      Value.Check(schema, name),
+      true,
+      `${name} is accepted by constant O(1) string schema`,
+    );
   }
-  assert.equal(Value.Check(schema, "missing-type"), false);
+  assert.equal(Value.Check(schema, 42), false);
 
   const description = buildAgentTypeParameterDescription([
     ...BUILT_IN_AGENT_TYPES,
@@ -92,7 +99,7 @@ test("the generated agent_type schema exposes a compact, enforced role index", (
   assert.doesNotMatch(description, /default reasoning_effort/);
   assert.match(description, /parent-only.*read-only/);
   assert.doesNotMatch(description, /only: read/);
-  assert.doesNotMatch(description, /subagent_spawn/);
+  assert.doesNotMatch(description, /\bagent\b.*parent-only/);
   assert.doesNotMatch(description, /precedence/i);
 });
 
@@ -107,42 +114,32 @@ test("reasoning guidance prioritizes the user and task difficulty without fixing
   );
 });
 
-test("investigator roles describe the same inherited capability that spawn reports", () => {
-  const parentTools = [
-    "read",
-    "bash",
-    "edit",
-    "write",
-    "grep",
-    "subagent_spawn",
-  ];
-  const expectedTools = ["read", "bash", "edit", "write", "grep"];
+test("investigator roles enforce read-only boundaries while implementer inherits parent capability", () => {
+  const parentTools = ["read", "bash", "edit", "write", "grep", "agent"];
+  const registeredTools = [...parentTools, "find", "ls"];
+  const expectedReadOnlyTools = ["read", "grep", "find", "ls"];
 
   for (const name of ["explorer", "reviewer", "advisor"]) {
     const role = BUILT_IN_AGENT_TYPES.find(
       (candidate) => candidate.name === name,
     );
     assert.ok(role);
-    assert.equal(role.tools, undefined);
-    assert.doesNotMatch(role.body ?? "", /read-only|do not modify/i, name);
+    assert.deepEqual(role.tools, READ_ONLY_AGENT_TOOLS);
+    assert.match(role.body ?? "", /read-only/i, name);
 
-    // Inspect each public roster entry independently: a later role's label
-    // must not satisfy this role's assertion.
     const description = buildAgentTypeParameterDescription([role]);
-    assert.match(description, /\[inherited-tools\]/);
-    assert.doesNotMatch(description, /read-only/i, name);
+    assert.match(description, /\[read-only\]/);
 
-    const inherited = inheritedChildToolAllowlist(parentTools, role.tools, {
+    const narrowed = inheritedChildToolAllowlist(parentTools, role.tools, {
       cwd: process.cwd(),
-      availableTools: parentTools.map((name) => ({
-        name,
-        sourceInfo: createSyntheticSourceInfo(`<sdk:${name}>`, {
+      availableTools: registeredTools.map((toolName) => ({
+        name: toolName,
+        sourceInfo: createSyntheticSourceInfo(`<sdk:${toolName}>`, {
           source: "sdk",
         }),
       })),
     });
-    assert.deepEqual(inherited.tools, expectedTools);
-    assert.deepEqual(effectiveChildToolAllowlist(parentTools), expectedTools);
+    assert.deepEqual(narrowed.tools, expectedReadOnlyTools);
     const result = buildSubagentSpawnResult({
       id: "sa-1",
       title: name,
@@ -150,11 +147,31 @@ test("investigator roles describe the same inherited capability that spawn repor
       modelLabel: "fixture",
       cwd: "/repo",
       agentTypeName: name,
-      tools: inherited.tools,
+      tools: narrowed.tools,
     });
-    assert.match(result, /It can only use: read, bash, edit, write, grep\./);
-    assert.doesNotMatch(result, /subagent_spawn/);
+    assert.match(result, /It can only use: read, grep, find, ls\./);
+    assert.doesNotMatch(result, /only use:.*(?:write|edit|bash|agent)/);
   }
+
+  const impl = BUILT_IN_AGENT_TYPES.find((c) => c.name === "implementer");
+  assert.ok(impl);
+  assert.equal(impl.tools, undefined);
+  const implInherited = inheritedChildToolAllowlist(parentTools, impl.tools, {
+    cwd: process.cwd(),
+    availableTools: parentTools.map((toolName) => ({
+      name: toolName,
+      sourceInfo: createSyntheticSourceInfo(`<sdk:${toolName}>`, {
+        source: "sdk",
+      }),
+    })),
+  });
+  assert.deepEqual(implInherited.tools, [
+    "read",
+    "bash",
+    "edit",
+    "write",
+    "grep",
+  ]);
 
   const restricted = buildAgentTypeParameterDescription([
     {
@@ -171,6 +188,7 @@ test("an explicit user-selected reasoning level remains available", () => {
   const schema =
     createSubagentSpawnToolSurface(BUILT_IN_AGENT_TYPES).parameters;
   const task = {
+    op: "spawn" as const,
     agent_type: "reviewer",
     prompt: "Review the change.",
     name: "review",
@@ -186,7 +204,7 @@ test("an explicit user-selected reasoning level remains available", () => {
 test("output_schema is optional and validates the schema container", () => {
   const schema =
     createSubagentSpawnToolSurface(BUILT_IN_AGENT_TYPES).parameters;
-  const task = { prompt: "Review", name: "review" };
+  const task = { op: "spawn" as const, prompt: "Review", name: "review" };
   assert.equal(Value.Check(schema, task), true);
   assert.equal(
     Value.Check(schema, {
@@ -243,12 +261,15 @@ test("role summaries are deterministic and truncate UTF-8 without splitting it",
   };
   const forward = createSubagentSpawnToolSurface([long, peer]);
   const reverse = createSubagentSpawnToolSurface([peer, long]);
-  const description = (
-    forward.parameters.properties.agent_type as { description?: string }
-  ).description;
+  const description = buildAgentTypeParameterDescription([long, peer]);
 
   assert.deepEqual(forward, reverse);
-  assert.match(description ?? "", /界…/u);
+  assert.equal(
+    spawnSurfaceBytes(BUILT_IN_AGENT_TYPES),
+    spawnSurfaceBytes(maximumRoster()),
+    "resident wire tool surface must remain O(1) constant across 4..128 roles",
+  );
+  assert.match(description, /界…/u);
   assert.doesNotMatch(description ?? "", /�/u);
 });
 
@@ -302,10 +323,10 @@ test("a planning child reports its effective tools without an agent type", () =>
     harness: "pi",
     modelLabel: "m",
     cwd: "/repo",
-    tools: ["read", "subagent_spawn"],
+    tools: ["read", "agent", "subagent_spawn"],
   });
   assert.match(parentOnly, /It can only use: read/);
-  assert.doesNotMatch(parentOnly, /only use: read, subagent_spawn/);
+  assert.doesNotMatch(parentOnly, /only use: read, (?:agent|subagent_spawn)/);
 });
 
 test("a spawned isolated child reports the branch its work will land on", () => {
@@ -351,7 +372,7 @@ test("interactive spawn guidance releases the turn instead of waiting on depende
   assert.doesNotMatch(result, /next step truly cannot proceed/i);
 });
 
-test("non-interactive spawn guidance requires subagent_wait before the final answer", () => {
+test("non-interactive spawn guidance requires agent wait before the final answer", () => {
   const result = buildSubagentSpawnResult({
     id: "sa-7",
     title: "review",
@@ -361,7 +382,7 @@ test("non-interactive spawn guidance requires subagent_wait before the final ans
     exitsAfterTurn: true,
   });
   assert.match(result, /non-interactive run/);
-  assert.match(result, /subagent_wait\(ids: \["sa-7"\]\)/);
+  assert.match(result, /agent\(\{ op: "wait", ids: \["sa-7"\] \}\)/);
   assert.doesNotMatch(result, /automatically re-invoked/);
   assert.doesNotMatch(result, /keep working on independent work/);
 });
@@ -375,5 +396,82 @@ test("blocking wait is reserved for an explicit synchronous contract", () => {
   assert.doesNotMatch(
     SUBAGENT_WAIT_TOOL_DESCRIPTION,
     /synthesize several children.*nothing else to do/i,
+  );
+});
+
+test("spawn schema omits the single-value harness field and non-interactive send reminds the parent to wait", () => {
+  const surface = createSubagentSpawnToolSurface(BUILT_IN_AGENT_TYPES);
+  assert.equal("harness" in surface.parameters.properties, false);
+
+  const nonInteractiveRestart = buildSubagentSendResult({
+    id: "sa-3",
+    title: "audit",
+    wasRunning: false,
+    exitsAfterTurn: true,
+  });
+  assert.match(nonInteractiveRestart, /non-interactive run/);
+  assert.match(
+    nonInteractiveRestart,
+    /agent\(\{ op: "wait", ids: \["sa-3"\] \}\)/,
+  );
+
+  const interactiveRestart = buildSubagentSendResult({
+    id: "sa-3",
+    title: "audit",
+    wasRunning: false,
+  });
+  assert.match(interactiveRestart, /delivered automatically/);
+});
+
+test("overridden built-in role recomputes capability class and compact spawn/batch receipts avoid repetition", () => {
+  const overriddenExplorer: AgentType = {
+    name: "explorer",
+    description: "Read-only project explorer override.",
+    tools: READ_ONLY_AGENT_TOOLS,
+    source: "/repo/.pi/agents/explorer.md",
+  };
+  const description = buildAgentTypeParameterDescription([
+    overriddenExplorer,
+    ...BUILT_IN_AGENT_TYPES.filter((role) => role.name !== "explorer"),
+  ]);
+  assert.match(description, /"explorer"[^\n]*\[read-only\]/);
+  assert.match(description, /implementer.*\[inherited-tools\]/);
+
+  const spawnReceipt = buildSubagentSpawnResult({
+    id: "sa-1",
+    title: "audit",
+    harness: "pi",
+    modelLabel: "fixture",
+    cwd: "/repo",
+    agentTypeName: "explorer",
+    tools: ["read", "bash", "edit", "write"],
+  });
+  assert.ok(
+    spawnReceipt.length <= 280,
+    `expected compact spawn receipt <= 280 chars, got ${spawnReceipt.length}`,
+  );
+
+  const batch = buildSubagentResultBatchMessage([
+    { id: "sa-1", title: "a", status: "done", output: "out-a" },
+    { id: "sa-2", title: "b", status: "done", output: "out-b" },
+    { id: "sa-3", title: "c", status: "done", output: "out-c" },
+  ]);
+  assert.equal(
+    batch.split(SUBAGENT_RESULT_TRANSPORT_INSTRUCTION).length - 1,
+    1,
+    "batched automatic delivery should append transport instruction once",
+  );
+
+  const heteroDesc = buildAgentTypeParameterDescription(BUILT_IN_AGENT_TYPES, {
+    reviewer: { provider: "openai-codex", model: "gpt-6.3-astra" },
+    advisor: { provider: "openai-codex", model: "gpt-6.3-astra" },
+  });
+  assert.match(
+    heteroDesc,
+    /reviewer \(high reasoning · openai-codex\/gpt-6\.3-astra\)/,
+  );
+  assert.match(
+    heteroDesc,
+    /advisor \(high reasoning · openai-codex\/gpt-6\.3-astra\)/,
   );
 });

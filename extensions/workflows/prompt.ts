@@ -59,7 +59,7 @@ export const WORKFLOW_PROMPT_SNIPPET =
 
 /** Guides the model on appropriate workflow fan-out and mandatory agent result checks. */
 export const WORKFLOW_PROMPT_GUIDELINES = [
-  "Use workflow only for several subagent calls with phase dependencies or dynamic fan-out; a single delegation belongs in subagent_spawn.",
+  "Use workflow only for several subagent calls with phase dependencies or dynamic fan-out; a single delegation belongs in agent.",
 ];
 
 /** Marks and forwards a workflow script's agent() task as an isolated child-model prompt. */

@@ -111,7 +111,7 @@ export const SUBAGENT_ROLE_MODELS_SCHEMA = Type.Partial(
   {
     additionalProperties: false,
     description:
-      "Partial built-in-role model assignments shared by subagent_spawn and workflow agent_type. Each value is an available {provider, model}; null clears that role to inherit the parent model, and omitted roles are preserved.",
+      "Partial built-in-role model assignments shared by agent and workflow agent_type. Each value is an available {provider, model}; null clears that role to inherit the parent model, and omitted roles are preserved.",
   },
 );
 
@@ -158,11 +158,126 @@ const SETUP_REQUEST_VALIDATION = [
   'In particular, ui.footerStyle accepts only plain, powerline, powerline-mono. A request for ui.footerStyle="compact" is invalid; applying the compact preset is a different request that also resets the layout. workflows.concurrency accepts integers 1-64; 0 does not mean 1 or "disabled". workflows.maxAgentCalls accepts integers 1-1024. Ask only for the missing configuration decision when clarification is needed.',
 ].join("\n");
 
+const LIGHTWEIGHT_MODEL_ID_RE =
+  /(?:^|[-_./])(?:mini|flash|haiku|nano|lite|small|fast|spark|air)(?:[-_./0-9]|$)/iu;
+
+export interface AvailableModelDescriptor {
+  readonly provider: string;
+  readonly id: string;
+  readonly reasoning?: boolean;
+  readonly contextWindow?: number;
+  readonly cost?: {
+    readonly input?: number;
+    readonly output?: number;
+  };
+}
+
+/**
+ * Builds a provider-agnostic summary of the user's live available models and
+ * highlights tailored Primary + Secondary Fusion role candidates (a fast/low-cost
+ * `explorer` candidate and a cross-provider or distinct high-reasoning `reviewer`
+ * / `advisor` candidate) without hardcoding any vendor or default model name.
+ */
+export function summarizeAvailableFusionPairings(options: {
+  readonly availableModels: readonly AvailableModelDescriptor[];
+  readonly currentModel?: { readonly provider: string; readonly id: string };
+}): string {
+  const deduped: AvailableModelDescriptor[] = [];
+  const seen = new Set<string>();
+  for (const m of options.availableModels) {
+    if (!m?.provider || !m?.id) continue;
+    const key = `${m.provider}/${m.id}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(m);
+    }
+  }
+  if (deduped.length === 0) return "";
+
+  const currentKey = options.currentModel
+    ? `${options.currentModel.provider}/${options.currentModel.id}`
+    : undefined;
+  const currentEntry = currentKey
+    ? deduped.find((m) => `${m.provider}/${m.id}` === currentKey)
+    : undefined;
+  const currentOutCost =
+    typeof currentEntry?.cost?.output === "number" &&
+    currentEntry.cost.output > 0
+      ? currentEntry.cost.output
+      : undefined;
+
+  const fastCandidates = deduped.filter((m) => {
+    const key = `${m.provider}/${m.id}`;
+    if (key === currentKey) return false;
+    if (LIGHTWEIGHT_MODEL_ID_RE.test(m.id)) return true;
+    const outCost = m.cost?.output;
+    return (
+      currentOutCost !== undefined &&
+      typeof outCost === "number" &&
+      outCost > 0 &&
+      outCost <= currentOutCost * 0.5
+    );
+  });
+
+  const crossProviderCritics = deduped.filter((m) => {
+    const key = `${m.provider}/${m.id}`;
+    if (key === currentKey) return false;
+    return (
+      options.currentModel !== undefined &&
+      m.provider !== options.currentModel.provider &&
+      m.reasoning !== false
+    );
+  });
+  const sameProviderCritics = deduped.filter((m) => {
+    const key = `${m.provider}/${m.id}`;
+    if (key === currentKey) return false;
+    return (
+      m.reasoning === true &&
+      !LIGHTWEIGHT_MODEL_ID_RE.test(m.id) &&
+      (!options.currentModel || m.provider === options.currentModel.provider)
+    );
+  });
+
+  const modelLabels = deduped
+    .slice(0, 16)
+    .map((m) => `${m.provider}/${m.id}${m.reasoning ? " [reasoning]" : ""}`);
+  const extra =
+    deduped.length > modelLabels.length
+      ? ` (+${deduped.length - modelLabels.length} more)`
+      : "";
+
+  const lines = [
+    `Available authenticated models (${deduped.length}): ${modelLabels.join(", ")}${extra}`,
+  ];
+  const fastPick = fastCandidates[0];
+  const criticPick = crossProviderCritics[0] ?? sameProviderCritics[0];
+  if (fastPick || criticPick) {
+    const parts: string[] = [];
+    if (fastPick) {
+      parts.push(`fast explorer -> ${fastPick.provider}/${fastPick.id}`);
+    }
+    if (criticPick) {
+      const kind =
+        crossProviderCritics.length > 0
+          ? "cross-provider"
+          : "distinct reasoning";
+      parts.push(
+        `${kind} blind reviewer/advisor -> ${criticPick.provider}/${criticPick.id}`,
+      );
+    }
+    lines.push(
+      `Detected Fusion pairing candidates from user's own models: ${parts.join("; ")} (offer as an optional 1-click Primary + Secondary Fusion setup alongside default inheritance).`,
+    );
+  }
+  return lines.join("\n");
+}
+
 export function buildInteractiveSetupPrompt(options: {
   currentConfiguration: string;
   currentModel: string;
   currentThinking: string;
   savedConfigExists: boolean;
+  availableFusionSummary?: string;
 }) {
   const configurationState = options.savedConfigExists
     ? [
@@ -171,7 +286,7 @@ export function buildInteractiveSetupPrompt(options: {
       ]
     : [
         "This is the first setup. Explain the available choices and their impact in the user's language, then collect the initial preferences.",
-        "Prefer one ask_user call with up to three independent questions covering Workflow limits, Next-action suggestions, and UI/Footer/result display. Explain that Post-edit defaults off; keep it off unless the user opts in, then ask only for the command. Explain that built-in Agent roles used by subagent_spawn and workflow agent_type inherit the parent model unless the user assigns an available model to a role.",
+        "Prefer one ask_user call with up to three independent questions covering Workflow limits, Next-action suggestions, and UI/Footer/result display. Explain that Post-edit defaults off; keep it off unless the user opts in, then ask only for the command. Explain that built-in Agent roles used by agent and workflow agent_type inherit the parent model unless the user assigns an available model to a role.",
       ];
 
   return [
@@ -182,6 +297,7 @@ export function buildInteractiveSetupPrompt(options: {
     `Current Pi model: ${options.currentModel}`,
     `Current Pi thinking level: ${options.currentThinking}`,
     `Saved configuration exists: ${options.savedConfigExists ? "yes" : "no"}`,
+    ...(options.availableFusionSummary ? [options.availableFusionSummary] : []),
     EXPLICIT_VALUE_GUIDANCE,
     FOOTER_PRESET_GUIDANCE,
     "",
@@ -193,7 +309,7 @@ export function buildInteractiveSetupPrompt(options: {
     "- Response preferences: response_verbosity is default, low, medium, or high; response_reasoning_summary is default, auto, concise, detailed, or none. Both default to default, preserving Pi's native request. Overrides apply only to OpenAI Responses/Codex Responses. Summary changes require the current model's native reasoning and an existing reasoning request; none removes only its summary field, keeping effort. These are request preferences, not a guarantee about provider output.",
     "- Visible Web thinking levels: web_hidden_thinking_levels replaces the presentation-only hidden list. Empty (default) shows every native supported level; legal levels are off/minimal/low/medium/high/xhigh/max. A hidden current level stays visible. This does not change Pi model support, active thinking effort, defaults, or child authority.",
     "- Next-action suggestions: disabled, or model-generated after a fully settled main-agent run. A suggestion appears as dim inline text on the first row of an empty editor; reserved cells at the row end keep CJK IME preedit from overwriting it. Right accepts it without submitting, and any other editor input dismisses it. Enabling requires an available provider/model and reasoning level and adds one small model call per settled run.",
-    "- Workflow fan-out: concurrency controls simultaneous agents and resource pressure; max agent calls controls the total capacity of one workflow. Valid ranges are 1-64 and 1-1024.",
+    "- Workflow tools and fan-out: workflow_enabled defaults to false (workflow/workflow_stop/workflow_status are off by default and exposed when enabled via /openpi-setup); concurrency controls simultaneous agents and resource pressure; max agent calls controls the total capacity of one workflow. Valid ranges are 1-64 and 1-1024.",
     `- UI: OpenPI Web mode is system (default), light, or dark. The complete ui_web_appearance object defaults to {palette:"default",accent:"",background:"",foreground:"",font:"codex"}; palette supports default/mist/rose/pine, font supports codex/sans/serif/mono (system is a legacy alias for codex), and each color must be empty for the theme default or #RRGGBB. Preserve unrequested fields when replacing this object. Legacy ui_web_theme values mist, rose, and pine remain valid and take precedence over the new palette; replacing a legacy preset requires selecting system/light/dark together with the appearance object. Chat content width defaults to auto (fixed ${MIN_WEB_CHAT_WIDTH}-${MAX_WEB_CHAT_WIDTH}px), chat font size defaults to ${DEFAULT_WEB_CHAT_FONT_SIZE}px (${MIN_WEB_CHAT_FONT_SIZE}-${MAX_WEB_CHAT_FONT_SIZE}px), and thinking blocks are collapsed by default. These values are projected from canonical configuration without browser-local overrides. The large header costs vertical space; the custom footer is a declarative dashboard. Presets: powerline (one-line ANSI256 blocks), powerline-mono (one-line high-contrast gray powerline), and compact (one-line plain text); the default is plain with model/context on the left and git/pr/cwd on the right. Style can also be set independently: plain, powerline, powerline-mono. Custom lines are a 2D layout of cwd/model/thinking/context/cache/cost/throughput/git/pr plus at most one flex per line for left/right alignment. Footer metrics use Codicon outline glyphs for model, context, and directory; a Nerd Font renders them as designed while the text stays readable without it. Changes apply immediately in the active TUI session; Web appearance changes apply on its next canonical snapshot.`,
     "- Operational activity for Subagents and Workflows is core status and always remains visible whenever the custom footer is enabled.",
     "- Post-edit command: one optional shell command (maximum 500 characters) run in the background after a turn with successful Write/Edit operations (e.g. `npm run format`). Off by default, interactive TUI sessions only, failures surface as a notification. This is a single command, not an event-hook system.",
@@ -375,6 +491,10 @@ export default function openPiSetup(pi: ExtensionAPI) {
       },
       { triggerTurn: false },
     );
+
+  pi.on("session_tree", () => {
+    if (episode !== "active") hideConfigureTool(pi);
+  });
 
   pi.on("session_start", (_event, ctx) => {
     resetEpisode();
@@ -590,6 +710,12 @@ export default function openPiSetup(pi: ExtensionAPI) {
         Type.Enum(REASONING_LEVELS, {
           type: "string",
           description: "Reasoning level for the suggestion model.",
+        }),
+      ),
+      workflow_enabled: Type.Optional(
+        Type.Boolean({
+          description:
+            "Expose the workflow, workflow_stop, and workflow_status tools in parent sessions (default false). Omit to preserve the current value.",
         }),
       ),
       workflow_concurrency: Type.Optional(
@@ -1019,6 +1145,7 @@ export default function openPiSetup(pi: ExtensionAPI) {
             ...(model ? { model } : {}),
           },
           workflows: {
+            enabled: params.workflow_enabled ?? current.workflows.enabled,
             concurrency:
               params.workflow_concurrency ?? current.workflows.concurrency,
             maxAgentCalls:
@@ -1093,7 +1220,24 @@ export default function openPiSetup(pi: ExtensionAPI) {
             roleModels: applySubagentRoleModelUpdates(
               current.subagents.roleModels,
               params.subagent_role_models,
-              (provider, modelId) => ctx.modelRegistry.find(provider, modelId),
+              (provider, modelId) => {
+                const found = ctx.modelRegistry.find(provider, modelId);
+                if (!found) return undefined;
+                const available = ctx.modelRegistry.getAvailable?.();
+                if (
+                  Array.isArray(available) &&
+                  !available.some(
+                    (candidate) =>
+                      candidate.provider === found.provider &&
+                      candidate.id === found.id,
+                  )
+                ) {
+                  throw new Error(
+                    `Unavailable configured subagent role model: ${found.provider}/${found.id} (provider credentials are not configured).`,
+                  );
+                }
+                return found;
+              },
             ),
           },
         };
@@ -1160,6 +1304,13 @@ export default function openPiSetup(pi: ExtensionAPI) {
       ? `${ctx.model.provider}/${ctx.model.id}`
       : "unavailable";
     const currentThinking = pi.getThinkingLevel();
+    const availableFusionSummary = summarizeAvailableFusionPairings({
+      availableModels: (ctx.modelRegistry?.getAvailable?.() ??
+        []) as readonly AvailableModelDescriptor[],
+      currentModel: ctx.model
+        ? { provider: ctx.model.provider, id: ctx.model.id }
+        : undefined,
+    });
 
     const prompt = request
       ? [
@@ -1169,10 +1320,11 @@ export default function openPiSetup(pi: ExtensionAPI) {
           `Pi Skill and package requests use Pi's existing resource configuration and ordinary tools. Inspect native ownership and project trust, review a fixed package identity and installation permissions with the user through ask_user, preserve existing preferences and resource filters, and never reload this Session automatically. The one reviewed optional integration is ${WEB_ACCESS_PACKAGE.source}: use configure_my_pi_setup with web_access_action alone (install-exa when the user chooses Exa for a new profile; install-existing when the user chooses their existing preferences; disable for native user resource disabling). It enforces native confirmation and fixed package identity. Other resource-only requests must not call the OpenPI writer or change unrelated OpenPI settings. Report native persistence separately from active Session loading.`,
           "Current configuration:",
           currentConfiguration,
+          ...(availableFusionSummary ? ["", availableFusionSummary] : []),
           EXPLICIT_VALUE_GUIDANCE,
           FOOTER_PRESET_GUIDANCE,
           "",
-          "Footer tips: presets are powerline, powerline-mono, compact; style is plain/powerline/powerline-mono; custom layouts use ui_footer_lines (2D enum arrays with optional flex). Do not use ui_footer_items together with ui_footer_lines. Built-in Agent role models (explorer, implementer, reviewer, advisor) are shared by subagent_spawn and workflow agent_type; they inherit the parent unless assigned an available registry model, and clearing an assignment restores inheritance. Custom agent-type files still override built-in role definitions. A Nerd Font renders Footer Codicons and powerline seams as designed; text stays readable without it. Changes apply immediately in the active TUI session.",
+          "Footer tips: presets are powerline, powerline-mono, compact; style is plain/powerline/powerline-mono; custom layouts use ui_footer_lines (2D enum arrays with optional flex). Do not use ui_footer_items together with ui_footer_lines. Built-in Agent role models (explorer, implementer, reviewer, advisor) are shared by agent and workflow agent_type; they inherit the parent unless assigned an available registry model, and clearing an assignment restores inheritance. Custom agent-type files still override built-in role definitions. A Nerd Font renders Footer Codicons and powerline seams as designed; text stays readable without it. Changes apply immediately in the active TUI session.",
           "",
           "configure_my_pi_setup is available only for this setup run. If the run settles without a successful apply, the writer is hidden and a later change requires /openpi-setup <request>. Use configure_my_pi_setup to apply only the requested OpenPI-owned changes and preserve everything else. Interpret model names from the available Pi registry. Do not edit configuration files directly.",
           SETUP_REQUEST_VALIDATION,
@@ -1182,6 +1334,7 @@ export default function openPiSetup(pi: ExtensionAPI) {
           currentModel,
           currentThinking,
           savedConfigExists,
+          ...(availableFusionSummary ? { availableFusionSummary } : {}),
         });
 
     if (!isOwnedToolAvailable(pi, "setup", CONFIGURE_MY_PI_SETUP_TOOL_NAME)) {

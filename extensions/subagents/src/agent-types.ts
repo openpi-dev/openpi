@@ -31,8 +31,13 @@ import {
 import {
   CHILD_EXCLUDED_TOOL_NAMES,
   CHILD_SAFE_PACKAGE_TOOL_NAMES,
+  effectiveChildToolAllowlist,
   RETIRED_OPENPI_TOOL_NAMES,
 } from "../../shared/child-session.ts";
+import {
+  planModeAllowsDeclaredTools,
+  planModeChildTools,
+} from "../../shared/plan-mode-state.ts";
 import {
   isSubagentRoleName,
   type SubagentRoleModel,
@@ -87,6 +92,10 @@ export const KNOWN_FRONTMATTER_KEYS: readonly string[] = [
   "model",
   "reasoning_effort",
   "reasoningEffort",
+  "max_turns",
+  "maxTurns",
+  "timeout_sec",
+  "timeoutSec",
 ];
 
 export interface AgentType {
@@ -94,62 +103,80 @@ export interface AgentType {
   readonly description: string;
   /** Omitted = the child keeps the normal tool set. Present = allowlist. */
   readonly tools?: readonly string[];
-  /** Only built-in investigator definitions carry this planning compatibility. */
-  readonly planningCompatible?: boolean;
   /** "provider/model-id" or a bare id; resolved by the pi backend. */
   readonly model?: string;
   readonly reasoningEffort?: ReasoningEffort;
+  /** Optional runtime ceiling on assistant turns for a single run. */
+  readonly maxTurns?: number;
+  /** Optional runtime wall-clock ceiling in milliseconds for a single run. */
+  readonly timeoutMs?: number;
   /** Markdown body, appended to the child's system prompt. */
   readonly body?: string;
   /** Absolute path this type was loaded from, for diagnostics. */
   readonly source: string;
 }
 
-export const READ_ONLY_AGENT_TOOLS = [
-  "read",
-  "grep",
-  "find",
-  "ls",
-  "git_show",
-  "git_diff",
-  "git_log",
-];
+// Validate the effective definition, including project overrides. A role name
+// alone cannot establish that its prompt is compatible with read-only tools.
+export function agentTypeToolAllowlist(
+  agentType: AgentType | undefined,
+  planning: boolean,
+) {
+  const tools = effectiveChildToolAllowlist(agentType?.tools);
+  if (!planning) return tools;
+  if (agentType && !planModeAllowsDeclaredTools(tools)) {
+    throw new Error(
+      `Plan mode is active: agent type "${agentType.name}" requires a read-only tool list.`,
+    );
+  }
+  return planModeChildTools(tools);
+}
+
+export const READ_ONLY_AGENT_TOOLS = ["read", "grep", "find", "ls"];
 
 /**
  * Built-in role definitions are deliberately provider-free: model selection is
- * inherited unless the user assigns one in package setup. Files may replace a
- * complete role definition; `loadAgentTypes` reports every replacement.
+ * inherited unless the user assigns one in package setup. Investigator roles
+ * (`explorer`, `reviewer`, `advisor`) enforce `READ_ONLY_AGENT_TOOLS` and
+ * bounded runtime turn/wall-clock ceilings (Decision 0007); `implementer`
+ * inherits the parent's full active tool surface. Files may replace a complete
+ * role definition; `loadAgentTypes` reports every replacement.
  */
 export const BUILT_IN_AGENT_TYPES: readonly AgentType[] = [
   {
     name: "explorer",
-    planningCompatible: true,
     description:
-      "Codebase exploration. Usually use moderate reasoning, increasing it for harder tasks.",
-    body: "Explore the codebase. Trace the real flow, inspect related callers, and report concise evidence with file paths and line references.",
+      "Read-only code exploration; moderate reasoning, scale to task.",
+    tools: READ_ONLY_AGENT_TOOLS,
+    maxTurns: 8,
+    timeoutMs: 120_000,
+    body: "Explore the codebase using read-only tools. Trace the real flow, inspect related callers, and report concise evidence with file:line references.",
     source: "built-in:explorer",
   },
   {
     name: "implementer",
     description:
-      "Focused implementation with repository checks. Usually use medium-high reasoning, adjusted for scope, risk, and task difficulty.",
+      "Focused implementation; medium-high reasoning, scale to task.",
     body: "Implement the requested change carefully. Trace the affected flow first, make the smallest correct edit, and run relevant checks before reporting results.",
     source: "built-in:implementer",
   },
   {
     name: "reviewer",
-    planningCompatible: true,
     description:
-      "Review for correctness, safety, and regressions. Usually use high reasoning, adjusted for task difficulty.",
-    body: "Review the requested code or change. Identify concrete correctness, security, and regression risks with evidence.",
+      "Read-only code & requirement review; high reasoning, scale to task.",
+    tools: READ_ONLY_AGENT_TOOLS,
+    maxTurns: 6,
+    timeoutMs: 120_000,
+    body: "Review the delivered changes against explicit requirements and measurable thresholds using read-only tools. Report only concrete, reproducible defects with file:line evidence and exact verification commands the parent can run, stop once the requested scope is covered, and report zero findings when clean.",
     source: "built-in:reviewer",
   },
   {
     name: "advisor",
-    planningCompatible: true,
-    description:
-      "Deep technical analysis and advice. Usually use high reasoning, adjusted for task difficulty.",
-    body: "Analyze the problem deeply. Explain the relevant tradeoffs, risks, and recommended next step using repository evidence.",
+    description: "Read-only tradeoff analysis; high reasoning, scale to task.",
+    tools: READ_ONLY_AGENT_TOOLS,
+    maxTurns: 4,
+    timeoutMs: 90_000,
+    body: "Analyze the problem deeply using read-only tools. Explain the relevant tradeoffs, risks, and recommended next step using repository evidence.",
     source: "built-in:advisor",
   },
 ];
@@ -404,6 +431,41 @@ export function parseAgentType(
   }
   const reasoningEffort = rawEffort as ReasoningEffort | undefined;
 
+  const rawMaxTurns = frontmatter.max_turns ?? frontmatter.maxTurns;
+  let maxTurns: number | undefined;
+  if (rawMaxTurns !== undefined) {
+    const parsed =
+      typeof rawMaxTurns === "number"
+        ? rawMaxTurns
+        : typeof rawMaxTurns === "string" && /^\d+$/u.test(rawMaxTurns.trim())
+          ? Number(rawMaxTurns.trim())
+          : Number.NaN;
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 200) {
+      return fail(
+        `max_turns "${String(rawMaxTurns)}" must be an integer between 1 and 200`,
+      );
+    }
+    maxTurns = parsed;
+  }
+
+  const rawTimeoutSec = frontmatter.timeout_sec ?? frontmatter.timeoutSec;
+  let timeoutMs: number | undefined;
+  if (rawTimeoutSec !== undefined) {
+    const parsed =
+      typeof rawTimeoutSec === "number"
+        ? rawTimeoutSec
+        : typeof rawTimeoutSec === "string" &&
+            /^\d+$/u.test(rawTimeoutSec.trim())
+          ? Number(rawTimeoutSec.trim())
+          : Number.NaN;
+    if (!Number.isInteger(parsed) || parsed < 5 || parsed > 3600) {
+      return fail(
+        `timeout_sec "${String(rawTimeoutSec)}" must be an integer between 5 and 3600`,
+      );
+    }
+    timeoutMs = parsed * 1000;
+  }
+
   const trimmedBody = body.trim();
   if (trimmedBody.length > AGENT_TYPE_LIMITS.bodyChars) {
     return fail(`body exceeds ${AGENT_TYPE_LIMITS.bodyChars} characters`);
@@ -416,6 +478,8 @@ export function parseAgentType(
       ...(tools ? { tools } : {}),
       ...(model ? { model } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(maxTurns !== undefined ? { maxTurns } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       ...(trimmedBody ? { body: trimmedBody } : {}),
       source,
     },

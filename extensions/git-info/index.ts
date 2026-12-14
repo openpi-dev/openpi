@@ -51,7 +51,12 @@ function parsePullRequestJson(value: string) {
   }
 }
 
-export default function gitInfo(pi: ExtensionAPI) {
+export interface GitInfoOptions {
+  readonly pollIntervalMs?: number;
+}
+
+export default function gitInfo(pi: ExtensionAPI, options?: GitInfoOptions) {
+  const pollIntervalMs = options?.pollIntervalMs ?? POLL_INTERVAL_MS;
   let state = emptyGitInfoState();
   let runtime: GitInfoRuntime | undefined;
   let pollingFiber: Fiber.Fiber<void> | undefined;
@@ -62,19 +67,15 @@ export default function gitInfo(pi: ExtensionAPI) {
 
   const getRuntime = () => (runtime ??= createRuntime());
   const publish = () => pi.events.emit(GIT_INFO_CHANNEL, { ...state });
-  const run = (
-    command: string,
-    args: string[],
-    ctx: ExtensionContext,
-    timeout: number,
-  ) => runCommand(command, args, ctx.cwd, timeout);
+  const run = (command: string, args: string[], cwd: string, timeout: number) =>
+    runCommand(command, args, cwd, timeout);
 
-  const lookupPullRequest = (ctx: ExtensionContext, branch: string) =>
+  const lookupPullRequest = (cwd: string, branch: string) =>
     Effect.gen(function* () {
       const result = yield* run(
         "gh",
         ["pr", "view", branch, "--json", "number,url,state,isDraft"],
-        ctx,
+        cwd,
         GH_TIMEOUT_MS,
       );
       if (result.code !== 0) return null;
@@ -88,13 +89,15 @@ export default function gitInfo(pi: ExtensionAPI) {
   ) =>
     Effect.suspend(() => {
       if (refreshGeneration !== generation) return Effect.void;
+      // Validate context liveness once per refresh pass before spawning git subprocesses.
+      const cwd = ctx.cwd;
       currentContext = ctx;
 
       return Effect.gen(function* () {
         const repo = yield* run(
           "git",
           ["rev-parse", "--is-inside-work-tree"],
-          ctx,
+          cwd,
           GIT_TIMEOUT_MS,
         );
         if (refreshGeneration !== generation) return;
@@ -108,12 +111,12 @@ export default function gitInfo(pi: ExtensionAPI) {
 
         const [branchResult, headResult, statusResult] = yield* Effect.all(
           [
-            run("git", ["branch", "--show-current"], ctx, GIT_TIMEOUT_MS),
-            run("git", ["rev-parse", "--short", "HEAD"], ctx, GIT_TIMEOUT_MS),
+            run("git", ["branch", "--show-current"], cwd, GIT_TIMEOUT_MS),
+            run("git", ["rev-parse", "--short", "HEAD"], cwd, GIT_TIMEOUT_MS),
             run(
               "git",
               ["status", "--porcelain=v1", "--untracked-files=all"],
-              ctx,
+              cwd,
               GIT_TIMEOUT_MS,
             ),
           ],
@@ -147,7 +150,7 @@ export default function gitInfo(pi: ExtensionAPI) {
 
         if (forcePullRequest) {
           queriedPrBranch = branchName;
-          const pullRequest = yield* lookupPullRequest(ctx, branchName);
+          const pullRequest = yield* lookupPullRequest(cwd, branchName);
           if (refreshGeneration !== generation) return;
           state = { ...state, pullRequest };
           publish();
@@ -165,7 +168,13 @@ export default function gitInfo(pi: ExtensionAPI) {
     refreshCoordinator.runIfIdle(refreshEffect(ctx, false, refreshGeneration));
 
   const reportBackgroundDefect = (defect: unknown) =>
-    Effect.logError("git-info background task defect", defect);
+    Effect.sync(() => {
+      currentContext = undefined;
+    }).pipe(
+      Effect.andThen(
+        Effect.logError("git-info background task defect", defect),
+      ),
+    );
 
   const poll = (ctx: ExtensionContext, pollGeneration: number) =>
     Effect.suspend(() =>
@@ -173,10 +182,9 @@ export default function gitInfo(pi: ExtensionAPI) {
         ? refreshIfIdle(ctx, pollGeneration)
         : Effect.fail("stale polling session"),
     ).pipe(
-      Effect.catchDefect(reportBackgroundDefect),
-      Effect.repeat(Schedule.fixed(POLL_INTERVAL_MS)),
+      Effect.repeat(Schedule.fixed(pollIntervalMs)),
       Effect.catch(() => Effect.void),
-      Effect.delay(POLL_INTERVAL_MS),
+      Effect.delay(pollIntervalMs),
       Effect.asVoid,
     );
 
@@ -198,7 +206,9 @@ export default function gitInfo(pi: ExtensionAPI) {
   };
 
   const stopRefreshListener = pi.events.on(REFRESH_CHANNEL, () => {
-    if (currentContext) refreshInBackground(currentContext);
+    if (currentContext && currentContext.mode === "tui") {
+      refreshInBackground(currentContext);
+    }
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -207,6 +217,10 @@ export default function gitInfo(pi: ExtensionAPI) {
 
     await stopPolling();
     if (sessionGeneration !== generation) return;
+    if (ctx.mode !== "tui") {
+      currentContext = undefined;
+      return;
+    }
 
     // Do not block Pi startup on GitHub/network I/O. The initial refresh publishes
     // state when it completes; polling continues to keep it current afterwards.
@@ -215,12 +229,12 @@ export default function gitInfo(pi: ExtensionAPI) {
   });
 
   pi.on("input", (_event, ctx) => {
-    refreshInBackground(ctx);
+    if (ctx.mode === "tui") refreshInBackground(ctx);
     return { action: "continue" };
   });
 
   pi.on("tool_execution_end", (_event, ctx) => {
-    refreshInBackground(ctx);
+    if (ctx.mode === "tui") refreshInBackground(ctx);
   });
 
   pi.on("session_shutdown", async () => {

@@ -157,7 +157,7 @@ export function projectResult(
     const shownBytes =
       Buffer.byteLength(head, "utf8") + Buffer.byteLength(tail, "utf8");
     const recovery = artifactPath
-      ? `Full final answer: ${JSON.stringify(artifactPath)}\nUse Pi's read tool with path=${JSON.stringify(artifactPath)}, offset=${Math.max(1, headResult.outputLines + 1)}, limit=200 to inspect the omitted middle; adjust offset to continue.`
+      ? `Full final answer: ${JSON.stringify(artifactPath)}\nRead the omitted middle from offset=${Math.max(1, headResult.outputLines + 1)}, limit=200.`
       : "Full final answer could not be saved; only the head and tail above are available.";
     const footer =
       `[Output truncated: showing ${formatSize(shownBytes)} of ${formatSize(probe.totalBytes)} ` +

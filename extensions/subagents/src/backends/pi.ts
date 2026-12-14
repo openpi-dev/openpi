@@ -13,7 +13,13 @@
  */
 
 import { createHash } from "node:crypto";
-import type { AssistantMessage, Message, Model } from "@earendil-works/pi-ai";
+import {
+  type AssistantMessage,
+  clampThinkingLevel,
+  getSupportedThinkingLevels,
+  type Message,
+  type Model,
+} from "@earendil-works/pi-ai";
 import type {
   AgentSession,
   AgentSessionEvent,
@@ -43,6 +49,10 @@ import {
 import { projectToolArguments } from "../../../shared/tool-arguments.ts";
 import { createToolCallTimeoutGuard } from "../../../shared/tool-call-timeout.ts";
 import {
+  sealGenerationHandoff,
+  type WorkspaceHandoffSummary,
+} from "../../../shared/workspace-handoff.ts";
+import {
   formatWorktreeCleanupWarning,
   reclaimWorktree,
 } from "../../../shared/worktree.ts";
@@ -53,6 +63,7 @@ import type {
   SubagentSession,
 } from "../backend.ts";
 import type {
+  RunOutcome,
   SpawnTask,
   SubagentEvent,
   SubagentMeta,
@@ -75,6 +86,14 @@ type ThinkingLevel = NonNullable<
 export type PiAgentSessionFactory = (
   options: Parameters<typeof createAgentSession>[0],
 ) => Promise<{ session: AgentSession }>;
+
+import {
+  captureWorkspaceCheckpoint,
+  computeWarmWorkspaceDelta,
+  createChildObservationLedger,
+  recordChildToolFileObservation,
+  type WorkspaceCheckpoint,
+} from "../workspace-delta.ts";
 
 export interface PiBackendOptions {
   /** Test seam for production-adapter lifecycle coverage. */
@@ -177,6 +196,14 @@ const makePiSession = (
         resolveAgentModel(registry, task.model, task.parent.inheritedModel),
       catch: (error) => new SpawnError({ message: boundedError(error) }),
     });
+    if (task.explicitReasoningEffort && task.reasoningEffort && model) {
+      const supported = getSupportedThinkingLevels(model);
+      if (!supported.includes(task.reasoningEffort)) {
+        return yield* new SpawnError({
+          message: `Model "${model.provider}/${model.id}" does not support reasoning_effort "${task.reasoningEffort}". Supported levels: ${supported.join(", ")}.`,
+        });
+      }
+    }
     // pi's thinking levels ARE the shared reasoning-effort scale.
     const thinkingLevel = (task.reasoningEffort ??
       task.parent.inheritedThinkingLevel) as ThinkingLevel | undefined;
@@ -289,10 +316,14 @@ const makePiSession = (
       lifecycleAborted: boolean;
       promptSettled: boolean;
       promptError?: string;
+      assistantTurns: number;
+      budgetReason?: string;
+      budgetTimer?: ReturnType<typeof setTimeout>;
       lastAssistant?: AssistantMessage;
       finalText: string;
       liveText: string;
       partialTextAtCancel?: string;
+      handoff?: WorkspaceHandoffSummary;
       promise: Promise<void>;
     }
 
@@ -342,9 +373,26 @@ const makePiSession = (
 
     const currentMeta = (): SubagentMeta => {
       const m = activeModel();
+      const last = lastAssistantMessage(session);
+      const observedLabel =
+        last &&
+        (!session.model ||
+          (last.provider === session.model.provider &&
+            last.model === session.model.id))
+          ? `${last.provider}/${last.responseModel ?? last.model}`
+          : m
+            ? `${m.provider}/${m.id}`
+            : undefined;
+      const effectiveThinking =
+        (session as { thinkingLevel?: string }).thinkingLevel ??
+        (m && thinkingLevel
+          ? clampThinkingLevel(m, thinkingLevel)
+          : thinkingLevel);
       return {
         backend: "pi",
-        modelLabel: m ? `${m.provider}/${m.id}` : undefined,
+        ...(task.model ? { requestedModel: task.model } : {}),
+        modelLabel: observedLabel,
+        ...(effectiveThinking ? { thinkingLevel: effectiveThinking } : {}),
         contextWindow: m?.contextWindow,
         sessionId: session.sessionManager.getSessionId?.(),
         sessionFilePath: session.sessionFile,
@@ -405,51 +453,93 @@ const makePiSession = (
         parentOriginEntryId: task.parent.originEntryId,
         sealed: prompt.promptSettled,
         structured,
+        ...(prompt.handoff ? { handoff: prompt.handoff } : {}),
       };
+    };
+
+    const clearBudgetTimer = (prompt: ActivePrompt | undefined) => {
+      if (prompt?.budgetTimer !== undefined) {
+        clearTimeout(prompt.budgetTimer);
+        prompt.budgetTimer = undefined;
+      }
+    };
+
+    const triggerBudgetStop = (prompt: ActivePrompt, reason: string) => {
+      if (
+        state.closed ||
+        state.activePrompt !== prompt ||
+        state.settled ||
+        prompt.lifecycleSettled ||
+        prompt.cancelled ||
+        prompt.budgetReason !== undefined
+      ) {
+        return;
+      }
+      prompt.budgetReason = reason;
+      clearBudgetTimer(prompt);
+      try {
+        void session.abort().catch(() => undefined);
+      } catch {
+        // Best-effort abort; settle will still surface budgetReason.
+      }
     };
 
     const settle = (prompt = state.activePrompt) => {
       if (!prompt || state.activePrompt !== prompt || state.settled) return;
       state.settled = true;
+      clearBudgetTimer(prompt);
       // Final cumulative spend before the settled snapshot is read.
       emitUsage();
+      const keepLease = Boolean(
+        state.pendingRestart &&
+          !state.pendingRestart.cancelled &&
+          !state.closed,
+      );
+      const emitSettled = (
+        outcome: RunOutcome,
+        evidence = evidenceFor(prompt),
+      ) =>
+        emit({
+          _tag: "RunSettled",
+          evidence,
+          outcome,
+          ...(keepLease ? { keepLease: true } : {}),
+        });
       const last = prompt.lastAssistant;
       const partialText = prompt.liveText || prompt.finalText || undefined;
       const errorText =
         prompt.promptError ??
+        prompt.budgetReason ??
         (!prompt.lifecycleAborted && last?.stopReason === "error"
           ? (last.errorMessage ?? "Run failed")
           : undefined);
       if (errorText !== undefined) {
-        emit({
-          _tag: "RunSettled",
-          evidence: evidenceFor(prompt),
-          outcome: {
-            _tag: "Failed",
-            errorText: boundedError(errorText),
-            partialText,
-          },
+        emitSettled({
+          _tag: "Failed",
+          errorText: boundedError(errorText),
+          partialText,
         });
         return;
       }
       if (prompt.lifecycleAborted || last?.stopReason === "aborted") {
-        emit({
-          _tag: "RunSettled",
-          evidence: evidenceFor(prompt),
-          outcome: { _tag: "Interrupted", partialText },
-        });
+        emitSettled({ _tag: "Interrupted", partialText });
         return;
       }
       if (task.outputSchema !== undefined && capturedStructured === undefined) {
-        emit({
-          _tag: "RunSettled",
-          evidence: evidenceFor(prompt),
-          outcome: {
-            _tag: "Failed",
-            errorText:
-              "Agent finished without calling structured_output; no structured result matching output_schema was produced.",
-            partialText,
-          },
+        emitSettled({
+          _tag: "Failed",
+          errorText:
+            "Agent finished without calling structured_output; no structured result matching output_schema was produced.",
+          partialText,
+        });
+        return;
+      }
+      if (last?.stopReason === "length" && capturedStructured === undefined) {
+        emitSettled({
+          _tag: "Failed",
+          errorText:
+            "Agent response was truncated at the model output token limit before completing.",
+          partialText,
         });
         return;
       }
@@ -471,9 +561,13 @@ const makePiSession = (
           structuredPersistence = "failed";
         }
       }
-      emit({
-        _tag: "RunSettled",
-        evidence: evidenceFor(prompt, {
+      emitSettled(
+        {
+          _tag: "Completed",
+          finalText: prompt.finalText,
+          ...(structuredResult ? { structuredResult } : {}),
+        },
+        evidenceFor(prompt, {
           status: structuredPersistence,
           ...(structuredResult
             ? {
@@ -484,12 +578,7 @@ const makePiSession = (
               }
             : {}),
         }),
-        outcome: {
-          _tag: "Completed",
-          finalText: prompt.finalText,
-          ...(structuredResult ? { structuredResult } : {}),
-        },
-      });
+      );
     };
 
     /**
@@ -525,11 +614,17 @@ const makePiSession = (
       }
     };
 
+    const observationLedger = createChildObservationLedger();
+    const pendingToolPaths = new Map<string, string>();
+    const childCheckoutRoot = task.worktree?.path ?? task.cwd;
+    const parentTrackingCwd = task.parent.parentCwd ?? task.cwd;
+    let lastParentCheckpointPromise: Promise<WorkspaceCheckpoint> | undefined;
+
     const handleEvent = (event: AgentSessionEvent) => {
       if (state.closed) return;
       const activePrompt = state.activePrompt;
       if (!activePrompt) return;
-      if (activePrompt.cancelled) {
+      if (activePrompt.cancelled || activePrompt.budgetReason !== undefined) {
         if (event.type === "agent_start") {
           // abort() can return during Pi's preflight while prompt() remains
           // pending. If that preflight later enters the agent lifecycle,
@@ -538,10 +633,12 @@ const makePiSession = (
           try {
             void session.abort().catch(() => undefined);
           } catch {
-            // The original interrupt still owns bounded cleanup.
+            // The original interrupt or budget stop still owns bounded cleanup.
           }
         }
-        return;
+        if (activePrompt.cancelled) {
+          return;
+        }
       }
       switch (event.type) {
         case "agent_start":
@@ -578,6 +675,9 @@ const makePiSession = (
           } else if (role === "assistant") {
             const assistant = event.message as AssistantMessage;
             activePrompt.lastAssistant = assistant;
+            if (assistant.stopReason !== "error") {
+              activePrompt.assistantTurns += 1;
+            }
             const text = assistantText(assistant);
             if (text) activePrompt.finalText = text;
             activePrompt.liveText = "";
@@ -587,11 +687,31 @@ const makePiSession = (
             });
             emitUsage();
             emit({ _tag: "MetaChanged", meta: currentMeta() });
+            if (
+              task.maxTurns !== undefined &&
+              activePrompt.assistantTurns >= task.maxTurns &&
+              assistant.stopReason === "toolUse"
+            ) {
+              triggerBudgetStop(
+                activePrompt,
+                `Subagent reached max_turns budget (${task.maxTurns}).`,
+              );
+            }
           }
           // toolResult messages are covered by tool_execution_end.
           break;
         }
         case "tool_execution_start":
+          if (
+            event.args &&
+            typeof event.args === "object" &&
+            typeof (event.args as { path?: unknown }).path === "string"
+          ) {
+            pendingToolPaths.set(
+              event.toolCallId,
+              (event.args as { path: string }).path,
+            );
+          }
           toolRenderer.start(
             event.toolCallId,
             event.toolName,
@@ -621,7 +741,18 @@ const makePiSession = (
             outputPreview: toolPreview(event.partialResult),
           });
           break;
-        case "tool_execution_end":
+        case "tool_execution_end": {
+          const observedRawPath = pendingToolPaths.get(event.toolCallId);
+          pendingToolPaths.delete(event.toolCallId);
+          if (!event.isError) {
+            recordChildToolFileObservation({
+              ledger: observationLedger,
+              checkoutRoot: childCheckoutRoot,
+              toolCwd: task.cwd,
+              toolName: event.toolName,
+              rawPath: observedRawPath,
+            });
+          }
           toolRenderer.end(
             event.toolCallId,
             event.toolName,
@@ -639,6 +770,7 @@ const makePiSession = (
             outputPreview: toolPreview(event.result),
           });
           break;
+        }
         case "queue_update":
           emit({
             _tag: "QueueChanged",
@@ -656,6 +788,7 @@ const makePiSession = (
           break;
         case "agent_settled":
           activePrompt.lifecycleSettled = true;
+          clearBudgetTimer(activePrompt);
           activePrompt.lifecycleAborted ||=
             "aborted" in event && event.aborted === true;
           maybeSettle(activePrompt);
@@ -667,6 +800,7 @@ const makePiSession = (
     yield* Effect.addFinalizer(() =>
       Effect.promise(async () => {
         state.closed = true;
+        clearBudgetTimer(state.activePrompt);
         unsubscribe();
         try {
           session.clearQueue();
@@ -750,11 +884,22 @@ const makePiSession = (
         lifecycleSettled: false,
         lifecycleAborted: false,
         promptSettled: false,
+        assistantTurns: 0,
         finalText: "",
         liveText: "",
         promise: Promise.resolve(),
       };
       state.activePrompt = activePrompt;
+      if (task.timeoutMs !== undefined && task.timeoutMs > 0) {
+        const timeoutMs = task.timeoutMs;
+        activePrompt.budgetTimer = setTimeout(() => {
+          triggerBudgetStop(
+            activePrompt,
+            `Subagent reached wall-clock timeout (${Math.round(timeoutMs / 1000)}s).`,
+          );
+        }, timeoutMs);
+        activePrompt.budgetTimer.unref?.();
+      }
       capturedStructured = undefined;
       state.settled = false;
       emit({
@@ -762,17 +907,35 @@ const makePiSession = (
         generation: activePrompt.generation,
         startEntryId: activePrompt.startEntryId,
       });
+      if (activePrompt.generation === 1) {
+        lastParentCheckpointPromise = captureWorkspaceCheckpoint({
+          cwd: parentTrackingCwd,
+          generation: 1,
+        }).catch(() => ({
+          generation: 1,
+          isGitRepo: false,
+          repoRoot: parentTrackingCwd,
+          dirtyDigests: new Map(),
+          partial: true,
+        }));
+      }
       let prompt: Promise<void>;
       try {
         prompt = session.prompt(text, {
           preflightResult: (accepted) => {
-            if (accepted && (activePrompt.cancelled || state.closed)) {
+            if (
+              accepted &&
+              (activePrompt.cancelled ||
+                state.closed ||
+                activePrompt.budgetReason !== undefined)
+            ) {
               // This callback runs immediately before Pi enters
               // _runAgentPrompt. Throwing here is the only synchronous seam
-              // that prevents a cancelled preflight from reviving after the
-              // adapter subscription and worktree ownership are gone.
+              // that prevents a cancelled or budget-exhausted preflight from
+              // reviving after the adapter subscription or budget deadline.
               throw new Error(
-                "Subagent prompt was cancelled during preflight.",
+                activePrompt.budgetReason ??
+                  "Subagent prompt was cancelled during preflight.",
               );
             }
           },
@@ -793,6 +956,44 @@ const makePiSession = (
             }
           },
         )
+        .then(async () => {
+          if (
+            !state.closed &&
+            !activePrompt.cancelled &&
+            !activePrompt.lifecycleAborted &&
+            task.worktree
+          ) {
+            const wt = task.worktree;
+            const [sealedHandoff, checkoutEnd] = await Promise.all([
+              wt.baseSha
+                ? sealGenerationHandoff({
+                    worktree: wt,
+                    childSessionId: session.sessionManager.getSessionId?.(),
+                    generation: activePrompt.generation,
+                    artifactRootDir: getAgentDir(),
+                    sessionScope: task.parent.sessionId,
+                  }).catch(() => undefined)
+                : Promise.resolve(undefined),
+              captureWorkspaceCheckpoint({
+                cwd: wt.path,
+                generation: activePrompt.generation,
+                extraWatchedPaths: observationLedger.observedDigests.keys(),
+                includeCleanWatchedPaths: true,
+              }).catch(() => undefined),
+            ]);
+            if (sealedHandoff) {
+              activePrompt.handoff = sealedHandoff;
+              if (sealedHandoff.changedPaths) {
+                for (const f of sealedHandoff.changedPaths) {
+                  observationLedger.localChangedPaths.add(f);
+                }
+              }
+            }
+            if (checkoutEnd) {
+              observationLedger.lastCheckoutDigests = checkoutEnd.dirtyDigests;
+            }
+          }
+        })
         .finally(() => {
           activePrompt.promptSettled = true;
           maybeSettle(activePrompt);
@@ -861,52 +1062,102 @@ const makePiSession = (
                 "Subagent prompt is still starting; wait for it to run or settle before sending.",
             });
           }
-          if (activePrompt) {
-            // Pi emits agent_settled before prompt() resolves. Preserve the
-            // same-session restart contract while closing that microtask gap
-            // without ever overlapping two native prompts.
-            const restart: PendingRestart = {
-              cancelled: false,
-              terminalEmitted: false,
-            };
-            state.pendingRestart = restart;
-            return Effect.tryPromise({
-              try: async (signal) => {
-                const cancelPendingRestart = () => {
-                  restart.cancelled = true;
-                  if (state.pendingRestart === restart) {
-                    state.pendingRestart = undefined;
-                  }
-                };
-                signal.addEventListener("abort", cancelPendingRestart, {
-                  once: true,
-                });
-                if (signal.aborted) cancelPendingRestart();
-                try {
-                  await activePrompt.promise;
-                  if (state.closed) {
-                    throw new Error("Subagent session is closed.");
-                  }
-                  if (restart.cancelled) {
-                    // interrupt emits the terminal event for this accepted
-                    // restart. Resolve the send without starting a prompt so
-                    // the manager keeps its restarting marker until that
-                    // terminal event is folded.
-                    return;
-                  }
+          const prepareRestartText = async (
+            rawText: string,
+          ): Promise<string> => {
+            if (!lastParentCheckpointPromise) return rawText;
+            try {
+              const prevParent = await lastParentCheckpointPromise;
+              if (
+                !prevParent.isGitRepo &&
+                prevParent.dirtyDigests.size === 0 &&
+                observationLedger.observedDigests.size === 0 &&
+                !task.worktree
+              ) {
+                return rawText;
+              }
+              const computed = await computeWarmWorkspaceDelta({
+                prevParent,
+                parentCwd: parentTrackingCwd,
+                ledger: observationLedger,
+                ...(task.worktree
+                  ? {
+                      isolation: {
+                        mode: task.worktree.mode ?? "worktree",
+                        checkoutPath: task.worktree.path,
+                        baseSha: task.worktree.baseSha,
+                      },
+                    }
+                  : {}),
+              });
+              lastParentCheckpointPromise = Promise.resolve(
+                computed.nextParent,
+              );
+              if (computed.nextCheckoutDigests) {
+                observationLedger.lastCheckoutDigests =
+                  computed.nextCheckoutDigests;
+              }
+              return computed.deltaBlock
+                ? `${rawText}\n\n${computed.deltaBlock}`
+                : rawText;
+            } catch {
+              return rawText;
+            }
+          };
+
+          // Pi emits agent_settled before prompt() resolves, and warm workspace
+          // delta sampling before a Generation 2+ restart is async. Guard both
+          // behind pendingRestart so two restarts never overlap and startRun()
+          // always invokes session.prompt() synchronously before send resolves.
+          const restart: PendingRestart = {
+            cancelled: false,
+            terminalEmitted: false,
+          };
+          state.pendingRestart = restart;
+          return Effect.tryPromise({
+            try: async (signal) => {
+              const cancelPendingRestart = () => {
+                restart.cancelled = true;
+                if (state.pendingRestart === restart) {
                   state.pendingRestart = undefined;
-                  startRun(text);
-                } finally {
-                  signal.removeEventListener("abort", cancelPendingRestart);
-                  if (state.pendingRestart === restart) {
-                    state.pendingRestart = undefined;
-                  }
                 }
-              },
-              catch: (error) => new SendError({ message: boundedError(error) }),
-            }).pipe(Effect.asVoid);
-          }
-          return Effect.sync(() => startRun(text));
+              };
+              signal.addEventListener("abort", cancelPendingRestart, {
+                once: true,
+              });
+              if (signal.aborted) cancelPendingRestart();
+              try {
+                if (activePrompt) {
+                  await activePrompt.promise;
+                }
+                if (state.closed) {
+                  throw new Error("Subagent session is closed.");
+                }
+                if (restart.cancelled) {
+                  // interrupt emits the terminal event for this accepted
+                  // restart. Resolve the send without starting a prompt so
+                  // the manager keeps its restarting marker until that
+                  // terminal event is folded.
+                  return;
+                }
+                const effectiveText = await prepareRestartText(text);
+                if (state.closed) {
+                  throw new Error("Subagent session is closed.");
+                }
+                if (restart.cancelled) {
+                  return;
+                }
+                state.pendingRestart = undefined;
+                startRun(effectiveText);
+              } finally {
+                signal.removeEventListener("abort", cancelPendingRestart);
+                if (state.pendingRestart === restart) {
+                  state.pendingRestart = undefined;
+                }
+              }
+            },
+            catch: (error) => new SendError({ message: boundedError(error) }),
+          }).pipe(Effect.asVoid);
         }),
       interrupt: Effect.promise(async () => {
         if (state.closed) return;
@@ -915,6 +1166,7 @@ const makePiSession = (
         const activePrompt = state.activePrompt;
         if (activePrompt) {
           activePrompt.cancelled = true;
+          clearBudgetTimer(activePrompt);
           activePrompt.partialTextAtCancel = pendingRestart
             ? undefined
             : activePrompt.liveText || activePrompt.finalText || undefined;

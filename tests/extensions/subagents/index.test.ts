@@ -1,43 +1,45 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { fileURLToPath } from "node:url";
 import * as path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import type {
   EntryRenderer,
   ExtensionAPI,
   ExtensionContext,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { convertToLlm } from "@earendil-works/pi-coding-agent";
-import { encodeStructuredResult } from "../../../extensions/shared/structured-output.ts";
-import { initTheme, keyHint, keyText } from "@earendil-works/pi-coding-agent";
-import { PLAN_MODE_CHANNEL } from "../../../extensions/shared/plan-mode-state.ts";
-import subagents, {
-  createSubagentResultDispatcher,
-  truncatedOutput,
-} from "../../../extensions/subagents/index.ts";
-import { projectResult } from "../../../extensions/subagents/src/result-artifact.ts";
+import {
+  type AgentSession,
+  convertToLlm,
+  createAgentSession,
+  createSyntheticSourceInfo,
+  DefaultResourceLoader,
+  initTheme,
+  keyHint,
+  keyText,
+  SessionManager,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import { shutdownAndDisposeChildSession } from "../../../extensions/shared/child-session.ts";
 import {
   delegationCompletionText,
   projectDelegationCompletion,
 } from "../../../extensions/shared/delegation-completion.ts";
-
-import {
-  type AgentSession,
-  createAgentSession,
-  createSyntheticSourceInfo,
-  DefaultResourceLoader,
-  SessionManager,
-  SettingsManager,
-} from "@earendil-works/pi-coding-agent";
-import type { SubagentSnapshot } from "../../../extensions/subagents/src/domain.ts";
-import { shutdownAndDisposeChildSession } from "../../../extensions/shared/child-session.ts";
+import { PLAN_MODE_CHANNEL } from "../../../extensions/shared/plan-mode-state.ts";
+import { encodeStructuredResult } from "../../../extensions/shared/structured-output.ts";
+import subagents, {
+  createSubagentResultDispatcher,
+  truncatedOutput,
+} from "../../../extensions/subagents/index.ts";
 import { makePiBackend } from "../../../extensions/subagents/src/backends/pi.ts";
+import type { SubagentSnapshot } from "../../../extensions/subagents/src/domain.ts";
+import { projectResult } from "../../../extensions/subagents/src/result-artifact.ts";
 import { __setSubagentTestBackends } from "../../../extensions/subagents/src/runtime.ts";
-import { createPiAgentSessionHarness } from "../../support/pi-agent-session-harness.ts";
 import { toolExecutionContext } from "../../support/extension-tool-context.ts";
+import { createPiAgentSessionHarness } from "../../support/pi-agent-session-harness.ts";
 
 initTheme("dark", false);
 
@@ -833,16 +835,7 @@ test("session start preserves the complete registered subagent family", () => {
     sessionManager: emptySessionManager,
   } as unknown as ExtensionContext);
 
-  assert.deepEqual(
-    [...new Set(registered)],
-    [
-      "subagent_spawn",
-      "subagent_wait",
-      "subagent_cancel",
-      "subagent_send",
-      "subagent_check",
-    ],
-  );
+  assert.deepEqual([...new Set(registered)], ["agent"]);
   assert.deepEqual(
     new Set(active),
     new Set(["read", "third_party_tool", ...registered]),
@@ -889,11 +882,11 @@ test("the complete subagent family fails closed before the first spawn", async (
   subagents(pi);
   await handlers.get("session_start")?.({}, ctx);
 
-  const invoke = (name: string, params: unknown) =>
+  const invoke = (params: unknown) =>
     tools
-      .get(name)!
+      .get("agent")!
       .execute(
-        `call-${name}`,
+        "call-agent",
         params,
         new AbortController().signal,
         undefined,
@@ -901,35 +894,148 @@ test("the complete subagent family fails closed before the first spawn", async (
       );
 
   try {
-    const listed = await invoke("subagent_check", {});
+    const listed = await invoke({ op: "check" });
     assert.equal(listed.content[0]?.text, "No subagents.");
     await assert.rejects(
-      invoke("subagent_check", { evidence: "final" }),
+      invoke({ op: "check", evidence: "final" }),
       (error: unknown) => {
         assert.ok(error instanceof Error);
         assert.equal(
           error.message,
-          "Evidence reads require a subagent id; call subagent_check without parameters to list subagent ids.",
+          'Evidence reads require a subagent id; call agent({ op: "check" }) without an id to list subagent ids.',
         );
         return true;
       },
     );
     await assert.rejects(
-      invoke("subagent_check", { id: "sa-missing" }),
+      invoke({ op: "check", id: "sa-missing" }),
       /Unknown subagent id "sa-missing"\. Known: none\./,
     );
     await assert.rejects(
-      invoke("subagent_send", { id: "sa-missing", text: "hello" }),
+      invoke({ op: "send", id: "sa-missing", text: "hello" }),
       /Unknown subagent id "sa-missing"\. Known: none\./,
     );
-    for (const name of ["subagent_wait", "subagent_cancel"]) {
+    for (const op of ["wait", "cancel"] as const) {
       await assert.rejects(
-        invoke(name, { ids: ["sa-missing"] }),
+        invoke({ op, ids: ["sa-missing"] }),
         /Unknown subagent id\(s\): sa-missing\. Known: none\./,
       );
     }
   } finally {
     await handlers.get("session_shutdown")?.();
+  }
+});
+
+test("wave R: id-less agent trial measures a baseline on the unpatched live parent snapshot without touching the parent", async () => {
+  const repo = await realpath(
+    await mkdtemp(path.join(tmpdir(), "openpi-baseline-trial-")),
+  );
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+  let activeTools = ["bash", "edit"];
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const tools = new Map<
+    string,
+    {
+      execute: (...args: unknown[]) => Promise<{
+        content: Array<{ type: string; text: string }>;
+        details?: unknown;
+      }>;
+    }
+  >();
+  const pi = {
+    on(event: string, handler: (...args: unknown[]) => unknown) {
+      handlers.set(event, handler);
+    },
+    events: { on() {} },
+    registerTool(tool: {
+      name: string;
+      execute: (...args: unknown[]) => Promise<{
+        content: Array<{ type: string; text: string }>;
+      }>;
+    }) {
+      tools.set(tool.name, tool);
+    },
+    getActiveTools: () => activeTools,
+    setActiveTools() {},
+    appendEntry() {},
+    registerMessageRenderer() {},
+    registerEntryRenderer() {},
+    registerCommand() {},
+  } as unknown as ExtensionAPI;
+  // No `executeTool`: exercises the direct spawn fallback.
+  const ctx = {
+    cwd: repo,
+    hasUI: false,
+    isIdle: () => true,
+    isProjectTrusted: () => false,
+    sessionManager: emptySessionManager,
+  } as unknown as ExtensionContext;
+
+  subagents(pi);
+  await handlers.get("session_start")?.({}, ctx);
+  const invoke = (params: unknown) =>
+    tools
+      .get("agent")!
+      .execute(
+        "call-agent",
+        params,
+        new AbortController().signal,
+        undefined,
+        ctx,
+      );
+
+  try {
+    await writeFile(path.join(repo, "check.sh"), "echo p99_ms=18\nexit 1\n");
+    git("init", "-q");
+    git("config", "user.email", "t@openpi.local");
+    git("config", "user.name", "Test");
+    git("add", ".");
+    git("commit", "-qm", "init");
+    // Uncommitted parent edit: the baseline must measure this, not HEAD.
+    await writeFile(path.join(repo, "check.sh"), "echo p99_ms=9\nexit 0\n");
+    const statusBefore = git("status", "--porcelain");
+
+    const result = await invoke({ op: "trial", command: "sh check.sh" });
+    const text = result.content[0]?.text ?? "";
+    assert.match(
+      text,
+      /^Baseline trial \[PASSED\] on unpatched parent snapshot/,
+    );
+    assert.match(text, /p99_ms=9/);
+    assert.doesNotMatch(text, /p99_ms=18|Apply with CAS/);
+    const details = result.details as {
+      baseline?: unknown;
+      baselineKey?: unknown;
+      verification?: { metrics?: unknown };
+    };
+    assert.equal(details.baseline, true);
+    assert.match(String(details.baselineKey), /^baseline:[0-9a-f]{32}$/);
+    assert.deepEqual(details.verification?.metrics, ["p99_ms=9"]);
+
+    assert.equal(git("status", "--porcelain"), statusBefore);
+    assert.equal(
+      git("worktree", "list", "--porcelain").match(/^worktree /gmu)?.length,
+      1,
+      "the ephemeral baseline checkout is reclaimed",
+    );
+
+    await assert.rejects(
+      invoke({ op: "trial" }),
+      /needs id \(candidate\) or command \(baseline/,
+    );
+    await assert.rejects(
+      invoke({ op: "trial", command: "sh check.sh", paths: ["x"] }),
+      /a baseline trial takes only command/,
+    );
+    activeTools = [];
+    await assert.rejects(
+      invoke({ op: "trial", command: "sh check.sh" }),
+      /requires active "bash" and workspace write/,
+    );
+  } finally {
+    await handlers.get("session_shutdown")?.();
+    await rm(repo, { recursive: true, force: true });
   }
 });
 
@@ -986,7 +1092,7 @@ test("session_start re-registers agent types for its cwd and live trust decision
           execute?: (...args: unknown[]) => Promise<unknown>;
         };
         if (
-          candidate.name === "subagent_spawn" &&
+          candidate.name === "agent" &&
           candidate.parameters?.properties?.agent_type
         ) {
           spawnTools.push({
@@ -1011,18 +1117,27 @@ test("session_start re-registers agent types for its cwd and live trust decision
     const start = sessionStarts[0];
     assert.ok(start);
 
-    start({}, {
+    const trustedCtx = {
       cwd,
       hasUI: false,
       isProjectTrusted: () => true,
       sessionManager: emptySessionManager,
-    } as unknown as ExtensionContext);
-    assert.ok(spawnTools.length > 1, "session_start re-registers spawn");
-    assert.ok(
-      spawnTools
-        .at(-1)
-        ?.parameters.properties.agent_type.enum?.includes("session-only"),
-    );
+    } as unknown as ExtensionContext;
+    start({}, trustedCtx);
+    assert.ok(spawnTools.length > 1, "session_start refreshes agent roster");
+    const checkRoles = async (ctx: ExtensionContext) => {
+      const res = (await spawnTools.at(-1)!.execute!(
+        "tc-roles",
+        { op: "check", view: "roles" },
+        undefined,
+        undefined,
+        ctx,
+      )) as {
+        details: { roles: Array<{ name: string }> };
+      };
+      return res.details.roles.map((r) => r.name);
+    };
+    assert.ok((await checkRoles(trustedCtx)).includes("session-only"));
 
     const alternateCwd = path.join(cwd, "alternate");
     await mkdir(path.join(alternateCwd, ".pi", "agents"), {
@@ -1032,105 +1147,59 @@ test("session_start re-registers agent types for its cwd and live trust decision
       path.join(alternateCwd, ".pi", "agents", "alternate-only.md"),
       "---\nname: alternate-only\ndescription: Present only in another trusted session cwd.\ntools: [read]\n---\nRead only.",
     );
-    start({}, {
+    const alternateCtx = {
       cwd: alternateCwd,
       hasUI: false,
       isProjectTrusted: () => true,
       sessionManager: emptySessionManager,
-    } as unknown as ExtensionContext);
-    assert.ok(
-      spawnTools
-        .at(-1)
-        ?.parameters.properties.agent_type.enum?.includes("alternate-only"),
-    );
-    assert.equal(
-      spawnTools
-        .at(-1)
-        ?.parameters.properties.agent_type.enum?.includes("session-only"),
-      false,
-    );
-
-    start({}, {
-      cwd,
-      hasUI: false,
-      isProjectTrusted: () => false,
-      sessionManager: emptySessionManager,
-    } as unknown as ExtensionContext);
-    assert.equal(
-      spawnTools
-        .at(-1)
-        ?.parameters.properties.agent_type.enum?.includes("session-only"),
-      false,
-    );
-
-    const setPlanning = eventHandlers.get(PLAN_MODE_CHANNEL);
-    assert.ok(setPlanning);
-    setPlanning({ planning: true });
-    const spawn = spawnTools.at(-1)?.execute;
-    assert.ok(spawn);
-    const context = {
-      cwd,
-      hasUI: false,
-      isProjectTrusted: () => false,
     } as unknown as ExtensionContext;
-    await assert.rejects(
-      () =>
-        spawn(
-          "call",
-          {
-            prompt: "Inspect only.",
-            name: "inspect",
-            agent_type: "implementer",
-            isolation: "worktree",
-          },
-          undefined,
-          undefined,
-          context,
-        ),
-      /Plan mode is active: isolation: "worktree"/,
-    );
-    await assert.rejects(
-      () =>
-        spawn(
-          "call",
-          {
-            prompt: "Inspect only.",
-            name: "inspect",
-            agent_type: "implementer",
-          },
-          undefined,
-          undefined,
-          context,
-        ),
-      /agent type "implementer" would be narrowed to capabilities that contradict its unchanged prompt/,
-    );
+    start({}, alternateCtx);
+    const alternateRoles = await checkRoles(alternateCtx);
+    assert.ok(alternateRoles.includes("alternate-only"));
+    assert.equal(alternateRoles.includes("session-only"), false);
 
-    // A custom type that omits `tools` inherits the normal write-capable set;
-    // it must not evade the same contradiction check merely because its
-    // allowlist is undefined.
-    start({}, {
+    const untrustedCtx = {
       cwd,
       hasUI: false,
-      isProjectTrusted: () => true,
+      isProjectTrusted: () => false,
       sessionManager: emptySessionManager,
-    } as unknown as ExtensionContext);
-    const trustedSpawn = spawnTools.at(-1)?.execute;
-    assert.ok(trustedSpawn);
+    } as unknown as ExtensionContext;
+    start({}, untrustedCtx);
+    assert.equal(
+      (await checkRoles(untrustedCtx)).includes("session-only"),
+      false,
+    );
     await assert.rejects(
       () =>
-        trustedSpawn(
-          "call",
-          {
-            prompt: "Inspect only.",
-            name: "inspect",
-            agent_type: "inherited-tools",
-          },
+        spawnTools.at(-1)!.execute!(
+          "tc-blocked",
+          { op: "spawn", agent_type: "session-only", prompt: "x" },
           undefined,
           undefined,
-          context,
+          untrustedCtx,
         ),
-      /agent type "inherited-tools" would be narrowed to capabilities that contradict its unchanged prompt/,
+      /Unknown or blocked agent_type "session-only"/,
     );
+
+    eventHandlers.get(PLAN_MODE_CHANNEL)!({ planning: true });
+    for (const isolation of ["worktree", "snapshot", undefined]) {
+      await assert.rejects(
+        () =>
+          spawnTools.at(-1)!.execute!(
+            "tc-plan",
+            {
+              op: "spawn",
+              prompt: "inspect",
+              agent_type: "implementer",
+              isolation,
+            },
+            undefined,
+            undefined,
+            untrustedCtx,
+          ),
+        isolation ? /omit isolation/ : /requires a read-only tool list/,
+      );
+    }
   });
 });
 
@@ -1257,10 +1326,11 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
       await parent.bindExtensions({ mode: "print" });
       parent.setActiveToolsByName(["read", "intercom"]);
       subagents(pi);
-      for (const agent_type of [undefined, "advisor"]) {
-        const spawned = (await tools.get("subagent_spawn")!.execute(
+      for (const agent_type of [undefined, "implementer"]) {
+        const spawned = (await tools.get("agent")!.execute(
           "spawn",
           {
+            op: "spawn",
             prompt: "inspect",
             name: agent_type ?? "ordinary",
             ...(agent_type ? { agent_type } : {}),
@@ -1270,22 +1340,22 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
           ctx,
         )) as { content: [{ text: string }]; details: { id: string } };
         // A print-mode parent exits when the turn ends, so the spawn result
-        // must require subagent_wait instead of relying on delivery.
+        // must require agent wait instead of relying on delivery.
         assert.match(spawned.content[0]!.text, /non-interactive run/);
-        assert.match(spawned.content[0]!.text, /subagent_wait\(ids:/);
+        assert.match(spawned.content[0]!.text, /agent\(\{ op: "wait", ids:/);
         const waited = await tools
-          .get("subagent_wait")!
+          .get("agent")!
           .execute(
             "wait",
-            { ids: [spawned.details.id] },
+            { op: "wait", ids: [spawned.details.id] },
             undefined,
             undefined,
             ctx,
           );
         assert.match(JSON.stringify(waited), /intercom boundary verified/);
         const queried = await tools
-          .get("subagent_check")!
-          .execute("check", { id: spawned.details.id });
+          .get("agent")!
+          .execute("check", { op: "check", id: spawned.details.id });
         const waitedProjection = waited as {
           details: { results: Array<{ completion: unknown }> };
         };
@@ -1301,28 +1371,30 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
       }
       assert.deepEqual(spawnedTools, [["read"], ["read"]]);
 
-      // A planning child derives read-only inspection tools the parent never
-      // activates (grep/find/ls) plus the boundary-held git_* set — all within
-      // the parent's `read` authority.
+      // An rpc host stays alive across turns, so it keeps the interactive
+      // auto-delivery guidance instead of the non-interactive wait rule.
       channels.get(PLAN_MODE_CHANNEL)!({ planning: true });
-      const planningSpawn = (await tools
-        .get("subagent_spawn")!
+      const rpcSpawn = (await tools
+        .get("agent")!
         .execute(
-          "spawn-planning",
-          { prompt: "inspect", name: "planning" },
+          "spawn-rpc",
+          { op: "spawn", prompt: "inspect", name: "rpc-check" },
           undefined,
           undefined,
-          ctx,
-        )) as { details: { id: string } };
+          { ...ctx, mode: "rpc" },
+        )) as { content: [{ text: string }]; details: { id: string } };
+      assert.doesNotMatch(rpcSpawn.content[0]!.text, /non-interactive run/);
+      assert.match(rpcSpawn.content[0]!.text, /automatically.*re-invoked/i);
       await tools
-        .get("subagent_wait")!
+        .get("agent")!
         .execute(
           "wait",
-          { ids: [planningSpawn.details.id] },
+          { op: "wait", ids: [rpcSpawn.details.id] },
           undefined,
           undefined,
           ctx,
         );
+      assert.equal(prompts, 3);
       assert.deepEqual(spawnedTools.at(-1), [
         "read",
         "grep",
@@ -1332,30 +1404,6 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
         "git_diff",
         "git_log",
       ]);
-
-      // An rpc host stays alive across turns, so it keeps the interactive
-      // auto-delivery guidance instead of the non-interactive wait rule.
-      const rpcSpawn = (await tools
-        .get("subagent_spawn")!
-        .execute(
-          "spawn-rpc",
-          { prompt: "inspect", name: "rpc-check" },
-          undefined,
-          undefined,
-          { ...ctx, mode: "rpc" },
-        )) as { content: [{ text: string }]; details: { id: string } };
-      assert.doesNotMatch(rpcSpawn.content[0]!.text, /non-interactive run/);
-      assert.match(rpcSpawn.content[0]!.text, /automatically.*re-invoked/i);
-      await tools
-        .get("subagent_wait")!
-        .execute(
-          "wait",
-          { ids: [rpcSpawn.details.id] },
-          undefined,
-          undefined,
-          ctx,
-        );
-      assert.equal(prompts, 4);
     } finally {
       await hooks.get("session_shutdown")?.({}, ctx);
       __setSubagentTestBackends(undefined);
@@ -1454,24 +1502,29 @@ test("Direct spawn tolerates inherited misses but rejects a missing explicit rol
     try {
       subagents(pi);
       await hooks.get("session_start")?.({}, ctx);
-      const spawn = tools.get("subagent_spawn")!;
-      const inherited = await spawn.execute(
+      const agentTool = tools.get("agent")!;
+      const inherited = await agentTool.execute(
         "inherited",
-        { prompt: "inspect", name: "inherited" },
+        { op: "spawn", prompt: "inspect", name: "inherited" },
         undefined,
         undefined,
         toolCtx,
       );
       const id = (inherited.details as { id: string }).id;
-      const waited = await tools
-        .get("subagent_wait")!
-        .execute("wait", { ids: [id] }, undefined, undefined, toolCtx);
+      const waited = await agentTool.execute(
+        "wait",
+        { op: "wait", ids: [id] },
+        undefined,
+        undefined,
+        toolCtx,
+      );
       assert.match(JSON.stringify(waited), /inherited surface narrowed/);
       assert.equal(prompts, 1);
       await assert.rejects(
-        spawn.execute(
+        agentTool.execute(
           "explicit",
           {
+            op: "spawn",
             prompt: "inspect",
             name: "explicit",
             agent_type: "explicit-fixture",
@@ -1577,19 +1630,22 @@ test("subagent_check reports the child's cumulative spend", async () => {
     try {
       subagents(pi);
       await hooks.get("session_start")?.({}, ctx);
-      const spawned = (await tools
-        .get("subagent_spawn")!
-        .execute(
-          "spawn",
-          { prompt: "inspect", name: "spend-check" },
-          undefined,
-          undefined,
-          toolCtx,
-        )) as { details: { id: string } };
+      const agentTool = tools.get("agent")!;
+      const spawned = (await agentTool.execute(
+        "spawn",
+        { op: "spawn", prompt: "inspect", name: "spend-check" },
+        undefined,
+        undefined,
+        toolCtx,
+      )) as { details: { id: string } };
       const id = spawned.details.id;
-      const waited = await tools
-        .get("subagent_wait")!
-        .execute("wait", { ids: [id] }, undefined, undefined, toolCtx);
+      const waited = await agentTool.execute(
+        "wait",
+        { op: "wait", ids: [id] },
+        undefined,
+        undefined,
+        toolCtx,
+      );
       // Stats expose cost, but spend details must never carry or show it.
       const serializedDetails = JSON.stringify(
         (waited as { details: { results: Array<{ spend?: unknown }> } })
@@ -1597,9 +1653,13 @@ test("subagent_check reports the child's cumulative spend", async () => {
       );
       assert.match(serializedDetails, /"cacheWrite":40/);
       assert.equal(serializedDetails.includes('"cost"'), false);
-      const checked = (await tools
-        .get("subagent_check")!
-        .execute("check", { id }, undefined, undefined, toolCtx)) as {
+      const checked = (await agentTool.execute(
+        "check",
+        { op: "check", id },
+        undefined,
+        undefined,
+        toolCtx,
+      )) as {
         content: Array<{ type: string; text: string }>;
       };
       // in = 1000 + 600 + 40 = 1640 -> "1.6k", cached = 600, out = 250.
@@ -1608,6 +1668,377 @@ test("subagent_check reports the child's cumulative spend", async () => {
         /1\.6k in \(600 cached\) · 250 out/,
       );
       assert.equal(checked.content[0]!.text.includes("$"), false);
+    } finally {
+      await hooks.get("session_shutdown")?.({}, ctx);
+      __setSubagentTestBackends(undefined);
+    }
+  });
+});
+
+test("session_tree isolates subagents across branches, advances ID watermarks, and /btw inherits narrowed parent authority", async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "openpi-subagent-branch-"));
+  let lastSpawnedTools: readonly string[] | undefined;
+  try {
+    const model = {
+      provider: "faux",
+      id: "faux-1",
+      name: "Faux 1",
+      api: "openai-responses",
+      baseUrl: "http://localhost",
+      reasoning: false,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 128_000,
+      maxTokens: 4_096,
+    } as NonNullable<AgentSession["model"]>;
+    __setSubagentTestBackends([
+      makePiBackend({
+        sessionFactory: async (options) => {
+          lastSpawnedTools = options?.tools;
+          const harness = createPiAgentSessionHarness({
+            model: options?.model ?? model,
+            activeTools: options?.tools,
+            prompt: async (_text, child) => {
+              child.emit({ type: "agent_start" });
+              child.emitAssistant("branch-ok");
+              child.emit({ type: "agent_settled", ...{ aborted: false } });
+            },
+          });
+          return { session: harness.session };
+        },
+      }),
+    ]);
+
+    const tools = new Map<string, ToolDefinition>();
+    const commands = new Map<
+      string,
+      { handler: (args: string, ctx: ExtensionContext) => Promise<void> }
+    >();
+    const hooks = new Map<string, (...args: unknown[]) => unknown>();
+    let activeBranch: Array<Record<string, unknown>> = [
+      { type: "message", id: "branch-a-leaf" },
+    ];
+
+    const pi = {
+      events: { on() {}, emit() {} },
+      on(name: string, handler: (...args: unknown[]) => unknown) {
+        hooks.set(name, handler);
+      },
+      registerTool(tool: ToolDefinition) {
+        tools.set(tool.name, tool);
+      },
+      registerCommand(
+        name: string,
+        cmd: {
+          handler: (args: string, ctx: ExtensionContext) => Promise<void>;
+        },
+      ) {
+        commands.set(name, cmd);
+      },
+      registerMessageRenderer() {},
+      registerEntryRenderer() {},
+      appendEntry() {},
+      sendMessage() {},
+      setActiveTools() {},
+      // Parent surface is narrowed to read-only ("read")!
+      getActiveTools: () => ["read", "agent"],
+      getAllTools: () => [
+        {
+          name: "read",
+          sourceInfo: createSyntheticSourceInfo("builtin:read", {
+            source: "builtin",
+          }),
+        },
+        {
+          name: "bash",
+          sourceInfo: createSyntheticSourceInfo("builtin:bash", {
+            source: "builtin",
+          }),
+        },
+      ],
+      getThinkingLevel: () => "off",
+    } as unknown as ExtensionAPI;
+
+    const ctx = {
+      cwd,
+      mode: "tui",
+      hasUI: true,
+      isProjectTrusted: () => false,
+      model,
+      getContextUsage: () => undefined,
+      modelRegistry: { find: () => model, getAll: () => [model] },
+      sessionManager: {
+        getSessionId: () => "branch-test-session",
+        getBranch: () => activeBranch,
+        getLeafId: () =>
+          (activeBranch.at(-1)?.id as string | undefined) ?? null,
+      },
+      ui: {
+        notify() {},
+        setStatus() {},
+        setWidget() {},
+        getToolsExpanded: () => false,
+        custom: async () => null,
+      },
+    } as unknown as ExtensionContext;
+    const toolCtx = toolExecutionContext(ctx);
+
+    try {
+      subagents(pi);
+      await hooks.get("session_start")?.({}, ctx);
+      const agentTool = tools.get("agent")!;
+
+      // Spawn on Branch A -> bound to branch-a-leaf ("sa-1").
+      const branchASpawn = (await agentTool.execute(
+        "spawn-a",
+        { op: "spawn", prompt: "inspect branch A", name: "worker-a" },
+        undefined,
+        undefined,
+        toolCtx,
+      )) as { details: { id: string } };
+      assert.equal(branchASpawn.details.id, "sa-1");
+
+      // Switch to Branch B via session_tree where branch-a-leaf is absent and historical sa-9 exists.
+      activeBranch = [
+        {
+          type: "custom",
+          id: "branch-b-hist",
+          customType: "subagent-session",
+          data: { id: "sa-9" },
+        },
+      ];
+      await hooks.get("session_tree")?.({}, ctx);
+
+      // sa-1 from Branch A must NOT be visible or addressable on Branch B!
+      const listOnB = (await agentTool.execute(
+        "check-list-b",
+        { op: "check" },
+        undefined,
+        undefined,
+        toolCtx,
+      )) as { content: Array<{ type: string; text: string }> };
+      assert.match(listOnB.content[0]!.text, /No subagents/);
+
+      await assert.rejects(
+        () =>
+          agentTool.execute(
+            "check-cross",
+            { op: "check", id: "sa-1" },
+            undefined,
+            undefined,
+            toolCtx,
+          ),
+        /Unknown subagent id "sa-1"/,
+      );
+
+      // Spawning on Branch B without an explicit `name` must auto-derive title from prompt and advance past sa-9 -> sa-10!
+      const branchBSpawn = (await agentTool.execute(
+        "spawn-b",
+        { op: "spawn", prompt: "inspect branch B token logic" },
+        undefined,
+        undefined,
+        toolCtx,
+      )) as { details: { id: string; title: string } };
+      assert.equal(branchBSpawn.details.id, "sa-10");
+      assert.equal(branchBSpawn.details.title, "inspect branch B token logic");
+
+      // `/btw` must inherit the parent's narrowed read-only allowlist (NOT writable defaults),
+      // and must refuse to spawn on a legacy fail-closed Plan branch!
+      lastSpawnedTools = undefined;
+      await commands.get("btw")!.handler("quick side check", ctx);
+      assert.deepEqual(lastSpawnedTools, ["read"]);
+
+      lastSpawnedTools = undefined;
+      activeBranch = [
+        {
+          type: "custom",
+          id: "legacy-plan-lock",
+          customType: "my-pi-setup-plan-mode-state",
+          data: { version: 1, status: "planning" },
+        },
+      ];
+      await commands.get("btw")!.handler("blocked side check", ctx);
+      assert.equal(lastSpawnedTools, undefined);
+    } finally {
+      await hooks.get("session_shutdown")?.({}, ctx);
+      __setSubagentTestBackends(undefined);
+    }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("check view=models projects credential-free compute palette and spawn rejects unsupported explicit reasoning_effort", async () => {
+  await withTempDir(async (cwd) => {
+    const fastSidekick = {
+      provider: "alpha",
+      id: "fast-sidekick",
+      name: "Fast Sidekick",
+      api: "openai-responses",
+      baseUrl: "https://secret-internal-proxy.invalid/v1",
+      headers: { Authorization: "Bearer TOP_SECRET_TOKEN" },
+      reasoning: true,
+      thinkingLevelMap: {
+        off: null,
+        minimal: null,
+        low: "low",
+        medium: "medium",
+        high: "high",
+      },
+      input: ["text"],
+      cost: { input: 0.4, output: 1.6, cacheRead: 0.04, cacheWrite: 0 },
+      contextWindow: 200_000,
+      maxTokens: 32_000,
+    } as unknown as NonNullable<AgentSession["model"]>;
+    const strictReasoningModel = {
+      provider: "beta",
+      id: "deep-critic",
+      name: "Deep Critic",
+      api: "openai-responses",
+      baseUrl: "https://secret-beta.invalid/v1",
+      headers: { "x-api-key": "BETA_SECRET" },
+      reasoning: true,
+      thinkingLevelMap: {
+        off: null,
+        minimal: null,
+        low: null,
+        medium: "medium",
+        high: "high",
+        xhigh: "xhigh",
+      },
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 400_000,
+      maxTokens: 64_000,
+    } as unknown as NonNullable<AgentSession["model"]>;
+
+    let backendSpawns = 0;
+    __setSubagentTestBackends([
+      makePiBackend({
+        sessionFactory: async (options) => {
+          backendSpawns++;
+          const harness = createPiAgentSessionHarness({
+            model: options?.model ?? fastSidekick,
+            activeTools: ["read"],
+            prompt: async (_text, child) => {
+              child.emit({ type: "agent_start" });
+              const msg = child.emitAssistant("done");
+              child.emit({
+                type: "agent_end",
+                messages: [msg],
+                willRetry: false,
+              });
+              child.emit({ type: "agent_settled", ...{ aborted: false } });
+            },
+          });
+          return { session: harness.session };
+        },
+      }),
+    ]);
+
+    const tools = new Map<string, ToolDefinition>();
+    const hooks = new Map<string, (...args: unknown[]) => unknown>();
+    const pi = {
+      events: { on() {}, emit() {} },
+      on(name: string, handler: (...args: unknown[]) => unknown) {
+        hooks.set(name, handler);
+      },
+      registerTool(tool: ToolDefinition) {
+        tools.set(tool.name, tool);
+      },
+      registerCommand() {},
+      registerMessageRenderer() {},
+      registerEntryRenderer() {},
+      appendEntry() {},
+      sendMessage() {},
+      setActiveTools() {},
+      getActiveTools: () => ["read"],
+      getAllTools: () => [
+        {
+          name: "read",
+          sourceInfo: createSyntheticSourceInfo("builtin:read", {
+            source: "builtin",
+          }),
+        },
+      ],
+      getThinkingLevel: () => "high",
+    } as unknown as ExtensionAPI;
+
+    const allModels = [strictReasoningModel, fastSidekick];
+    const ctx = {
+      cwd,
+      hasUI: false,
+      mode: "print",
+      isProjectTrusted: () => false,
+      model: fastSidekick,
+      getContextUsage: () => undefined,
+      modelRegistry: {
+        find: (p: string, id: string) =>
+          allModels.find((m) => m.provider === p && m.id === id),
+        getAll: () => allModels,
+        getAvailable: () => allModels,
+      },
+      sessionManager: SessionManager.inMemory(cwd),
+    } as unknown as ExtensionContext;
+    const toolCtx = toolExecutionContext(ctx);
+
+    try {
+      subagents(pi);
+      await hooks.get("session_start")?.({}, ctx);
+      const agentTool = tools.get("agent")!;
+
+      const paletteRes = await agentTool.execute(
+        "palette",
+        { op: "check", view: "models" },
+        undefined,
+        undefined,
+        toolCtx,
+      );
+      const serialized = JSON.stringify(paletteRes);
+      assert.doesNotMatch(serialized, /TOP_SECRET_TOKEN|BETA_SECRET|invalid/);
+      const text = (paletteRes.content[0] as { text: string }).text;
+      // Active parent provider ("alpha") appears first, followed by "beta" with $unverified/virtual disclosure.
+      assert.ok(
+        text.indexOf("alpha/fast-sidekick") < text.indexOf("beta/deep-critic"),
+      );
+      assert.match(text, /alpha\/fast-sidekick \| levels=\[low,medium,high\]/);
+      assert.match(
+        text,
+        /beta\/deep-critic \| levels=\[medium,high,xhigh\].*\$unverified\/virtual/,
+      );
+      assert.equal(backendSpawns, 0);
+
+      await assert.rejects(
+        () =>
+          agentTool.execute(
+            "bad-view",
+            { op: "check", view: "models", id: "sa-1" },
+            undefined,
+            undefined,
+            toolCtx,
+          ),
+        /cannot be combined/,
+      );
+
+      // Explicit reasoning_effort="low" on beta/deep-critic (which supports only medium..xhigh)
+      // must fail fast rather than silently clamping low -> medium/high!
+      await assert.rejects(
+        () =>
+          agentTool.execute(
+            "bad-effort",
+            {
+              op: "spawn",
+              prompt: "audit diff",
+              model: "beta/deep-critic",
+              reasoning_effort: "low",
+            },
+            undefined,
+            undefined,
+            toolCtx,
+          ),
+        /does not support reasoning_effort "low"\. Supported levels: medium, high, xhigh/,
+      );
+      assert.equal(backendSpawns, 0);
     } finally {
       await hooks.get("session_shutdown")?.({}, ctx);
       __setSubagentTestBackends(undefined);

@@ -15,8 +15,8 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import {
-  AgentTranscriptRenderer,
   type AgentTranscriptDocument,
+  AgentTranscriptRenderer,
 } from "./agent-transcript.ts";
 import { hintLine, type ScreenHint } from "./screen-chrome.ts";
 import { spinnerFrame } from "./spinner.ts";

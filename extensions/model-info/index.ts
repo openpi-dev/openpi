@@ -1,22 +1,143 @@
-import type {
-  ExtensionAPI,
-  ExtensionContext,
+import * as fs from "node:fs";
+import * as path from "node:path";
+import {
+  type ExtensionAPI,
+  type ExtensionContext,
+  getAgentDir,
+  getPackageDir,
 } from "@earendil-works/pi-coding-agent";
+import {
+  filterHeadlessChildPromptSkills,
+  isBoundChildSessionManager,
+  releaseBoundChildSessionManager,
+} from "../shared/child-session.ts";
 import {
   emptyModelInfoState,
   MODEL_INFO_CHANNEL,
   REFRESH_CHANNEL,
 } from "../shared/dashboard-state.ts";
-import { createSessionMetricsTracker } from "./session-metrics.ts";
+import { loadSetupConfig } from "../shared/setup-config.ts";
 import {
   CACHE_DIAGNOSTICS_CHANNEL,
+  type CacheTurnIdentity,
   createCacheDiagnosticsTracker,
   fingerprintCacheSurface,
-  type CacheTurnIdentity,
 } from "./cache-diagnostics.ts";
+import {
+  BRANCH_LESSONS_ENTRY_TYPE,
+  BRANCH_LESSONS_OPEN_TAG,
+  BRANCH_STATE_NOTICE,
+  branchHasExternalRedaction,
+  buildBranchLessons,
+  buildCompactionLedger,
+  COMPACTION_LEDGER_ENTRY_TYPE,
+  EXECUTION_LEDGER_OPEN_TAG,
+  type PendingBranchLessons,
+  type PersistedBranchLessons,
+  resolveActiveCompactionLedgerXml,
+  resolveBranchLessonsXmlForSummary,
+  walkActiveBranchEntries,
+} from "./compaction-ledger.ts";
+import {
+  DEFAULT_COMPACTION_RESERVE_TOKENS,
+  normalizeCommandKey,
+  planTurnEndContextFolding,
+  type Turn0EditFailureObservation,
+} from "./context-folding.ts";
+import {
+  classifySourceSyntax,
+  diagnoseFailedEdit,
+  diagnoseTurnEndPostEdit,
+  POST_EDIT_SYNTAX_MARKER,
+  type PreEditModuleContractSample,
+  parseUnifiedPatchHunks,
+  type SyntaxCheckResult,
+  samplePreEditModuleContract,
+  type Turn0SuccessfulMutationObservation,
+} from "./edit-diagnostics.ts";
+import {
+  diagnoseShellFailureEnvironment,
+  rescueTruncatedShellHead,
+  type Turn0ShellObservation,
+} from "./output-projection.ts";
+import {
+  createResourceMeterTracker,
+  RESOURCE_METER_CUSTOM_TYPE,
+} from "./resource-meter.ts";
+import { createSessionMetricsTracker } from "./session-metrics.ts";
+import {
+  createThrashSensorTracker,
+  THRASH_SENSOR_CUSTOM_TYPE,
+} from "./thrash-sensor.ts";
+import {
+  analyzeVerificationExecution,
+  createVerificationDeltaTracker,
+  type VerificationEvidence,
+} from "./verification-evidence.ts";
+import {
+  classifyVerificationCommand,
+  createStaleVerificationTracker,
+  extractShellExitCode,
+  extractToolOutputText,
+  STALE_VERIFICATION_CUSTOM_TYPE,
+} from "./verification-guard.ts";
 
 const CHARS_PER_ESTIMATED_TOKEN = 4;
 const LIVE_UPDATE_INTERVAL_MS = 200;
+
+const OPENPI_BUNDLED_SKILLS_ROOT = (() => {
+  try {
+    return fs.realpathSync.native(
+      path.resolve(import.meta.dirname, "..", "..", "skills"),
+    );
+  } catch {
+    return null;
+  }
+})();
+
+function buildCompactBundledSkillsSection(
+  skills: readonly {
+    readonly name: string;
+    readonly description: string;
+    readonly filePath?: string;
+    readonly disableModelInvocation?: boolean;
+  }[],
+): string | null {
+  if (!OPENPI_BUNDLED_SKILLS_ROOT || skills.length === 0) return null;
+  const visible = skills.filter((s) => !s.disableModelInvocation);
+  if (visible.length === 0) return null;
+
+  const entries: { name: string; description: string }[] = [];
+  for (const skill of visible) {
+    if (!skill.filePath) return null;
+    let realFile: string;
+    try {
+      realFile = fs.realpathSync.native(skill.filePath);
+    } catch {
+      return null;
+    }
+    const expectedFile = path.join(
+      OPENPI_BUNDLED_SKILLS_ROOT,
+      skill.name,
+      "SKILL.md",
+    );
+    if (realFile !== expectedFile) {
+      // Any third-party, user, or project skill present -> preserve native Pi skill rendering.
+      return null;
+    }
+    entries.push({
+      name: skill.name,
+      description: skill.description.trim().replace(/\s+/gu, " "),
+    });
+  }
+
+  const rootDisplay = OPENPI_BUNDLED_SKILLS_ROOT.replace(/\\/gu, "/");
+  const lines = [
+    `Read matching SKILL.md (${rootDisplay}/<name>/SKILL.md); resolve relative paths from its dir:`,
+    ...entries.map((e) => `- ${e.name}: ${e.description}`),
+  ];
+  return lines.join("\n");
+}
 
 function estimateContentTokens(characters: number) {
   return Math.ceil(characters / CHARS_PER_ESTIMATED_TOKEN);
@@ -36,7 +157,90 @@ export default function modelInfo(pi: ExtensionAPI) {
   let currentContext: ExtensionContext | undefined;
   const sessionMetrics = createSessionMetricsTracker();
   const cacheDiagnostics = createCacheDiagnosticsTracker();
+  const resourceMeter = createResourceMeterTracker();
+  const staleVerification = createStaleVerificationTracker();
+  const thrashSensor = createThrashSensorTracker();
+  const verificationDelta = createVerificationDeltaTracker();
+  const pendingShellCommands = new Map<string, string>();
+  const turnCallAncestry = new Map<
+    string,
+    {
+      readonly toolName: string;
+      readonly rootToolCallId: string;
+      readonly underAgent: boolean;
+    }
+  >();
+  const turn0ShellObservations = new Map<string, Turn0ShellObservation>();
+  const turn0FailedEdits = new Map<string, Turn0EditFailureObservation>();
+  const turn0NestedFailedEditsByRoot = new Map<
+    string,
+    Map<string, Turn0EditFailureObservation>
+  >();
+  const turn0NestedVerificationsByRoot = new Map<string, Map<string, string>>();
+  const turn0NestedShellEnvByRoot = new Map<
+    string,
+    Map<
+      string,
+      { readonly notice: string; readonly usesManifestFacts: boolean }
+    >
+  >();
+  const turn0NestedShellEnvProbeCountByRoot = new Map<string, number>();
+  const fileDriftByAbsPath = new Map<
+    string,
+    {
+      editsSinceFullRead: number;
+      cumulativeLineDelta: number;
+      hadWindowedRead: boolean;
+    }
+  >();
+  const sessionMutatedAbsPaths = new Set<string>();
+  const emittedGitIgnoredPaths = new Set<string>();
+  let emittedShellManifestFacts = false;
+  const pendingEditPaths = new Map<
+    string,
+    { rawPath: string; absPath: string }
+  >();
+  // Reuse the first successful mutation's baseline. Overlapping calls have no
+  // trustworthy ordering, so null disables attribution for the rest of the turn.
+  type EditBaseline = {
+    preSyntax: SyntaxCheckResult["kind"];
+    isNewFile?: boolean;
+    preLineCount: number | null;
+  } & PreEditModuleContractSample;
+  const turnEditBaselines = new Map<
+    string,
+    { baseline: EditBaseline; pending: boolean } | null
+  >();
+  const turnEditCountByPath = new Map<string, number>();
+  const turn0LatestMutationByPath = new Map<
+    string,
+    Turn0SuccessfulMutationObservation & {
+      readonly ownerToolCallId: string;
+      readonly fromNested: boolean;
+    }
+  >();
+
+  const isPathWithinWorkspace = (absPath: string, cwd: string): boolean => {
+    try {
+      const realCwd = fs.realpathSync(cwd);
+      const realTarget = fs.realpathSync(absPath);
+      const rel = path.relative(realCwd, realTarget);
+      return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+    } catch {
+      return false;
+    }
+  };
+  let pendingBranchLessons: PendingBranchLessons | undefined;
+  const cachedBranchLessons = new Map<string, string>();
+  let runStartedAt: number | null = null;
   let cacheIdentity: CacheTurnIdentity | undefined;
+  let cachedLedger:
+    | {
+        readonly sessionId: string;
+        readonly compactionId: string;
+        readonly xml: string;
+      }
+    | undefined;
 
   const publish = () => pi.events.emit(MODEL_INFO_CHANNEL, { ...state });
 
@@ -83,7 +287,31 @@ export default function modelInfo(pi: ExtensionAPI) {
     state = { ...state, tokensPerSecond: null, generating: false };
     sessionMetrics.reset();
     cacheDiagnostics.reset();
+    resourceMeter.reset();
+    staleVerification.reset();
+    thrashSensor.reset();
+    verificationDelta.reset();
+    pendingShellCommands.clear();
+    turnCallAncestry.clear();
+    turn0ShellObservations.clear();
+    turn0FailedEdits.clear();
+    turn0NestedFailedEditsByRoot.clear();
+    turn0NestedVerificationsByRoot.clear();
+    turn0NestedShellEnvByRoot.clear();
+    turn0NestedShellEnvProbeCountByRoot.clear();
+    fileDriftByAbsPath.clear();
+    sessionMutatedAbsPaths.clear();
+    emittedGitIgnoredPaths.clear();
+    emittedShellManifestFacts = false;
+    pendingEditPaths.clear();
+    turnEditBaselines.clear();
+    turnEditCountByPath.clear();
+    turn0LatestMutationByPath.clear();
+    pendingBranchLessons = undefined;
+    cachedBranchLessons.clear();
+    runStartedAt = null;
     cacheIdentity = undefined;
+    cachedLedger = undefined;
     syncSessionMetrics(ctx);
     refresh(ctx);
   });
@@ -108,6 +336,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("agent_start", (_event, ctx) => {
+    runStartedAt ??= Date.now();
     runContentTokens = 0;
     runContentStreamMs = 0;
     resetMessageTracking();
@@ -116,6 +345,59 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", (event, ctx) => {
+    staleVerification.reset();
+    thrashSensor.reset();
+    if (
+      event.systemPromptOptions &&
+      !event.systemPromptOptions.customPrompt &&
+      event.systemPromptOptions.forceSystemPrompt === undefined
+    ) {
+      // Compact Pi's verbose built-in SDK docs section for BOTH parent and child sessions
+      // (saves ~330 tokens/turn on every ordinary repo while preserving exact docs discovery path).
+      if (
+        event.systemPromptOptions.sections &&
+        event.systemPromptOptions.sections.docs === undefined
+      ) {
+        const pkgDir = getPackageDir();
+        event.systemPromptOptions.sections.docs = `For Pi/SDK tasks, read README.md and docs/ under ${pkgDir}.`;
+      }
+      if (
+        isBoundChildSessionManager(ctx.sessionManager) &&
+        Array.isArray(event.systemPromptOptions.skills)
+      ) {
+        const triggerPrompt =
+          "prompt" in event && typeof event.prompt === "string"
+            ? event.prompt
+            : undefined;
+        event.systemPromptOptions.skills = filterHeadlessChildPromptSkills(
+          event.systemPromptOptions.skills,
+          { cwd: ctx.cwd, prompt: triggerPrompt },
+        );
+      }
+      // Compact pure OpenPI bundled skills into a single root-anchored directory
+      // (saves ~150 tokens/turn while falling back to native Pi XML if any third-party/project skill is present).
+      const selectedToolsForSkills = event.systemPromptOptions.selectedTools;
+      const hasSkillReader =
+        !Array.isArray(selectedToolsForSkills) ||
+        selectedToolsForSkills.includes("read") ||
+        selectedToolsForSkills.includes("bash") ||
+        selectedToolsForSkills.includes("codemode");
+      if (
+        hasSkillReader &&
+        event.systemPromptOptions.sections &&
+        event.systemPromptOptions.sections.skills === undefined &&
+        Array.isArray(event.systemPromptOptions.skills) &&
+        event.systemPromptOptions.skills.length > 0
+      ) {
+        const compactSkills = buildCompactBundledSkillsSection(
+          event.systemPromptOptions.skills,
+        );
+        if (compactSkills) {
+          event.systemPromptOptions.skills = [];
+          event.systemPromptOptions.sections.skills = compactSkills;
+        }
+      }
+    }
     const selectedTools = event.systemPromptOptions.selectedTools ?? [];
     cacheIdentity = {
       provider: ctx.model?.provider ?? "",
@@ -123,6 +405,34 @@ export default function modelInfo(pi: ExtensionAPI) {
       thinking: ctx.model?.reasoning ? pi.getThinkingLevel() : "off",
       toolSurfaceFingerprint: fingerprintCacheSurface(selectedTools),
       systemPromptFingerprint: fingerprintCacheSurface(event.systemPrompt),
+    };
+  });
+
+  pi.on("turn_start", (_event, ctx) => {
+    pendingShellCommands.clear();
+    turnCallAncestry.clear();
+    turn0ShellObservations.clear();
+    turn0FailedEdits.clear();
+    turn0NestedFailedEditsByRoot.clear();
+    turn0NestedVerificationsByRoot.clear();
+    turn0NestedShellEnvByRoot.clear();
+    turn0NestedShellEnvProbeCountByRoot.clear();
+    pendingEditPaths.clear();
+    turnEditBaselines.clear();
+    turnEditCountByPath.clear();
+    turn0LatestMutationByPath.clear();
+    if (
+      typeof ctx.getSystemPrompt !== "function" ||
+      typeof pi.getActiveTools !== "function"
+    ) {
+      return;
+    }
+    cacheIdentity = {
+      provider: ctx.model?.provider ?? "",
+      modelId: ctx.model?.id ?? "no-model",
+      thinking: ctx.model?.reasoning ? pi.getThinkingLevel() : "off",
+      toolSurfaceFingerprint: fingerprintCacheSurface(pi.getActiveTools()),
+      systemPromptFingerprint: fingerprintCacheSurface(ctx.getSystemPrompt()),
     };
   });
 
@@ -214,6 +524,497 @@ export default function modelInfo(pi: ExtensionAPI) {
     refresh(ctx);
   });
 
+  pi.on("tool_call", (event, ctx) => {
+    const parentAnc = event.parentToolCallId
+      ? turnCallAncestry.get(event.parentToolCallId)
+      : undefined;
+    const rootToolCallId =
+      parentAnc?.rootToolCallId ?? event.parentToolCallId ?? event.toolCallId;
+    const underAgent =
+      parentAnc !== undefined
+        ? parentAnc.underAgent || parentAnc.toolName === "agent"
+        : false;
+    turnCallAncestry.set(event.toolCallId, {
+      toolName: event.toolName,
+      rootToolCallId,
+      underAgent,
+    });
+    // Descendants of `agent` (e.g. `agent.trial` executing bash in an ephemeral checkout)
+    // must never be attributed to the parent workspace.
+    if (underAgent) return undefined;
+
+    staleVerification.observeToolCall(event);
+    thrashSensor.observeToolCall(event, ctx?.cwd);
+    if (
+      (event.toolName === "bash" || event.toolName === "powershell") &&
+      event.input &&
+      typeof event.input === "object" &&
+      typeof (event.input as { command?: unknown }).command === "string"
+    ) {
+      pendingShellCommands.set(
+        event.toolCallId,
+        (event.input as { command: string }).command,
+      );
+    } else if (
+      (event.toolName === "edit" || event.toolName === "write") &&
+      ctx?.cwd &&
+      event.input &&
+      typeof event.input === "object" &&
+      typeof (event.input as { path?: unknown }).path === "string"
+    ) {
+      const rawPath = (event.input as { path: string }).path;
+      const absPath = path.resolve(ctx.cwd, rawPath.replace(/^@+/u, ""));
+      const state = turnEditBaselines.get(absPath);
+      if (state?.pending) {
+        turnEditBaselines.set(absPath, null);
+        turn0LatestMutationByPath.delete(absPath);
+      } else if (state) {
+        state.pending = true;
+      } else if (state === undefined) {
+        let sampled: EditBaseline;
+        try {
+          if (isPathWithinWorkspace(absPath, ctx.cwd)) {
+            const st = fs.statSync(absPath);
+            if (st.isFile() && st.size <= 512 * 1024) {
+              const raw = fs.readFileSync(absPath, "utf8");
+              sampled = {
+                preSyntax: classifySourceSyntax(rawPath, raw).kind,
+                preLineCount: raw
+                  .replace(/^\uFEFF/u, "")
+                  .replace(/\r\n/gu, "\n")
+                  .split("\n").length,
+                ...samplePreEditModuleContract(rawPath, absPath, raw, ctx.cwd),
+              };
+            } else {
+              sampled = { preSyntax: "unsupported", preLineCount: null };
+            }
+          } else {
+            const relLex = path.relative(ctx.cwd, absPath);
+            const looksNewInWorkspace =
+              event.toolName === "write" &&
+              relLex !== "" &&
+              !relLex.startsWith("..") &&
+              !path.isAbsolute(relLex) &&
+              !fs.existsSync(absPath);
+            sampled = {
+              preSyntax: "unsupported",
+              ...(looksNewInWorkspace ? { isNewFile: true } : {}),
+              preLineCount: null,
+            };
+          }
+        } catch {
+          sampled = { preSyntax: "unsupported", preLineCount: null };
+        }
+        turnEditBaselines.set(absPath, { baseline: sampled, pending: true });
+      }
+      pendingEditPaths.set(event.toolCallId, {
+        rawPath,
+        absPath,
+      });
+    }
+    return undefined;
+  });
+
+  pi.on("tool_result", (event, ctx) => {
+    const anc = turnCallAncestry.get(event.toolCallId);
+    const rootToolCallId =
+      anc?.rootToolCallId ?? event.parentToolCallId ?? event.toolCallId;
+    const isNested = event.parentToolCallId !== undefined;
+    const shellCmd = pendingShellCommands.get(event.toolCallId);
+    pendingShellCommands.delete(event.toolCallId);
+    const editPath = pendingEditPaths.get(event.toolCallId);
+    pendingEditPaths.delete(event.toolCallId);
+    if (editPath) {
+      const state = turnEditBaselines.get(editPath.absPath);
+      if (state) {
+        state.pending = false;
+        if (event.isError && !turn0LatestMutationByPath.has(editPath.absPath)) {
+          turnEditBaselines.delete(editPath.absPath);
+        }
+      }
+    }
+
+    if (anc?.underAgent) return undefined;
+
+    if (
+      event.toolName === "read" &&
+      !event.isError &&
+      ctx?.cwd &&
+      event.input &&
+      typeof event.input === "object"
+    ) {
+      const inp = event.input as {
+        path?: unknown;
+        offset?: unknown;
+        limit?: unknown;
+      };
+      if (typeof inp.path === "string") {
+        const abs = path.resolve(ctx.cwd, inp.path.replace(/^@+/u, ""));
+        const readTruncated =
+          (
+            event.details as
+              | { truncation?: { truncated?: unknown } }
+              | undefined
+          )?.truncation?.truncated === true;
+        if (inp.offset == null && inp.limit == null && !readTruncated) {
+          // Both direct and nested full `tools.read({ path })` clear windowed-read drift state symmetrically.
+          fileDriftByAbsPath.delete(abs);
+        } else {
+          const prev = fileDriftByAbsPath.get(abs) ?? {
+            editsSinceFullRead: 0,
+            cumulativeLineDelta: 0,
+            hadWindowedRead: false,
+          };
+          fileDriftByAbsPath.set(abs, { ...prev, hadWindowedRead: true });
+        }
+      }
+    } else if (
+      (event.toolName === "edit" || event.toolName === "write") &&
+      !event.isError &&
+      editPath
+    ) {
+      const patchText = (event.details as { patch?: unknown } | undefined)
+        ?.patch;
+      const hunks = parseUnifiedPatchHunks(patchText);
+      const callLineDelta =
+        event.toolName === "edit"
+          ? hunks.reduce((s, h) => s + (h.newCount - h.oldCount), 0)
+          : 0;
+      const prevDrift =
+        event.toolName === "write"
+          ? {
+              editsSinceFullRead: 0,
+              cumulativeLineDelta: 0,
+              hadWindowedRead: false,
+            }
+          : (fileDriftByAbsPath.get(editPath.absPath) ?? {
+              editsSinceFullRead: 0,
+              cumulativeLineDelta: 0,
+              hadWindowedRead: false,
+            });
+      const nextDrift =
+        event.toolName === "write"
+          ? {
+              editsSinceFullRead: 0,
+              cumulativeLineDelta: 0,
+              hadWindowedRead: false,
+            }
+          : {
+              editsSinceFullRead: prevDrift.editsSinceFullRead + 1,
+              cumulativeLineDelta:
+                prevDrift.cumulativeLineDelta + callLineDelta,
+              hadWindowedRead: prevDrift.hadWindowedRead,
+            };
+      fileDriftByAbsPath.set(editPath.absPath, nextDrift);
+      sessionMutatedAbsPaths.add(editPath.absPath);
+      const nextTurnCount =
+        (turnEditCountByPath.get(editPath.absPath) ?? 0) + 1;
+      turnEditCountByPath.set(editPath.absPath, nextTurnCount);
+      const baseline = turnEditBaselines.get(editPath.absPath)?.baseline;
+      if (baseline) {
+        turn0LatestMutationByPath.set(editPath.absPath, {
+          toolCallId: event.toolCallId,
+          ownerToolCallId: rootToolCallId,
+          fromNested: isNested,
+          toolName: event.toolName,
+          rawPath: editPath.rawPath,
+          absPath: editPath.absPath,
+          ...baseline,
+          turnEditCountOnFile: nextTurnCount,
+          runEditCountSinceFullRead: nextDrift.editsSinceFullRead,
+          cumulativeLineDeltaSinceRead: nextDrift.cumulativeLineDelta,
+          hadWindowedRead: nextDrift.hadWindowedRead,
+          lastCallLineDelta: callLineDelta,
+          hunks,
+        });
+      }
+      // A later successful edit/write on the same path recovers any earlier failed nested edit
+      // (e.g. try { tools.edit } catch { tools.edit fallback }) across roots in this turn.
+      for (const nestedFailed of turn0NestedFailedEditsByRoot.values()) {
+        nestedFailed.delete(editPath.absPath);
+      }
+    } else if (event.toolName === "agent" && !event.isError && ctx?.cwd) {
+      const details = event.details as
+        | {
+            op?: unknown;
+            applied?: unknown;
+            dryRun?: unknown;
+            target?: unknown;
+            repoRoot?: unknown;
+            touchedPaths?: unknown;
+          }
+        | undefined;
+      if (
+        details?.op === "apply" &&
+        details.applied === true &&
+        details.dryRun !== true &&
+        (details.target === undefined || details.target === "parent") &&
+        Array.isArray(details.touchedPaths)
+      ) {
+        const baseDir =
+          typeof details.repoRoot === "string" && details.repoRoot
+            ? details.repoRoot
+            : ctx.cwd;
+        for (const tp of details.touchedPaths) {
+          if (typeof tp === "string") {
+            const abs = path.resolve(baseDir, tp);
+            fileDriftByAbsPath.delete(abs);
+            sessionMutatedAbsPaths.add(abs);
+          }
+        }
+      }
+    }
+
+    let verificationEvidence: VerificationEvidence | undefined;
+    let verificationNotice: string | undefined;
+    if (
+      (event.toolName === "bash" || event.toolName === "powershell") &&
+      shellCmd
+    ) {
+      const verifClass = classifyVerificationCommand(shellCmd);
+      if (verifClass.isVerification) {
+        const scopeKey = `${ctx.cwd ?? ""}::${normalizeCommandKey(shellCmd, event.toolName) ?? shellCmd.trim()}`;
+        verificationEvidence = analyzeVerificationExecution({
+          command: shellCmd,
+          scopeKey,
+          isError: Boolean(event.isError),
+          exitCode: extractShellExitCode(event),
+          rawOutput: extractToolOutputText(event),
+          exitCodeReliable: verifClass.exitCodeReliable,
+        });
+        verificationNotice = verificationDelta.observe(verificationEvidence);
+        if (isNested) {
+          if (verificationNotice) {
+            let byScope = turn0NestedVerificationsByRoot.get(rootToolCallId);
+            if (!byScope) {
+              byScope = new Map<string, string>();
+              turn0NestedVerificationsByRoot.set(rootToolCallId, byScope);
+            }
+            byScope.set(scopeKey, verificationNotice);
+          } else if (verificationEvidence.outcome === "passed") {
+            // A clean same-scope pass within the same codemode script clears any stale earlier warning!
+            turn0NestedVerificationsByRoot
+              .get(rootToolCallId)
+              ?.delete(scopeKey);
+          }
+        }
+      }
+    }
+
+    staleVerification.observeToolResult(event, verificationEvidence);
+    thrashSensor.observeToolResult(event, verificationEvidence);
+    // Observe shell/codemode and failed-edit metadata read-only; never mutate tool_result directly
+    // so structuredContent (e.g. codemode), TUI renderers/edit.js deduplication, and raw JSONL remain intact.
+    if (
+      event.toolName === "bash" ||
+      event.toolName === "powershell" ||
+      event.toolName === "codemode"
+    ) {
+      const exitCode = extractShellExitCode(event);
+      let rescuedHeadBlock: string | undefined;
+      const fullOutputPath = (
+        event.details as { fullOutputPath?: string } | undefined
+      )?.fullOutputPath;
+      if (event.parentToolCallId === undefined) {
+        const trunc = (
+          event.details as
+            | {
+                truncation?: {
+                  truncated?: boolean;
+                  totalLines?: number;
+                  outputLines?: number;
+                  lastLinePartial?: boolean;
+                };
+                fullOutputPath?: string;
+              }
+            | undefined
+        )?.truncation;
+        const structured = event.structuredContent as
+          | { output?: unknown; truncated?: unknown }
+          | undefined;
+        if (
+          trunc?.truncated === true &&
+          typeof structured?.output === "string" &&
+          structured.output.length > 0
+        ) {
+          rescuedHeadBlock =
+            rescueTruncatedShellHead({
+              fullOutput: structured.output,
+              fullTruncated: Boolean(structured.truncated),
+              totalLines: trunc.totalLines,
+              outputLines: trunc.outputLines,
+              lastLinePartial: trunc.lastLinePartial,
+              isError: Boolean(event.isError),
+              fullOutputPath,
+            }) ?? undefined;
+        }
+        let shellFailureNotice: string | undefined;
+        if (
+          ctx?.cwd &&
+          (event.toolName === "bash" || event.toolName === "powershell") &&
+          (Boolean(event.isError) || (exitCode !== undefined && exitCode !== 0))
+        ) {
+          const envDiag = diagnoseShellFailureEnvironment({
+            cwd: ctx.cwd,
+            exitCode,
+            isError: Boolean(event.isError),
+            rawOutput: extractToolOutputText(event) ?? "",
+            mutatedAbsPaths: sessionMutatedAbsPaths,
+            alreadyEmittedManifestFacts: emittedShellManifestFacts,
+          });
+          if (envDiag.emittedManifestFacts) {
+            emittedShellManifestFacts = true;
+          }
+          shellFailureNotice = envDiag.notice;
+        }
+        const combinedNotice = [verificationNotice, shellFailureNotice]
+          .filter(Boolean)
+          .join("\n");
+        turn0ShellObservations.set(event.toolCallId, {
+          isError: Boolean(event.isError),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(rescuedHeadBlock ? { rescuedHeadBlock } : {}),
+          ...(fullOutputPath ? { fullOutputPath } : {}),
+          ...(combinedNotice ? { verificationNotice: combinedNotice } : {}),
+        });
+      } else if (
+        ctx?.cwd &&
+        (event.toolName === "bash" || event.toolName === "powershell")
+      ) {
+        const shellScopeKey =
+          (shellCmd ? normalizeCommandKey(shellCmd, event.toolName) : null) ??
+          shellCmd?.trim() ??
+          event.toolCallId;
+        if (!event.isError && exitCode === 0) {
+          // Recovered retry inside the same codemode script clears earlier env diagnostic for this command.
+          turn0NestedShellEnvByRoot.get(rootToolCallId)?.delete(shellScopeKey);
+        } else if (
+          event.isError ||
+          (exitCode !== undefined && exitCode !== 0)
+        ) {
+          const probeCount =
+            turn0NestedShellEnvProbeCountByRoot.get(rootToolCallId) ?? 0;
+          if (probeCount < 4) {
+            turn0NestedShellEnvProbeCountByRoot.set(
+              rootToolCallId,
+              probeCount + 1,
+            );
+            const envDiag = diagnoseShellFailureEnvironment({
+              cwd: ctx.cwd,
+              exitCode,
+              isError: Boolean(event.isError),
+              rawOutput: extractToolOutputText(event) ?? "",
+              mutatedAbsPaths: sessionMutatedAbsPaths,
+              alreadyEmittedManifestFacts: emittedShellManifestFacts,
+            });
+            if (envDiag.notice) {
+              let byScope = turn0NestedShellEnvByRoot.get(rootToolCallId);
+              if (!byScope) {
+                byScope = new Map();
+                turn0NestedShellEnvByRoot.set(rootToolCallId, byScope);
+              }
+              byScope.set(shellScopeKey, {
+                notice: envDiag.notice,
+                usesManifestFacts: Boolean(envDiag.emittedManifestFacts),
+              });
+            }
+          }
+        }
+      }
+    } else if (event.toolName === "edit" && event.isError) {
+      const errorText = Array.isArray(event.content)
+        ? event.content
+            .filter(
+              (c): c is { type: "text"; text: string } =>
+                c?.type === "text" && typeof c.text === "string",
+            )
+            .map((c) => c.text)
+            .join("\n")
+        : "";
+      if (errorText && event.input && typeof event.input === "object") {
+        const obs: Turn0EditFailureObservation = {
+          input: event.input as Record<string, unknown>,
+          errorText,
+        };
+        if (!isNested) {
+          turn0FailedEdits.set(event.toolCallId, obs);
+        } else if (ctx?.cwd) {
+          const rawPath = (event.input as { path?: unknown }).path;
+          const key =
+            typeof rawPath === "string"
+              ? path.resolve(ctx.cwd, rawPath.replace(/^@+/u, ""))
+              : event.toolCallId;
+          let byPath = turn0NestedFailedEditsByRoot.get(rootToolCallId);
+          if (!byPath) {
+            byPath = new Map<string, Turn0EditFailureObservation>();
+            turn0NestedFailedEditsByRoot.set(rootToolCallId, byPath);
+          }
+          byPath.set(key, obs);
+        }
+      }
+    } else if (
+      event.parentToolCallId === undefined &&
+      (event.toolName === "write" ||
+        event.toolName === "edit" ||
+        event.toolName === "agent") &&
+      !event.isError &&
+      turn0FailedEdits.size > 0
+    ) {
+      const overwrittenAbsPaths = new Set<string>();
+      if (event.toolName === "write" || event.toolName === "edit") {
+        const rawPath = (event.input as { path?: unknown } | undefined)?.path;
+        if (typeof rawPath === "string") {
+          overwrittenAbsPaths.add(
+            path.resolve(ctx.cwd, rawPath.replace(/^@+/u, "")),
+          );
+        }
+      } else if (event.toolName === "agent") {
+        const details = event.details as
+          | {
+              op?: unknown;
+              applied?: unknown;
+              dryRun?: unknown;
+              target?: unknown;
+              repoRoot?: unknown;
+              touchedPaths?: unknown;
+            }
+          | undefined;
+        if (
+          details?.op === "apply" &&
+          details.applied === true &&
+          details.dryRun !== true &&
+          (details.target === undefined || details.target === "parent") &&
+          Array.isArray(details.touchedPaths)
+        ) {
+          const baseDir =
+            typeof details.repoRoot === "string" && details.repoRoot
+              ? details.repoRoot
+              : ctx.cwd;
+          for (const tp of details.touchedPaths) {
+            if (typeof tp === "string") {
+              overwrittenAbsPaths.add(path.resolve(baseDir, tp));
+            }
+          }
+        }
+      }
+      if (overwrittenAbsPaths.size > 0) {
+        for (const [callId, failed] of turn0FailedEdits) {
+          const targetPath =
+            typeof failed.input.path === "string"
+              ? path.resolve(ctx.cwd, failed.input.path.replace(/^@+/u, ""))
+              : undefined;
+          if (targetPath && overwrittenAbsPaths.has(targetPath)) {
+            turn0FailedEdits.set(callId, {
+              ...failed,
+              overwrittenInSameTurn: true,
+            });
+          }
+        }
+      }
+    }
+    return undefined;
+  });
+
   pi.on("turn_end", (event, ctx) => {
     syncSessionMetrics(ctx);
     refresh(ctx);
@@ -234,33 +1035,594 @@ export default function modelInfo(pi: ExtensionAPI) {
         }),
       );
     }
+
+    if (
+      event.outcome === "completed" &&
+      Array.isArray(event.toolResults) &&
+      event.toolResults.length > 0 &&
+      Array.isArray(event.entries)
+    ) {
+      // Adjust baseline tokens for any context_edit drafts already emitted by earlier turn_end handlers (e.g. context_fold).
+      const editedIds = new Set(
+        event.entries.flatMap((entry) =>
+          entry.type === "context_edit" ? [entry.targetId] : [],
+        ),
+      );
+      let priorDraftSavedTokens = 0;
+      if (Array.isArray(event.context?.contextEntries) && editedIds.size > 0) {
+        for (const projected of event.context.contextEntries) {
+          if (!editedIds.has(projected.sourceEntry.id)) continue;
+          const sourceChars = JSON.stringify(projected.sourceEntry).length;
+          const projectedChars = JSON.stringify(projected.messages).length;
+          if (sourceChars > projectedChars) {
+            priorDraftSavedTokens += Math.floor(
+              (sourceChars - projectedChars) / CHARS_PER_ESTIMATED_TOKEN,
+            );
+          }
+        }
+      }
+      const baselineContextTokens =
+        state.contextTokens === null
+          ? null
+          : Math.max(0, state.contextTokens - priorDraftSavedTokens);
+
+      const compactionSettings =
+        typeof pi.getSettings === "function"
+          ? (
+              pi.getSettings() as
+                | {
+                    compaction?: {
+                      enabled?: boolean;
+                      reserveTokens?: number;
+                      modelOverrides?: Record<
+                        string,
+                        { reserveTokens?: number }
+                      >;
+                    };
+                  }
+                | undefined
+            )?.compaction
+          : undefined;
+      const modelKey = ctx.model
+        ? `${ctx.model.provider}/${ctx.model.id}`
+        : undefined;
+      const effectiveReserveTokens =
+        (modelKey
+          ? compactionSettings?.modelOverrides?.[modelKey]?.reserveTokens
+          : undefined) ??
+        compactionSettings?.reserveTokens ??
+        DEFAULT_COMPACTION_RESERVE_TOKENS;
+      const effectiveCompactionEnabled = compactionSettings?.enabled ?? true;
+
+      const activeTools =
+        typeof pi.getActiveTools === "function"
+          ? pi.getActiveTools()
+          : ["read"];
+      const canReadWorkspaceFiles =
+        activeTools.includes("read") || activeTools.includes("codemode");
+      const piCodemodeMode =
+        typeof pi.getSettings === "function"
+          ? (pi.getSettings() as { codemode?: { mode?: unknown } } | undefined)
+              ?.codemode?.mode
+          : undefined;
+      const isCodemodeOnly =
+        piCodemodeMode === "only" ||
+        (!activeTools.includes("read") && activeTools.includes("codemode"));
+      const canUseAgentTool =
+        !isBoundChildSessionManager(ctx.sessionManager) &&
+        activeTools.includes("agent");
+
+      const modelCost = (
+        ctx.model as
+          | { cost?: { input?: number; cacheRead?: number } }
+          | undefined
+      )?.cost;
+      const cacheReadCostRatio =
+        modelCost &&
+        typeof modelCost.input === "number" &&
+        modelCost.input > 0 &&
+        typeof modelCost.cacheRead === "number" &&
+        modelCost.cacheRead > 0 &&
+        modelCost.cacheRead < modelCost.input
+          ? modelCost.cacheRead / modelCost.input
+          : undefined;
+
+      const turn0PostEditMutations = new Map<
+        string,
+        Turn0SuccessfulMutationObservation
+      >();
+      const turn0NestedNoticesByRoot = new Map<string, string[]>();
+      const nestedBucketsByRoot = new Map<
+        string,
+        {
+          syntax: string[];
+          failedEdit: string[];
+          verification: string[];
+          shellEnv: Array<{
+            readonly notice: string;
+            readonly usesManifestFacts: boolean;
+          }>;
+          otherEdit: string[];
+        }
+      >();
+      const ensureBucket = (rootId: string) => {
+        let b = nestedBucketsByRoot.get(rootId);
+        if (!b) {
+          b = {
+            syntax: [],
+            failedEdit: [],
+            verification: [],
+            shellEnv: [],
+            otherEdit: [],
+          };
+          nestedBucketsByRoot.set(rootId, b);
+        }
+        return b;
+      };
+      for (const obs of turn0LatestMutationByPath.values()) {
+        if (!obs.fromNested) {
+          turn0PostEditMutations.set(obs.toolCallId, obs);
+        } else if (ctx.cwd && canReadWorkspaceFiles) {
+          const postDiag = diagnoseTurnEndPostEdit(
+            obs,
+            ctx.cwd,
+            emittedGitIgnoredPaths,
+          );
+          if (postDiag) {
+            const b = ensureBucket(obs.ownerToolCallId);
+            if (postDiag.includes(POST_EDIT_SYNTAX_MARKER)) {
+              b.syntax.push(postDiag);
+            } else {
+              b.otherEdit.push(postDiag);
+            }
+          }
+        }
+      }
+      if (ctx.cwd && canReadWorkspaceFiles) {
+        for (const [rootId, byPath] of turn0NestedFailedEditsByRoot) {
+          for (const failed of byPath.values()) {
+            const diag = diagnoseFailedEdit({
+              cwd: ctx.cwd,
+              input: failed.input,
+              errorText: failed.errorText,
+              overwrittenInSameTurn: failed.overwrittenInSameTurn,
+            });
+            if (diag) ensureBucket(rootId).failedEdit.push(diag);
+          }
+        }
+      }
+      for (const [rootId, byScope] of turn0NestedVerificationsByRoot) {
+        for (const notice of byScope.values()) {
+          ensureBucket(rootId).verification.push(notice);
+        }
+      }
+      for (const [rootId, byScope] of turn0NestedShellEnvByRoot) {
+        for (const entry of byScope.values()) {
+          ensureBucket(rootId).shellEnv.push(entry);
+        }
+      }
+      for (const [rootId, b] of nestedBucketsByRoot) {
+        const prioritizedEntries: Array<{
+          readonly notice: string;
+          readonly usesManifestFacts?: boolean;
+        }> = [
+          ...b.syntax.map((notice) => ({ notice })),
+          ...b.failedEdit.map((notice) => ({ notice })),
+          ...b.verification.map((notice) => ({ notice })),
+          ...b.shellEnv,
+          ...b.otherEdit.map((notice) => ({ notice })),
+        ].slice(0, 3);
+        const prioritized: string[] = [];
+        for (const item of prioritizedEntries) {
+          if (item.usesManifestFacts) {
+            if (emittedShellManifestFacts) continue;
+            emittedShellManifestFacts = true;
+          }
+          prioritized.push(item.notice);
+        }
+        if (prioritized.length > 0) {
+          turn0NestedNoticesByRoot.set(rootId, prioritized);
+        }
+      }
+
+      const folding =
+        Array.isArray(event.context?.contextEntries) &&
+        Array.isArray(event.toolResultEntryIds)
+          ? planTurnEndContextFolding({
+              contextEntries: event.context.contextEntries,
+              currentTurnToolResultIds: new Set(event.toolResultEntryIds),
+              alreadyEditedTargetIds: editedIds,
+              canReadWorkspaceFiles,
+              turn0ShellObservations,
+              turn0FailedEdits,
+              turn0PostEditMutations,
+              turn0NestedNoticesByRoot,
+              alreadyNotedGitIgnoredPaths: emittedGitIgnoredPaths,
+              cwd: ctx.cwd,
+              offloadRootDir: canReadWorkspaceFiles ? getAgentDir() : undefined,
+              sessionScope: ctx.sessionManager?.getSessionId?.(),
+              contextTokens: baselineContextTokens,
+              contextWindow: state.contextWindow,
+              reserveTokens: effectiveReserveTokens,
+              compactionEnabled: effectiveCompactionEnabled,
+              ...(cacheReadCostRatio !== undefined
+                ? { cacheReadCostRatio }
+                : {}),
+            })
+          : {
+              edits: [],
+              provenanceDrafts: [],
+              savedChars: 0,
+              savedTokensEstimate: 0,
+            };
+      turn0ShellObservations.clear();
+      turn0FailedEdits.clear();
+      turn0NestedFailedEditsByRoot.clear();
+      turn0NestedVerificationsByRoot.clear();
+      turn0NestedShellEnvByRoot.clear();
+      turn0NestedShellEnvProbeCountByRoot.clear();
+      turnCallAncestry.clear();
+      turnEditBaselines.clear();
+      turnEditCountByPath.clear();
+      turn0LatestMutationByPath.clear();
+
+      const adjustedContextTokens =
+        baselineContextTokens === null
+          ? null
+          : Math.max(0, baselineContextTokens - folding.savedTokensEstimate);
+
+      const meterLine = resourceMeter.observe({
+        contextTokens: adjustedContextTokens,
+        contextWindow: state.contextWindow,
+        turnIndex: event.turnIndex,
+        cachePercent: state.cachePercent,
+        cost: state.cost,
+        elapsedMs: runStartedAt === null ? null : Date.now() - runStartedAt,
+      });
+
+      const thrashLine = thrashSensor.evaluateAtTurnEnd({
+        turnIndex: event.turnIndex,
+        canUseAgentTool,
+        codemodeOnly: isCodemodeOnly,
+        currentModelKey: modelKey,
+        getRoleModels: canUseAgentTool
+          ? () => loadSetupConfig().subagents.roleModels
+          : undefined,
+      });
+
+      if (folding.edits.length > 0 || meterLine || thrashLine) {
+        return {
+          entries: [
+            ...event.entries,
+            ...folding.edits,
+            ...(folding.provenanceDrafts ?? []),
+            ...(meterLine
+              ? [
+                  {
+                    type: "custom_message" as const,
+                    customType: RESOURCE_METER_CUSTOM_TYPE,
+                    content: meterLine,
+                    display: false,
+                  },
+                ]
+              : []),
+            ...(thrashLine
+              ? [
+                  {
+                    type: "custom_message" as const,
+                    customType: THRASH_SENSOR_CUSTOM_TYPE,
+                    content: thrashLine,
+                    display: false,
+                  },
+                ]
+              : []),
+          ],
+        };
+      }
+    }
+    return undefined;
   });
 
   // Compaction and branch moves rewrite history, so the cached percentage is
   // stale the moment they land. Pi reports unknown occupancy until the next
   // assistant reply, which is the honest state to show.
-  pi.on("session_compact", (_event, ctx) => {
+  pi.on("session_compact", (event, ctx) => {
     cacheDiagnostics.mark("compaction");
+    resourceMeter.reset();
+    cachedLedger = undefined;
+    try {
+      const compactionId = event?.compactionEntry?.id;
+      if (
+        compactionId &&
+        ctx.sessionManager &&
+        typeof pi.appendEntry === "function"
+      ) {
+        const branch = walkActiveBranchEntries(ctx.sessionManager);
+        if (branch.length > 0) {
+          const ledger = buildCompactionLedger({
+            branch,
+            compactionEntryId: compactionId,
+            cwd: ctx.cwd,
+          });
+          pi.appendEntry(COMPACTION_LEDGER_ENTRY_TYPE, {
+            compactionId,
+            xml: ledger.xml,
+          });
+          const sessionId = ctx.sessionManager.getSessionId?.() ?? "";
+          cachedLedger = { sessionId, compactionId, xml: ledger.xml };
+        }
+      }
+    } catch {
+      // Never fail compaction handling if optional session metadata is stubbed.
+    }
     syncSessionMetrics(ctx);
     refresh(ctx);
   });
 
-  pi.on("session_tree", (_event, ctx) => {
+  pi.on("session_before_tree", (event, ctx) => {
+    pendingBranchLessons = undefined;
+    const prep = event?.preparation;
+    if (
+      !prep?.userWantsSummary ||
+      !Array.isArray(prep.entriesToSummarize) ||
+      prep.entriesToSummarize.length === 0 ||
+      event.signal?.aborted
+    ) {
+      return undefined;
+    }
+    try {
+      const getBranchFn = ctx.sessionManager?.getBranch;
+      const fullAbandonedBranch =
+        prep.oldLeafId && typeof getBranchFn === "function"
+          ? getBranchFn.call(ctx.sessionManager, prep.oldLeafId)
+          : prep.entriesToSummarize;
+      const lessons = buildBranchLessons({
+        abandonedEntries: prep.entriesToSummarize,
+        fullAbandonedBranch,
+        cwd: ctx.cwd,
+      });
+      if (lessons.xml.length > 0) {
+        pendingBranchLessons = {
+          oldLeafId: prep.oldLeafId,
+          targetId: prep.targetId,
+          commonAncestorId: prep.commonAncestorId,
+          xml: lessons.xml,
+        };
+        event.signal?.addEventListener(
+          "abort",
+          () => {
+            pendingBranchLessons = undefined;
+          },
+          { once: true },
+        );
+      }
+    } catch {
+      pendingBranchLessons = undefined;
+    }
+    return undefined;
+  });
+
+  pi.on("session_tree", (event, ctx) => {
+    const pending = pendingBranchLessons;
+    pendingBranchLessons = undefined;
     cacheDiagnostics.mark("branch-change");
+    resourceMeter.reset();
+    staleVerification.reset();
+    thrashSensor.reset();
+    verificationDelta.reset();
+    pendingShellCommands.clear();
+    turnCallAncestry.clear();
+    turn0NestedFailedEditsByRoot.clear();
+    turn0NestedVerificationsByRoot.clear();
+    turn0NestedShellEnvByRoot.clear();
+    turn0NestedShellEnvProbeCountByRoot.clear();
+    fileDriftByAbsPath.clear();
+    cachedLedger = undefined;
+    cachedBranchLessons.clear();
+    try {
+      const summaryEntry = event?.summaryEntry;
+      if (
+        summaryEntry &&
+        summaryEntry.type === "branch_summary" &&
+        pending &&
+        pending.oldLeafId === event.oldLeafId &&
+        pending.xml.length > 0 &&
+        typeof pi.appendEntry === "function"
+      ) {
+        pi.appendEntry(BRANCH_LESSONS_ENTRY_TYPE, {
+          summaryEntryId: summaryEntry.id,
+          fromId: summaryEntry.fromId,
+          commonAncestorId: pending.commonAncestorId,
+          xml: pending.xml,
+        } satisfies PersistedBranchLessons);
+        const sessionId = ctx.sessionManager?.getSessionId?.() ?? "";
+        cachedBranchLessons.set(
+          `${sessionId}:${summaryEntry.fromId}`,
+          pending.xml,
+        );
+      }
+    } catch {
+      // Never disrupt tree navigation if optional session metadata is stubbed.
+    }
     syncSessionMetrics(ctx);
     refresh(ctx);
+  });
+
+  pi.on("context_with_system", (event, ctx) => {
+    const messages = event.messages;
+    if (!Array.isArray(messages) || messages.length === 0) return undefined;
+    let hasSummaryMsg = false;
+    for (const msg of messages) {
+      if (msg.role === "compactionSummary" || msg.role === "branchSummary") {
+        hasSummaryMsg = true;
+        break;
+      }
+    }
+    if (!hasSummaryMsg) return undefined;
+
+    let ledgerXml = "";
+    const branch = ctx.sessionManager
+      ? walkActiveBranchEntries(ctx.sessionManager)
+      : [];
+    const hasBranchRedaction =
+      branch.length > 0 && branchHasExternalRedaction(branch);
+    if (branch.length > 0) {
+      const sessionId = ctx.sessionManager?.getSessionId?.() ?? "";
+      let latestCompactionId: string | undefined;
+      for (let i = branch.length - 1; i >= 0; i--) {
+        if (branch[i]!.type === "compaction") {
+          latestCompactionId = branch[i]!.id;
+          break;
+        }
+      }
+      if (latestCompactionId) {
+        if (
+          !hasBranchRedaction &&
+          cachedLedger &&
+          cachedLedger.sessionId === sessionId &&
+          cachedLedger.compactionId === latestCompactionId
+        ) {
+          ledgerXml = cachedLedger.xml;
+        } else {
+          const resolved = resolveActiveCompactionLedgerXml({
+            branch,
+            cwd: ctx.cwd,
+          });
+          if (resolved) {
+            ledgerXml = resolved.xml;
+            if (!hasBranchRedaction) {
+              cachedLedger = {
+                sessionId,
+                compactionId: resolved.compactionId,
+                xml: resolved.xml,
+              };
+            }
+          }
+        }
+      }
+    }
+
+    let changed = false;
+    const nextMessages = messages.map((msg) => {
+      if (
+        msg.role === "compactionSummary" &&
+        ledgerXml.length > 0 &&
+        typeof msg.summary === "string" &&
+        !msg.summary.includes(EXECUTION_LEDGER_OPEN_TAG)
+      ) {
+        changed = true;
+        return {
+          ...msg,
+          summary: `${msg.summary}\n\n${ledgerXml}`,
+        };
+      }
+      if (
+        msg.role === "branchSummary" &&
+        typeof msg.summary === "string" &&
+        !msg.summary.includes("[branch-state-notice]") &&
+        !msg.summary.includes(BRANCH_LESSONS_OPEN_TAG)
+      ) {
+        const fromId = (msg as { fromId?: unknown }).fromId;
+        let lessonsXml = "";
+        if (typeof fromId === "string" && fromId.length > 0) {
+          const sessionId = ctx.sessionManager?.getSessionId?.() ?? "";
+          const cacheKey = `${sessionId}:${fromId}`;
+          if (!hasBranchRedaction && cachedBranchLessons.has(cacheKey)) {
+            lessonsXml = cachedBranchLessons.get(cacheKey)!;
+          } else {
+            lessonsXml = resolveBranchLessonsXmlForSummary({
+              fromId,
+              activeBranch: branch,
+              getBranchByLeaf:
+                ctx.sessionManager &&
+                typeof ctx.sessionManager.getBranch === "function"
+                  ? (leafId: string) => ctx.sessionManager.getBranch(leafId)
+                  : undefined,
+              cwd: ctx.cwd,
+            });
+            if (!hasBranchRedaction) {
+              cachedBranchLessons.set(cacheKey, lessonsXml);
+            }
+          }
+        }
+        changed = true;
+        return {
+          ...msg,
+          summary: `${msg.summary}${lessonsXml ? `\n\n${lessonsXml}` : ""}${BRANCH_STATE_NOTICE}`,
+        };
+      }
+      return msg;
+    });
+
+    return changed ? { messages: nextMessages } : undefined;
+  });
+
+  pi.on("agent_before_settle", (event, ctx) => {
+    if (
+      event.outcome !== "completed" ||
+      event.continue ||
+      event.context.pendingMessages.length > 0
+    ) {
+      return undefined;
+    }
+    const isChild = isBoundChildSessionManager(ctx.sessionManager);
+    const notice = staleVerification.checkBeforeSettle({
+      allowUnexecutedFallback: !isChild,
+      allowStaleScopeReminder: !isChild,
+    });
+    if (!notice) return undefined;
+    return {
+      entries: [
+        ...event.entries,
+        {
+          type: "custom_message" as const,
+          customType: STALE_VERIFICATION_CUSTOM_TYPE,
+          content: notice,
+          display: false,
+        },
+      ],
+      continue: true,
+    };
   });
 
   pi.on("agent_settled", (_event, ctx) => {
+    runStartedAt = null;
+    staleVerification.reset();
+    thrashSensor.reset();
     state = { ...state, generating: false };
     refresh(ctx);
   });
 
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", (_event, ctx) => {
+    releaseBoundChildSessionManager(ctx?.sessionManager);
     stopRefreshListener();
     currentContext = undefined;
     sessionMetrics.reset();
     cacheDiagnostics.reset();
+    resourceMeter.reset();
+    staleVerification.reset();
+    thrashSensor.reset();
+    verificationDelta.reset();
+    pendingShellCommands.clear();
+    turnCallAncestry.clear();
+    turn0ShellObservations.clear();
+    turn0FailedEdits.clear();
+    turn0NestedFailedEditsByRoot.clear();
+    turn0NestedVerificationsByRoot.clear();
+    turn0NestedShellEnvByRoot.clear();
+    turn0NestedShellEnvProbeCountByRoot.clear();
+    fileDriftByAbsPath.clear();
+    sessionMutatedAbsPaths.clear();
+    emittedGitIgnoredPaths.clear();
+    emittedShellManifestFacts = false;
+    pendingEditPaths.clear();
+    turnEditBaselines.clear();
+    turnEditCountByPath.clear();
+    turn0LatestMutationByPath.clear();
+    pendingBranchLessons = undefined;
+    cachedBranchLessons.clear();
+    runStartedAt = null;
     cacheIdentity = undefined;
+    cachedLedger = undefined;
   });
 }

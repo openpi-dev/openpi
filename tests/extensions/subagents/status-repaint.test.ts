@@ -144,10 +144,10 @@ function harness(mode: ExtensionContext["mode"], cwd: string): Harness {
     renders: () => renders,
     async spawn(prompt: string) {
       await tools
-        .get("subagent_spawn")
+        .get("agent")
         ?.execute(
           "call-spawn",
-          { prompt, name: "stub run" },
+          { op: "spawn", prompt, name: "stub run" },
           new AbortController().signal,
           undefined,
           ctx,

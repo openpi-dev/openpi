@@ -188,6 +188,10 @@ export function createCompletionInbox<T>() {
       return pending.size;
     },
 
+    hasPending(deliveryId: string) {
+      return pending.has(deliveryId) || inFlight.has(deliveryId);
+    },
+
     inspectDeadLetters() {
       return [...deadLetters];
     },

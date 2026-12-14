@@ -15,14 +15,14 @@
  * child's writes — those run in their own sessions.
  *
  * Delegation is still allowed, because that limitation is answered elsewhere:
- * `subagent_spawn` narrows a child to `PLAN_MODE_CHILD_TOOLS` (see
+ * `agent({ op: "spawn" })` narrows a child to `PLAN_MODE_CHILD_TOOLS` (see
  * `../shared/plan-mode-state.ts`), and a child tool allowlist is enforced by
  * the harness rather than by prompt. Blocking it outright was the first
  * answer and it was the wrong trade: parallel read-only exploration, kept out
  * of the main context, is one of the most useful things to do while planning.
  * `workflow` stays blocked because `agent_type` is optional and the DSL has
  * no run-wide plan-mode narrowing: an untyped or implementation call may
- * still write. `subagent_send` stays blocked because it resumes a child that
+ * still write. `agent({ op: "send" })` stays blocked because it resumes a child that
  * may predate the plan and still hold the full tool set.
  */
 
@@ -162,22 +162,7 @@ export const PLAN_SAFE_TOOLS = new Set([
   "fetch_content",
   "get_search_content",
   // Read-only inspection of work already in flight.
-  "subagent_check",
-  "subagent_wait",
   "workflow_status",
-  // Delegated investigation. Exploring several subsystems in parallel without
-  // dragging the noise into the main context is one of the most useful things
-  // to do while planning, so spawning is allowed — but only because the
-  // child's tool allowlist is enforced by the harness. See
-  // `plan-mode-state.ts`: subagents narrows a planning child to
-  // PLAN_MODE_CHILD_TOOLS, which has no write, edit, or bash in it. A
-  // tool_call handler could never gate a child's writes itself, since the
-  // child runs in its own session.
-  //
-  // `subagent_send` is NOT here for the same reason: it resumes an existing
-  // child's session, and one started before `/plan` was armed still holds the
-  // full tool set. Narrowing applies at spawn, so only spawning is safe.
-  "subagent_spawn",
   // An explicit user clarification.
   "ask_user",
   // The model's explicit, terminating transition from planning to ready.
@@ -185,7 +170,7 @@ export const PLAN_SAFE_TOOLS = new Set([
 ]);
 
 export const BLOCK_REASON =
-  "Plan mode is active: no changes yet. Keep investigating with read-only tools (read, Pi's grep/find/ls tools when they are available, read-only rg/fd/ls shell commands, git_log/git_diff/git_show, web search, read-only bash like git log/status, and subagent_spawn for parallel exploration — planning children get read-only tools). Raw git diff/show and diff-generating git log forms are blocked; use the structured Git tools instead. When the plan is decision-complete, call plan_ready alone with the complete Markdown plan; the user then chooses the next action with `/plan`, or cancels with `/plan off`.";
+  'Plan mode is active: no changes yet. Keep investigating with read-only tools (read, Pi\'s grep/find/ls tools when they are available, read-only rg/fd/ls shell commands, git_log/git_diff/git_show, web search, read-only bash like git log/status, and agent({ op: "spawn" }) for parallel exploration — planning children get read-only tools). Raw git diff/show and diff-generating git log forms are blocked; use the structured Git tools instead. When the plan is decision-complete, call plan_ready alone with the complete Markdown plan; the user then chooses the next action with `/plan`, or cancels with `/plan off`.';
 
 const READY_PLAN_CONTEXT =
   "The plan is ready. All tools remain blocked until the user explicitly chooses a Plan action or exits planning. Do not start implementation.";
@@ -199,7 +184,13 @@ export function planToolCallDecision(
 ) {
   // Creating a worktree changes Git metadata before the child even starts;
   // delegation is safe in plan mode only in the existing checkout.
-  if (toolName === "subagent_spawn" && input?.isolation === "worktree") {
+  if (toolName === "agent") {
+    if (input?.op === "check" || input?.op === "wait") return;
+    // Only a fresh child receives the planning allowlist. Sending to a
+    // pre-existing session could resume a write-capable child.
+    if (input?.op !== "spawn")
+      return { block: true as const, reason: BLOCK_REASON };
+    if (input.isolation === undefined) return;
     return {
       block: true as const,
       reason: `Plan mode cannot create an isolated worktree. Omit isolation for read-only delegation. ${BLOCK_REASON}`,
@@ -457,7 +448,7 @@ export default function planMode(pi: ExtensionAPI) {
         // Failed invocations (not in plan mode, empty plan, size cap, abort)
         // produce {content:[{text:reason}], details:{}} from agent-loop's
         // createErrorToolResult; surface the real reason instead of a
-        // placeholder, mirroring subagent_spawn's fallback.
+        // placeholder, mirroring agent({ op: "spawn" })'s fallback.
         const first = result.content?.[0];
         return new Text(
           first?.type === "text"
@@ -590,7 +581,7 @@ export default function planMode(pi: ExtensionAPI) {
         {
           customType: "plan-mode-armed",
           content:
-            `Plan mode is on: investigate and propose a plan, but do not change anything yet. Edits and writes are blocked until the user explicitly chooses an implementation action. For files use the read tool, Pi's \`ls\`, \`grep\` and \`find\` tools when they are available, or read-only \`rg\`/\`fd\`/\`ls\` shell commands. Use \`git_log\`, \`git_diff\` and \`git_show\` for history and changes; they disable repository external diff and textconv programs. Bash is limited to read-only git and gh commands such as \`git log\`, \`git status\`, \`git blame\` and \`gh pr view\` — raw Git commands that render diffs are blocked, and every Bash call must be one plain command with no pipes or redirects. You can still delegate with \`subagent_spawn\` to explore several parts of the codebase at once: children spawned while planning receive read-only tools, so use them for investigation rather than for work to be done later.${objective ? `\n\nPlan for: ${objective}` : ""}` +
+            `Plan mode is on: investigate and propose a plan, but do not change anything yet. Edits and writes are blocked until the user explicitly chooses an implementation action. For files use the read tool, Pi's \`ls\`, \`grep\` and \`find\` tools when they are available, or read-only \`rg\`/\`fd\`/\`ls\` shell commands. Use \`git_log\`, \`git_diff\` and \`git_show\` for history and changes; they disable repository external diff and textconv programs. Bash is limited to read-only git and gh commands such as \`git log\`, \`git status\`, \`git blame\` and \`gh pr view\` — raw Git commands that render diffs are blocked, and every Bash call must be one plain command with no pipes or redirects. You can still delegate with \`agent({ op: "spawn" })\` to explore several parts of the codebase at once: children spawned while planning receive read-only tools, so use them for investigation rather than for work to be done later.${objective ? `\n\nPlan for: ${objective}` : ""}` +
             "\n\nUse read-only tools to ground the plan. When it is decision-complete, call `plan_ready` alone with the complete Markdown plan. That records the plan but does not start implementation; the user chooses the next action with `/plan`.",
           display: true,
           details: {},

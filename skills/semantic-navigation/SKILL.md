@@ -1,6 +1,6 @@
 ---
 name: semantic-navigation
-description: Resolve symbol definitions or references when text search is ambiguous, or compare a file's language-server diagnostics before and after an edit, using an existing local stdio language server.
+description: LSP defs/refs/diagnostics and zero-daemon JS/TS/Python blast_radius before editing shared symbols.
 ---
 
 # Semantic navigation
@@ -37,3 +37,19 @@ Use `operation: "diagnostics"` for a single-file pull-diagnostics snapshot. Save
 Interpret the full comparison, including ambiguous groups and both sets of locations. When text changed, identical diagnostic messages can describe different occurrences. A newly observed or resolved diagnostic is an observation, not proof that the edit caused or fixed it.
 
 These snapshots bind the opened text and server identity; they do not freeze project dependencies, configuration or other files. Keep those inputs stable for a useful comparison and disclose changes you know about. A full report covers the requested document only. Unsupported, incomplete, failed or incompatible evidence stays unknown; even an empty full report is not a whole-project check.
+
+## Query blast radius before changing exports or contracts
+
+Before renaming, removing, or changing the signature of an exported function, class, constant, or TypeScript interface/type in a shared JS/TS or Python module, run `operation: "blast_radius"`. This operation uses zero-daemon static AST and barrel/`__init__.py` module-graph analysis (up to 4 `export *` / named re-export hops, including `./foo.js` -> `./foo.ts` and intra-repo Python package resolution) and requires no language server:
+
+```sh
+node /absolute/path/to/semantic-navigation/scripts/semantic.mjs <<'JSON'
+{
+  "operation": "blast_radius",
+  "root": "/absolute/project",
+  "target": "src/shared/contracts.ts"
+}
+JSON
+```
+
+The report lists `exports`, `reExportedVia` barrels, `productionConsumers`, and `testConsumers` (with `importedVia`, `importLine`, and `usageLines`). Treat it as a static relative-import lower bound: path aliases, dynamic specifiers, and external packages are not resolved.

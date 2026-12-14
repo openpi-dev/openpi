@@ -35,96 +35,77 @@ function harness(
 }
 
 test("owner patch starts from the latest tool list and preserves foreign tools", () => {
-  const h = harness([
-    "read",
-    "third_party_tool",
-    "subagent_spawn",
-    "subagent_cancel",
-    "subagent_send",
-    "subagent_check",
-  ]);
+  const h = harness(["read", "third_party_tool"]);
 
-  // subagent_wait missing from active: resident reconcile adds it
+  // agent missing from active: resident reconcile adds it
   assert.equal(
     patchOwnedTools(h.pi, "subagents", {
       enable: OPENPI_TOOL_SURFACE.subagents.resident,
     }),
     true,
   );
-  assert.deepEqual(h.active(), [
-    "read",
-    "third_party_tool",
-    "subagent_spawn",
-    "subagent_cancel",
-    "subagent_send",
-    "subagent_check",
-    "subagent_wait",
-  ]);
+  assert.deepEqual(h.active(), ["read", "third_party_tool", "agent"]);
 
   h.pi.setActiveTools([...h.active(), "late_third_party_tool"]);
   h.writes.length = 0;
   patchOwnedTools(h.pi, "subagents", {
-    enable: ["subagent_wait"],
+    enable: ["agent"],
   });
   assert.deepEqual(h.active(), [
     "read",
     "third_party_tool",
-    "subagent_spawn",
-    "subagent_cancel",
-    "subagent_send",
-    "subagent_check",
-    "subagent_wait",
+    "agent",
     "late_third_party_tool",
   ]);
 });
 
 test("disabling a resident tool throws instead of churning the frozen surface", () => {
-  const h = harness(["read", ...OPENPI_TOOL_SURFACE.workflows.resident]);
+  const h = harness(["read", ...OPENPI_TOOL_SURFACE.subagents.resident]);
   assert.throws(
-    () => patchOwnedTools(h.pi, "workflows", { disable: ["workflow_status"] }),
-    /workflows cannot disable resident tool "workflow_status"/,
+    () => patchOwnedTools(h.pi, "subagents", { disable: ["agent"] }),
+    /subagents cannot disable resident tool "agent"/,
   );
   assert.throws(
     () =>
-      patchOwnedTools(h.pi, "workflows", {
-        enable: ["workflow"],
-        disable: ["workflow_stop"],
+      patchOwnedTools(h.pi, "subagents", {
+        enable: ["agent"],
+        disable: ["agent"],
       }),
-    /workflows cannot disable resident tool "workflow_stop"/,
+    /subagents cannot enable and disable tool "agent"/,
   );
   // The throw happens before any surface write.
   assert.equal(h.writes.length, 0);
-  assert.ok(h.active().includes("workflow_status"));
+  assert.ok(h.active().includes("agent"));
 });
 
 test("boundary tools enable and disable while resident tools stay put", () => {
-  const h = harness(["read", ...OPENPI_TOOL_SURFACE.workflows.resident]);
+  const h = harness(["read", ...OPENPI_TOOL_SURFACE.subagents.resident]);
   assert.equal(
-    patchOwnedTools(h.pi, "gitRead", {
-      enable: OPENPI_TOOL_SURFACE.gitRead.boundary,
+    patchOwnedTools(h.pi, "workflows", {
+      enable: OPENPI_TOOL_SURFACE.workflows.boundary,
     }),
     true,
   );
   assert.deepEqual(h.active(), [
     "read",
-    ...OPENPI_TOOL_SURFACE.workflows.resident,
-    ...OPENPI_TOOL_SURFACE.gitRead.boundary,
+    ...OPENPI_TOOL_SURFACE.subagents.resident,
+    ...OPENPI_TOOL_SURFACE.workflows.boundary,
   ]);
 
   assert.equal(
-    patchOwnedTools(h.pi, "gitRead", {
-      disable: OPENPI_TOOL_SURFACE.gitRead.boundary,
+    patchOwnedTools(h.pi, "workflows", {
+      disable: OPENPI_TOOL_SURFACE.workflows.boundary,
     }),
     true,
   );
   assert.deepEqual(h.active(), [
     "read",
-    ...OPENPI_TOOL_SURFACE.workflows.resident,
+    ...OPENPI_TOOL_SURFACE.subagents.resident,
   ]);
 });
 
 test("owner patch fails closed on undeclared tools", () => {
-  const h = harness(["read", "subagent_spawn"]);
+  const h = harness(["read", "agent"]);
   assert.throws(
     () =>
       patchOwnedTools(h.pi, "subagents", {
@@ -177,21 +158,14 @@ test("owned-tool activity requires both visibility and matching provenance", () 
 });
 
 test("inline ownership fails open without hiding foreign tools", () => {
-  let active = ["read", "subagent_spawn", "subagent_wait"];
-  const openPiSource = "<inline:openpi-subagents>";
+  let active = ["read", "agent"];
   const pi = {
     getActiveTools: () => [...active],
     getAllTools: () => [
       {
-        name: "subagent_spawn",
+        name: "agent",
         sourceInfo: { path: "<inline:foreign>", source: "inline" },
       },
-      ...OPENPI_TOOL_SURFACE.subagents.resident
-        .filter((name) => name !== "subagent_spawn")
-        .map((name) => ({
-          name,
-          sourceInfo: { path: openPiSource, source: "inline" },
-        })),
     ],
     setActiveTools(names: string[]) {
       active = [...names];
@@ -202,9 +176,8 @@ test("inline ownership fails open without hiding foreign tools", () => {
   patchOwnedTools(pi, "subagents", {
     enable: OPENPI_TOOL_SURFACE.subagents.resident,
   });
-  assert.ok(active.includes("subagent_spawn"));
-  assert.ok(active.includes("subagent_wait"));
-  assert.equal(active.filter((name) => name === "subagent_spawn").length, 1);
+  assert.ok(active.includes("agent"));
+  assert.equal(active.filter((name) => name === "agent").length, 1);
 });
 
 test("owner patch is a no-op when the desired surface is already active", () => {
@@ -223,13 +196,7 @@ test("catalog defines resident and boundary names exactly once", () => {
     OPENPI_TOOL_SURFACE_NAMES.length,
     new Set(OPENPI_TOOL_SURFACE_NAMES).size,
   );
-  assert.deepEqual(OPENPI_TOOL_SURFACE.subagents.resident, [
-    "subagent_spawn",
-    "subagent_wait",
-    "subagent_cancel",
-    "subagent_send",
-    "subagent_check",
-  ]);
+  assert.deepEqual(OPENPI_TOOL_SURFACE.subagents.resident, ["agent"]);
   assert.deepEqual(OPENPI_TOOL_SURFACE.subagents.boundary, []);
   // Retired tools are absent from the managed surface.
   const managed = new Set<string>(OPENPI_TOOL_SURFACE_NAMES);

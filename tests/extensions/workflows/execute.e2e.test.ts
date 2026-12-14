@@ -2164,7 +2164,7 @@ test("built-in Workflow children inherit active shell/network tools in the selec
       })) as ReturnType<AgentSession["getAllTools"]>;
     return { session };
   });
-  const script = `return await agent("inspect", { agent_type: "explorer", working_dir: ${JSON.stringify(relative(repoDir, alternate))} });`;
+  const script = `return await agent("inspect", { agent_type: "implementer", working_dir: ${JSON.stringify(relative(repoDir, alternate))} });`;
   try {
     const first = (await workflow.execute(
       "cwd-inherit",
@@ -2538,7 +2538,7 @@ test("Workflow agent inherits real parent package provenance and excludes interc
     const result = (await workflow.execute(
       "intercom-inherit",
       {
-        script: 'return await agent("inspect", { agent_type: "explorer" });',
+        script: 'return await agent("inspect", { agent_type: "implementer" });',
         wait: true,
       },
       undefined,

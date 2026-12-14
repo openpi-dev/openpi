@@ -1,15 +1,14 @@
 import assert from "node:assert/strict";
-import { toolExecutionContext } from "../../support/extension-tool-context.ts";
+import fs from "node:fs";
 import {
   mkdir,
   mkdtemp,
-  realpath,
   readdir,
   readFile,
+  realpath,
   rm,
   writeFile,
 } from "node:fs/promises";
-import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -43,12 +42,14 @@ import {
   createChildResources,
   type DisposableChildSession,
   effectiveChildToolAllowlist,
+  filterHeadlessChildPromptSkills,
   inheritedChildToolAllowlist,
   resolveGitInfoPathOrThrow,
   resolveOrchestrationSkillDirsOrThrow,
   resolveStandaloneChildProjectTrust,
   shutdownAndDisposeChildSession,
 } from "../../../extensions/shared/child-session.ts";
+import { toolExecutionContext } from "../../support/extension-tool-context.ts";
 
 async function withTempDir(run: (directory: string) => Promise<void>) {
   const directory = await mkdtemp(path.join(tmpdir(), "pi-child-policy-"));
@@ -63,6 +64,7 @@ test("effective child allowlists never advertise parent-only tools", () => {
   assert.deepEqual(
     effectiveChildToolAllowlist([
       "read",
+      "agent",
       "subagent_spawn",
       "workflow",
       "ask_user",
@@ -70,7 +72,7 @@ test("effective child allowlists never advertise parent-only tools", () => {
     ]),
     ["read"],
   );
-  assert.deepEqual(effectiveChildToolAllowlist(["subagent_spawn"]), []);
+  assert.deepEqual(effectiveChildToolAllowlist(["agent"]), []);
   // Retired OpenPI names (e.g. in a saved role allowlist) drop silently rather
   // than failing child preflight; valid tools survive alongside them.
   assert.deepEqual(
@@ -81,6 +83,7 @@ test("effective child allowlists never advertise parent-only tools", () => {
       "git_show",
       "git_diff",
       "git_log",
+      "plan_ready",
       "fd",
       "rg",
       "runtime_snapshot",
@@ -93,7 +96,7 @@ test("effective child allowlists never advertise parent-only tools", () => {
     ["read", "grep", "find", "git_show", "git_diff", "git_log"],
   );
   assert.equal(effectiveChildToolAllowlist(undefined), undefined);
-  assert.deepEqual(childToolPolicy(["read", "subagent_spawn"]), {
+  assert.deepEqual(childToolPolicy(["read", "agent", "subagent_spawn"]), {
     tools: ["read"],
     excludeTools: [...CHILD_EXCLUDED_TOOL_NAMES],
   });
@@ -1393,9 +1396,9 @@ test("headless child resources exclude OpenPI git polling and orchestration skil
         new URL("../../../extensions/git-info/index.ts", import.meta.url),
       ),
     );
-    const gitReadPath = await realpath(
+    const modelInfoPath = await realpath(
       fileURLToPath(
-        new URL("../../../extensions/git-read/index.ts", import.meta.url),
+        new URL("../../../extensions/model-info/index.ts", import.meta.url),
       ),
     );
     const orchestrationSkillNames = ["subagents", "workflows"] as const;
@@ -1415,7 +1418,7 @@ test("headless child resources exclude OpenPI git polling and orchestration skil
         packages: [
           {
             source: repoRoot,
-            extensions: [`+${gitInfoPath}`, "extensions/git-read/index.ts"],
+            extensions: [`+${gitInfoPath}`, "extensions/model-info/index.ts"],
           },
         ],
       }),
@@ -1489,7 +1492,7 @@ test("headless child resources exclude OpenPI git polling and orchestration skil
       "the child package filter must disable git-info before import",
     );
     assert.equal(
-      childPaths.includes(gitReadPath),
+      childPaths.includes(modelInfoPath),
       true,
       "ordinary child-safe OpenPI extensions must remain loaded",
     );
@@ -1713,7 +1716,15 @@ test("child package snapshot handles canonical and historical package Git source
     assert.deepEqual(child.settingsManager.getGlobalSettings().packages, [
       ...openPiSources.map((source) => ({
         source,
-        extensions: ["-extensions/git-info/index.ts"],
+        extensions: [
+          "-extensions/git-info/index.ts",
+          "-extensions/web-search/index.ts",
+          "-extensions/subagents/index.ts",
+          "-extensions/workflows/index.ts",
+          "-extensions/ask-user/index.ts",
+          "-extensions/setup/index.ts",
+          "-extensions/browser/index.ts",
+        ],
       })),
       ordinarySource,
     ]);
@@ -1967,6 +1978,47 @@ test("shutdown helper bounds abort and surfaces cleanup failure", async () => {
  * blocks. This is intentionally source-based, not runtime-based: it must catch a
  * newly-added tool even before any wiring exists, so the boundary cannot drift.
  */
+function scanToolRegistrationsFromSource(
+  entryName: string,
+  source: string,
+  names: Set<string>,
+  factoryRegistrations: string[],
+) {
+  // Matches `registerTool(` then the first `name:` string literal after it.
+  // The optional `<...>` skips a generic type-argument list, because tools can
+  // register as `pi.registerTool<Params, Details>({ ... })`. `[^(]*` safely
+  // spans nested generics like `<ReturnType<...>, D>` since a type-argument
+  // list contains no `(`.
+  const registerToolRe =
+    /registerTool\s*(?:<[^(]*>)?\s*\(\s*(?:defineTool\s*\(\s*)?\{?/g;
+  const nameRe = /name\s*:\s*["'`]([a-z0-9_]+)["'`]/i;
+  const namedToolRe = /defineTool\s*\(\s*\{/g;
+  const factoryHeadRe = /registerTool\s*\(\s*([A-Za-z_$][\w$]*)\s*\(/g;
+  const defFactoryRe = /(create[A-Za-z]*ToolDefinition)\s*\(/;
+  let match: RegExpExecArray | null;
+  while ((match = registerToolRe.exec(source))) {
+    const after = source.slice(match.index, match.index + 400);
+    const nameMatch = nameRe.exec(after);
+    if (nameMatch) names.add(nameMatch[1]);
+  }
+  let namedToolMatch: RegExpExecArray | null;
+  while ((namedToolMatch = namedToolRe.exec(source))) {
+    const nameMatch = nameRe.exec(
+      source.slice(namedToolMatch.index, namedToolMatch.index + 400),
+    );
+    if (nameMatch) names.add(nameMatch[1]);
+  }
+  let factoryMatch: RegExpExecArray | null;
+  while ((factoryMatch = factoryHeadRe.exec(source))) {
+    if (factoryMatch[1] === "defineTool") continue;
+    const region = source.slice(factoryMatch.index, factoryMatch.index + 200);
+    const def = defFactoryRe.exec(region);
+    factoryRegistrations.push(
+      `${entryName}: ${def ? def[1] : factoryMatch[1]}(...)`,
+    );
+  }
+}
+
 async function discoverRegisteredToolNames() {
   const extensionsDir = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
@@ -1975,26 +2027,6 @@ async function discoverRegisteredToolNames() {
   const entries = await readdir(extensionsDir, { withFileTypes: true });
   const names = new Set<string>();
   const factoryRegistrations: string[] = [];
-  // Matches `registerTool(` then the first `name:` string literal after it.
-  // The optional `<...>` skips a generic type-argument list, because some tools
-  // register as `pi.registerTool<Params, Details>({ ... })` (e.g. git-read's
-  // git_show). `[^(]*` safely spans nested generics like `<ReturnType<...>, D>`
-  // since a type-argument list contains no `(`. Missing this style silently
-  // drops those tools from the scan and defeats the fail-closed guard below.
-  const registerToolRe =
-    /registerTool\s*(?:<[^(]*>)?\s*\(\s*(?:defineTool\s*\(\s*)?\{?/g;
-  const nameRe = /name\s*:\s*["'`]([a-z0-9_]+)["'`]/i;
-  const namedToolRe = /defineTool\s*\(\s*\{/g;
-  // Factory style: `registerTool(createEditToolDefinition(...))` /
-  // `registerTool(withActivityRenderer(createWriteToolDefinition(...)))`.
-  // The tool name is not a literal here, so an inline-name scan is blind to it.
-  // A factory registration is `registerTool(` whose first argument is a call
-  // expression, not an object/generic literal. Reach through any renderer
-  // wrapper to the innermost `create<Tool>Definition(` that actually names the
-  // tool, so the classifier below fails closed on an UNKNOWN factory tool
-  // rather than silently ignoring it.
-  const factoryHeadRe = /registerTool\s*\(\s*([A-Za-z_$][\w$]*)\s*\(/g;
-  const defFactoryRe = /(create[A-Za-z]*ToolDefinition)\s*\(/;
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name === "shared") continue;
     const indexPath = path.join(extensionsDir, entry.name, "index.ts");
@@ -2004,32 +2036,12 @@ async function discoverRegisteredToolNames() {
     } catch {
       continue; // not every extension registers tools
     }
-    let match: RegExpExecArray | null;
-    while ((match = registerToolRe.exec(source))) {
-      const after = source.slice(match.index, match.index + 400);
-      const nameMatch = nameRe.exec(after);
-      if (nameMatch) names.add(nameMatch[1]);
-    }
-    let namedToolMatch: RegExpExecArray | null;
-    while ((namedToolMatch = namedToolRe.exec(source))) {
-      const nameMatch = nameRe.exec(
-        source.slice(namedToolMatch.index, namedToolMatch.index + 400),
-      );
-      if (nameMatch) names.add(nameMatch[1]);
-    }
-    let factoryMatch: RegExpExecArray | null;
-    while ((factoryMatch = factoryHeadRe.exec(source))) {
-      // defineTool preserves an inline literal name, which registerToolRe
-      // already found above; it is not an opaque factory registration.
-      if (factoryMatch[1] === "defineTool") continue;
-      // Look at the registerTool(...) argument region and prefer the innermost
-      // create<Tool>Definition; fall back to the outer callee name if none.
-      const region = source.slice(factoryMatch.index, factoryMatch.index + 200);
-      const def = defFactoryRe.exec(region);
-      factoryRegistrations.push(
-        `${entry.name}: ${def ? def[1] : factoryMatch[1]}(...)`,
-      );
-    }
+    scanToolRegistrationsFromSource(
+      entry.name,
+      source,
+      names,
+      factoryRegistrations,
+    );
   }
   return { names, factoryRegistrations };
 }
@@ -2084,24 +2096,19 @@ test("every registered package tool is classified child-safe or excluded (fail-c
     await discoverRegisteredToolNames();
   // Sanity: the scan must actually find tools, or the guard is vacuous.
   assert.ok(
-    registered.size >= 15,
+    registered.size >= 7,
     `expected to discover the package tools, found ${registered.size}`,
   );
-  assert.ok(
-    registered.has("subagent_spawn"),
-    "scan should find subagent_spawn",
+  // Keep generic-typed `pi.registerTool<A, B>({ name: ... })` covered directly
+  // so future generic registrations cannot slip past the fail-closed scan.
+  const genericProbe = new Set<string>();
+  scanToolRegistrationsFromSource(
+    "probe",
+    'pi.registerTool<ReturnType<typeof schema>, Details>({ name: "generic_typed_tool" });',
+    genericProbe,
+    [],
   );
-  // git-read tools register with a generic type argument; the scan must find
-  // them too, otherwise the CHILD_SAFE classification is never exercised and a
-  // future parent-only tool in that same style would slip through the guard.
-  assert.ok(
-    registered.has("git_show"),
-    "scan should find generic-typed git_show",
-  );
-  assert.ok(
-    registered.has("git_log"),
-    "scan should find generic-typed git_log",
-  );
+  assert.equal(genericProbe.has("generic_typed_tool"), true);
 
   // Factory-registered tools carry no inline name literal, so the inline scan
   // is blind to them. Fail closed: every factory registration must be a KNOWN
@@ -2241,7 +2248,7 @@ test("orchestration skill exclusion: ENOENT degrades, other errors fail closed",
 });
 
 test("child delegation inherits active tools and custom restrictions only narrow", () => {
-  const parent = ["read", "bash", "web_search", "workflow", "subagent_spawn"];
+  const parent = ["read", "bash", "web_search", "workflow", "agent"];
   const options = {
     cwd: process.cwd(),
     availableTools: parent.map((name) => ({
@@ -2333,23 +2340,200 @@ test("role lists derive read-only search tools within the parent's read authorit
   );
   // Retired and excluded names are never derived.
   assert.deepEqual(
-    inheritedChildToolAllowlist(parent, [...role, "rg", "subagent_spawn"], {
-      cwd: process.cwd(),
-      availableTools: [
-        ...options.availableTools,
-        {
-          name: "subagent_spawn",
-          sourceInfo: createSyntheticSourceInfo("<sdk:subagent_spawn>", {
-            source: "sdk",
-          }),
-        },
-      ],
-    }).tools,
+    inheritedChildToolAllowlist(
+      parent,
+      [...role, "rg", "subagent_spawn", "agent"],
+      {
+        cwd: process.cwd(),
+        availableTools: [
+          ...options.availableTools,
+          {
+            name: "agent",
+            sourceInfo: createSyntheticSourceInfo("<sdk:agent>", {
+              source: "sdk",
+            }),
+          },
+        ],
+      },
+    ).tools,
     role,
   );
   // roleTools undefined keeps today's behavior: no derivation at all.
   assert.deepEqual(
     inheritedChildToolAllowlist(parent, undefined, options).tools,
     parent,
+  );
+});
+
+test("headless child sessions compact Pi internal SDK docs and slim unmentioned global skills while preserving project and named skills", async () => {
+  await withTempDir(async (directory) => {
+    const cwd = path.join(directory, "project");
+    const agentDir = path.join(directory, "agent");
+    const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+    const mentionedGlobalSkillDir = path.join(
+      agentDir,
+      "skills",
+      "custom-helper",
+    );
+    const unrelatedGlobalSkillDir = path.join(
+      agentDir,
+      "skills",
+      "unrelated-personal",
+    );
+    const projectSkillDir = path.join(cwd, ".pi", "skills", "project-domain");
+    await mkdir(projectSkillDir, { recursive: true });
+    await mkdir(mentionedGlobalSkillDir, { recursive: true });
+    await mkdir(unrelatedGlobalSkillDir, { recursive: true });
+    await writeFile(
+      path.join(agentDir, "settings.json"),
+      JSON.stringify({ packages: [repoRoot] }),
+    );
+    await writeFile(
+      path.join(cwd, "AGENTS.md"),
+      "# Child Project Contract\nKeep edits minimal.\n",
+    );
+    await writeFile(
+      path.join(mentionedGlobalSkillDir, "SKILL.md"),
+      "---\nname: custom-helper\ndescription: Custom user helper skill.\n---\nHelper body\n",
+    );
+    await writeFile(
+      path.join(unrelatedGlobalSkillDir, "SKILL.md"),
+      "---\nname: unrelated-personal\ndescription: Personal chat workflow unrelated to repo worker.\n---\nUnrelated body\n",
+    );
+    await writeFile(
+      path.join(projectSkillDir, "SKILL.md"),
+      "---\nname: project-domain\ndescription: Repository-specific domain skill.\n---\nProject body\n",
+    );
+
+    const { loader, settingsManager } = await createChildResources({
+      cwd,
+      agentDir,
+      projectTrusted: true,
+    });
+    // ResourceLoader discovery itself keeps every user global skill intact.
+    assert.ok(
+      loader
+        .getSkills()
+        .skills.some((skill) => skill.name === "unrelated-personal"),
+    );
+
+    const provider = fauxProvider();
+    let capturedMessagesJson = "";
+    let liveSystemPrompt = "";
+    provider.setResponses([
+      (context) => {
+        capturedMessagesJson = JSON.stringify(context.messages);
+        liveSystemPrompt = session.systemPrompt ?? "";
+        return fauxAssistantMessage("done");
+      },
+    ]);
+    const modelRuntime = await ModelRuntime.create({
+      credentials: new InMemoryCredentialStore(),
+      modelsPath: null,
+      refreshOnCreate: false,
+    });
+    modelRuntime.registerNativeProvider(provider.provider);
+    await modelRuntime.setRuntimeApiKey(provider.provider.id, "fixture-key");
+    const { session } = await createAgentSession({
+      cwd,
+      agentDir,
+      resourceLoader: loader,
+      settingsManager,
+      sessionManager: SessionManager.inMemory(cwd),
+      modelRuntime,
+      model: provider.getModel(),
+      ...childToolPolicy(["read"]),
+    });
+    try {
+      await bindChildSessionExtensions(session, ["read"]);
+      await session.prompt("Inspect project with custom-helper");
+      await session.waitForIdle();
+
+      const docsMatch = liveSystemPrompt.match(/<docs>\n([\s\S]*?)\n<\/docs>/);
+      assert.ok(
+        docsMatch,
+        "child prompt should still include compact <docs> pointer",
+      );
+      assert.ok(
+        docsMatch[1]!.length < 300,
+        `expected compact child <docs> < 300 chars, got ${docsMatch[1]!.length}`,
+      );
+      assert.doesNotMatch(capturedMessagesJson, /docs\/prompt-templates\.md/);
+      assert.match(capturedMessagesJson, /# Child Project Contract/);
+      assert.match(capturedMessagesJson, /<name>project-domain<\/name>/);
+      assert.match(capturedMessagesJson, /<name>semantic-navigation<\/name>/);
+      assert.match(capturedMessagesJson, /<name>custom-helper<\/name>/);
+      assert.doesNotMatch(
+        capturedMessagesJson,
+        /<name>unrelated-personal<\/name>/,
+      );
+    } finally {
+      await shutdownAndDisposeChildSession(session);
+    }
+  });
+});
+
+test("filterHeadlessChildPromptSkills enforces token boundaries, short-name markers, and strict cwd path boundaries", () => {
+  const skills = [
+    {
+      name: "git",
+      baseDir: "/Users/alice/.pi/agent/skills/git",
+      sourceInfo: { scope: "user" },
+    },
+    {
+      name: "go",
+      baseDir: "/Users/alice/.pi/agent/skills/go",
+      sourceInfo: { scope: "user" },
+    },
+    {
+      name: "sibling-leak",
+      baseDir: "/tmp/repo-extra/.agents/skills/sibling-leak",
+      sourceInfo: { scope: "user" },
+    },
+    {
+      name: "repo-local",
+      baseDir: "/tmp/repo/.agents/skills/repo-local",
+      sourceInfo: { scope: "user" },
+    },
+  ];
+
+  // "digital" must not trigger "git"; "go to" must not trigger "go"; "/tmp/repo-extra" must not match "/tmp/repo".
+  const cleanFiltered = filterHeadlessChildPromptSkills(skills, {
+    cwd: "/tmp/repo",
+    prompt: "go to src/digital.ts and inspect signatures",
+  });
+  assert.deepEqual(
+    cleanFiltered.map((s) => s.name),
+    ["repo-local"],
+  );
+
+  // Explicit token "git" and backticked/`/skill:go` markers admit those global skills cleanly.
+  const explicitFiltered = filterHeadlessChildPromptSkills(skills, {
+    cwd: "/tmp/repo",
+    prompt: "Use git helper and `/skill:go` conventions",
+  });
+  assert.deepEqual(explicitFiltered.map((s) => s.name).sort(), [
+    "git",
+    "go",
+    "repo-local",
+  ]);
+});
+
+test("Wave Q: explicit restricted child allowlist rejects unrequested callable tools even when codemode is included", async () => {
+  const fakeSession = {
+    bindExtensions: async () => undefined,
+    getActiveToolNames: () => ["read", "codemode"],
+    getCallableToolNames: () => ["read", "codemode", "mcp_secret_write"],
+    setActiveToolsByName: () => undefined,
+  };
+  await assert.rejects(
+    () =>
+      bindChildSessionExtensions(
+        fakeSession as unknown as Parameters<
+          typeof bindChildSessionExtensions
+        >[0],
+        ["read", "codemode"],
+      ),
+    /restricted child exposed unrequested callable tool "mcp_secret_write"/,
   );
 });

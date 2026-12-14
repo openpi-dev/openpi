@@ -66,6 +66,11 @@ export const CHILD_READ_DERIVED_TOOL_NAMES = [
 export const RETIRED_OPENPI_TOOL_NAMES = new Set<string>([
   "fd",
   "rg",
+  "subagent_spawn",
+  "subagent_wait",
+  "subagent_cancel",
+  "subagent_send",
+  "subagent_check",
   "runtime_snapshot",
   "tasks_add",
   "tasks_update",
@@ -81,6 +86,7 @@ export const RETIRED_OPENPI_TOOL_NAMES = new Set<string>([
   "get_goal",
   "create_goal",
   "update_goal",
+  "context_fold",
 ]);
 
 /**
@@ -268,8 +274,15 @@ function packageSourceValue(source: PackageSource) {
   return typeof source === "string" ? source : source.source;
 }
 
-const CHILD_DISABLED_OPENPI_EXTENSION =
-  "-extensions/git-info/index.ts" as const;
+export const CHILD_DISABLED_OPENPI_EXTENSIONS = [
+  "-extensions/git-info/index.ts",
+  "-extensions/web-search/index.ts",
+  "-extensions/subagents/index.ts",
+  "-extensions/workflows/index.ts",
+  "-extensions/ask-user/index.ts",
+  "-extensions/setup/index.ts",
+  "-extensions/browser/index.ts",
+] as const;
 
 /**
  * Orchestration skills are parent-only: children get no subagent/workflow
@@ -468,11 +481,13 @@ function openPiPackageSources(
   return sources;
 }
 
-function disablesOpenPiGitInfo(pattern: string) {
+function disablesOpenPiExtensionPattern(
+  pattern: string,
+  disabledPattern: string,
+) {
   return (
     pattern.startsWith("-") &&
-    pattern.slice(1).replace(/^\.\//, "") ===
-      CHILD_DISABLED_OPENPI_EXTENSION.slice(1)
+    pattern.slice(1).replace(/^\.\//, "") === disabledPattern.slice(1)
   );
 }
 
@@ -485,8 +500,14 @@ function disableOpenPiGitInfo(source: PackageSource): PackageSource {
   }
   const configured = typeof source === "string" ? { source } : source;
   const extensions = [...(configured.extensions ?? [])];
-  if (!extensions.some(disablesOpenPiGitInfo)) {
-    extensions.push(CHILD_DISABLED_OPENPI_EXTENSION);
+  for (const disabledPattern of CHILD_DISABLED_OPENPI_EXTENSIONS) {
+    if (
+      !extensions.some((p) =>
+        disablesOpenPiExtensionPattern(p, disabledPattern),
+      )
+    ) {
+      extensions.push(disabledPattern);
+    }
   }
   return { ...configured, extensions };
 }
@@ -603,11 +624,7 @@ export const CHILD_EXCLUDED_TOOL_NAMES = [
   // embedded browser — authority belongs to the initiating parent Web tab
   "openpi_browser",
   // subagents — children cannot spawn/observe more agents
-  "subagent_spawn",
-  "subagent_wait",
-  "subagent_cancel",
-  "subagent_send",
-  "subagent_check",
+  "agent",
   // workflows — children cannot recursively orchestrate or manage runs
   "workflow",
   "workflow_stop",
@@ -615,7 +632,7 @@ export const CHILD_EXCLUDED_TOOL_NAMES = [
   // ask-user — headless children have no user to ask or handoff to
   "ask_user",
   "human_handoff",
-  // plan-mode — completion controls the parent session's write gate and UI
+  // plan-mode — only the parent controls the write gate
   "plan_ready",
   // setup — configuration is a package-owned, parent-only choice
   "configure_my_pi_setup",
@@ -799,6 +816,28 @@ export interface ChildResourceOptions {
   agentDir?: string;
 }
 
+const BOUND_CHILD_SESSION_MANAGERS_KEY = Symbol.for(
+  "openpi.boundChildSessionManagers",
+);
+
+function boundChildSessionManagers(): WeakSet<object> {
+  const host = globalThis as Record<symbol, WeakSet<object> | undefined>;
+  host[BOUND_CHILD_SESSION_MANAGERS_KEY] ??= new WeakSet<object>();
+  return host[BOUND_CHILD_SESSION_MANAGERS_KEY]!;
+}
+
+export function isBoundChildSessionManager(sessionManager: unknown) {
+  if (typeof sessionManager !== "object" || sessionManager === null) {
+    return false;
+  }
+  return boundChildSessionManagers().has(sessionManager);
+}
+
+export function releaseBoundChildSessionManager(sessionManager: unknown) {
+  if (typeof sessionManager !== "object" || sessionManager === null) return;
+  boundChildSessionManagers().delete(sessionManager);
+}
+
 /** Load normal global/package resources and trust-gated project resources. */
 export async function createChildResources(options: ChildResourceOptions) {
   const agentDir = options.agentDir ?? getAgentDir();
@@ -811,6 +850,7 @@ export async function createChildResources(options: ChildResourceOptions) {
     cwd: options.cwd,
     agentDir,
     settingsManager,
+    noThemes: true,
     // A child is an SDK session, so it inherits no built-in registry unless
     // this loader passes one (see pi-builtin-extensions.ts). Without it
     // tool_search and codemode are never registered in the child, which is a
@@ -868,8 +908,11 @@ export function resolveStandaloneChildProjectTrust(options: {
 }
 
 interface ChildSessionStartup {
+  readonly sessionId?: string;
+  readonly sessionManager?: { getSessionId?: () => string };
   bindExtensions(bindings: { mode: "print" }): Promise<void>;
   getActiveToolNames?(): string[];
+  getCallableToolNames?(): string[];
   getAllTools?(): ChildToolInfo[];
   setActiveToolsByName?(toolNames: string[]): void;
 }
@@ -907,6 +950,12 @@ export async function bindChildSessionExtensions(
   requestedTools?: readonly string[],
   options?: ChildToolPreflightOptions,
 ) {
+  if (
+    typeof session.sessionManager === "object" &&
+    session.sessionManager !== null
+  ) {
+    boundChildSessionManagers().add(session.sessionManager);
+  }
   await session.bindExtensions({ mode: "print" });
   const requested = effectiveChildToolAllowlist(requestedTools);
   const registered = session.getAllTools?.();
@@ -970,7 +1019,28 @@ export async function bindChildSessionExtensions(
   }
 
   const missing = [...new Set(requested)].filter((name) => !active.has(name));
-  if (missing.length === 0) return;
+  if (missing.length === 0) {
+    // Pi 1.10+ allows non-MCP allowlists to retain MCP tools with `codemode`/`deferred`
+    // exposure. For every explicit role allowlist (not inherited parent sessions),
+    // verify the final callable surface stays inside the requested allowlist so no
+    // unrequested MCP, deferred, or write tool can escape.
+    if (
+      session.getCallableToolNames &&
+      requested.length > 0 &&
+      !options?.tolerateInheritedMisses
+    ) {
+      const requestedSet = new Set(requested);
+      const unexpectedCallable = session
+        .getCallableToolNames()
+        .filter((name) => !requestedSet.has(name));
+      if (unexpectedCallable.length > 0) {
+        throw new Error(
+          `Child tool preflight failed: restricted child exposed unrequested callable tool${unexpectedCallable.length === 1 ? "" : "s"} ${boundedToolNames(unexpectedCallable)}.`,
+        );
+      }
+    }
+    return;
+  }
 
   // An explicit allowlist is a claim about what the child must have, so a name
   // it names still fails before the first prompt.
@@ -1122,6 +1192,10 @@ export function shutdownAndDisposeChildSession(
       session.dispose();
     } catch (error) {
       errors.push(`Child session disposal failed: ${shutdownError(error)}`);
+    } finally {
+      const disposedManager = (session as { sessionManager?: unknown })
+        .sessionManager;
+      releaseBoundChildSessionManager(disposedManager);
     }
 
     return { ok: errors.length === 0, errors, timedOut };
@@ -1129,4 +1203,93 @@ export function shutdownAndDisposeChildSession(
 
   childShutdowns.set(session, shutdown);
   return shutdown;
+}
+
+function resolveCanonicalOrLexicalPath(value: string) {
+  return canonicalExistingPath(value) ?? path.resolve(value);
+}
+
+function pathIsWithinRoot(candidate: string, root: string) {
+  const resolvedCandidate = resolveCanonicalOrLexicalPath(candidate);
+  const resolvedRoot = resolveCanonicalOrLexicalPath(root);
+  const normalizeCase =
+    process.platform === "darwin" || process.platform === "win32"
+      ? (p: string) => p.toLowerCase()
+      : (p: string) => p;
+  const normCandidate = normalizeCase(resolvedCandidate);
+  const normRoot = normalizeCase(resolvedRoot);
+  return (
+    normCandidate === normRoot ||
+    normCandidate.startsWith(
+      normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`,
+    )
+  );
+}
+
+function resolveBundledChildSafeSkillDirs() {
+  const dirs = new Set<string>();
+  for (const name of ["semantic-navigation"]) {
+    const resolved = canonicalExistingPath(
+      fileURLToPath(new URL(`../../skills/${name}`, import.meta.url)),
+    );
+    if (resolved) dirs.add(resolved);
+  }
+  return dirs;
+}
+
+function escapeRegExp(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function promptExplicitlyNamesSkill(prompt: string, skillName: string) {
+  if (!prompt || !skillName) return false;
+  const escaped = escapeRegExp(skillName);
+  // Short 1-2 char skill names (e.g. "go", "pi") require explicit `/skill:name`, `$name`, or backtick quoting.
+  if (skillName.length < 3) {
+    return new RegExp(
+      `(?:/skill:${escaped}|\\$${escaped}|\`${escaped}\`)(?=$|[^a-z0-9_-])`,
+      "iu",
+    ).test(prompt);
+  }
+  return new RegExp(`(?:^|[^a-z0-9_-])${escaped}(?=$|[^a-z0-9_-])`, "iu").test(
+    prompt,
+  );
+}
+
+/**
+ * Slims `<available_skills>` inside headless child system prompts without
+ * altering `ResourceLoader.getSkills()` discovery: keeps project-local skills,
+ * temporary skills, OpenPI's verified bundled `semantic-navigation`, and any
+ * user global skill explicitly named as a distinct token in the child's task prompt.
+ */
+export function filterHeadlessChildPromptSkills<
+  T extends {
+    readonly name: string;
+    readonly filePath?: string;
+    readonly baseDir?: string;
+    readonly sourceInfo?: { readonly scope?: string };
+  },
+>(skills: readonly T[], options: { cwd: string; prompt?: string }): T[] {
+  const prompt = options.prompt ?? "";
+  const bundledSafeDirs = resolveBundledChildSafeSkillDirs();
+  return skills.filter((skill) => {
+    const scope = skill.sourceInfo?.scope;
+    if (scope === "project" || scope === "temporary") return true;
+    if (
+      skill.baseDir &&
+      bundledSafeDirs.has(canonicalExistingPath(skill.baseDir) ?? "")
+    ) {
+      return true;
+    }
+    if (skill.baseDir && pathIsWithinRoot(skill.baseDir, options.cwd)) {
+      return true;
+    }
+    if (skill.filePath && pathIsWithinRoot(skill.filePath, options.cwd)) {
+      return true;
+    }
+    if (promptExplicitlyNamesSkill(prompt, skill.name)) {
+      return true;
+    }
+    return false;
+  });
 }

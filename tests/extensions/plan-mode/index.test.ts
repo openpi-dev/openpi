@@ -39,7 +39,6 @@ test("plan mode allows only explicit observational tools", () => {
   for (const tool of [
     "read",
     "web_search",
-    "subagent_check",
     "workflow_status",
     "ask_user",
     "git_show",
@@ -575,17 +574,18 @@ test("spawning is allowed while planning, resuming an existing child is not", ()
   // while planning, and it is safe because the child's tool allowlist is
   // enforced by the harness — subagents narrows a planning child to
   // PLAN_MODE_CHILD_TOOLS, which has no write, edit, or bash.
-  assert.ok(PLAN_SAFE_TOOLS.has("subagent_spawn"));
-  assert.equal(planToolCallDecision("subagent_spawn"), undefined);
-  const isolated = planToolCallDecision("subagent_spawn", {
-    isolation: "worktree",
-  });
-  assert.equal(isolated?.block, true);
-  assert.match(isolated?.reason ?? "", /cannot create an isolated worktree/);
-
-  // subagent_send resumes a child that may predate the plan and still hold the
-  // full tool set; narrowing only applies at spawn.
-  assert.equal(planToolCallDecision("subagent_send")?.block, true);
+  for (const op of ["spawn", "check", "wait"]) {
+    assert.equal(planToolCallDecision("agent", { op }), undefined);
+  }
+  for (const isolation of ["worktree", "snapshot"]) {
+    assert.equal(
+      planToolCallDecision("agent", { op: "spawn", isolation })?.block,
+      true,
+    );
+  }
+  for (const op of ["send", "cancel", "apply", "trial", "unknown", undefined]) {
+    assert.equal(planToolCallDecision("agent", { op })?.block, true);
+  }
 
   // agent_type is optional and there is no run-wide plan-mode narrowing, so
   // an untyped or implementation Workflow call may still write.
@@ -612,7 +612,7 @@ test("planning children get investigation tools and never gain any", () => {
     "git_show",
   ]);
   assert.deepEqual(planModeChildTools(["write", "edit"]), []);
-  for (const tool of ["write", "edit", "bash", "subagent_spawn"]) {
+  for (const tool of ["write", "edit", "bash", "agent"]) {
     assert.ok(
       !PLAN_MODE_CHILD_TOOLS.includes(tool),
       `${tool} must not be available to a planning child`,

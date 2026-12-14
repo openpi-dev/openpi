@@ -335,3 +335,93 @@ test("structured artifact uses its private binding and validates original conten
   });
   assert.ok("text" in result && result.text === json);
 });
+
+test("multi-page >150KiB child sessions stream losslessly across native read truncation footers and cap total pages", async () => {
+  const f = fixture();
+  const fillerEntries = Array.from({ length: 120 }, (_, i) => ({
+    type: "message",
+    id: `step-${i}`,
+    parentId: i === 0 ? "start" : `step-${i - 1}`,
+    message: {
+      role: "assistant",
+      content: [
+        {
+          type: "text",
+          text: `step-${i}-payload:${"x".repeat(1400)}`,
+        },
+      ],
+    },
+  }));
+  const finalEntry = {
+    type: "message",
+    id: "end",
+    parentId: "step-119",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "warm-sidekick-final-answer" }],
+    },
+  };
+  const allLines = [f.header, f.entries[0], ...fillerEntries, finalEntry].map(
+    (entry) => JSON.stringify(entry),
+  );
+  const fullBytes = Buffer.byteLength(allLines.join("\n"), "utf8");
+  assert.ok(fullBytes > 160 * 1024, `expected >160KiB, got ${fullBytes}`);
+
+  const readOffsets: Array<number | undefined> = [];
+  const PAGE_LINES = 30; // ~45KiB per page, simulating tools/read.js 50KiB pages
+  f.ctx.executeTool = (async (
+    name: string,
+    args: { path: string; offset?: number },
+  ) => {
+    assert.equal(name, "read");
+    readOffsets.push(args.offset);
+    const startIdx = args.offset ? args.offset - 1 : 0;
+    const slice = allLines.slice(startIdx, startIdx + PAGE_LINES);
+    const truncated = startIdx + slice.length < allLines.length;
+    const startDisplay = startIdx + 1;
+    const endDisplay = startIdx + slice.length;
+    const text = truncated
+      ? `${slice.join("\n")}\n\n[Showing lines ${startDisplay}-${endDisplay} of ${allLines.length} (50.0KB limit). Use offset=${endDisplay + 1} to continue.]`
+      : slice.join("\n");
+    return {
+      isError: false,
+      result: {
+        content: [{ type: "text", text }],
+        details: truncated
+          ? {
+              truncation: {
+                truncated: true,
+                outputLines: slice.length,
+                totalLines: allLines.length,
+                firstLineExceedsLimit: false,
+              },
+            }
+          : {},
+      },
+    };
+  }) as unknown as ExtensionToolContext["executeTool"];
+
+  const finalPage = await queryDirectEvidence(f.ctx, {
+    id: "sa-1",
+    evidence: "final",
+  });
+  assert.equal(finalPage.status, "available");
+  assert.ok(
+    "text" in finalPage &&
+      finalPage.text.includes("warm-sidekick-final-answer"),
+  );
+  assert.deepEqual(readOffsets, [undefined, 31, 61, 91, 121]);
+
+  // Also verify fail-fast on Page 1 when sessionId header mismatches (never reads Page 2!)
+  readOffsets.length = 0;
+  allLines[0] = JSON.stringify({ type: "session", id: "wrong-session" });
+  const mismatch = await queryDirectEvidence(f.ctx, {
+    id: "sa-1",
+    evidence: "final",
+  });
+  assert.deepEqual(mismatch, {
+    status: "unavailable",
+    reason: "session-identity-mismatch",
+  });
+  assert.deepEqual(readOffsets, [undefined]);
+});

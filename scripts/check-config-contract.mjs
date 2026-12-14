@@ -94,6 +94,13 @@ const CONFIG_FIELD_CONTRACT = [
     setupTerms: ["available model"],
   },
   {
+    path: "workflows.enabled",
+    writerTokens: ["params.workflow_enabled"],
+    statusTokens: ["config.workflows.enabled"],
+    readmeTerms: ["workflow_enabled"],
+    setupTerms: ["workflow_enabled"],
+  },
+  {
     path: "workflows.concurrency",
     writerTokens: ["params.workflow_concurrency"],
     statusTokens: ["config.workflows.concurrency"],

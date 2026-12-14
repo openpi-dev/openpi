@@ -98,7 +98,7 @@ function task(prompt: string, overrides: Partial<SpawnTask> = {}): SpawnTask {
     cwd: process.cwd(),
     model: `${FIXTURE_MODEL.provider}/${FIXTURE_MODEL.id}`,
     reasoningEffort: "high",
-    tools: ["read", "subagent_spawn"],
+    tools: ["read", "agent"],
     parent: {
       parentCwd: process.cwd(),
       projectTrusted: false,
@@ -227,7 +227,7 @@ test("the production Pi adapter bridges startup, first response, tools, usage, a
   assert.equal(creation.model, FIXTURE_MODEL);
   assert.equal(creation.thinkingLevel, "high");
   assert.deepEqual(creation.tools, ["read"]);
-  assert.ok(creation.excludeTools?.includes("subagent_spawn"));
+  assert.ok(creation.excludeTools?.includes("agent"));
   assert.ok(creation.resourceLoader);
   assert.ok(creation.settingsManager);
   assert.ok(creation.sessionManager);
@@ -1670,5 +1670,231 @@ test("a failing getSessionStats omits spend but never fails the run", async () =
       .filter((event) => event._tag === "RunSettled")
       .map((event) => event.outcome),
     [{ _tag: "Completed", finalText: "Done" }],
+  );
+});
+
+test("unrecovered length truncation settles as Failed with partialText while recovered truncation completes", async () => {
+  const unrecoveredFixtures = harnessFactory(() => ({}));
+  const unrecoveredBackend = makePiBackend({
+    sessionFactory: unrecoveredFixtures.factory,
+    shutdownTimeoutMs: 50,
+  });
+  const unrecoveredEvents = await spawnDirect(
+    unrecoveredBackend,
+    task("truncated output"),
+    () => {
+      const harness = unrecoveredFixtures.harnesses[0];
+      assert.ok(harness);
+      harness.setStreaming(true);
+      harness.emit({ type: "agent_start" });
+      harness.emitUser("truncated output");
+      harness.emitAssistant("Halfway through the analysis...", {
+        stopReason: "length",
+      });
+      harness.setStreaming(false);
+      harness.emit({ type: "agent_settled", ...{ aborted: false } });
+      harness.resolvePrompt();
+    },
+  );
+  assert.deepEqual(
+    unrecoveredEvents
+      .filter((event) => event._tag === "RunSettled")
+      .map((event) => event.outcome),
+    [
+      {
+        _tag: "Failed",
+        errorText:
+          "Agent response was truncated at the model output token limit before completing.",
+        partialText: "Halfway through the analysis...",
+      },
+    ],
+  );
+
+  const recoveredFixtures = harnessFactory(() => ({}));
+  const recoveredBackend = makePiBackend({
+    sessionFactory: recoveredFixtures.factory,
+    shutdownTimeoutMs: 50,
+  });
+  const recoveredEvents = await spawnDirect(
+    recoveredBackend,
+    task("recovered output"),
+    () => {
+      const harness = recoveredFixtures.harnesses[0];
+      assert.ok(harness);
+      harness.setStreaming(true);
+      harness.emit({ type: "agent_start" });
+      harness.emitUser("recovered output");
+      harness.emitAssistant("cut off", { stopReason: "length" });
+      harness.emitAssistant("Complete final report", { stopReason: "stop" });
+      harness.setStreaming(false);
+      harness.emit({ type: "agent_settled", ...{ aborted: false } });
+      harness.resolvePrompt();
+    },
+  );
+  assert.deepEqual(
+    recoveredEvents
+      .filter((event) => event._tag === "RunSettled")
+      .map((event) => event.outcome),
+    [{ _tag: "Completed", finalText: "Complete final report" }],
+  );
+});
+
+test("runtime maxTurns and timeoutMs budgets abort runaway children and preserve partial findings", async () => {
+  // 1. Reaching maxTurns with stopReason=toolUse aborts and reports budget exhaustion + partialText.
+  const turnFixtures = harnessFactory(() => ({}));
+  const turnBackend = makePiBackend({
+    sessionFactory: turnFixtures.factory,
+    shutdownTimeoutMs: 50,
+  });
+  const turnEvents = await spawnDirect(
+    turnBackend,
+    { ...task("bounded review"), maxTurns: 2 },
+    () => {
+      const harness = turnFixtures.harnesses[0];
+      assert.ok(harness);
+      harness.setStreaming(true);
+      harness.emit({ type: "agent_start" });
+      harness.emitAssistant("Finding 1: missing guard", {
+        stopReason: "toolUse",
+      });
+      assert.equal(harness.calls.aborts, 0);
+      harness.emitAssistant("Checking more files", { stopReason: "toolUse" });
+      assert.equal(harness.calls.aborts, 1);
+      harness.setStreaming(false);
+      harness.emit({ type: "agent_settled", ...{ aborted: true } });
+      harness.resolvePrompt();
+    },
+  );
+  assert.ok((turnFixtures.harnesses[0]?.calls.aborts ?? 0) >= 1);
+  assert.deepEqual(
+    turnEvents
+      .filter((event) => event._tag === "RunSettled")
+      .map((event) => event.outcome),
+    [
+      {
+        _tag: "Failed",
+        errorText: "Subagent reached max_turns budget (2).",
+        partialText: "Checking more files",
+      },
+    ],
+  );
+
+  // 2. Finishing cleanly ON turn === maxTurns (stopReason=stop) succeeds without aborting.
+  const exactFixtures = harnessFactory(() => ({}));
+  const exactBackend = makePiBackend({
+    sessionFactory: exactFixtures.factory,
+    shutdownTimeoutMs: 50,
+  });
+  const exactEvents = await spawnDirect(
+    exactBackend,
+    { ...task("exact turn review"), maxTurns: 2 },
+    () => {
+      const harness = exactFixtures.harnesses[0];
+      assert.ok(harness);
+      harness.setStreaming(true);
+      harness.emit({ type: "agent_start" });
+      harness.emitAssistant("Reading files", { stopReason: "toolUse" });
+      harness.emitAssistant("Final audit report", { stopReason: "stop" });
+      assert.equal(harness.calls.aborts, 0);
+      harness.setStreaming(false);
+      harness.emit({ type: "agent_settled", ...{ aborted: false } });
+      harness.resolvePrompt();
+    },
+  );
+  assert.deepEqual(
+    exactEvents
+      .filter((event) => event._tag === "RunSettled")
+      .map((event) => event.outcome),
+    [{ _tag: "Completed", finalText: "Final audit report" }],
+  );
+
+  // 3. Wall-clock timeoutMs aborts a stalled child and reports timeout reason.
+  const timeoutFixtures = harnessFactory(() => ({
+    abort: async () => {
+      const harness = timeoutFixtures.harnesses[0];
+      if (!harness) return;
+      harness.setStreaming(false);
+      harness.emit({ type: "agent_settled", ...{ aborted: true } });
+      harness.resolvePrompt();
+    },
+  }));
+  const timeoutBackend = makePiBackend({
+    sessionFactory: timeoutFixtures.factory,
+    shutdownTimeoutMs: 50,
+  });
+  const keepAlive = setTimeout(() => {}, 2_000);
+  let timeoutEvents: Awaited<ReturnType<typeof spawnDirect>>;
+  try {
+    timeoutEvents = await spawnDirect(
+      timeoutBackend,
+      { ...task("stalled review"), timeoutMs: 40 },
+      () => {
+        const harness = timeoutFixtures.harnesses[0];
+        assert.ok(harness);
+        harness.setStreaming(true);
+        harness.emit({ type: "agent_start" });
+        harness.emitAssistant("Partial audit finding", {
+          stopReason: "toolUse",
+        });
+      },
+    );
+  } finally {
+    clearTimeout(keepAlive);
+  }
+  assert.ok((timeoutFixtures.harnesses[0]?.calls.aborts ?? 0) >= 1);
+  assert.deepEqual(
+    timeoutEvents
+      .filter((event) => event._tag === "RunSettled")
+      .map((event) => event.outcome),
+    [
+      {
+        _tag: "Failed",
+        errorText: "Subagent reached wall-clock timeout (0s).",
+        partialText: "Partial audit finding",
+      },
+    ],
+  );
+
+  // 4. Wave Q: agent_settled clears the budget timer so delayed prompt resolution never flips Completed -> Failed,
+  //    and retried provider `stopReason: "error"` messages do not consume maxTurns budget.
+  const settledTimerFixtures = harnessFactory(() => ({}));
+  const settledTimerBackend = makePiBackend({
+    sessionFactory: settledTimerFixtures.factory,
+    shutdownTimeoutMs: 50,
+  });
+  const keepAlive2 = setTimeout(() => {}, 2_000);
+  let settledTimerEvents: Awaited<ReturnType<typeof spawnDirect>>;
+  try {
+    settledTimerEvents = await spawnDirect(
+      settledTimerBackend,
+      { ...task("fast settle slow resolve"), maxTurns: 1, timeoutMs: 35 },
+      () => {
+        const harness = settledTimerFixtures.harnesses[0];
+        assert.ok(harness);
+        harness.setStreaming(true);
+        harness.emit({ type: "agent_start" });
+        // Provider error retry must NOT count against maxTurns: 1
+        harness.emitAssistant("", {
+          stopReason: "error",
+          errorMessage: "transient 529",
+        });
+        harness.emitAssistant("Clean final report", { stopReason: "stop" });
+        harness.setStreaming(false);
+        harness.emit({ type: "agent_settled", ...{ aborted: false } });
+        // Delay prompt resolution past timeoutMs=35ms to simulate worktree handoff sealing
+        setTimeout(() => {
+          assert.equal(harness.calls.aborts, 0);
+          harness.resolvePrompt();
+        }, 75);
+      },
+    );
+  } finally {
+    clearTimeout(keepAlive2);
+  }
+  assert.deepEqual(
+    settledTimerEvents
+      .filter((event) => event._tag === "RunSettled")
+      .map((event) => event.outcome),
+    [{ _tag: "Completed", finalText: "Clean final report" }],
   );
 });

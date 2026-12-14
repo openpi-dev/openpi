@@ -396,3 +396,62 @@ test("resets automatically when a new session reuses entry ids", () => {
   assert.deepEqual(tracker.sync(manager), { cost: 9, cachePercent: 0 });
   assert.equal(manager.visits.get("entry"), 2);
 });
+
+test("multi-generation child cumulative spend adds only incremental deltas and batched subagent-result counts all children", () => {
+  const gen1: SessionEntry = {
+    type: "custom",
+    id: "sr-gen1",
+    parentId: null,
+    timestamp,
+    customType: "subagent-result",
+    data: {
+      details: {
+        id: "sa-1",
+        completion: {
+          identity: { executionId: "direct:child-uuid-1:run:1" },
+        },
+        spend: { input: 200, output: 50, cacheRead: 800, cacheWrite: 0 },
+      },
+    },
+  };
+  // Generation 2 of same child session (`SessionStats` cumulative: 300 in, 1300 cacheRead -> delta is +100 in, +500 cacheRead!)
+  // Batched together with a second child `sa-2` (100 in, 300 cacheRead)!
+  const gen2AndBatch: SessionEntry = {
+    type: "custom",
+    id: "sr-batch",
+    parentId: "sr-gen1",
+    timestamp,
+    customType: "subagent-result",
+    data: {
+      details: {
+        count: 2,
+        results: [
+          {
+            id: "sa-1",
+            completion: {
+              identity: { executionId: "direct:child-uuid-1:run:2" },
+            },
+            spend: { input: 300, output: 90, cacheRead: 1300, cacheWrite: 0 },
+          },
+          {
+            id: "sa-2",
+            completion: {
+              identity: { executionId: "direct:child-uuid-2:run:1" },
+            },
+            spend: { input: 100, output: 40, cacheRead: 300, cacheWrite: 0 },
+          },
+        ],
+      },
+    },
+  };
+  // Total expected across sa-1 (300 + 1300 = 1600) + sa-2 (100 + 300 = 400) = 2000 promptTokens, 1600 cacheRead -> 80%!
+  // (Without delta deduplication, sa-1 gen1+gen2 would be double-counted as 1000 + 1600 + 400 = 3000!)
+  const manager = {
+    getSessionId: () => "sess-delta",
+    getLeafId: () => "sr-batch",
+    getEntry: (id: string) =>
+      id === "sr-gen1" ? gen1 : id === "sr-batch" ? gen2AndBatch : undefined,
+  };
+  const metrics = createSessionMetricsTracker().sync(manager);
+  assert.equal(metrics.cachePercent, (1600 / 2000) * 100);
+});

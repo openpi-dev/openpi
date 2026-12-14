@@ -1,6 +1,6 @@
-import { directEvidenceRef } from "./evidence.ts";
 import { projectDelegationCompletion } from "../../shared/delegation-completion.ts";
 import type { SubagentSnapshot } from "./domain.ts";
+import { directEvidenceRef } from "./evidence.ts";
 
 export function subagentCompletion(snap: SubagentSnapshot) {
   const retainedStart = snap.transcriptVersion - snap.transcript.length;

@@ -10,7 +10,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export const DEFAULT_BASH_TIMEOUT_SECONDS = 120;
 
-export const BASH_TIMEOUT_NOTE = `OpenPI applied its default ${DEFAULT_BASH_TIMEOUT_SECONDS}-second limit because this non-interactive run called bash without a timeout. If the command legitimately needs longer, run it again with a larger timeout (in seconds); start long-running services in the background with nohup … &.`;
+export const BASH_TIMEOUT_NOTE = `OpenPI applied its default ${DEFAULT_BASH_TIMEOUT_SECONDS}-second limit because this non-interactive run called bash without a timeout. If the command legitimately needs longer, run it again with a larger timeout (in seconds, up to 1800 in child sessions); start long-running services in the background with nohup … &.`;
 
 export default function (pi: ExtensionAPI) {
   const injected = new Set<string>();
@@ -25,6 +25,8 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("tool_result", (event) => {
     if (!injected.delete(event.toolCallId)) return;
+    // Never append prose to nested tool results (e.g. codemode tools.bash); scripts consume the text directly.
+    if (event.parentToolCallId !== undefined) return;
     const timedOut =
       event.isError &&
       event.content.some(

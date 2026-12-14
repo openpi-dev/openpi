@@ -278,3 +278,135 @@ test("rapid session starts do not leave a stale polling context", async () => {
     await hooks.get("session_shutdown")?.({}, makeContext(activeSession));
   }
 });
+
+test("invalidated context without session_shutdown terminates polling instead of looping forever", async () => {
+  const root = tmpdir();
+  const hooks = new Map<
+    string,
+    (event: unknown, ctx: ExtensionContext) => unknown
+  >();
+  let invalidated = false;
+  let healthyReads = 0;
+  let staleThrows = 0;
+  let onHealthyRead: (() => void) | undefined;
+  let onStaleThrow: (() => void) | undefined;
+  const sawHealthyPoll = new Promise<void>((resolve) => {
+    onHealthyRead = resolve;
+  });
+  const sawStalePoll = new Promise<void>((resolve) => {
+    onStaleThrow = resolve;
+  });
+
+  const api = {
+    events: {
+      on: () => () => undefined,
+      emit: () => undefined,
+    },
+    on: (
+      event: string,
+      handler: (event: unknown, ctx: ExtensionContext) => unknown,
+    ) => {
+      hooks.set(event, handler);
+    },
+    registerCommand: () => undefined,
+  } as unknown as ExtensionAPI;
+
+  const ctx = {
+    mode: "tui",
+    signal: undefined,
+    ui: { notify: () => undefined },
+  } as Record<string, unknown>;
+  Object.defineProperty(ctx, "cwd", {
+    get: () => {
+      if (invalidated) {
+        staleThrows += 1;
+        onStaleThrow?.();
+        throw new Error(
+          "This extension ctx is stale after session replacement or reload.",
+        );
+      }
+      healthyReads += 1;
+      if (healthyReads >= 2) onHealthyRead?.();
+      return root;
+    },
+  });
+
+  gitInfo(api, { pollIntervalMs: 25 });
+  try {
+    await hooks.get("session_start")?.({}, ctx as unknown as ExtensionContext);
+    // Synchronize on at least two healthy refreshes (initial + first scheduled poll) before invalidating.
+    await sawHealthyPoll;
+    invalidated = true;
+    // Synchronize on actually hitting the invalidated poll defect (never passing vacuously on 0).
+    await sawStalePoll;
+    assert.equal(staleThrows, 1);
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    assert.equal(
+      staleThrows,
+      1,
+      `expected polling to stop permanently after first stale throw, got ${staleThrows}`,
+    );
+  } finally {
+    await hooks.get("session_shutdown")?.({}, {
+      cwd: root,
+      mode: "tui",
+      signal: undefined,
+      ui: { notify: () => undefined },
+    } as unknown as ExtensionContext);
+  }
+});
+
+test("non-tui sessions skip automatic dashboard git polling while keeping explicit /pr available", async () => {
+  const hooks = new Map<
+    string,
+    (event: unknown, ctx: ExtensionContext) => unknown
+  >();
+  const commands = new Map<string, RegisteredCommand>();
+  let cwdReads = 0;
+
+  const api = {
+    events: {
+      on: () => () => undefined,
+      emit: () => undefined,
+    },
+    on: (
+      event: string,
+      handler: (event: unknown, ctx: ExtensionContext) => unknown,
+    ) => {
+      hooks.set(event, handler);
+    },
+    registerCommand: (name: string, command: RegisteredCommand) => {
+      commands.set(name, command);
+    },
+  } as unknown as ExtensionAPI;
+
+  const headlessCtx = {
+    mode: "print",
+    signal: undefined,
+    ui: { notify: () => undefined },
+  } as Record<string, unknown>;
+  Object.defineProperty(headlessCtx, "cwd", {
+    get: () => {
+      cwdReads += 1;
+      return tmpdir();
+    },
+  });
+
+  gitInfo(api, { pollIntervalMs: 25 });
+  try {
+    const typedCtx = headlessCtx as unknown as ExtensionContext;
+    await hooks.get("session_start")?.({}, typedCtx);
+    await hooks.get("input")?.({}, typedCtx);
+    await hooks.get("tool_execution_end")?.({}, typedCtx);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(cwdReads, 0);
+
+    await commands.get("pr")?.handler("", typedCtx);
+    assert.equal(cwdReads > 0, true);
+  } finally {
+    await hooks.get("session_shutdown")?.(
+      {},
+      headlessCtx as unknown as ExtensionContext,
+    );
+  }
+});

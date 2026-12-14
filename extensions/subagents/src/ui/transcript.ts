@@ -1,7 +1,7 @@
 import type { AgentToolRenderer } from "../../../shared/agent-tool-renderer.ts";
 import {
-  buildPairingIndex,
   type AgentTranscriptDocument,
+  buildPairingIndex,
   type PairingIndex,
 } from "../../../shared/agent-transcript.ts";
 import type { SubagentSnapshot } from "../domain.ts";

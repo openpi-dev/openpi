@@ -11,6 +11,9 @@ import type {
 const agentDir = mkdtempSync(join(tmpdir(), "my-pi-setup-targets-"));
 process.env.PI_CODING_AGENT_DIR = agentDir;
 
+const { DEFAULT_SETUP_CONFIG } = await import(
+  "../../../extensions/shared/setup-config.ts"
+);
 const { default: workflows } = await import(
   "../../../extensions/workflows/index.ts"
 );
@@ -116,7 +119,12 @@ test("an ambiguous short suffix cannot stop or inspect either active run", async
       setWidget() {},
     },
   } as unknown as ExtensionContext;
-  workflows(pi);
+  workflows(pi, {
+    loadConfig: () => ({
+      ...DEFAULT_SETUP_CONFIG,
+      workflows: { ...DEFAULT_SETUP_CONFIG.workflows, enabled: true },
+    }),
+  });
   for (const handler of handlers.get("session_start") ?? []) {
     await handler({}, {
       ...ctx,

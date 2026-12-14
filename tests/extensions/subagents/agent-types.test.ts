@@ -14,10 +14,12 @@ import {
 } from "../../../extensions/shared/child-session.ts";
 import {
   AGENT_TYPE_LIMITS,
+  agentTypeToolAllowlist,
   BUILT_IN_AGENT_TYPES,
   formatAgentTypeNotices,
   loadAgentTypes,
   parseAgentType,
+  READ_ONLY_AGENT_TOOLS,
   roleModelForAgentType,
   selectSubagentModel,
 } from "../../../extensions/subagents/src/agent-types.ts";
@@ -64,46 +66,50 @@ async function seed(
   return { agentDir, cwd };
 }
 
-test("built-in roles inherit the parent tool surface and no fixed model or effort defaults", () => {
+test("built-in roles enforce read-only investigator boundaries and no fixed model or effort defaults", () => {
   assert.deepEqual(
     BUILT_IN_AGENT_TYPES.map((role) => ({
       name: role.name,
       tools: role.tools,
       effort: role.reasoningEffort,
       model: role.model,
+      maxTurns: role.maxTurns,
+      timeoutMs: role.timeoutMs,
     })),
     [
       {
         name: "explorer",
-        tools: undefined,
+        tools: READ_ONLY_AGENT_TOOLS,
         effort: undefined,
         model: undefined,
+        maxTurns: 8,
+        timeoutMs: 120_000,
       },
       {
         name: "implementer",
         tools: undefined,
         effort: undefined,
         model: undefined,
+        maxTurns: undefined,
+        timeoutMs: undefined,
       },
       {
         name: "reviewer",
-        tools: undefined,
+        tools: READ_ONLY_AGENT_TOOLS,
         effort: undefined,
         model: undefined,
+        maxTurns: 6,
+        timeoutMs: 120_000,
       },
       {
         name: "advisor",
-        tools: undefined,
+        tools: READ_ONLY_AGENT_TOOLS,
         effort: undefined,
         model: undefined,
+        maxTurns: 4,
+        timeoutMs: 90_000,
       },
     ],
-  );
-  assert.deepEqual(
-    BUILT_IN_AGENT_TYPES.filter((role) => role.planningCompatible).map(
-      (role) => role.name,
-    ),
-    ["explorer", "reviewer", "advisor"],
   );
   assert.match(
     BUILT_IN_AGENT_TYPES[0]?.description ?? "",
@@ -114,6 +120,34 @@ test("built-in roles inherit the parent tool surface and no fixed model or effor
     /medium-high reasoning/,
   );
   assert.match(BUILT_IN_AGENT_TYPES[2]?.description ?? "", /high reasoning/);
+
+  const bounded = parseAgentType(
+    `---
+name: fast-audit
+description: Bounded read-only auditor.
+tools: [read, grep]
+max_turns: 5
+timeout_sec: 60
+---
+Audit changes.`,
+    "fast-audit",
+    "/tmp/fast-audit.md",
+  );
+  assert.equal(bounded.agentType?.maxTurns, 5);
+  assert.equal(bounded.agentType?.timeoutMs, 60_000);
+
+  const badBudget = parseAgentType(
+    `---
+name: bad-audit
+description: Bad budget.
+max_turns: 0
+---
+Audit.`,
+    "bad-audit",
+    "/tmp/bad-audit.md",
+  );
+  assert.equal(badBudget.agentType, undefined);
+  assert.match(badBudget.diagnostics[0]?.message ?? "", /max_turns/);
   assert.match(BUILT_IN_AGENT_TYPES[3]?.description ?? "", /high reasoning/);
   assert.ok(
     BUILT_IN_AGENT_TYPES.every(
@@ -308,7 +342,13 @@ test("a project agent type overrides the global one of the same name", async () 
 
     assert.equal(agentTypes.size, 4);
     assert.deepEqual(agentTypes.get("explorer")?.tools, ["read"]);
-    assert.equal(agentTypes.get("explorer")?.planningCompatible, undefined);
+    const override = agentTypes.get("explorer")!;
+    assert.deepEqual(agentTypeToolAllowlist(override, true), ["read"]);
+    assert.throws(
+      () =>
+        agentTypeToolAllowlist({ ...override, tools: ["read", "edit"] }, true),
+      /read-only tool list/,
+    );
     // Report the final project override, not the superseded global definition.
     assert.equal(diagnostics.length, 1);
     assert.match(
@@ -537,7 +577,7 @@ test("an agent-type allowlist narrows and cannot re-enable an excluded tool", ()
   // Pi admits a tool when (!allowed || allowed.has(n)) && !excluded.has(n), so
   // an allowlist naming an excluded tool still cannot obtain it. Assert the
   // composition at our boundary rather than trusting that silently.
-  const policy = childToolPolicy(["read", "grep", "subagent_spawn"]);
+  const policy = childToolPolicy(["read", "grep", "agent"]);
 
   assert.deepEqual(policy.tools, ["read", "grep"]);
   assert.deepEqual(policy.excludeTools, [...CHILD_EXCLUDED_TOOL_NAMES]);
@@ -551,7 +591,7 @@ test("an agent-type allowlist narrows and cannot re-enable an excluded tool", ()
   assert.equal(admits("read"), true);
   assert.equal(admits("grep"), true);
   assert.equal(admits("write"), false, "not in the allowlist");
-  assert.equal(admits("subagent_spawn"), false, "denylist still wins");
+  assert.equal(admits("agent"), false, "denylist still wins");
 });
 
 test("misspelled frontmatter restriction keys reject the type", () => {
@@ -669,15 +709,12 @@ test("every key the parser reads is accepted without a warning", () => {
   assert.deepEqual(parsed.diagnostics, []);
 });
 
-test("naming a parent-only tool says so instead of calling it a typo", () => {
-  // subagent_spawn is real and correctly spelled; it is denied. Reporting it
-  // as "unrecognized … a typo here silently removes a capability" said the
-  // opposite of what happened.
+test("naming a parent-only or retired tool says so instead of calling it a typo", () => {
   const parsed = parseAgentType(
     `---
 name: helper
 description: Tries to delegate.
-tools: [read, subagent_spawn, gerp]
+tools: [read, agent, subagent_spawn, gerp]
 ---
 
 Body.
@@ -686,7 +723,11 @@ Body.
     "helper.md",
   );
   const messages = parsed.diagnostics.map((d) => d.message).join("\n");
-  assert.match(messages, /"subagent_spawn" in helper is a parent-only tool/);
+  assert.match(messages, /"agent" in helper is a parent-only tool/);
+  assert.match(
+    messages,
+    /"subagent_spawn" in helper is no longer provided by OpenPI/,
+  );
   assert.match(messages, /unrecognized tool "gerp"/);
 });
 

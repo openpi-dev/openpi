@@ -1,6 +1,31 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 
 export const CHILD_TOOL_CALL_TIMEOUT_MS = 3 * 60 * 1_000;
+export const MAX_CHILD_EXPLICIT_TIMEOUT_MS = 30 * 60 * 1_000;
+const EXPLICIT_TIMEOUT_GRACE_MS = 5_000;
+
+export function resolveChildToolCallTimeoutMs(
+  toolName: string,
+  params: unknown,
+  defaultTimeoutMs = CHILD_TOOL_CALL_TIMEOUT_MS,
+) {
+  if (toolName !== "bash" && toolName !== "powershell") return defaultTimeoutMs;
+  if (!params || typeof params !== "object") return defaultTimeoutMs;
+  const rawTimeout = (params as { timeout?: unknown }).timeout;
+  if (
+    typeof rawTimeout !== "number" ||
+    !Number.isFinite(rawTimeout) ||
+    rawTimeout <= 0
+  ) {
+    return defaultTimeoutMs;
+  }
+  const requestedMs = Math.ceil(rawTimeout * 1_000) + EXPLICIT_TIMEOUT_GRACE_MS;
+  if (requestedMs <= defaultTimeoutMs) return defaultTimeoutMs;
+  return Math.max(
+    defaultTimeoutMs,
+    Math.min(MAX_CHILD_EXPLICIT_TIMEOUT_MS, requestedMs),
+  );
+}
 
 interface ToolRegistry {
   getAllTools(): Array<{ name: string }>;
@@ -107,7 +132,7 @@ export function createToolCallTimeoutGuard(
     definition.execute = async (toolCallId, params, signal, onUpdate, ctx) =>
       runWithToolCallTimeout(
         definition.name,
-        timeoutMs,
+        resolveChildToolCallTimeoutMs(definition.name, params, timeoutMs),
         signal,
         (signal) =>
           execute.call(definition, toolCallId, params, signal, onUpdate, ctx),

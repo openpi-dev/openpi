@@ -73,6 +73,18 @@ test("legacy tool and result entries migrate without a watermark", () => {
       },
     }),
     entry({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "call-2",
+        toolName: "agent",
+        content: [{ type: "text", text: "Spawned" }],
+        details: { op: "spawn", id: "sa-5" },
+        isError: false,
+        timestamp: Date.now(),
+      },
+    }),
+    entry({
       type: "custom",
       customType: "subagent-result",
       data: { details: { id: "sa-6" } },

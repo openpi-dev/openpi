@@ -1,7 +1,7 @@
 # Agent types reference
 
 An agent type is a reusable child-agent definition shared by
-`subagent_spawn` and Workflow `agent()`: a named preset that can set a child's
+`agent` (`op: "spawn"`) and Workflow `agent()`: a named preset that can set a child's
 system prompt, model, and thinking level, and — the point of the feature —
 **which tools it may use at all**. Four provider-free built-in roles are always
 available: `explorer`, `implementer`, `reviewer`, and `advisor`.
@@ -19,7 +19,7 @@ Types are markdown files with YAML frontmatter, one per file:
 ---
 name: explore
 description: Read-only codebase exploration. Returns file:line references.
-tools: [read, grep, find, ls, git_show, git_diff, git_log]
+tools: [read, grep, find, ls]
 model: anthropic/claude-sonnet-5 # optional
 reasoning_effort: medium # optional
 ---
@@ -39,7 +39,7 @@ file:line references. You cannot modify files — do not attempt to.
 
 Each file is capped at 64 KiB and each tool name at 128 characters before it can
 enter a prompt or startup diagnostic. `name` must match the filename so a renamed
-file cannot keep answering to its old name. An explicit `model` or `reasoning_effort` argument on `subagent_spawn`,
+file cannot keep answering to its old name. An explicit `model` or `reasoning_effort` argument on `agent` (`op: "spawn"`),
 or `model`/`provider` or `effort` on Workflow `agent()`, overrides the type's own.
 
 ## Built-in roles
@@ -48,17 +48,15 @@ All built-ins omit a model, so they inherit the parent model unless configured
 through `/openpi-setup`. Their complete definitions can be replaced by a custom
 file with the same name.
 
-| Role          | Tools                                                               | Relative effort guidance | Purpose                                                |
-| ------------- | ------------------------------------------------------------------- | ------------------------ | ------------------------------------------------------ |
-| `explorer`    | Active parent child-eligible tools                 | Moderate                 | Codebase tracing; increase for harder tasks.           |
-| `implementer` | Active parent child-eligible tools | Medium-high              | Focused implementation; adjust for scope and risk.     |
-| `reviewer`    | Active parent child-eligible tools                 | High                     | Correctness, safety, and regression review.            |
-| `advisor`     | Active parent child-eligible tools                 | High                     | Deep technical analysis and advice.                    |
+| Role          | Tools                                     | Default budget  | Relative effort guidance | Purpose                                                    |
+| ------------- | ----------------------------------------- | --------------- | ------------------------ | ---------------------------------------------------------- |
+| `explorer`    | Read-only (`read`, `grep`, `find`, `ls`)  | 8 turns / 120s  | Moderate                 | Read-only codebase tracing; increase for harder tasks.     |
+| `implementer` | Active parent child-eligible tools        | Unbounded       | Medium-high              | Focused implementation; adjust for scope and risk.         |
+| `reviewer`    | Read-only (`read`, `grep`, `find`, `ls`)  | 6 turns / 120s  | High                     | Read-only correctness, safety, and regression review.      |
+| `advisor`     | Read-only (`read`, `grep`, `find`, `ls`)  | 4 turns / 90s   | High                     | Read-only technical analysis and advice.                   |
 
 These are relative selection hints, not fixed Pi thinking levels. Built-ins set
-no model or reasoning-effort default. An explicit user requirement takes
-priority; otherwise the parent model chooses from levels supported by the
-resolved child model according to the role and task difficulty. Custom role allowlists intersect with active parent tools, Plan Mode, and the child denylist. Built-in role names guide task selection; explicit tool lists and Plan Mode create the applicable child-tool boundary. Existing custom role files are never widened automatically.
+no model or reasoning-effort default. Built-in investigator roles (`explorer`, `reviewer`, `advisor`) enforce `read`, `grep`, `find`, `ls` and bounded runtime turn/wall-clock ceilings (Decision 0007); `implementer` inherits active parent tools. Custom role files may specify `tools`, `max_turns` (1–200), and `timeout_sec` (5–3600) under existing trust rules. Existing custom role files are never widened automatically.
 
 ## Discovery
 
@@ -76,7 +74,7 @@ an untrusted repository contributes none. Each higher layer replaces the
 reported as a diagnostic rather than applied silently.
 
 The Subagent extension initially registers only built-in and global types, then
-re-registers `subagent_spawn` at `session_start` from `ctx.cwd` and
+re-registers `agent` at `session_start` from `ctx.cwd` and
 `ctx.isProjectTrusted()`. The Workflow extension resolves the same layers at
 `session_start` and snapshots that roster for each run. This honors temporary
 session-only trust decisions and cross-cwd session replacements without ever
@@ -98,7 +96,7 @@ no-override case.
 For an `agent_type` child, model selection is: explicit call model → selected
 type file `model` → `/openpi-setup` assignment for that built-in role name →
 inherited parent model. Effort is: explicit call effort → selected type default
-(including a built-in) → parent effort. The generated `subagent_spawn.agent_type`
+(including a built-in) → parent effort. The generated `agent.agent_type`
 roster shows each type's default effort or explicit parent inheritance; Workflow
 uses the same names and definitions. A custom `explorer.md` therefore replaces
 the built-in definition, while an explicit call argument still wins.
@@ -112,7 +110,7 @@ or Workflow `agent()` call without `/reload`.
 ## Usage
 
 ```
-subagent_spawn({ prompt: "...", name: "auth audit", agent_type: "explorer" })
+agent({ op: "spawn", prompt: "...", name: "auth audit", agent_type: "explorer" })
 ```
 
 Workflow scripts use the same role without hardcoding its configured model:
@@ -140,7 +138,7 @@ const isAllowedTool = (name) =>
 
 Two consequences worth being precise about:
 
-- **It can only narrow.** Listing a denied tool (`subagent_spawn`, `workflow`,
+- **It can only narrow.** Listing a denied tool (`agent`, `context_fold`, `workflow`,
   `ask_user`, …) does not grant it. The child boundary in
   `extensions/shared/child-session.ts` stays authoritative, and the drift guard
   that protects it is unaffected.
@@ -151,16 +149,10 @@ Two consequences worth being precise about:
 So `tools: [read, grep, find, ls]` yields a child that genuinely has no
 `write`, `edit`, or `bash` tool to call — not one that has been asked not to.
 Parent-only names are removed before the generated roster and spawn result are
-shown, so a type that lists `subagent_spawn` never advertises it as usable.
+shown, so a type that lists `agent` never advertises it as usable.
 A Workflow child with a schema, or a Direct Subagent spawned with
 `output_schema`, additionally receives only its terminating `structured_output`
 tool; this does not restore any denied repository tool.
-
-While `/plan` is armed, `isolation: "worktree"` is rejected before Git is
-changed. A selected type whose declared tools plan mode would narrow (such as
-`implementer`) is also rejected rather than spawning it with a contradictory
-implementation prompt; use `explorer`, `reviewer`, `advisor`, or omit the type
-for read-only investigation.
 
 Unrecognized tool names are kept at parse time because a third-party extension
 may register them. After child extensions initialize, every explicitly listed
@@ -190,4 +182,4 @@ narrowing-only property.
 
 ## Evidence reads
 
-`subagent_check` with `evidence` reads a finished subagent's original transcript, final output, or structured result through Pi permissions. Native nested-call metadata may disclose read paths; receipts do not. Availability is bounded and is not a retention guarantee. A restarted subagent re-occupies a running slot, so `subagent_send` fails while the concurrency cap is full.
+`agent({ op: "check", id: "...", evidence: ... })` reads a finished subagent's original transcript, final output, or structured result through Pi permissions. Native nested-call metadata may disclose read paths; receipts do not. Availability is bounded and is not a retention guarantee. A restarted subagent re-occupies a running slot, so `agent({ op: "send", ... })` fails while the concurrency cap is full.

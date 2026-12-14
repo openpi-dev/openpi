@@ -151,6 +151,8 @@ interface Entry {
 export interface SubagentReadModel {
   list(): ReadonlyArray<SubagentSnapshot>;
   get(id: string): SubagentSnapshot | undefined;
+  /** True when the subagent is running, restarting, or has uncertain termination. */
+  isBusy?(id: string): boolean;
   /** Native tool projection retained by the live child session, when present. */
   getToolRenderer?(id: string): AgentToolRenderer | undefined;
   size(): number;
@@ -172,15 +174,40 @@ export interface SubagentReadModel {
   setOnSettled(
     hook: ((snap: SubagentSnapshot, consumed: boolean) => void) | undefined,
   ): void;
+  setOnWaitAbortedRestore?(
+    hook: ((snaps: ReadonlyArray<SubagentSnapshot>) => void) | undefined,
+  ): void;
 }
 
 // --- Service --------------------------------------------------------------------
+
+export type WaitMode = "all" | "any";
+
+export interface WaitForOptions {
+  readonly mode?: WaitMode;
+  readonly onPending?: (pending: string[]) => void;
+}
+
+export interface SettledWaitItem {
+  readonly id: string;
+  readonly generation: number;
+  readonly status: SubagentStatus;
+  readonly outcome?: SubagentSnapshot["outcome"];
+  readonly snapshot: SubagentSnapshot;
+}
+
+export interface WaitForResult {
+  readonly mode: WaitMode;
+  readonly settled: ReadonlyArray<SettledWaitItem>;
+  readonly pending: ReadonlyArray<string>;
+}
 
 export interface CancelResult {
   readonly id: string;
   readonly title: string;
   readonly status: SubagentStatus;
   readonly cancelled: boolean;
+  readonly terminationUncertain?: boolean;
 }
 
 export interface SubagentManagerShape {
@@ -199,8 +226,8 @@ export interface SubagentManagerShape {
    */
   waitFor(
     ids: ReadonlyArray<string>,
-    onPending?: (pending: string[]) => void,
-  ): Effect.Effect<void>;
+    optionsOrOnPending?: ((pending: string[]) => void) | WaitForOptions,
+  ): Effect.Effect<WaitForResult>;
   /** Cancel running subagents; resolves when they have settled. */
   cancel(
     ids: ReadonlyArray<string>,
@@ -209,6 +236,10 @@ export interface SubagentManagerShape {
   get(id: string): Effect.Effect<SubagentSnapshot | undefined>;
   readonly list: Effect.Effect<ReadonlyArray<SubagentSnapshot>>;
   readonly disposeAll: Effect.Effect<void>;
+  syncWatermarks(counters: {
+    readonly modelCounter: number;
+    readonly btwCounter: number;
+  }): void;
   readonly view: SubagentReadModel;
 }
 
@@ -226,8 +257,17 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
     // preserves the manager's services instead of using the global runtime.
     const runDetached = Effect.runForkWith(yield* Effect.context());
 
+    interface WaitSession {
+      readonly targetIds: ReadonlySet<string>;
+      readonly mode: WaitMode;
+      readonly claimedSettles: Map<string, SubagentSnapshot>;
+      completed: boolean;
+    }
+
     const entries = new Map<string, Entry>();
-    const waitInterest = new Map<string, number>();
+    const retentionPins = new Map<string, number>();
+    const cancelInterest = new Map<string, number>();
+    const activeWaitSessions = new Set<WaitSession>();
     const listeners = new Set<() => void>();
     /** One-shot nextChange waiters, swapped out before invocation so waiters
      * re-registering during notification are not visited in the same sweep. */
@@ -243,6 +283,9 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
     let disposed = false;
     let onSettled:
       | ((snap: SubagentSnapshot, consumed: boolean) => void)
+      | undefined;
+    let onWaitAbortedRestore:
+      | ((snaps: ReadonlyArray<SubagentSnapshot>) => void)
       | undefined;
 
     const notify = (id?: string) => {
@@ -310,15 +353,30 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
     const atPoolCapacity = (origin: SubagentOrigin) =>
       runningCount(origin) + poolReserved(origin) >= poolLimit(origin);
 
-    const addInterest = (ids: ReadonlyArray<string>) => {
-      for (const id of ids)
-        waitInterest.set(id, (waitInterest.get(id) ?? 0) + 1);
-    };
-    const releaseInterest = (ids: ReadonlyArray<string>) => {
+    const addPin = (ids: ReadonlyArray<string>) => {
       for (const id of ids) {
-        const count = (waitInterest.get(id) ?? 1) - 1;
-        if (count <= 0) waitInterest.delete(id);
-        else waitInterest.set(id, count);
+        retentionPins.set(id, (retentionPins.get(id) ?? 0) + 1);
+      }
+    };
+    const releasePin = (ids: ReadonlyArray<string>) => {
+      for (const id of ids) {
+        const count = (retentionPins.get(id) ?? 1) - 1;
+        if (count <= 0) retentionPins.delete(id);
+        else retentionPins.set(id, count);
+      }
+    };
+    const addCancelInterest = (ids: ReadonlyArray<string>) => {
+      addPin(ids);
+      for (const id of ids) {
+        cancelInterest.set(id, (cancelInterest.get(id) ?? 0) + 1);
+      }
+    };
+    const releaseCancelInterest = (ids: ReadonlyArray<string>) => {
+      releasePin(ids);
+      for (const id of ids) {
+        const count = (cancelInterest.get(id) ?? 1) - 1;
+        if (count <= 0) cancelInterest.delete(id);
+        else cancelInterest.set(id, count);
       }
     };
 
@@ -341,7 +399,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
     const pruneSettled = () => {
       if (entries.size <= MAX_TRACKED) return;
       const candidates = [...entries.values()]
-        .filter((e) => !isBusy(e) && !waitInterest.has(e.snapshot.id))
+        .filter((e) => !isBusy(e) && !retentionPins.has(e.snapshot.id))
         .sort(
           (a, b) =>
             (a.snapshot.settledAt ?? a.snapshot.createdAt) -
@@ -360,6 +418,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
       entry: Entry,
       outcome: RunOutcome,
       releaseAdmission = true,
+      keepLease = false,
     ) => {
       const s = entry.snapshot;
       const wasRestarting = entry.restarting === true;
@@ -413,11 +472,22 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
       s.liveTools = [];
       s.queued = [];
       entry.admissionAbort = undefined;
-      if (releaseAdmission) {
+      if (releaseAdmission && !keepLease) {
         entry.admissionLease?.release();
         entry.admissionLease = undefined;
       }
-      const consumed = (waitInterest.get(s.id) ?? 0) > 0;
+      if (keepLease) {
+        entry.restarting = true;
+      }
+      const frozenCopy: SubagentSnapshot = { ...s, meta: { ...s.meta } };
+      let claimedByWaiter = false;
+      for (const w of activeWaitSessions) {
+        if (!w.completed && w.targetIds.has(s.id)) {
+          w.claimedSettles.set(s.id, frozenCopy);
+          claimedByWaiter = true;
+        }
+      }
+      const consumed = (cancelInterest.get(s.id) ?? 0) > 0 || claimedByWaiter;
       notify(s.id);
       try {
         // During teardown, don't queue results into a shutting-down session.
@@ -433,6 +503,9 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
       const transcriptVersion = s.transcriptVersion;
       switch (event._tag) {
         case "RunStarted":
+          for (const w of activeWaitSessions) {
+            w.claimedSettles.delete(s.id);
+          }
           if (event.generation !== undefined) {
             s.runGeneration = event.generation;
           } else if (s.status !== "running") {
@@ -456,7 +529,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
         case "RunSettled":
           if (event.notStarted) s.runGeneration = undefined;
           s.evidence = event.evidence;
-          settle(entry, event.outcome);
+          settle(entry, event.outcome, true, Boolean(event.keepLease));
           return; // settle() already notified
         case "UserMessage":
           appendTranscript(s, {
@@ -671,13 +744,20 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
               prompt: task.prompt,
               cwd: task.cwd,
               requestedCwd: task.worktree?.repoCwd ?? task.cwd,
+              ...(task.parent.originEntryId !== undefined
+                ? { parentOriginEntryId: task.parent.originEntryId }
+                : {}),
               runGeneration: 1,
               runTranscriptStart: 0,
               status: "running",
               ...(task.worktree
                 ? {
+                    worktreePath: task.worktree.path,
                     worktreeBranch: task.worktree.branch,
                     worktreeBaseSha: task.worktree.baseSha,
+                    ...(task.worktree.mode
+                      ? { worktreeMode: task.worktree.mode }
+                      : {}),
                   }
                 : {}),
               createdAt: Date.now(),
@@ -739,25 +819,104 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
 
     const waitFor = (
       ids: ReadonlyArray<string>,
-      onPending?: (pending: string[]) => void,
+      optionsOrOnPending?: ((pending: string[]) => void) | WaitForOptions,
     ) =>
       Effect.suspend(() => {
+        const opts: WaitForOptions =
+          typeof optionsOrOnPending === "function"
+            ? { mode: "all", onPending: optionsOrOnPending }
+            : (optionsOrOnPending ?? {});
+        const mode: WaitMode = opts.mode ?? "all";
         const unique = [...new Set(ids)];
-        addInterest(unique);
+        addPin(unique);
+        const session: WaitSession = {
+          targetIds: new Set(unique),
+          mode,
+          claimedSettles: new Map(),
+          completed: false,
+        };
+        activeWaitSessions.add(session);
+
+        const collectResult = (): WaitForResult | undefined => {
+          const pending: string[] = [];
+          const settled: SettledWaitItem[] = [];
+          for (const id of unique) {
+            const entry = entries.get(id);
+            if (isBusy(entry)) {
+              pending.push(id);
+            } else if (entry) {
+              const snap = session.claimedSettles.get(id) ?? {
+                ...entry.snapshot,
+                meta: { ...entry.snapshot.meta },
+              };
+              settled.push({
+                id,
+                generation:
+                  snap.completionGeneration ?? snap.runGeneration ?? 1,
+                status: snap.status,
+                ...(snap.outcome ? { outcome: snap.outcome } : {}),
+                snapshot: snap,
+              });
+            }
+          }
+          const ready =
+            mode === "any"
+              ? settled.length > 0 || pending.length === 0
+              : pending.length === 0;
+          if (!ready) return undefined;
+          session.completed = true;
+          activeWaitSessions.delete(session);
+          return { mode, settled, pending };
+        };
+
         const loop = Effect.gen(function* () {
           while (true) {
+            const readyResult = collectResult();
+            if (readyResult) return readyResult;
             const pending = unique.filter((id) => isBusy(entries.get(id)));
-            if (pending.length === 0) return;
-            onPending?.(pending);
+            opts.onPending?.(pending);
             yield* nextChange(() =>
-              pending.some((id) => !isBusy(entries.get(id))),
+              mode === "any"
+                ? unique.some((id) => !isBusy(entries.get(id)))
+                : pending.some((id) => !isBusy(entries.get(id))),
             );
           }
         });
+
         return loop.pipe(
-          Effect.ensuring(
+          Effect.onExit((exit) =>
             Effect.sync(() => {
-              releaseInterest(unique);
+              activeWaitSessions.delete(session);
+              releasePin(unique);
+              if (
+                !Exit.isSuccess(exit) &&
+                !disposed &&
+                session.claimedSettles.size > 0
+              ) {
+                const toRestore: SubagentSnapshot[] = [];
+                for (const [id, claimedSnap] of session.claimedSettles) {
+                  const stillClaimed = [...activeWaitSessions].some(
+                    (other) => !other.completed && other.targetIds.has(id),
+                  );
+                  const live = entries.get(id)?.snapshot;
+                  if (
+                    !stillClaimed &&
+                    live &&
+                    !isBusy(entries.get(id)) &&
+                    live.completionGeneration ===
+                      claimedSnap.completionGeneration
+                  ) {
+                    toRestore.push(claimedSnap);
+                  }
+                }
+                if (toRestore.length > 0) {
+                  try {
+                    onWaitAbortedRestore?.(toRestore);
+                  } catch {
+                    // Ignore during teardown
+                  }
+                }
+              }
               pruneSettled();
             }),
           ),
@@ -814,7 +973,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
         const runningIds = running.map((entry) => entry.snapshot.id);
         // Mark consumed before interrupting so cancellation does not also
         // enqueue duplicate automatic result messages into the parent.
-        addInterest(runningIds);
+        addCancelInterest(runningIds);
         const work = Effect.gen(function* () {
           yield* Effect.forEach(running, abortEntry, {
             concurrency: "unbounded",
@@ -824,19 +983,23 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
         return work.pipe(
           Effect.ensuring(
             Effect.sync(() => {
-              releaseInterest(runningIds);
+              releaseCancelInterest(runningIds);
               pruneSettled();
             }),
           ),
           Effect.map(
             (): ReadonlyArray<CancelResult> =>
               unique.map((id) => {
-                const snapshot = entries.get(id)?.snapshot;
+                const entry = entries.get(id);
+                const snapshot = entry?.snapshot;
                 return {
                   id,
                   title: snapshot?.title ?? "?",
                   status: snapshot?.status ?? "error",
                   cancelled: runningIds.includes(id),
+                  ...(entry?.admissionUncertain
+                    ? { terminationUncertain: true }
+                    : {}),
                 };
               }),
           ),
@@ -937,31 +1100,48 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
             }
             return yield* entry.session.send(text);
           }).pipe(
-            Effect.onError(() =>
-              Effect.sync(() => {
-                admissionAbandoned = true;
-                // A cancelled attempt can reject after another send has
-                // already reserved this entry. Only clear our own attempt.
-                if (
-                  !admissionAbort ||
-                  entry.admissionAbort === admissionAbort ||
-                  (entry.admissionAbort === undefined &&
-                    restartLease !== undefined &&
-                    entry.admissionLease === restartLease)
-                ) {
-                  entry.restarting = false;
-                  entry.admissionAbort = undefined;
-                }
-                admissionAbort?.abort();
-                if (entry.admissionLease === restartLease)
-                  entry.admissionLease = undefined;
-                restartLease?.release();
-                notify(entry.snapshot.id);
-              }),
+            Effect.onExit((exit) =>
+              Exit.isSuccess(exit)
+                ? Effect.void
+                : Effect.sync(() => {
+                    admissionAbandoned = true;
+                    // A cancelled attempt can reject or interrupt after another send has
+                    // already reserved this entry. Only clear our own attempt.
+                    if (
+                      !admissionAbort ||
+                      entry.admissionAbort === admissionAbort ||
+                      (entry.admissionAbort === undefined &&
+                        restartLease !== undefined &&
+                        entry.admissionLease === restartLease)
+                    ) {
+                      entry.restarting = false;
+                      entry.admissionAbort = undefined;
+                    }
+                    admissionAbort?.abort();
+                    if (entry.admissionLease === restartLease)
+                      entry.admissionLease = undefined;
+                    restartLease?.release();
+                    notify(entry.snapshot.id);
+                  }),
             ),
           );
         }
-        return entry.session.send(text);
+        return entry.session.send(text).pipe(
+          Effect.onExit((exit) =>
+            Exit.isSuccess(exit)
+              ? Effect.void
+              : Effect.sync(() => {
+                  if (entry.restarting && !entry.admissionAbort) {
+                    entry.restarting = false;
+                    if (entry.snapshot.status !== "running") {
+                      entry.admissionLease?.release();
+                      entry.admissionLease = undefined;
+                    }
+                    notify(entry.snapshot.id);
+                  }
+                }),
+          ),
+        );
       });
 
     const disposeAll = Effect.gen(function* () {
@@ -995,6 +1175,15 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
     const view: SubagentReadModel = {
       list: () => [...entries.values()].map((entry) => entry.snapshot),
       get: (id) => entries.get(id)?.snapshot,
+      isBusy: (id) => {
+        const entry = entries.get(id);
+        return (
+          isBusy(entry) ||
+          Boolean(
+            entry?.admissionUncertain || entry?.snapshot.executionUncertain,
+          )
+        );
+      },
       getToolRenderer: (id) => entries.get(id)?.session.toolRenderer,
       size: () => entries.size,
       childExecutionAdmission: () => config.admission?.snapshot(),
@@ -1027,6 +1216,9 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
       setOnSettled: (hook) => {
         onSettled = hook;
       },
+      setOnWaitAbortedRestore: (hook) => {
+        onWaitAbortedRestore = hook;
+      },
     };
 
     // Safety net: disposing the ManagedRuntime tears everything down even if
@@ -1045,6 +1237,10 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
       get: (id) => Effect.sync(() => entries.get(id)?.snapshot),
       list: Effect.sync(() => [...entries.values()].map((e) => e.snapshot)),
       disposeAll,
+      syncWatermarks(counters) {
+        modelCounter = Math.max(modelCounter, counters.modelCounter);
+        btwCounter = Math.max(btwCounter, counters.btwCounter);
+      },
       view,
     });
   });

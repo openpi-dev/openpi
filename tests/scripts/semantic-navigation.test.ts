@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -158,5 +164,223 @@ test("diagnostic comparisons preserve same-message replacement and duplicate occ
     );
   } finally {
     f.close();
+  }
+});
+
+test("blast_radius traces TS value/type exports across multi-hop barrels (.js->.ts), separates production/JSX and test consumers, and rejects out-of-root targets", () => {
+  const root = mkdtempSync(join(tmpdir(), "semantic-blast-"));
+  const outside = mkdtempSync(join(tmpdir(), "semantic-outside-"));
+  try {
+    mkdirSync(join(root, "src", "core"), { recursive: true });
+    mkdirSync(join(root, "src", "ui"), { recursive: true });
+    mkdirSync(join(root, "tests"), { recursive: true });
+
+    writeFileSync(
+      join(root, "src", "core", "pricing.ts"),
+      [
+        'const QUOTE_RE = /"/g; // regex quote must never invert comment/string parity',
+        "export interface PriceQuote {",
+        "  readonly cents: number;",
+        "}",
+        "type InternalMeta = { tag: string };",
+        "export type { InternalMeta };",
+        "export enum Currency { USD = 'USD' }",
+        "export function computeQuote(units: number): PriceQuote {",
+        "  void QUOTE_RE;",
+        "  return { cents: units * 100 };",
+        "}",
+      ].join("\n"),
+    );
+    // Hop 1 barrel using TypeScript ESM `./pricing.js` -> `./pricing.ts`
+    writeFileSync(
+      join(root, "src", "core", "index.ts"),
+      'export * from "./pricing.js";\n',
+    );
+    // Hop 2 barrel renaming computeQuote -> buildQuote
+    writeFileSync(
+      join(root, "src", "public.ts"),
+      'export { computeQuote as buildQuote, type PriceQuote, type InternalMeta } from "./core";\n',
+    );
+    // Production TS consumer importing via multi-line Hop 2 barrel import
+    writeFileSync(
+      join(root, "src", "checkout.ts"),
+      [
+        "import {",
+        "  buildQuote,",
+        "  type PriceQuote,",
+        '} from "./public.js";',
+        "export function checkoutTotal(n: number): PriceQuote {",
+        "  return buildQuote(n);",
+        "}",
+      ].join("\n"),
+    );
+    // Production TSX consumer importing directly
+    writeFileSync(
+      join(root, "src", "ui", "Badge.tsx"),
+      [
+        'import { Currency, computeQuote } from "../core/pricing";',
+        "export function Badge() {",
+        "  const q = computeQuote(2);",
+        "  return <span>{Currency.USD}:{q.cents}</span>;",
+        "}",
+      ].join("\n"),
+    );
+    // Test consumer importing via Hop 1 barrel
+    writeFileSync(
+      join(root, "tests", "pricing.test.ts"),
+      [
+        'import { computeQuote } from "../src/core/index.js";',
+        "const sample = computeQuote(3);",
+        "console.log(sample.cents);",
+      ].join("\n"),
+    );
+
+    const rawRes = spawnSync(process.execPath, [cli], {
+      input: JSON.stringify({
+        operation: "blast_radius",
+        root,
+        target: "src/core/pricing.ts",
+      }),
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    assert.equal(rawRes.status, 0, rawRes.stderr);
+    assert.equal(rawRes.stderr, "");
+    const report = JSON.parse(rawRes.stdout);
+
+    assert.equal(report.status, "complete");
+    assert.equal(report.target, "src/core/pricing.ts");
+    assert.deepEqual(
+      report.exports.map(
+        (e: { name: string; kind: string }) => `${e.name}:${e.kind}`,
+      ),
+      [
+        "PriceQuote:type",
+        "InternalMeta:type",
+        "Currency:value",
+        "computeQuote:value",
+      ],
+    );
+    assert.deepEqual(
+      report.reExportedVia.map(
+        (b: { path: string; hops: number }) => `${b.path}@${b.hops}`,
+      ),
+      ["src/core/index.ts@1", "src/public.ts@2"],
+    );
+    assert.deepEqual(
+      report.productionConsumers.map(
+        (c: { path: string; importedVia: string }) =>
+          `${c.path}<-${c.importedVia}`,
+      ),
+      [
+        "src/checkout.ts<-src/public.ts",
+        "src/ui/Badge.tsx<-src/core/pricing.ts",
+      ],
+    );
+    const checkoutImports = report.productionConsumers[0].imports;
+    assert.deepEqual(
+      checkoutImports.map(
+        (i: { imported: string; local: string; usageLines: number[] }) => ({
+          imported: i.imported,
+          local: i.local,
+          usageLines: i.usageLines,
+        }),
+      ),
+      [
+        { imported: "computeQuote", local: "buildQuote", usageLines: [6] },
+        { imported: "PriceQuote", local: "PriceQuote", usageLines: [5] },
+      ],
+    );
+    assert.deepEqual(
+      report.testConsumers.map(
+        (c: { path: string; importedVia: string }) =>
+          `${c.path}<-${c.importedVia}`,
+      ),
+      ["tests/pricing.test.ts<-src/core/index.ts"],
+    );
+
+    // Python package + __init__.py re-export + pytest consumer blast_radius
+    mkdirSync(join(root, "src", "pypkg"), { recursive: true });
+    writeFileSync(
+      join(root, "src", "pypkg", "rates.py"),
+      [
+        "DEFAULT_BPS = 25",
+        "def compute_fee(amount: int) -> int:",
+        "    return amount * DEFAULT_BPS",
+        "def _private_helper() -> None:",
+        "    pass",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(root, "src", "pypkg", "__init__.py"),
+      ["from .rates import compute_fee, DEFAULT_BPS"].join("\n"),
+    );
+    writeFileSync(
+      join(root, "src", "pypkg", "billing.py"),
+      [
+        "from pypkg import compute_fee as calc_fee",
+        "def bill(total: int) -> int:",
+        "    return total + calc_fee(total)",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(root, "tests", "test_rates.py"),
+      [
+        "from pypkg.rates import compute_fee",
+        "def test_fee():",
+        "    assert compute_fee(10) == 250",
+      ].join("\n"),
+    );
+
+    const pyReport = run({
+      operation: "blast_radius",
+      root,
+      target: "src/pypkg/rates.py",
+    });
+    assert.equal(pyReport.code, 0);
+    assert.equal(pyReport.output.status, "complete");
+    assert.deepEqual(
+      pyReport.output.exports.map((e: { name: string }) => e.name),
+      ["DEFAULT_BPS", "compute_fee"],
+    );
+    assert.deepEqual(
+      pyReport.output.reExportedVia.map(
+        (b: { path: string; hops: number }) => `${b.path}@${b.hops}`,
+      ),
+      ["src/pypkg/__init__.py@1"],
+    );
+    assert.deepEqual(
+      pyReport.output.productionConsumers.map(
+        (c: { path: string; importedVia: string }) =>
+          `${c.path}<-${c.importedVia}`,
+      ),
+      ["src/pypkg/billing.py<-src/pypkg/__init__.py"],
+    );
+    assert.deepEqual(
+      pyReport.output.productionConsumers[0].imports[0].usageLines,
+      [3],
+    );
+    assert.deepEqual(
+      pyReport.output.testConsumers.map(
+        (c: { path: string; importedVia: string }) =>
+          `${c.path}<-${c.importedVia}`,
+      ),
+      ["tests/test_rates.py<-src/pypkg/rates.py"],
+    );
+
+    // Out-of-root target & escaping symlink must fail closed with exit code 1.
+    writeFileSync(join(outside, "secret.ts"), "export const s = 1;\n");
+    symlinkSync(join(outside, "secret.ts"), join(root, "escape.ts"));
+    const escaped = run({
+      operation: "blast_radius",
+      root,
+      target: "escape.ts",
+    });
+    assert.equal(escaped.code, 1);
+    assert.equal(escaped.output.request.status, "failed");
+    assert.match(escaped.output.request.error, /escapes root/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
   }
 });

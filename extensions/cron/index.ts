@@ -128,7 +128,18 @@ export default function cron(
     if (!ctx || jobs.length === 0) return;
     // Only fire into an idle session: a followUp during a live turn would
     // queue behind it anyway, and firing on a timer mid-stream is surprising.
-    if (!ctx.isIdle()) return;
+    // A bare session.dispose() invalidates ctx without emitting session_shutdown;
+    // retire the session-scoped ticker cleanly instead of throwing on every tick.
+    let idle = false;
+    try {
+      idle = ctx.isIdle();
+    } catch {
+      stopTicker();
+      jobs = [];
+      context = undefined;
+      return;
+    }
+    if (!idle) return;
     const now = runtime.now();
     const due = dueJobs(jobs, now);
     if (due.length === 0) return;

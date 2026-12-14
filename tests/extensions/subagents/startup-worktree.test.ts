@@ -109,7 +109,7 @@ for (const interrupted of [true, false]) {
         name: string;
         execute: (...args: unknown[]) => Promise<unknown>;
       }) {
-        if (tool.name === "subagent_spawn") spawn = tool.execute;
+        if (tool.name === "agent") spawn = tool.execute;
       },
       registerCommand() {},
       registerMessageRenderer() {},
@@ -144,6 +144,7 @@ for (const interrupted of [true, false]) {
       const result = spawn(
         "spawn",
         {
+          op: "spawn",
           prompt: "probe",
           name: "probe",
           isolation: "worktree",
