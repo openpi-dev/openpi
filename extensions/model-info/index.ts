@@ -1561,8 +1561,10 @@ export default function modelInfo(pi: ExtensionAPI) {
     ) {
       return undefined;
     }
+    const isChild = isBoundChildSessionManager(ctx.sessionManager);
     const notice = staleVerification.checkBeforeSettle({
-      allowUnexecutedFallback: !isBoundChildSessionManager(ctx.sessionManager),
+      allowUnexecutedFallback: !isChild,
+      allowStaleScopeReminder: !isChild,
     });
     if (!notice) return undefined;
     return {

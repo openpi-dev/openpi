@@ -416,3 +416,114 @@ test("wave L1: reminds once on unexecuted final code/config edit after arbitrary
   });
   assert.equal(tracker.checkBeforeSettle(), null);
 });
+
+function runStaleScopeScript(
+  steps: readonly (
+    | { readonly edit: string }
+    | {
+        readonly bash: string;
+        readonly exitCode: number;
+        readonly output?: string;
+      }
+  )[],
+) {
+  const tracker = createStaleVerificationTracker();
+  steps.forEach((step, index) => {
+    const toolCallId = `scope-${index}`;
+    if ("edit" in step) {
+      tracker.observeToolCall({
+        toolCallId,
+        toolName: "edit",
+        input: { path: step.edit },
+      });
+      tracker.observeToolResult({
+        toolCallId,
+        toolName: "edit",
+        isError: false,
+      });
+      return;
+    }
+    tracker.observeToolCall({
+      toolCallId,
+      toolName: "bash",
+      input: { command: step.bash },
+    });
+    tracker.observeToolResult({
+      toolCallId,
+      toolName: "bash",
+      isError: step.exitCode !== 0,
+      details: { exitCode: step.exitCode },
+      ...(step.output !== undefined
+        ? { content: [{ type: "text", text: step.output }] }
+        : {}),
+    });
+  });
+  return tracker;
+}
+
+test("wave R: reminds once when a passing test scope was not re-run after a later edit covered only by another check kind", () => {
+  const tracker = runStaleScopeScript([
+    { bash: "bun test", exitCode: 0 },
+    { edit: "src/auth.ts" },
+    { bash: "eslint .", exitCode: 0 },
+  ]);
+  assert.equal(
+    tracker.checkBeforeSettle({ allowStaleScopeReminder: false }),
+    null,
+    "bound child sessions suppress the stale-scope reminder",
+  );
+  assert.match(
+    tracker.checkBeforeSettle() ?? "",
+    /`bun test` passed earlier.*src\/auth\.ts.*eslint/,
+  );
+  assert.equal(tracker.checkBeforeSettle(), null, "fires at most once");
+});
+
+test("wave R: stale-scope reminder stays silent when the same kind, a wildcard check, or only lint/doc scopes apply, and collection-only runs never clear a scope", () => {
+  const silentCases = {
+    "same kind clears a targeted run": [
+      { bash: "bun test a.test.ts", exitCode: 0 },
+      { edit: "src/a.ts" },
+      { bash: "bun test", exitCode: 0 },
+    ],
+    "wildcard check alias clears every scope": [
+      { bash: "bun test", exitCode: 0 },
+      { edit: "src/a.ts" },
+      { bash: "bun run check", exitCode: 0 },
+    ],
+    "only passing scopes are reported": [
+      { bash: "bun test", exitCode: 1 },
+      { edit: "src/a.ts" },
+      { bash: "tsc --noEmit", exitCode: 0 },
+    ],
+    "doc-only edits do not stale a scope": [
+      { bash: "bun test", exitCode: 0 },
+      { edit: "README.md" },
+      { bash: "tsc --noEmit", exitCode: 0 },
+    ],
+    "lint is never reported": [
+      { bash: "eslint .", exitCode: 0 },
+      { edit: "src/a.ts" },
+      { bash: "bun test", exitCode: 0 },
+    ],
+  } as const;
+  for (const [name, steps] of Object.entries(silentCases)) {
+    assert.equal(runStaleScopeScript(steps).checkBeforeSettle(), null, name);
+  }
+
+  const collectOnly = runStaleScopeScript([
+    { bash: "pytest", exitCode: 0, output: "3 passed in 0.10s" },
+    { edit: "app/models.py" },
+    { bash: "tsc --noEmit", exitCode: 0 },
+    {
+      bash: "pytest --collect-only",
+      exitCode: 0,
+      output: "3 tests collected in 0.01s",
+    },
+  ]);
+  assert.match(
+    collectOnly.checkBeforeSettle() ?? "",
+    /`pytest` passed earlier.*app\/models\.py/,
+    "a collection-only run must not clear the test scope",
+  );
+});

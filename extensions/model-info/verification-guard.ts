@@ -1,5 +1,6 @@
 import {
   analyzeVerificationExecution,
+  classifyVerificationKind,
   type VerificationEvidence,
 } from "./verification-evidence.ts";
 
@@ -196,37 +197,68 @@ function splitFinalClauseReadOnlyPipe(command: string): string | null {
   return stages[0]!;
 }
 
-export function classifyVerificationCommand(command: unknown): {
-  readonly isVerification: boolean;
+function matchingVerificationSegments(segments: readonly string[] | null) {
+  return (segments ?? [])
+    .map((segment) => segment.replace(ENV_ASSIGNMENT_PREFIX_RE, "").trim())
+    .filter((stripped) => ANCHORED_VERIFICATION_SEGMENT_RE.test(stripped));
+}
+
+/**
+ * Returns the env-stripped exit-determining segments that matched a recognized
+ * verification command, or `null` when the command is not verification.
+ */
+function matchVerificationSegments(command: unknown): {
+  readonly segments: readonly string[];
   readonly exitCodeReliable: boolean;
-} {
-  if (typeof command !== "string" || !command.trim()) {
-    return { isVerification: false, exitCodeReliable: true };
-  }
+} | null {
+  if (typeof command !== "string" || !command.trim()) return null;
   const captured = command.trim().match(LOG_CAPTURE_WRAPPER_RE);
   const unwrapped = captured?.[1] ? captured[1].trim() : command;
-  const segments = splitExitDeterminingAndSegments(unwrapped);
-  if (segments && segments.length > 0) {
-    const matched = segments.some((segment) => {
-      const stripped = segment.replace(ENV_ASSIGNMENT_PREFIX_RE, "").trim();
-      return ANCHORED_VERIFICATION_SEGMENT_RE.test(stripped);
-    });
-    if (matched) return { isVerification: true, exitCodeReliable: true };
-  }
+  const direct = matchingVerificationSegments(
+    splitExitDeterminingAndSegments(unwrapped),
+  );
+  if (direct.length > 0) return { segments: direct, exitCodeReliable: true };
   // Support single-clause read-only output inspection pipes (`pytest ... 2>&1 | tail -n 40`).
   // Exit code is unreliable because `tail`/`grep` controls the pipeline exit status.
   const upstream = splitFinalClauseReadOnlyPipe(unwrapped);
   if (upstream) {
-    const upSegments = splitExitDeterminingAndSegments(upstream);
-    if (upSegments && upSegments.length > 0) {
-      const matched = upSegments.some((segment) => {
-        const stripped = segment.replace(ENV_ASSIGNMENT_PREFIX_RE, "").trim();
-        return ANCHORED_VERIFICATION_SEGMENT_RE.test(stripped);
-      });
-      if (matched) return { isVerification: true, exitCodeReliable: false };
-    }
+    const piped = matchingVerificationSegments(
+      splitExitDeterminingAndSegments(upstream),
+    );
+    if (piped.length > 0) return { segments: piped, exitCodeReliable: false };
   }
-  return { isVerification: false, exitCodeReliable: true };
+  return null;
+}
+
+export function classifyVerificationCommand(command: unknown): {
+  readonly isVerification: boolean;
+  readonly exitCodeReliable: boolean;
+} {
+  const matched = matchVerificationSegments(command);
+  return matched
+    ? { isVerification: true, exitCodeReliable: matched.exitCodeReliable }
+    : { isVerification: false, exitCodeReliable: true };
+}
+
+type ScopeKind = "test" | "typecheck" | "lint";
+
+/**
+ * Check kinds covered by a verification command. `check`/`verify` aliases are
+ * a wildcard: they clear every scope but are never themselves reported stale,
+ * because what they run differs per repository.
+ */
+function scopeKindsOf(command: string) {
+  const kinds = new Set<ScopeKind>();
+  let wildcard = false;
+  for (const segment of matchVerificationSegments(command)?.segments ?? []) {
+    const kind = classifyVerificationKind(segment);
+    if (kind === "check" || /\bverify\b/u.test(segment)) wildcard = true;
+    else if (kind === "test" && /\b(?:lint|clippy)\b/u.test(segment)) {
+      // `bun lint` / `cargo clippy` fall through to the `test` default kind.
+      kinds.add("lint");
+    } else kinds.add(kind);
+  }
+  return { kinds, wildcard };
 }
 
 export function isVerificationCommand(command: unknown): command is string {
@@ -329,6 +361,34 @@ export function createStaleVerificationTracker() {
   let unexecutedRemindersEmitted = 0;
   let sawTerminatingStructuredOutput = false;
   let mutatedPaths = new Map<string, number>();
+  // Per check-kind scope state for the stale-scope reminder.
+  let scopes = new Map<
+    ScopeKind,
+    { label: string; lastOutcome: "passed" | "failed"; attemptedSeq: number }
+  >();
+  let wildcardAttemptedSeq = -1;
+  // Unlike `mutatedPaths`, never pruned by a passing check of another kind.
+  let pathSeqHistory = new Map<string, number>();
+  let staleScopeRemindersEmitted = 0;
+
+  const recordScope = (
+    command: string,
+    outcome: "passed" | "failed",
+    coveredSeq: number,
+  ) => {
+    const { kinds, wildcard } = scopeKindsOf(command);
+    if (wildcard) {
+      wildcardAttemptedSeq = Math.max(wildcardAttemptedSeq, coveredSeq);
+    }
+    for (const kind of kinds) {
+      const prev = scopes.get(kind);
+      scopes.set(kind, {
+        label: summarizeCommand(command),
+        lastOutcome: outcome,
+        attemptedSeq: Math.max(prev?.attemptedSeq ?? -1, coveredSeq),
+      });
+    }
+  };
 
   const reset = () => {
     pendingCalls.clear();
@@ -345,6 +405,10 @@ export function createStaleVerificationTracker() {
     unexecutedRemindersEmitted = 0;
     sawTerminatingStructuredOutput = false;
     mutatedPaths = new Map();
+    scopes = new Map();
+    wildcardAttemptedSeq = -1;
+    pathSeqHistory = new Map();
+    staleScopeRemindersEmitted = 0;
   };
 
   const observeToolCall = (event: {
@@ -415,6 +479,7 @@ export function createStaleVerificationTracker() {
       }
       const label = targetPath?.trim() || event.toolName;
       mutatedPaths.set(label, mutationSeq);
+      pathSeqHistory.set(label, mutationSeq);
       return;
     }
 
@@ -450,12 +515,14 @@ export function createStaleVerificationTracker() {
         if (touched.length > 0) {
           for (const p of touched) {
             mutatedPaths.set(p.trim(), mutationSeq);
+            pathSeqHistory.set(p.trim(), mutationSeq);
           }
           if (touched.some(isL1ExecutableCodeOrConfigPath)) {
             unexecutedEditMutationSeq = mutationSeq;
           }
         } else {
           mutatedPaths.set("agent.apply", mutationSeq);
+          pathSeqHistory.set("agent.apply", mutationSeq);
         }
         if (
           typeof details.verifiedTrialCommand === "string" &&
@@ -482,6 +549,7 @@ export function createStaleVerificationTracker() {
           lastVerificationCommand = summarizeCommand(
             details.verifiedTrialCommand,
           );
+          recordScope(details.verifiedTrialCommand, "passed", mutationSeq);
           for (const [label, seq] of mutatedPaths) {
             if (seq <= verifiedUpToMutationSeq) mutatedPaths.delete(label);
           }
@@ -520,6 +588,7 @@ export function createStaleVerificationTracker() {
           attemptedUpToMutationSeq,
           coveredSeq,
         );
+        recordScope(command, evidence.outcome, coveredSeq);
       }
       if (evidence.outcome === "passed") {
         hasPassingVerification = true;
@@ -534,6 +603,7 @@ export function createStaleVerificationTracker() {
 
   const checkBeforeSettle = (options?: {
     readonly allowUnexecutedFallback?: boolean;
+    readonly allowStaleScopeReminder?: boolean;
   }): string | null => {
     if (
       sawTerminatingStructuredOutput ||
@@ -583,6 +653,49 @@ export function createStaleVerificationTracker() {
           ? summarizePaths(unexecutedPaths)
           : "workspace files";
       return `[verification] No command execution was observed after the latest edit to ${filesLabel}. If permitted and behavior-affecting, check the final behavior against the request; otherwise report what remains unverified.`;
+    }
+    // 3. Stale-scope fact: another check covered the latest executable edit, but a
+    // narrower check kind that passed earlier (e.g. tests) was not re-run after it.
+    // `lint` is tracked only so broader runs can clear it; it is never reported.
+    const latestExec = unexecutedEditMutationSeq;
+    if (
+      options?.allowStaleScopeReminder !== false &&
+      staleScopeRemindersEmitted < 1 &&
+      latestExec > 0 &&
+      attemptedUpToMutationSeq >= latestExec &&
+      wildcardAttemptedSeq < latestExec
+    ) {
+      const stale = [...scopes].filter(
+        ([kind, scope]) =>
+          kind !== "lint" &&
+          scope.lastOutcome === "passed" &&
+          scope.attemptedSeq < latestExec,
+      );
+      if (stale.length > 0) {
+        staleScopeRemindersEmitted = 1;
+        remindersEmitted += 1;
+        const since = Math.min(...stale.map(([, scope]) => scope.attemptedSeq));
+        const paths = [...pathSeqHistory]
+          .filter(
+            ([label, seq]) =>
+              seq > since && isL1ExecutableCodeOrConfigPath(label),
+          )
+          .map(([label]) => label);
+        const staleLabels = stale
+          .map(([, scope]) => `\`${scope.label}\``)
+          .join(", ");
+        const filesLabel =
+          paths.length > 0 ? summarizePaths(paths) : "workspace files";
+        const covering = [...scopes.values()]
+          .filter((scope) => scope.attemptedSeq >= latestExec)
+          .map(
+            (scope) =>
+              `\`${scope.label}\`${scope.lastOutcome === "failed" ? " (failed)" : ""}`,
+          );
+        const coveringLabel =
+          covering.length > 0 ? covering.join(", ") : "another check";
+        return `[verification] ${staleLabels} passed earlier but was not re-run after later edits to ${filesLabel}; only ${coveringLabel} ran after them. Re-run it before finishing if those edits can affect it.`;
+      }
     }
     return null;
   };

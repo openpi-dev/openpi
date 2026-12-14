@@ -1,8 +1,22 @@
+import { createHash } from "node:crypto";
 import type { VerificationOutcome } from "../../model-info/verification-evidence.ts";
 import { isVerificationCommand } from "../../model-info/verification-guard.ts";
 
 export const TRIAL_EVIDENCE_ENTRY_TYPE = "openpi-trial-evidence";
 export const MAX_TRIAL_RECORDS = 128;
+/**
+ * Baseline receipts never match apply's `^trial:[0-9a-f]{32}$` CAS format, so a
+ * baseline measurement can never authorize an apply.
+ */
+export const BASELINE_RECEIPT_PREFIX = "baseline:";
+const MAX_TRIAL_METRIC_LINES = 4;
+const MAX_TRIAL_METRIC_LINE_CHARS = 160;
+const TREE_SHA_RE = /^[0-9a-f]{40,64}$/u;
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/gu;
+
+/** A `name[:=]number` line whose name is a common quantitative metric. */
+export const TRIAL_METRIC_LINE_RE =
+  /\b(?:[a-z]+[_-])?(?:p50|p90|p95|p99(?:\.9)?|throughput|rps|qps|ops\/s|req\/s|accuracy|pass@1|f1|rmse|mse|mae|loss|latency)(?:[_-]?(?:ms|us|ns|s|sec))?\b\s*[:=]\s*-?\d/iu;
 
 const VALID_VERIFICATION_OUTCOMES = new Set<string>([
   "passed",
@@ -31,6 +45,10 @@ export interface TrialVerificationRecord {
   readonly touchedFileCount: number;
   readonly sideEffectCount: number;
   readonly recordedAt: number;
+  /** Parent snapshot tree the trial (candidate or baseline) was measured on. */
+  readonly baseTreeSha?: string;
+  /** Last metric lines from the trial output, verbatim. */
+  readonly metrics?: readonly string[];
 }
 
 export interface SessionBranchEntryLike {
@@ -117,6 +135,16 @@ export function restoreTrialRecordsFromBranch(
         typeof d.recordedAt === "number" && Number.isFinite(d.recordedAt)
           ? d.recordedAt
           : 0,
+      ...(typeof d.baseTreeSha === "string" && TREE_SHA_RE.test(d.baseTreeSha)
+        ? { baseTreeSha: d.baseTreeSha }
+        : {}),
+      ...(Array.isArray(d.metrics)
+        ? {
+            metrics: d.metrics
+              .slice(0, MAX_TRIAL_METRIC_LINES)
+              .map((m) => String(m).slice(0, MAX_TRIAL_METRIC_LINE_CHARS)),
+          }
+        : {}),
     });
   }
   while (target.size > MAX_TRIAL_RECORDS) {
@@ -126,13 +154,65 @@ export function restoreTrialRecordsFromBranch(
   }
 }
 
+/** Last distinct metric lines of a trial output (ANSI-stripped, trimmed, capped). */
+export function extractTrialMetricLines(
+  output: string,
+  limit = MAX_TRIAL_METRIC_LINES,
+) {
+  const picked: string[] = [];
+  const lines = output.replace(ANSI_ESCAPE_RE, "").split(/\r?\n/u);
+  for (let i = lines.length - 1; i >= 0 && picked.length < limit; i--) {
+    const line = lines[i]!.trim().slice(0, MAX_TRIAL_METRIC_LINE_CHARS);
+    if (!line || !TRIAL_METRIC_LINE_RE.test(line) || picked.includes(line)) {
+      continue;
+    }
+    picked.push(line);
+  }
+  return picked.reverse();
+}
+
+/** Identity of a baseline measurement: same parent tree, subdir, and command. */
+export function computeBaselineReceipt(
+  treeSha: string,
+  subdir: string | undefined,
+  command: string,
+) {
+  const digest = createHash("sha256")
+    .update(`${treeSha}\0${subdir ?? ""}\0${command}`)
+    .digest("hex");
+  return `${BASELINE_RECEIPT_PREFIX}${digest.slice(0, 32)}`;
+}
+
+function formatPairRow(label: string, rec: TrialVerificationRecord) {
+  const countStr = rec.counts
+    ? ` (${rec.counts.passed} passed, ${rec.counts.failed} failed${rec.counts.skipped > 0 ? `, ${rec.counts.skipped} skipped` : ""})`
+    : "";
+  const metricLines = (rec.metrics ?? []).map((m) => `\n    ${m}`).join("");
+  return `- ${label}: ${rec.status}${countStr} · exit=${rec.exitCode ?? "unknown"} · ${rec.durationMs}ms${metricLines}`;
+}
+
+/**
+ * Baseline (unpatched parent snapshot) vs candidate rows with verbatim metric
+ * lines. No deltas are computed: units are unknown, so the model compares.
+ */
+export function formatBaselinePair(
+  baseline: TrialVerificationRecord,
+  candidate: TrialVerificationRecord,
+) {
+  return `\n[baseline vs candidate · \`${candidate.command}\`]\n${formatPairRow("baseline (unpatched parent)", baseline)}\n${formatPairRow(`candidate ${candidate.subagentId} (gen ${candidate.generation})`, candidate)}`;
+}
+
 export function formatTrialComparison(
   records: Iterable<TrialVerificationRecord>,
   command: string,
+  baseTreeSha?: string,
 ): string {
   const byCandidate = new Map<string, TrialVerificationRecord>();
   for (const rec of records) {
     if (rec.command !== command) continue;
+    if (rec.receipt.startsWith(BASELINE_RECEIPT_PREFIX)) continue;
+    // Candidates measured on a different parent state are not comparable.
+    if (baseTreeSha !== undefined && rec.baseTreeSha !== baseTreeSha) continue;
     byCandidate.set(`${rec.subagentId}#${rec.generation}`, rec);
   }
   if (byCandidate.size < 2) return "";
@@ -168,6 +248,7 @@ export function resolveVerifiedTrialForApply(
   }
   const rec = records.get(opts.expect.trim());
   if (!rec) return undefined;
+  if (rec.receipt.startsWith(BASELINE_RECEIPT_PREFIX)) return undefined;
   if (rec.status !== "passed") return undefined;
   if (!isVerificationCommand(rec.command)) return undefined;
   return rec;

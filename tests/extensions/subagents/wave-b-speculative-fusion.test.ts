@@ -16,6 +16,7 @@ import {
   sealGenerationHandoff,
 } from "../../../extensions/shared/workspace-handoff.ts";
 import {
+  captureWorkspaceSnapshotTree,
   checkoutDetachedTrialWorktree,
   cleanupEphemeralTrialWorktree,
   createSnapshotWorktree,
@@ -283,6 +284,12 @@ test("Counterfactual Trial + Optimistic CAS expect on apply: verifies merged M i
     assert.equal(prep.ok, true);
     if (!prep.ok) return;
     assert.match(prep.receipt, /^trial:[0-9a-f]{32}$/);
+    // Wave R: baseline pairing joins on this identity; the live dirty-parent snapshot
+    // must hash to the exact base tree the candidate trial merged onto.
+    const liveSnapshot = await captureWorkspaceSnapshotTree({ cwd: repo });
+    assert.equal(liveSnapshot.ok, true);
+    if (!liveSnapshot.ok) return;
+    assert.equal(liveSnapshot.treeSha, prep.baseTreeSha);
 
     // Checkout detached trial worktree, verify merged M sees BOTH parent's dirty MULTIPLIER=10 AND child's add fix, then clean up!
     const trialCheckout = await checkoutDetachedTrialWorktree({
@@ -1024,5 +1031,146 @@ test("wave J2: trial evidence restores across session branches, compares multi-c
     }),
     undefined,
     "later collection-only trial must not resurrect earlier passed record on restore",
+  );
+});
+
+test("wave R: baseline trial evidence extracts metrics verbatim, round-trips tree identity, never authorizes apply, and stays out of candidate comparisons", async () => {
+  const {
+    BASELINE_RECEIPT_PREFIX,
+    computeBaselineReceipt,
+    extractTrialMetricLines,
+    formatBaselinePair,
+    formatTrialComparison,
+    resolveVerifiedTrialForApply,
+    restoreTrialRecordsFromBranch,
+    TRIAL_EVIDENCE_ENTRY_TYPE,
+  } = await import("../../../extensions/subagents/src/trial-evidence.ts");
+
+  assert.deepEqual(
+    extractTrialMetricLines(
+      "warmup\n\u001b[32mp99_ms=9.1\u001b[0m\nglossary: 3\nMSE: 0.034\nfloss=2\nerror count 3\n",
+    ),
+    ["p99_ms=9.1", "MSE: 0.034"],
+  );
+  assert.deepEqual(
+    extractTrialMetricLines("loss=0.9\nloss=0.5\nloss=0.2\n", 2),
+    ["loss=0.5", "loss=0.2"],
+    "limit keeps the last metric lines",
+  );
+
+  const treeA = "a".repeat(40);
+  const treeB = "b".repeat(40);
+  const baselineKey = computeBaselineReceipt(treeA, undefined, "bun test");
+  assert.ok(baselineKey.startsWith(BASELINE_RECEIPT_PREFIX));
+  assert.doesNotMatch(baselineKey, /^trial:[0-9a-f]{32}$/);
+  assert.notEqual(
+    computeBaselineReceipt(treeB, undefined, "bun test"),
+    baselineKey,
+  );
+  assert.notEqual(
+    computeBaselineReceipt(treeA, "pkg", "bun test"),
+    baselineKey,
+  );
+
+  const base = {
+    command: "bun test",
+    status: "passed",
+    exitCode: 0,
+    durationMs: 100,
+    failingCases: [],
+    touchedFileCount: 1,
+    sideEffectCount: 0,
+    recordedAt: 1,
+  };
+  const records = new Map();
+  restoreTrialRecordsFromBranch(
+    [
+      {
+        type: "custom",
+        customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+        data: {
+          ...base,
+          receipt: baselineKey,
+          subagentId: "parent",
+          generation: 0,
+          touchedFileCount: 0,
+          baseTreeSha: treeA,
+          metrics: ["p99_ms=18"],
+        },
+      },
+      {
+        type: "custom",
+        customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+        data: {
+          ...base,
+          receipt: "r-cand-a",
+          subagentId: "sa-1",
+          generation: 1,
+          baseTreeSha: treeA,
+          metrics: ["p99_ms=9"],
+        },
+      },
+      {
+        type: "custom",
+        customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+        data: {
+          ...base,
+          receipt: "r-cand-b",
+          subagentId: "sa-2",
+          generation: 1,
+          baseTreeSha: treeA,
+        },
+      },
+      {
+        type: "custom",
+        customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+        data: {
+          ...base,
+          receipt: "r-cand-other-tree",
+          subagentId: "sa-3",
+          generation: 1,
+          baseTreeSha: treeB,
+        },
+      },
+      {
+        type: "custom",
+        customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+        data: {
+          ...base,
+          receipt: "r-bad-sha",
+          subagentId: "sa-4",
+          generation: 1,
+          baseTreeSha: "not-a-sha",
+        },
+      },
+    ],
+    records,
+  );
+  assert.equal(records.get(baselineKey)?.baseTreeSha, treeA);
+  assert.deepEqual(records.get("r-cand-a")?.metrics, ["p99_ms=9"]);
+  assert.equal(records.get("r-bad-sha")?.baseTreeSha, undefined);
+
+  assert.equal(
+    resolveVerifiedTrialForApply(records, {
+      dryRun: false,
+      expect: baselineKey,
+    }),
+    undefined,
+    "a passing baseline must never authorize an apply",
+  );
+
+  const compare = formatTrialComparison(records.values(), "bun test", treeA);
+  assert.match(compare, /sa-1 \(gen 1\)/);
+  assert.match(compare, /sa-2 \(gen 1\)/);
+  assert.doesNotMatch(compare, /parent \(gen 0\)/);
+  assert.doesNotMatch(compare, /sa-3|sa-4/, "other parent trees are excluded");
+
+  const pair = formatBaselinePair(
+    records.get(baselineKey)!,
+    records.get("r-cand-a")!,
+  );
+  assert.match(
+    pair,
+    /baseline \(unpatched parent\): passed · exit=0 · 100ms\n\s+p99_ms=18\n- candidate sa-1 \(gen 1\): passed · exit=0 · 100ms\n\s+p99_ms=9/,
   );
 });

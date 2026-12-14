@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -921,6 +922,119 @@ test("the complete subagent family fails closed before the first spawn", async (
     }
   } finally {
     await handlers.get("session_shutdown")?.();
+  }
+});
+
+test("wave R: id-less agent trial measures a baseline on the unpatched live parent snapshot without touching the parent", async () => {
+  const repo = await realpath(
+    await mkdtemp(path.join(tmpdir(), "openpi-baseline-trial-")),
+  );
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+  let activeTools = ["bash", "edit"];
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const tools = new Map<
+    string,
+    {
+      execute: (...args: unknown[]) => Promise<{
+        content: Array<{ type: string; text: string }>;
+        details?: unknown;
+      }>;
+    }
+  >();
+  const pi = {
+    on(event: string, handler: (...args: unknown[]) => unknown) {
+      handlers.set(event, handler);
+    },
+    events: { on() {} },
+    registerTool(tool: {
+      name: string;
+      execute: (...args: unknown[]) => Promise<{
+        content: Array<{ type: string; text: string }>;
+      }>;
+    }) {
+      tools.set(tool.name, tool);
+    },
+    getActiveTools: () => activeTools,
+    setActiveTools() {},
+    appendEntry() {},
+    registerMessageRenderer() {},
+    registerEntryRenderer() {},
+    registerCommand() {},
+  } as unknown as ExtensionAPI;
+  // No `executeTool`: exercises the direct spawn fallback.
+  const ctx = {
+    cwd: repo,
+    hasUI: false,
+    isIdle: () => true,
+    isProjectTrusted: () => false,
+    sessionManager: emptySessionManager,
+  } as unknown as ExtensionContext;
+
+  subagents(pi);
+  await handlers.get("session_start")?.({}, ctx);
+  const invoke = (params: unknown) =>
+    tools
+      .get("agent")!
+      .execute(
+        "call-agent",
+        params,
+        new AbortController().signal,
+        undefined,
+        ctx,
+      );
+
+  try {
+    await writeFile(path.join(repo, "check.sh"), "echo p99_ms=18\nexit 1\n");
+    git("init", "-q");
+    git("config", "user.email", "t@openpi.local");
+    git("config", "user.name", "Test");
+    git("add", ".");
+    git("commit", "-qm", "init");
+    // Uncommitted parent edit: the baseline must measure this, not HEAD.
+    await writeFile(path.join(repo, "check.sh"), "echo p99_ms=9\nexit 0\n");
+    const statusBefore = git("status", "--porcelain");
+
+    const result = await invoke({ op: "trial", command: "sh check.sh" });
+    const text = result.content[0]?.text ?? "";
+    assert.match(
+      text,
+      /^Baseline trial \[PASSED\] on unpatched parent snapshot/,
+    );
+    assert.match(text, /p99_ms=9/);
+    assert.doesNotMatch(text, /p99_ms=18|Apply with CAS/);
+    const details = result.details as {
+      baseline?: unknown;
+      baselineKey?: unknown;
+      verification?: { metrics?: unknown };
+    };
+    assert.equal(details.baseline, true);
+    assert.match(String(details.baselineKey), /^baseline:[0-9a-f]{32}$/);
+    assert.deepEqual(details.verification?.metrics, ["p99_ms=9"]);
+
+    assert.equal(git("status", "--porcelain"), statusBefore);
+    assert.equal(
+      git("worktree", "list", "--porcelain").match(/^worktree /gmu)?.length,
+      1,
+      "the ephemeral baseline checkout is reclaimed",
+    );
+
+    await assert.rejects(
+      invoke({ op: "trial" }),
+      /needs id \(candidate\) or command \(baseline/,
+    );
+    await assert.rejects(
+      invoke({ op: "trial", command: "sh check.sh", paths: ["x"] }),
+      /a baseline trial takes only command/,
+    );
+    activeTools = [];
+    await assert.rejects(
+      invoke({ op: "trial", command: "sh check.sh" }),
+      /requires active "bash" and workspace write/,
+    );
+  } finally {
+    await handlers.get("session_shutdown")?.();
+    await rm(repo, { recursive: true, force: true });
   }
 });
 
