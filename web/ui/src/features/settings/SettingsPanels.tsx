@@ -3,6 +3,7 @@ import { Button } from "@astryxdesign/core/Button";
 import { Switch } from "@astryxdesign/core/Switch";
 import {
   Archive,
+  Brain,
   Check,
   ChevronDown,
   ChevronRight,
@@ -22,11 +23,12 @@ import {
   Plus,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Terminal,
   Wrench,
 } from "lucide-react";
-import { useLayoutEffect, useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { WebCapabilitySnapshot } from "../../../../../extensions/shared/web-observer-registry.ts";
 import type {
@@ -323,21 +325,17 @@ export function GeneralSettingsPanel({
             {copy.chatExperienceGroup}
           </h3>
           <div className="dsh-general-card">
-            <div className="dsh-general-row">
-              <div className="dsh-general-row-copy">
-                <strong>{t("expandThinkingByDefault")}</strong>
-              </div>
-              <Switch
-                label={t("expandThinkingByDefault")}
-                isLabelHidden
-                value={setup.ui.webExpandThinking}
-                size="sm"
-                isDisabled={appearanceDisabled}
-                onChange={(expandThinking: boolean) =>
-                  void onUpdatePreferences({ expandThinking })
-                }
-              />
-            </div>
+            <SettingsToggleRow
+              id="dsh-general-group-expand-thinking"
+              icon={Brain}
+              title={t("expandThinkingByDefault")}
+              value={setup.ui.webExpandThinking}
+              disabled={appearanceDisabled}
+              loading={preferencePending}
+              onChange={(expandThinking: boolean) =>
+                void onUpdatePreferences({ expandThinking })
+              }
+            />
 
             <SettingsToggleRow
               id="dsh-general-group-suggestions"
@@ -417,6 +415,7 @@ export function GeneralSettingsPanel({
               id="dsh-general-group-footerStyle"
               htmlFor="settings-footer-style"
             >
+              <SlidersHorizontal aria-hidden="true" />
               <span className="settings-inline-copy">
                 <strong>{t("terminalFooterStyle")}</strong>
                 <small>{t("terminalFooterHint")}</small>

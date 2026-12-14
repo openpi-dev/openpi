@@ -11,7 +11,13 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: none;
+  opacity: 0.45;
   transform: translateY(-50%);
+  transition: opacity 140ms ease;
+}
+
+:root body .transcript-surface .turn-rail:is(:hover, :focus-within) {
+  opacity: 1;
 }
 
 :root body .transcript-surface .turn-rail[data-fade-top] { --rail-fade-top: 24px; }
@@ -61,7 +67,7 @@
 }
 
 :root body .transcript-surface .turn-tick[aria-current] {
-  color: var(--text);
+  color: var(--muted);
 }
 
 :root body .transcript-surface .turn-tick[aria-current] .turn-tick-mark {
@@ -150,6 +156,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  :root body .transcript-surface .turn-rail,
   :root body .transcript-surface .turn-tick-mark {
     transition: none;
   }
