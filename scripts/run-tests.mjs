@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { resolve } from "node:path";
 import { availableParallelism } from "node:os";
+import { resolve } from "node:path";
 import { discoverTestFiles } from "./discover-tests.mjs";
 import {
+  orderNodeTestsByWeight,
   partitionNodeTestsByPlatform,
   selectNodeTestShard,
 } from "./node-test-groups.mjs";
@@ -13,10 +14,11 @@ if (
   process.argv.length > 4 ||
   !["all", "node", "ui", "node-parallel", "node-serial"].includes(suite) ||
   (shardArgument !== undefined &&
-    (suite !== "node-parallel" || !shardArgument.startsWith("--shard=")))
+    ((suite !== "node-parallel" && suite !== "ui") ||
+      !shardArgument.startsWith("--shard=")))
 ) {
   throw new Error(
-    "Usage: node scripts/run-tests.mjs [all|node|ui|node-parallel [--shard=index/total]|node-serial]",
+    "Usage: node scripts/run-tests.mjs [all|node|ui [--shard=index/total]|node-parallel [--shard=index/total]|node-serial]",
   );
 }
 
@@ -36,7 +38,7 @@ const availableWorkers = availableParallelism();
 const requestedWorkers = process.env.OPENPI_TEST_WORKERS;
 const concurrency =
   requestedWorkers === undefined
-    ? Math.max(1, Math.min(4, availableWorkers - 1))
+    ? Math.max(1, Math.min(6, availableWorkers - 1))
     : Number(requestedWorkers);
 if (
   !Number.isInteger(concurrency) ||
@@ -46,6 +48,22 @@ if (
   throw new Error(
     `OPENPI_TEST_WORKERS must be an integer between 1 and ${availableWorkers}.`,
   );
+}
+
+function validateShardArgument(shard, fileCount, label) {
+  const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(shard);
+  const index = Number(match?.[1]);
+  const total = Number(match?.[2]);
+  if (
+    !Number.isSafeInteger(index) ||
+    !Number.isSafeInteger(total) ||
+    index > total ||
+    total > fileCount
+  ) {
+    throw new Error(
+      `Invalid ${label} test shard: expected index/total with no empty shards.`,
+    );
+  }
 }
 
 function runNodeTests(files, options = []) {
@@ -82,7 +100,8 @@ if (suite !== "ui") {
       );
     }
   }
-  const parallelNodeResult = runNodeTests(nodeTestGroups.parallel, [
+  const parallelFiles = orderNodeTestsByWeight(nodeTestGroups.parallel);
+  const parallelNodeResult = runNodeTests(parallelFiles, [
     `--test-concurrency=${concurrency}`,
   ]);
   if (parallelNodeResult !== 0) {
@@ -102,13 +121,20 @@ if (suite !== "ui") {
 
 if (suite.startsWith("node")) process.exit(0);
 
+const vitestArgs = ["run", `--maxWorkers=${concurrency}`];
+if (shardArgument !== undefined) {
+  const shard = shardArgument.slice("--shard=".length);
+  validateShardArgument(shard, vitestTests.length, "UI");
+  vitestArgs.push(`--shard=${shard}`);
+}
+
 // Invoke the CLI module through Node instead of the package-manager shim.
 // Windows installs expose the shim as `vitest.cmd`, which cannot be launched
 // reliably by spawnSync without a shell.
 const vitestCli = resolve("node_modules/vitest/vitest.mjs");
 const vitestResult = spawnSync(
   process.execPath,
-  [vitestCli, "run", `--maxWorkers=${concurrency}`, ...vitestTests],
+  [vitestCli, ...vitestArgs, ...vitestTests],
   {
     stdio: "inherit",
   },

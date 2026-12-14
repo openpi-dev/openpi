@@ -6,8 +6,8 @@ import {
   cleanup,
   fireEvent,
   render,
+  waitFor as rtlWaitFor,
   screen,
-  waitFor,
   within,
 } from "@testing-library/react";
 import { createElement } from "react";
@@ -26,6 +26,8 @@ import { createWebStore, webStore } from "../../web/ui/src/store/web-store.ts";
 import { installCheckVisibilityFixture } from "./check-visibility-fixture.ts";
 
 installCheckVisibilityFixture();
+const waitFor = <T>(callback: () => T | Promise<T>) =>
+  rtlWaitFor(callback, { interval: 2 });
 const original = webStore.getState();
 const sessionId = "shared-session";
 const pathA = "/workspace/a.jsonl";

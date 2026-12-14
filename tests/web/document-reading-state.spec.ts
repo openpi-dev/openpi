@@ -4,8 +4,8 @@ import {
   cleanup,
   fireEvent,
   render,
+  waitFor as rtlWaitFor,
   screen,
-  waitFor,
 } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -21,6 +21,10 @@ import { WebClient } from "../../web/ui/src/protocol/client.ts";
 import { installCheckVisibilityFixture } from "./check-visibility-fixture.ts";
 
 installCheckVisibilityFixture();
+const waitFor = <T>(
+  callback: () => T | Promise<T>,
+  options?: Parameters<typeof rtlWaitFor>[1],
+) => rtlWaitFor(callback, { interval: 2, ...options });
 const fixture = vi.hoisted(() => ({
   name: "report.pdf",
   revision: "a".repeat(64),

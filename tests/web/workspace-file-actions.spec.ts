@@ -4,8 +4,8 @@ import {
   cleanup,
   fireEvent,
   render,
+  waitFor as rtlWaitFor,
   screen,
-  waitFor,
   within,
 } from "@testing-library/react";
 import { createElement } from "react";
@@ -25,6 +25,10 @@ vi.mock("../../web/ui/src/lib/clipboard.ts", () => ({
   copyText: vi.fn().mockResolvedValue(true),
 }));
 installCheckVisibilityFixture();
+const waitFor = <T>(
+  callback: () => T | Promise<T>,
+  options?: Parameters<typeof rtlWaitFor>[1],
+) => rtlWaitFor(callback, { interval: 2, ...options });
 let entries: WorkspaceFileEntry[];
 
 beforeEach(() => {

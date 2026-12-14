@@ -214,6 +214,7 @@ it("groups pinned conversations separately from recent history and merges them w
 });
 
 it("keeps every pin, previews ten recent conversations and limits matching titles to nine without clipping message results", async () => {
+  vi.useFakeTimers();
   const matches = Array.from({ length: 12 }, (_, index) => ({
     ...response(`Message ${index}`).matches[0]!,
     messageId: `entry-${index}`,
@@ -253,7 +254,8 @@ it("keeps every pin, previews ten recent conversations and limits matching title
       "option",
     ),
   ).toHaveLength(9);
-  await screen.findByText("Message 11");
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  expect(screen.getByText("Message 11")).toBeTruthy();
   const results = within(screen.getByRole("group", { name: "Conversations" }));
   expect(
     results.getAllByRole("option", { name: /^Open conversation / }),
@@ -306,6 +308,7 @@ it.each(["click", "Enter"])(
 );
 
 it("matches titles and project names immediately and leaves them usable after a transcript failure", async () => {
+  vi.useFakeTimers();
   const search = vi
     .spyOn(WebClient.prototype, "searchTranscripts")
     .mockRejectedValue(new Error("offline"));
@@ -320,10 +323,15 @@ it("matches titles and project names immediately and leaves them usable after a 
   expect(
     screen.queryByRole("option", { name: "Open conversation Other" }),
   ).toBeNull();
-  await screen.findByRole("button", { name: "Retry search" });
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  expect(screen.getByRole("button", { name: "Retry search" })).toBeTruthy();
   onOpenSession.mockResolvedValueOnce(false);
-  fireEvent.click(result);
-  await screen.findByText("Could not open this conversation. Try again.");
+  await act(async () => {
+    fireEvent.click(result);
+  });
+  expect(
+    screen.getByText("Could not open this conversation. Try again."),
+  ).toBeTruthy();
   expect(screen.getByRole("button", { name: "Retry search" })).not.toBeNull();
   expect(onClose).not.toHaveBeenCalled();
   fireEvent.change(screen.getByRole("searchbox"), {
@@ -335,13 +343,16 @@ it("matches titles and project names immediately and leaves them usable after a 
   expect(
     screen.queryByText("Could not open this conversation. Try again."),
   ).toBeNull();
-  fireEvent.click(
-    screen.getByRole("option", { name: "Open conversation Build notes" }),
-  );
-  await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+  await act(async () => {
+    fireEvent.click(
+      screen.getByRole("option", { name: "Open conversation Build notes" }),
+    );
+  });
+  expect(onClose).toHaveBeenCalledOnce();
 });
 
 it("keeps typing focus while selecting, scrolling and opening a native message with the keyboard", async () => {
+  vi.useFakeTimers();
   vi.spyOn(WebClient.prototype, "searchTranscripts").mockResolvedValue(
     response("needle in message"),
   );
@@ -352,7 +363,8 @@ it("keeps typing focus while selecting, scrolling and opening a native message w
   const local = screen.getByRole("option", {
     name: "Open conversation Needle notes",
   });
-  const message = await screen.findByRole("option", {
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  const message = screen.getByRole("option", {
     name: "Open message from assistant in UI notes",
   });
   const scroll = vi.fn();
@@ -499,18 +511,22 @@ it("cancels a pending conversation open when the query changes and ignores its l
   ).toBe(false);
   await act(async () => resolve(true));
   expect(onClose).not.toHaveBeenCalled();
-  fireEvent.click(
-    screen.getByRole("option", { name: "Open conversation Second" }),
-  );
-  await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+  await act(async () => {
+    fireEvent.click(
+      screen.getByRole("option", { name: "Open conversation Second" }),
+    );
+  });
+  expect(onClose).toHaveBeenCalledOnce();
 });
 
 it("opens the exact native message and renders snippets as text", async () => {
+  vi.useFakeTimers();
   const search = vi
     .spyOn(WebClient.prototype, "searchTranscripts")
     .mockResolvedValue(response('<img src=x onerror="alert(1)"> needle'));
   const { onClose, onOpenMessage } = mount();
-  const result = await screen.findByRole("option", {
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  const result = screen.getByRole("option", {
     name: "Open message from assistant in UI notes",
   });
   expect(search).toHaveBeenCalledWith(
@@ -524,8 +540,10 @@ it("opens the exact native message and renders snippets as text", async () => {
   fireEvent.keyDown(screen.getByRole("searchbox"), { key: "ArrowDown" });
   expect(document.activeElement).toBe(screen.getByRole("searchbox"));
   expect(screen.getByRole("option", { selected: true })).toBe(result);
-  fireEvent.click(result);
-  await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+  await act(async () => {
+    fireEvent.click(result);
+  });
+  expect(onClose).toHaveBeenCalledOnce();
   expect(onOpenMessage).toHaveBeenCalledExactlyOnceWith(
     {
       sessionId: "id-a",
@@ -537,6 +555,7 @@ it("opens the exact native message and renders snippets as text", async () => {
 });
 
 it("ignores stale search replies and searches the archive scope explicitly", async () => {
+  vi.useFakeTimers();
   let resolve!: (value: WebTranscriptSearchResponse) => void;
   const old = new Promise<WebTranscriptSearchResponse>((done) => {
     resolve = done;
@@ -546,10 +565,12 @@ it("ignores stale search replies and searches the archive scope explicitly", asy
     .mockReturnValueOnce(old)
     .mockResolvedValue(response("new result", true));
   const { node, view } = mount("old");
-  await waitFor(() => expect(search).toHaveBeenCalledOnce());
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  expect(search).toHaveBeenCalledOnce();
   const firstSignal = search.mock.calls[0]![1]!.signal!;
   fireEvent.change(screen.getByRole("searchbox"), { target: { value: "new" } });
-  await screen.findByText("new result");
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  expect(screen.getByText("new result")).toBeTruthy();
   await act(async () => resolve(response("stale result")));
   expect(firstSignal.aborted).toBe(true);
   expect(screen.queryByText("stale result")).toBeNull();
@@ -561,32 +582,39 @@ it("ignores stale search replies and searches the archive scope explicitly", asy
   view.rerender(
     node(true, { initialQuery: "new", initialIncludeArchived: true }),
   );
-  await waitFor(() =>
-    expect(search).toHaveBeenLastCalledWith(
-      "new",
-      expect.objectContaining({ includeArchived: true }),
-    ),
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  expect(search).toHaveBeenLastCalledWith(
+    "new",
+    expect.objectContaining({ includeArchived: true }),
   );
 });
 
 it("keeps the search open when a message moved, and offers retry after search failure", async () => {
+  vi.useFakeTimers();
   vi.spyOn(WebClient.prototype, "searchTranscripts")
     .mockRejectedValueOnce(new Error("offline"))
     .mockResolvedValue(response("needle"));
   const { onClose, onOpenMessage } = mount();
-  fireEvent.click(await screen.findByRole("button", { name: "Retry search" }));
-  const result = await screen.findByRole("option", {
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  fireEvent.click(screen.getByRole("button", { name: "Retry search" }));
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  const result = screen.getByRole("option", {
     name: "Open message from assistant in UI notes",
   });
   onOpenMessage.mockResolvedValue(false);
-  fireEvent.click(result);
-  await screen.findByText(
-    "This message could not be opened. It may have moved or belong to another branch.",
-  );
+  await act(async () => {
+    fireEvent.click(result);
+  });
+  expect(
+    screen.getByText(
+      "This message could not be opened. It may have moved or belong to another branch.",
+    ),
+  ).toBeTruthy();
   expect(onClose).not.toHaveBeenCalled();
 });
 
 it("cancels an old message opening when the query changes and preserves the newer opening", async () => {
+  vi.useFakeTimers();
   vi.spyOn(WebClient.prototype, "searchTranscripts").mockImplementation(
     async (query) => {
       const result = response(`${query} result`);
@@ -608,8 +636,9 @@ it("cancels an old message opening when the query changes and preserves the newe
         resolveSecond = resolve;
       }),
     );
+  await act(() => vi.advanceTimersByTimeAsync(250));
   fireEvent.click(
-    await screen.findByRole("option", {
+    screen.getByRole("option", {
       name: "Open message from assistant in UI notes",
     }),
   );
@@ -617,7 +646,8 @@ it("cancels an old message opening when the query changes and preserves the newe
   expect(firstSignal.aborted).toBe(false);
   fireEvent.change(screen.getByRole("searchbox"), { target: { value: "B" } });
   expect(firstSignal.aborted).toBe(true);
-  await screen.findByText("B result");
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  expect(screen.getByText("B result")).toBeTruthy();
   const second = screen.getByRole<HTMLButtonElement>("option", {
     name: "Open message from assistant in UI notes",
   });
@@ -634,6 +664,7 @@ it("cancels an old message opening when the query changes and preserves the newe
 });
 
 it("cancels opening when the archive scope changes and ignores an obsolete failure", async () => {
+  vi.useFakeTimers();
   vi.spyOn(WebClient.prototype, "searchTranscripts").mockResolvedValue(
     response("needle"),
   );
@@ -644,8 +675,9 @@ it("cancels opening when the archive scope changes and ignores an obsolete failu
       reject = rejectPromise;
     }),
   );
+  await act(() => vi.advanceTimersByTimeAsync(250));
   fireEvent.click(
-    await screen.findByRole("option", {
+    screen.getByRole("option", {
       name: "Open message from assistant in UI notes",
     }),
   );
@@ -653,13 +685,12 @@ it("cancels opening when the archive scope changes and ignores an obsolete failu
   view.rerender(node(true, { initialIncludeArchived: true }));
   expect(signal.aborted).toBe(true);
   await act(async () => reject(new Error("Old window failed")));
-  await waitFor(() =>
-    expect(
-      screen.getByRole<HTMLButtonElement>("option", {
-        name: "Open message from assistant in UI notes",
-      }).disabled,
-    ).toBe(false),
-  );
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  expect(
+    screen.getByRole<HTMLButtonElement>("option", {
+      name: "Open message from assistant in UI notes",
+    }).disabled,
+  ).toBe(false);
   expect(screen.queryByRole("alert")).toBeNull();
   expect(onClose).not.toHaveBeenCalled();
 });
@@ -667,6 +698,7 @@ it("cancels opening when the archive scope changes and ignores an obsolete failu
 it.each(["close", "unmount"])(
   "aborts a pending native message read on dialog %s",
   async (action) => {
+    vi.useFakeTimers();
     vi.spyOn(WebClient.prototype, "searchTranscripts").mockResolvedValue(
       response("needle"),
     );
@@ -677,8 +709,9 @@ it.each(["close", "unmount"])(
         resolve = done;
       }),
     );
+    await act(() => vi.advanceTimersByTimeAsync(250));
     fireEvent.click(
-      await screen.findByRole("option", {
+      screen.getByRole("option", {
         name: "Open message from assistant in UI notes",
       }),
     );

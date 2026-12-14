@@ -5,8 +5,8 @@ import {
   cleanup,
   fireEvent,
   render,
+  waitFor as rtlWaitFor,
   screen,
-  waitFor,
   within,
 } from "@testing-library/react";
 import { createElement } from "react";
@@ -24,15 +24,18 @@ import type {
   WebSessionSummary,
   WebSnapshot,
 } from "../../web/protocol/types.ts";
-import { SessionSidebar } from "../../web/ui/src/features/sessions/SessionSidebar.tsx";
-import { i18n } from "../../web/ui/src/i18n.ts";
-import { buildWorkspaceTree } from "../../web/ui/src/features/sessions/workspace-tree.ts";
 import { ArchiveNotifications } from "../../web/ui/src/features/sessions/ArchiveNotifications.tsx";
+import { SessionSidebar } from "../../web/ui/src/features/sessions/SessionSidebar.tsx";
+import { buildWorkspaceTree } from "../../web/ui/src/features/sessions/workspace-tree.ts";
+import { i18n } from "../../web/ui/src/i18n.ts";
 import { WebApiError, WebClient } from "../../web/ui/src/protocol/client.ts";
 import { createWebStore } from "../../web/ui/src/store/web-store.ts";
 
+const waitFor = <T>(callback: () => T | Promise<T>) =>
+  rtlWaitFor(callback, { interval: 2 });
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -330,11 +333,13 @@ it("offers an empty pin drop area during a project drag and suppresses the trail
     name: i18n.t("pinnedConversations"),
   });
   expect(within(pinned).getByText(i18n.t("sidebarDropPin"))).toBeTruthy();
+  vi.useFakeTimers();
   dragPointer(pinned, "dragover");
   dragPointer(pinned, "drop");
   // Longer than the old 250ms suppression window. A trailing click still must
   // not toggle the workspace after a slow post-drop render.
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  vi.useRealTimers();
   await waitFor(() =>
     expect(pin).toHaveBeenCalledWith(
       { kind: "workspace", path: "/project-1" },
@@ -1749,10 +1754,12 @@ it("scopes an empty search result to loaded history when sessions are omitted", 
     session("/repos/long-example/one.jsonl", "/repos/long-example", "First"),
   ]);
   data.truncation.sessionsOmitted = 12;
+  vi.useFakeTimers();
   mount(data, { query: "missing", searchOpen: true });
-
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  vi.useRealTimers();
   expect(
-    await screen.findByText("No matching conversations in the loaded history"),
+    screen.getByText("No matching conversations in the loaded history"),
   ).toBeTruthy();
   expect(screen.queryByText("No matching conversations")).toBeNull();
   expect(remote).toHaveBeenCalledOnce();

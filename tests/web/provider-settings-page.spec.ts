@@ -4,8 +4,8 @@ import {
   cleanup,
   fireEvent,
   render,
+  waitFor as rtlWaitFor,
   screen,
-  waitFor,
   within,
 } from "@testing-library/react";
 import { createElement } from "react";
@@ -16,13 +16,18 @@ import type {
   WebSettingsCatalog,
 } from "../../web/protocol/types.ts";
 import { AppearanceSettingsPanel } from "../../web/ui/src/features/settings/AppearanceSettingsPanel.tsx";
+import { FontSettingsGroup } from "../../web/ui/src/features/settings/FontSettingsGroup.tsx";
 import {
   PluginManagerPage,
   type PluginManagerTab,
 } from "../../web/ui/src/features/settings/PluginManagerPage.tsx";
-import { FontSettingsGroup } from "../../web/ui/src/features/settings/FontSettingsGroup.tsx";
 import { ProviderSettingsPage } from "../../web/ui/src/features/settings/ProviderSettingsPage.tsx";
 import { i18n } from "../../web/ui/src/i18n.ts";
+
+const waitFor = <T>(
+  callback: () => T | Promise<T>,
+  options?: Parameters<typeof rtlWaitFor>[1],
+) => rtlWaitFor(callback, { interval: 2, ...options });
 
 beforeAll(() => {
   Object.defineProperty(window, "matchMedia", {

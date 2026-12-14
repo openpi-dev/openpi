@@ -300,7 +300,9 @@ export function encodeCompleteJson(
 
 export function truncateUtf8(value: string, maxBytes: number) {
   if (maxBytes <= 0) return "";
-  if (byteLength(value) <= maxBytes) return value;
+  if (value.length * 3 <= maxBytes || byteLength(value) <= maxBytes) {
+    return value;
+  }
   const buffer = Buffer.from(value, "utf8");
   let end = Math.min(maxBytes, buffer.length);
   while (end > 0 && (buffer[end] & 0xc0) === 0x80) end--;

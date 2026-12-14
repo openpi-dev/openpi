@@ -20,8 +20,8 @@
 
 import { createHash } from "node:crypto";
 import {
-  decodeDelegationReplayOrigin,
   type DelegationReplayOrigin,
+  decodeDelegationReplayOrigin,
 } from "../shared/delegation-completion.ts";
 
 /** Cap on the whole journal artifact; oldest entries are dropped first. */
@@ -71,6 +71,51 @@ function encodeJournalEntry(entry: JournalEntry): EncodedJournalEntry {
   // JSON.stringify on an array serializes an undefined element as null. The
   // public type only permits objects, but retaining that fallback keeps this
   // helper's behavior total if a malformed caller reaches it at runtime.
+  if (
+    entry &&
+    typeof entry === "object" &&
+    !Array.isArray(entry) &&
+    typeof (entry as { toJSON?: unknown }).toJSON !== "function"
+  ) {
+    const record = entry as unknown as Record<string, unknown>;
+    const keys = Object.keys(record);
+    const lines: string[] = [];
+    for (let index = 0; index < keys.length; index++) {
+      const key = keys[index]!;
+      const value = record[key];
+      if (
+        value === undefined ||
+        typeof value === "function" ||
+        typeof value === "symbol"
+      ) {
+        continue;
+      }
+      const keyJson = JSON.stringify(key);
+      if (
+        value === null ||
+        typeof value === "string" ||
+        typeof value === "number" ||
+        typeof value === "boolean"
+      ) {
+        // Primitive JSON values never contain literal newlines, so skip
+        // scanning large strings (e.g. 64 KiB outputs) with replaceAll.
+        lines.push(`      ${keyJson}: ${JSON.stringify(value)}`);
+      } else {
+        const serialized = JSON.stringify(value, null, 2);
+        if (serialized === undefined) continue;
+        lines.push(
+          `      ${keyJson}: ${serialized.replaceAll("\n", "\n      ")}`,
+        );
+      }
+    }
+    const indented =
+      lines.length === 0 ? "    {}" : `    {\n${lines.join(",\n")}\n    }`;
+    return {
+      entry,
+      json: indented,
+      bytes: Buffer.byteLength(indented, "utf8"),
+    };
+  }
   const json = JSON.stringify(entry, null, 2) ?? "null";
   const indented = `    ${json.replaceAll("\n", "\n    ")}`;
   return {

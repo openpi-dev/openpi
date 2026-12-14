@@ -216,6 +216,9 @@ export function ProviderSettingsPage({
   const searchInput = useRef<HTMLInputElement>(null);
   const searchTrigger = useRef<HTMLButtonElement>(null);
   const initialSectionRef = useRef(section);
+  const [generalVisited, setGeneralVisited] = useState(
+    () => normalizeModalSection(entry) === "general",
+  );
   const [modelsVisited, setModelsVisited] = useState(
     entry === "credentials" || entry === "models",
   );
@@ -303,7 +306,10 @@ export function ProviderSettingsPage({
     if (saving) return;
     setSection(next);
     if (searching) setSearch("");
-    if (next === "general" && group) setReveal({ group });
+    if (next === "general") {
+      setGeneralVisited(true);
+      if (group) setReveal({ group });
+    }
     if (next === "models") setModelsVisited(true);
     setSetupError(null);
   };
@@ -517,26 +523,28 @@ export function ProviderSettingsPage({
               role="tabpanel"
               hidden={section !== "general"}
             >
-              <GeneralSettingsPanel
-                reveal={reveal}
-                catalog={catalog}
-                error={catalogError}
-                currentModel={currentModel}
-                thinkingLevel={thinkingLevel}
-                cwd={cwd}
-                theme={theme}
-                workspaces={workspaces}
-                onRestoreSession={onRestoreSession}
-                setupPending={setupPending || setupBusy}
-                preferencePending={preferencePending || !catalog}
-                setupBusy={setupBusy}
-                setupBlockedReason={setupBlockedReason}
-                setupBlocked={planBlocked || planSelectionPending}
-                onConfigure={configureOpenPi}
-                onUpdatePreferences={updateWebPreferences}
-                onOpenRuntimeStatus={() => navigate({ kind: "runtime" })}
-                onRefresh={refresh}
-              />
+              {generalVisited && (
+                <GeneralSettingsPanel
+                  reveal={reveal}
+                  catalog={catalog}
+                  error={catalogError}
+                  currentModel={currentModel}
+                  thinkingLevel={thinkingLevel}
+                  cwd={cwd}
+                  theme={theme}
+                  workspaces={workspaces}
+                  onRestoreSession={onRestoreSession}
+                  setupPending={setupPending || setupBusy}
+                  preferencePending={preferencePending || !catalog}
+                  setupBusy={setupBusy}
+                  setupBlockedReason={setupBlockedReason}
+                  setupBlocked={planBlocked || planSelectionPending}
+                  onConfigure={configureOpenPi}
+                  onUpdatePreferences={updateWebPreferences}
+                  onOpenRuntimeStatus={() => navigate({ kind: "runtime" })}
+                  onRefresh={refresh}
+                />
+              )}
             </div>
 
             <section

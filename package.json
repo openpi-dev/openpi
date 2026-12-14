@@ -129,7 +129,7 @@
   },
   "scripts": {
     "prepublishOnly": "bun run check && bun run test",
-    "check": "bun run check:config-contract && bun run check:docs-contract && bun run check:discipline && bun run check:web && bun run format:check && bun run lint && bun run typecheck",
+    "check": "node scripts/check-all.mjs",
     "check:config-contract": "node scripts/check-config-contract.mjs",
     "check:discipline": "node scripts/check-discipline-ledger.mjs",
     "prepare": "node scripts/prepare-effect-tsgo.mjs",
@@ -149,6 +149,7 @@
     "test": "node scripts/run-tests.mjs",
     "test:node": "node scripts/run-tests.mjs node",
     "test:ui": "node scripts/run-tests.mjs ui",
+    "test:affected": "node scripts/test-affected.mjs",
     "provenance": "node scripts/provenance.mjs",
     "check:docs-contract": "node scripts/check-docs-contract.mjs"
   },
