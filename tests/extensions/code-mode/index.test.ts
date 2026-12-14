@@ -16,6 +16,9 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { createCodeModeExtension } from "../../../extensions/code-mode/index.ts";
+import planMode from "../../../extensions/plan-mode/index.ts";
+import askUser from "../../../extensions/ask-user/index.ts";
+import setup from "../../../extensions/setup/index.ts";
 import { createPiBuiltinExtensionFactories } from "../../../extensions/shared/pi-builtin-extensions.ts";
 import { applySetupConfiguration } from "../../../extensions/shared/setup-apply.ts";
 import { DEFAULT_SETUP_CONFIG } from "../../../extensions/shared/setup-config.ts";
@@ -240,4 +243,93 @@ test("Code Mode keeps inherited child tool restrictions at the native execution 
   await assert.rejects(readFile(join(h.cwd, "forbidden.txt")), {
     code: "ENOENT",
   });
+});
+
+test("wave V.1: Plan Mode suspends codemode to avoid native only-mode deadlock, restores on exit, and control tools declare model-only exposure", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "openpi-code-mode-plan-"));
+  const agentDir = join(cwd, "agent");
+  await mkdir(agentDir);
+  await writeFile(
+    join(agentDir, "settings.json"),
+    JSON.stringify({
+      retry: { enabled: false },
+      compaction: { enabled: false },
+    }),
+  );
+  const settingsManager = SettingsManager.create(cwd, agentDir, {
+    projectTrusted: false,
+  });
+  let config = { ...DEFAULT_SETUP_CONFIG, codeMode: { enabled: true } };
+  const events = createEventBus();
+  const loader = new DefaultResourceLoader({
+    cwd,
+    agentDir,
+    settingsManager,
+    eventBus: events,
+    extensionFactories: [
+      ...createPiBuiltinExtensionFactories(),
+      createCodeModeExtension(() => config),
+      planMode,
+      askUser,
+      setup,
+    ],
+  });
+  await loader.reload();
+  const modelRuntime = await ModelRuntime.create({
+    authPath: join(agentDir, "auth.json"),
+    modelsPath: null,
+    refreshOnCreate: false,
+  });
+  const { session } = await createAgentSession({
+    cwd,
+    agentDir,
+    settingsManager,
+    resourceLoader: loader,
+    sessionManager: SessionManager.inMemory(cwd),
+    modelRuntime,
+  });
+  t.after(async () => {
+    await shutdownAndDisposeChildSession(session);
+    await rm(cwd, { recursive: true, force: true });
+  });
+  await session.bindExtensions({ mode: "print" });
+
+  // Control/termination tools declare model-only exposure so codemode scripts cannot batch them.
+  const allTools = new Map(
+    session.getAllTools().map((tool) => [tool.name, tool]),
+  );
+  for (const name of [
+    "plan_ready",
+    "ask_user",
+    "human_handoff",
+    "configure_my_pi_setup",
+  ]) {
+    assert.equal(
+      allTools.get(name)?.exposure,
+      "model-only",
+      `${name} should declare model-only exposure`,
+    );
+  }
+
+  assert.equal(session.getActiveToolNames().includes("codemode"), true);
+
+  // Entering Plan Mode suspends codemode; setup updates during planning do not re-activate it.
+  await session.prompt("/plan");
+  assert.equal(session.getActiveToolNames().includes("codemode"), false);
+  assert.equal(session.getActiveToolNames().includes("plan_ready"), true);
+  config = { ...DEFAULT_SETUP_CONFIG, codeMode: { enabled: true } };
+  await applySetupConfiguration({ events });
+  assert.equal(session.getActiveToolNames().includes("codemode"), false);
+
+  // Exiting Plan Mode restores codemode cleanly.
+  await session.prompt("/plan off");
+  assert.equal(session.getActiveToolNames().includes("codemode"), true);
+
+  // Opting out during Plan Mode is honored upon exit.
+  await session.prompt("/plan");
+  assert.equal(session.getActiveToolNames().includes("codemode"), false);
+  config = { ...DEFAULT_SETUP_CONFIG, codeMode: { enabled: false } };
+  await applySetupConfiguration({ events });
+  await session.prompt("/plan off");
+  assert.equal(session.getActiveToolNames().includes("codemode"), false);
 });

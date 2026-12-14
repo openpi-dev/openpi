@@ -165,16 +165,18 @@ import {
 import {
   computeBaselineReceipt,
   evaluateTrialOutcome,
+  evictOldestTrialReceipts,
   extractTrialMetricLines,
   formatBaselinePair,
   formatTrialComparison,
   MAX_TRIAL_RECORDS,
+  resolveTrialApplyBlocker,
   resolveVerifiedTrialForApply,
   restoreTrialRecordsFromBranch,
   TRIAL_EVIDENCE_ENTRY_TYPE,
   summarizeTrialSideEffects,
   type TrialVerificationRecord,
-  trialCreditBlocker,
+  trialMeasurementKey,
 } from "./src/trial-evidence.ts";
 import {
   buildRoleDirectory,
@@ -1188,13 +1190,14 @@ export default function (
 
   const recordTrialVerification = (record: TrialVerificationRecord) => {
     if (!record.receipt || !record.command) return;
-    trialRecordByReceipt.delete(record.receipt);
-    trialRecordByReceipt.set(record.receipt, record);
-    while (trialRecordByReceipt.size > MAX_TRIAL_RECORDS) {
-      const oldest = trialRecordByReceipt.keys().next().value;
-      if (!oldest) break;
-      trialRecordByReceipt.delete(oldest);
-    }
+    const key = trialMeasurementKey(
+      record.receipt,
+      record.command,
+      record.subdir,
+    );
+    trialRecordByReceipt.delete(key);
+    trialRecordByReceipt.set(key, record);
+    evictOldestTrialReceipts(trialRecordByReceipt, MAX_TRIAL_RECORDS);
     try {
       pi.appendEntry(TRIAL_EVIDENCE_ENTRY_TYPE, record);
     } catch {
@@ -2211,6 +2214,7 @@ export default function (
             sideEffectCount: run.sideEffects.length,
             recordedAt: Date.now(),
             baseTreeSha: snap.treeSha,
+            ...(snap.subdir ? { subdir: snap.subdir } : {}),
             metrics,
           });
           const metricSection =
@@ -2342,11 +2346,17 @@ export default function (
             : {}),
           recordedAt: Date.now(),
           baseTreeSha: prep.baseTreeSha,
+          ...(prep.subdir ? { subdir: prep.subdir } : {}),
           metrics,
         };
         recordTrialVerification(trialRecord);
+        const baselineKey = computeBaselineReceipt(
+          prep.baseTreeSha,
+          prep.subdir,
+          trimmedCmd,
+        );
         const baseline = trialRecordByReceipt.get(
-          computeBaselineReceipt(prep.baseTreeSha, prep.subdir, trimmedCmd),
+          trialMeasurementKey(baselineKey, trimmedCmd, prep.subdir),
         );
         const baselineSection = baseline
           ? formatBaselinePair(baseline, trialRecord)
@@ -2355,6 +2365,7 @@ export default function (
           trialRecordByReceipt.values(),
           trimmedCmd,
           prep.baseTreeSha,
+          prep.subdir ?? "",
         );
         const applyHint =
           verificationStatus === "passed"
@@ -2550,13 +2561,12 @@ export default function (
         const casCountNote = verifiedTrialRecord?.counts
           ? `, ${verifiedTrialRecord.counts.passed} passed/${verifiedTrialRecord.counts.failed} failed`
           : "";
-        const expectedTrial =
-          !verifiedTrialRecord && !applied.dryRun && params.expect
-            ? trialRecordByReceipt.get(params.expect.trim())
-            : undefined;
         const withheldReason =
-          expectedTrial?.status === "passed"
-            ? trialCreditBlocker(expectedTrial)
+          !verifiedTrialRecord && !applied.dryRun && params.expect
+            ? resolveTrialApplyBlocker(
+                trialRecordByReceipt,
+                params.expect.trim(),
+              )
             : undefined;
         const casNote = verifiedTrialCommand
           ? ` (CAS-verified in trial via \`${verifiedTrialCommand}\`${casCountNote}, ${verifiedTrialRecord!.durationMs}ms)`

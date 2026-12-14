@@ -427,11 +427,26 @@ export default function modelInfo(pi: ExtensionAPI) {
     ) {
       return;
     }
+    const activeTools = pi.getActiveTools();
+    const piCodemodeMode =
+      typeof pi.getSettings === "function"
+        ? (pi.getSettings() as { codemode?: { mode?: unknown } } | undefined)
+            ?.codemode?.mode
+        : undefined;
+    const codemodePresentation = activeTools.includes("codemode")
+      ? piCodemodeMode === "only"
+        ? "codemode:only"
+        : "codemode:on"
+      : undefined;
     cacheIdentity = {
       provider: ctx.model?.provider ?? "",
       modelId: ctx.model?.id ?? "no-model",
       thinking: ctx.model?.reasoning ? pi.getThinkingLevel() : "off",
-      toolSurfaceFingerprint: fingerprintCacheSurface(pi.getActiveTools()),
+      toolSurfaceFingerprint: fingerprintCacheSurface(
+        codemodePresentation
+          ? [...activeTools, codemodePresentation]
+          : activeTools,
+      ),
       systemPromptFingerprint: fingerprintCacheSurface(ctx.getSystemPrompt()),
     };
   });
@@ -1106,8 +1121,8 @@ export default function modelInfo(pi: ExtensionAPI) {
               ?.codemode?.mode
           : undefined;
       const isCodemodeOnly =
-        piCodemodeMode === "only" ||
-        (!activeTools.includes("read") && activeTools.includes("codemode"));
+        activeTools.includes("codemode") &&
+        (piCodemodeMode === "only" || !activeTools.includes("read"));
       const canUseAgentTool =
         !isBoundChildSessionManager(ctx.sessionManager) &&
         activeTools.includes("agent");

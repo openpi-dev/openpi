@@ -212,17 +212,45 @@ export function planToolCallDecision(
 
 export default function planMode(pi: ExtensionAPI) {
   let planning = false;
+  let suspendedCodeMode = false;
   let unregisterControl: (() => void) | undefined;
   let readyPlan: string | undefined;
   let pendingImplementationApproval:
     | { revision: string | null; prompt: string; beforeAgentStart: boolean }
     | undefined;
-  const syncPlanTool = () =>
+  const syncPlanTool = () => {
     patchOwnedTools(pi, "plan", {
       ...(planning
         ? { enable: OPENPI_TOOL_SURFACE.plan.boundary }
         : { disable: OPENPI_TOOL_SURFACE.plan.boundary }),
     });
+    if (
+      typeof pi.getActiveTools !== "function" ||
+      typeof pi.setActiveTools !== "function"
+    ) {
+      return;
+    }
+    const active = pi.getActiveTools();
+    if (planning) {
+      // Pi's native `codemode.mode: "only"` hides direct tool declarations while
+      // plan mode's fail-closed allowlist blocks `codemode`. Suspend `codemode`
+      // for the planning boundary so read-only tools stay directly usable.
+      if (active.includes("codemode")) {
+        suspendedCodeMode = true;
+        pi.setActiveTools(active.filter((name) => name !== "codemode"));
+      }
+      return;
+    }
+    if (suspendedCodeMode) {
+      suspendedCodeMode = false;
+      const hasCodeMode =
+        typeof pi.getAllTools !== "function" ||
+        pi.getAllTools().some((tool) => tool.name === "codemode");
+      if (hasCodeMode && !active.includes("codemode")) {
+        pi.setActiveTools([...active, "codemode"]);
+      }
+    }
+  };
 
   /**
    * Publish the stance and reflect it in the footer. Every place `planning`
@@ -377,6 +405,7 @@ export default function planMode(pi: ExtensionAPI) {
   pi.registerTool({
     name: "plan_ready",
     label: "Plan Ready",
+    exposure: "model-only",
     description:
       "Finish an active Plan Mode workflow with the complete implementation-ready Markdown plan. Call it alone as the final action only after research and material user decisions are complete.",
     promptSnippet:

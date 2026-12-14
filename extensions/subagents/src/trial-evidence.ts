@@ -55,14 +55,49 @@ export interface TrialVerificationRecord {
   readonly recordedAt: number;
   /** Parent snapshot tree the trial (candidate or baseline) was measured on. */
   readonly baseTreeSha?: string;
+  /** Execution subdirectory inside the trial worktree, if any. */
+  readonly subdir?: string;
   /** Last metric lines from the trial output, verbatim. */
   readonly metrics?: readonly string[];
+}
+
+/**
+ * Unique lookup key for one command measurement on a frozen trial tree.
+ * Separating measurement identity from `receipt` (the CAS apply patch identity)
+ * prevents a later passing command on the same candidate from erasing an earlier
+ * failing verification command.
+ */
+export function trialMeasurementKey(
+  receipt: string,
+  command: string,
+  subdir?: string,
+) {
+  return `${receipt}\0${subdir ?? ""}\0${command}`;
 }
 
 export interface SessionBranchEntryLike {
   readonly type?: string;
   readonly customType?: string;
   readonly data?: unknown;
+}
+
+/**
+ * Evicts complete receipt groups when measurement count exceeds `limit` so
+ * cache pressure can never drop only an earlier failing command while leaving
+ * a later passing sibling behind.
+ */
+export function evictOldestTrialReceipts(
+  target: Map<string, TrialVerificationRecord>,
+  limit = MAX_TRIAL_RECORDS,
+) {
+  while (target.size > limit) {
+    const oldest = target.values().next().value;
+    if (!oldest) break;
+    const evictReceipt = oldest.receipt;
+    for (const [key, rec] of [...target.entries()]) {
+      if (rec.receipt === evictReceipt) target.delete(key);
+    }
+  }
 }
 
 export function restoreTrialRecordsFromBranch(
@@ -111,8 +146,13 @@ export function restoreTrialRecordsFromBranch(
             skipped: rawCounts.skipped,
           }
         : undefined;
-    target.delete(d.receipt);
-    target.set(d.receipt, {
+    const subdir =
+      typeof d.subdir === "string" && d.subdir.length > 0
+        ? d.subdir
+        : undefined;
+    const key = trialMeasurementKey(d.receipt, d.command, subdir);
+    target.delete(key);
+    target.set(key, {
       receipt: d.receipt,
       subagentId: d.subagentId,
       generation: d.generation,
@@ -156,6 +196,7 @@ export function restoreTrialRecordsFromBranch(
       ...(typeof d.baseTreeSha === "string" && TREE_SHA_RE.test(d.baseTreeSha)
         ? { baseTreeSha: d.baseTreeSha }
         : {}),
+      ...(subdir !== undefined ? { subdir } : {}),
       ...(Array.isArray(d.metrics)
         ? {
             metrics: d.metrics
@@ -165,11 +206,7 @@ export function restoreTrialRecordsFromBranch(
         : {}),
     });
   }
-  while (target.size > MAX_TRIAL_RECORDS) {
-    const oldest = target.keys().next().value;
-    if (!oldest) break;
-    target.delete(oldest);
-  }
+  evictOldestTrialReceipts(target, MAX_TRIAL_RECORDS);
 }
 
 /** Last distinct metric lines of a trial output (ANSI-stripped, trimmed, capped). */
@@ -229,17 +266,32 @@ export function formatTrialComparison(
   records: Iterable<TrialVerificationRecord>,
   command: string,
   baseTreeSha?: string,
+  subdir?: string,
 ): string {
   const byCandidate = new Map<string, TrialVerificationRecord>();
   for (const rec of records) {
     if (rec.command !== command) continue;
     if (rec.receipt.startsWith(BASELINE_RECEIPT_PREFIX)) continue;
-    // Candidates measured on a different parent state are not comparable.
+    // Candidates measured on a different parent state or subdir are not comparable.
     if (baseTreeSha !== undefined && rec.baseTreeSha !== baseTreeSha) continue;
-    byCandidate.set(`${rec.subagentId}#${rec.generation}`, rec);
+    if (subdir !== undefined && (rec.subdir ?? "") !== subdir) continue;
+    // Key by receipt so distinct path/hunk selections of the same generation
+    // do not collapse into one row.
+    byCandidate.set(rec.receipt, rec);
   }
   if (byCandidate.size < 2) return "";
-  const rows = [...byCandidate.values()].slice(-4).map((rec) => {
+  const selected = [...byCandidate.values()].slice(-4);
+  const countByGen = new Map<string, number>();
+  for (const rec of selected) {
+    const genKey = `${rec.subagentId}#${rec.generation}`;
+    countByGen.set(genKey, (countByGen.get(genKey) ?? 0) + 1);
+  }
+  const rows = selected.map((rec) => {
+    const genKey = `${rec.subagentId}#${rec.generation}`;
+    const receiptTag =
+      (countByGen.get(genKey) ?? 0) > 1
+        ? ` [${rec.receipt.replace(/^trial:/u, "").slice(0, 6)}]`
+        : "";
     const countStr = rec.counts
       ? ` (${rec.counts.passed} passed, ${rec.counts.failed} failed${rec.counts.skipped > 0 ? `, ${rec.counts.skipped} skipped` : ""})`
       : "";
@@ -249,7 +301,7 @@ export function formatTrialComparison(
         : "";
     const sideStr =
       rec.sideEffectCount > 0 ? ` · ${rec.sideEffectCount} side-effect` : "";
-    return `- ${rec.subagentId} (gen ${rec.generation}): ${rec.status}${countStr}${failPreview} · ${rec.durationMs}ms · ${rec.touchedFileCount} file(s)${sideStr}`;
+    return `- ${rec.subagentId} (gen ${rec.generation})${receiptTag}: ${rec.status}${countStr}${failPreview} · ${rec.durationMs}ms · ${rec.touchedFileCount} file(s)${sideStr}`;
   });
   return `\n[trial compare · \`${command}\`]\n${rows.join("\n")}`;
 }
@@ -286,6 +338,45 @@ export function evaluateTrialOutcome(
   return { verifiedEvidence, verificationStatus, pipelineVerified };
 }
 
+function collectRecordsForReceipt(
+  records: ReadonlyMap<string, TrialVerificationRecord>,
+  expectedReceipt: string,
+): TrialVerificationRecord[] {
+  const matched: TrialVerificationRecord[] = [];
+  for (const rec of records.values()) {
+    if (rec.receipt === expectedReceipt) matched.push(rec);
+  }
+  return matched;
+}
+
+function isEligibleVerificationPass(rec: TrialVerificationRecord) {
+  if (rec.status !== "passed") return false;
+  const { isVerification, exitCodeReliable } = classifyVerificationCommand(
+    rec.command,
+  );
+  if (
+    !isVerification ||
+    hasNonExecutingVerificationFlag(
+      rec.command,
+      classifyVerificationKind(rec.command),
+    )
+  ) {
+    return false;
+  }
+  // Older receipts could record a pass based solely on the pipeline's last stage.
+  if (
+    !exitCodeReliable &&
+    (!rec.pipelineVerified ||
+      !rec.counts ||
+      !Number.isSafeInteger(rec.counts.passed) ||
+      rec.counts.passed <= 0 ||
+      rec.counts.failed !== 0)
+  ) {
+    return false;
+  }
+  return trialCreditBlocker(rec) === undefined;
+}
+
 export function resolveVerifiedTrialForApply(
   records: ReadonlyMap<string, TrialVerificationRecord>,
   opts: {
@@ -301,33 +392,45 @@ export function resolveVerifiedTrialForApply(
   ) {
     return undefined;
   }
-  const rec = records.get(opts.expect.trim());
-  if (!rec) return undefined;
-  if (rec.receipt.startsWith(BASELINE_RECEIPT_PREFIX)) return undefined;
-  if (rec.status !== "passed") return undefined;
-  const { isVerification, exitCodeReliable } = classifyVerificationCommand(
-    rec.command,
-  );
-  if (
-    !isVerification ||
-    hasNonExecutingVerificationFlag(
-      rec.command,
-      classifyVerificationKind(rec.command),
-    )
-  )
+  const expected = opts.expect.trim();
+  if (!expected || expected.startsWith(BASELINE_RECEIPT_PREFIX)) {
     return undefined;
-  // Older receipts could record a pass based solely on the pipeline's last stage.
-  if (
-    !exitCodeReliable &&
-    (!rec.pipelineVerified ||
-      !rec.counts ||
-      !Number.isSafeInteger(rec.counts.passed) ||
-      rec.counts.passed <= 0 ||
-      rec.counts.failed !== 0)
-  )
+  }
+  const matched = collectRecordsForReceipt(records, expected);
+  if (matched.length === 0) return undefined;
+  // Fail closed: any non-passing trial command recorded against this exact
+  // candidate tree blocks apply credit even if another command later passed.
+  if (matched.some((rec) => rec.status !== "passed")) return undefined;
+  let eligible: TrialVerificationRecord | undefined;
+  for (const rec of matched) {
+    if (isEligibleVerificationPass(rec)) eligible = rec;
+  }
+  return eligible;
+}
+
+/**
+ * Explains why apply verification credit was withheld for a candidate receipt
+ * when at least one trial measurement existed for it.
+ */
+export function resolveTrialApplyBlocker(
+  records: ReadonlyMap<string, TrialVerificationRecord>,
+  expect?: string,
+): string | undefined {
+  const expected = expect?.trim();
+  if (!expected || expected.startsWith(BASELINE_RECEIPT_PREFIX)) {
     return undefined;
-  if (trialCreditBlocker(rec)) return undefined;
-  return rec;
+  }
+  const matched = collectRecordsForReceipt(records, expected);
+  if (matched.length === 0) return undefined;
+  const nonPassing = matched.find((rec) => rec.status !== "passed");
+  if (nonPassing) {
+    return `trial \`${nonPassing.command}\` ended with status ${nonPassing.status}`;
+  }
+  for (let i = matched.length - 1; i >= 0; i--) {
+    const blocker = trialCreditBlocker(matched[i]!);
+    if (blocker) return blocker;
+  }
+  return undefined;
 }
 
 /**
