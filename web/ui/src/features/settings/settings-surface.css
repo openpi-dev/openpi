@@ -30,7 +30,6 @@
 .provider-settings-nav-group + .provider-settings-nav-group { margin-top: 24px; }
 .provider-settings-nav-group > p { margin: 8px 8px 10px; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .04em; line-height: 20px; }
 .provider-settings-tab { display: flex; width: 100%; min-width: 0; height: 36px; align-items: center; gap: 9px; padding: 0 9px; border: 0; border-radius: 8px; background: transparent; color: var(--text); text-align: left; font: inherit; font-size: 14px; cursor: pointer; }
-.provider-settings-tab + .provider-settings-tab { margin-top: 1px; }
 .provider-settings-tab > svg { width: 16px; height: 16px; flex: none; stroke-width: 1.7; }
 .provider-settings-tab > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .provider-settings-tab:hover { background: color-mix(in srgb, var(--text) 4%, var(--page)); }
@@ -48,9 +47,9 @@
 .settings-follow-up-choices { display:flex; flex:none; gap:2px; margin:0; padding:3px; border:0; border-radius:999px; background:var(--sidebar); }
 .settings-follow-up-choices label { position:relative; cursor:pointer; }
 .settings-follow-up-choices input { position:absolute; width:1px; height:1px; opacity:0; }
-.settings-follow-up-choices span { display:block; min-width:58px; padding:6px 12px; border-radius:999px; color:var(--muted); text-align:center; font-size:13px; transition:background-color var(--motion-feedback),color var(--motion-feedback); }
-.settings-follow-up-choices input:checked + span { background:var(--page); color:var(--text); }
-.settings-follow-up-choices input:focus-visible + span { outline:2px solid var(--focus); outline-offset:2px; }
+.settings-follow-up-choices > label > span { display:block; min-width:58px; padding:6px 12px; border-radius:999px; color:var(--muted); text-align:center; font-size:13px; transition:background-color var(--motion-feedback),color var(--motion-feedback); }
+.settings-follow-up-choices > label > input:checked + span { background:var(--page); color:var(--text); }
+.settings-follow-up-choices > label > input:focus-visible + span { outline:2px solid var(--focus); outline-offset:2px; }
 .settings-follow-up-choices:disabled { opacity:.55; }
 @media (max-width:600px) { .settings-follow-up-control { align-items:flex-start; flex-direction:column; gap:12px; } }
 @media (prefers-reduced-motion:reduce) { .settings-follow-up-choices span { transition:none; } }

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, type Stats, watch } from "node:fs";
+import { existsSync, readFileSync, type Stats, statSync, watch } from "node:fs";
 import {
   link,
   mkdir,
@@ -139,15 +139,36 @@ export const DEFAULT_WEB_APPEARANCE: WebAppearancePreference = {
 export const DEFAULT_WEB_CHAT_WIDTH = 820;
 export const MIN_WEB_CHAT_WIDTH = 820;
 export const MAX_WEB_CHAT_WIDTH = 2_000;
-export const DEFAULT_WEB_SIDEBAR_WIDTH = 260;
-export const MIN_WEB_SIDEBAR_WIDTH = 220;
-export const MAX_WEB_SIDEBAR_WIDTH = 520;
+export const DEFAULT_WEB_SIDEBAR_WIDTH = 280;
+export const MIN_WEB_SIDEBAR_WIDTH = 264;
+export const MAX_WEB_SIDEBAR_WIDTH = 420;
 export const DEFAULT_WEB_AUXILIARY_WIDTH = 520;
-export const MIN_WEB_AUXILIARY_WIDTH = 360;
-export const MAX_WEB_AUXILIARY_WIDTH = 720;
+export const MIN_WEB_AUXILIARY_WIDTH = 300;
+export const MAX_WEB_AUXILIARY_WIDTH = 1200;
+/** A number always means a deliberate size, including the legacy defaults. */
+export function webWidthPatch(
+  chat?: number | "auto",
+  auxiliary?: number | "auto",
+) {
+  return {
+    ...(chat === undefined
+      ? {}
+      : {
+          webChatWidth: chat === "auto" ? DEFAULT_WEB_CHAT_WIDTH : chat,
+          webChatWidthAuto: chat === "auto",
+        }),
+    ...(auxiliary === undefined
+      ? {}
+      : {
+          webAuxiliaryWidth:
+            auxiliary === "auto" ? DEFAULT_WEB_AUXILIARY_WIDTH : auxiliary,
+          webAuxiliaryWidthAuto: auxiliary === "auto",
+        }),
+  };
+}
 export const DEFAULT_WEB_CHAT_FONT_SIZE = 14;
-export const MIN_WEB_CHAT_FONT_SIZE = 12;
-export const MAX_WEB_CHAT_FONT_SIZE = 24;
+export const MIN_WEB_CHAT_FONT_SIZE = 10;
+export const MAX_WEB_CHAT_FONT_SIZE = 22;
 
 /** Canonical default layout: one-line plain footer with flex alignment. */
 export const DEFAULT_FOOTER_LINES: FooterLines = [
@@ -247,8 +268,10 @@ export interface MyPiSetupConfig {
     readonly webTheme: WebTheme;
     readonly webAppearance: WebAppearancePreference;
     readonly webChatWidth: number;
+    readonly webChatWidthAuto: boolean;
     readonly webSidebarWidth: number;
     readonly webAuxiliaryWidth: number;
+    readonly webAuxiliaryWidthAuto: boolean;
     readonly webChatFontSize: number;
     readonly webExpandThinking: boolean;
     readonly webFollowUpBehavior: "followUp" | "steer";
@@ -300,8 +323,10 @@ export const DEFAULT_SETUP_CONFIG: MyPiSetupConfig = {
     webTheme: "system",
     webAppearance: DEFAULT_WEB_APPEARANCE,
     webChatWidth: DEFAULT_WEB_CHAT_WIDTH,
+    webChatWidthAuto: true,
     webSidebarWidth: DEFAULT_WEB_SIDEBAR_WIDTH,
     webAuxiliaryWidth: DEFAULT_WEB_AUXILIARY_WIDTH,
+    webAuxiliaryWidthAuto: true,
     webChatFontSize: DEFAULT_WEB_CHAT_FONT_SIZE,
     webExpandThinking: false,
     webFollowUpBehavior: "followUp",
@@ -687,6 +712,18 @@ export function parseSetupConfig(value: unknown): MyPiSetupConfig {
   const response = isRecord(value.response) ? value.response : {};
   const subagents = isRecord(value.subagents) ? value.subagents : {};
   const footer = parseUiFooter(ui);
+  const webChatWidth = boundedIntegerRange(
+    ui.webChatWidth,
+    DEFAULT_WEB_CHAT_WIDTH,
+    MIN_WEB_CHAT_WIDTH,
+    MAX_WEB_CHAT_WIDTH,
+  );
+  const webAuxiliaryWidth = boundedIntegerRange(
+    ui.webAuxiliaryWidth,
+    DEFAULT_WEB_AUXILIARY_WIDTH,
+    MIN_WEB_AUXILIARY_WIDTH,
+    MAX_WEB_AUXILIARY_WIDTH,
+  );
   return {
     codeMode: { enabled: codeMode.enabled === true },
     webSearch: {
@@ -763,12 +800,12 @@ export function parseSetupConfig(value: unknown): MyPiSetupConfig {
       webSidebarGrouping: ui.webSidebarGrouping === "list" ? "list" : "project",
       webChatsSort: ui.webChatsSort === "manual" ? "manual" : "updated",
       webProjectsInRecents: ui.webProjectsInRecents !== false,
-      webChatWidth: boundedIntegerRange(
-        ui.webChatWidth,
-        DEFAULT_WEB_CHAT_WIDTH,
-        MIN_WEB_CHAT_WIDTH,
-        MAX_WEB_CHAT_WIDTH,
-      ),
+      // Older documents stored numbers only. Preserve their adaptive defaults
+      // and interpret non-default sizes as the user's fixed preference.
+      webChatWidth,
+      webChatWidthAuto:
+        webChatWidth === DEFAULT_WEB_CHAT_WIDTH &&
+        ui.webChatWidthAuto !== false,
       webChatFontSize: boundedIntegerRange(
         ui.webChatFontSize,
         DEFAULT_WEB_CHAT_FONT_SIZE,
@@ -781,12 +818,10 @@ export function parseSetupConfig(value: unknown): MyPiSetupConfig {
         MIN_WEB_SIDEBAR_WIDTH,
         MAX_WEB_SIDEBAR_WIDTH,
       ),
-      webAuxiliaryWidth: boundedIntegerRange(
-        ui.webAuxiliaryWidth,
-        DEFAULT_WEB_AUXILIARY_WIDTH,
-        MIN_WEB_AUXILIARY_WIDTH,
-        MAX_WEB_AUXILIARY_WIDTH,
-      ),
+      webAuxiliaryWidth,
+      webAuxiliaryWidthAuto:
+        webAuxiliaryWidth === DEFAULT_WEB_AUXILIARY_WIDTH &&
+        ui.webAuxiliaryWidthAuto !== false,
       webExpandThinking:
         typeof ui.webExpandThinking === "boolean"
           ? ui.webExpandThinking
@@ -897,6 +932,8 @@ const setupShape: ConfigShape = {
     webTheme: isWebTheme,
     webAppearance: isWebAppearancePreference,
     webChatWidth: integerBetween(MIN_WEB_CHAT_WIDTH, MAX_WEB_CHAT_WIDTH),
+    webChatWidthAuto: booleanValue,
+    webAuxiliaryWidthAuto: booleanValue,
     webSidebarWidth: integerBetween(
       MIN_WEB_SIDEBAR_WIDTH,
       MAX_WEB_SIDEBAR_WIDTH,
@@ -1036,20 +1073,126 @@ function inspectDocument(raw: unknown) {
   return diagnostics;
 }
 
+// Before width modes were stored, the sidebar accepted 220–520px (default
+// 260px) and chat text could reach 24px. Adapt only those valid old values
+// on disk. Candidate writes still go through the current, strict bounds.
+function readLegacyWebSizes(raw: unknown) {
+  if (!isRecord(raw) || !isRecord(raw.ui)) return raw;
+  const { ui } = raw;
+  if (
+    Object.hasOwn(ui, "webChatWidthAuto") ||
+    Object.hasOwn(ui, "webAuxiliaryWidthAuto")
+  )
+    return raw;
+  const sidebar = ui.webSidebarWidth;
+  const font = ui.webChatFontSize;
+  const adjusted = { ...ui };
+  if (
+    typeof sidebar === "number" &&
+    Number.isInteger(sidebar) &&
+    sidebar >= 220 &&
+    sidebar <= 520
+  ) {
+    adjusted.webSidebarWidth =
+      sidebar === 260
+        ? DEFAULT_WEB_SIDEBAR_WIDTH
+        : Math.min(
+            MAX_WEB_SIDEBAR_WIDTH,
+            Math.max(MIN_WEB_SIDEBAR_WIDTH, sidebar),
+          );
+  }
+  if (font === 23 || font === 24)
+    adjusted.webChatFontSize = MAX_WEB_CHAT_FONT_SIZE;
+  return { ...raw, ui: adjusted };
+}
+
+const setupConfigDecoder = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
+
+// Git-style racy-clean margin: only reuse stat-validated cached config when
+// the file's mtime is older than 2s, preventing stale reads across rapid
+// same-length in-place writes on coarse-tick filesystems.
+const SETUP_CONFIG_RACY_CLEAN_MS = 2_000;
+
+interface CachedSetupInspection {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly result: {
+    readonly path: string;
+    readonly source: "missing" | "disk";
+    readonly bytes: string | undefined;
+    readonly raw: unknown;
+    readonly diagnostics: readonly SetupDiagnostic[];
+    readonly writable: boolean;
+    readonly config: MyPiSetupConfig;
+  };
+}
+
+let cachedSetupInspection: CachedSetupInspection | undefined;
+
 export function inspectSetupConfig() {
+  let fileStat:
+    | {
+        dev: bigint;
+        ino: bigint;
+        size: bigint;
+        mtimeNs: bigint;
+        ctimeNs: bigint;
+      }
+    | undefined;
+  let racyClean = false;
+  try {
+    const stats = statSync(SETUP_CONFIG_PATH, { bigint: true });
+    fileStat = stats;
+    const mtimeMs = Number(stats.mtimeNs / 1_000_000n);
+    racyClean = Date.now() - mtimeMs > SETUP_CONFIG_RACY_CLEAN_MS;
+    if (
+      racyClean &&
+      cachedSetupInspection &&
+      cachedSetupInspection.dev === stats.dev &&
+      cachedSetupInspection.ino === stats.ino &&
+      cachedSetupInspection.size === stats.size &&
+      cachedSetupInspection.mtimeNs === stats.mtimeNs &&
+      cachedSetupInspection.ctimeNs === stats.ctimeNs
+    ) {
+      return {
+        ...cachedSetupInspection.result,
+        diagnostics: [...cachedSetupInspection.result.diagnostics],
+      };
+    }
+  } catch (error) {
+    cachedSetupInspection = undefined;
+    if (isErrno(error, "ENOENT")) {
+      return {
+        path: SETUP_CONFIG_PATH,
+        source: "missing" as const,
+        bytes: undefined,
+        raw: undefined,
+        diagnostics: [] as SetupDiagnostic[],
+        writable: true,
+        config: DEFAULT_SETUP_CONFIG,
+      };
+    }
+  }
+
   let bytes: string | undefined;
   let raw: unknown;
+  let readable: unknown;
   let diagnostics: SetupDiagnostic[] = [];
   let source: "missing" | "disk" = "disk";
   try {
     // Reject malformed bytes before replacement decoding can hide corruption.
     // Retain a BOM so JSON parsing keeps its existing rejection semantics.
-    bytes = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-      readFileSync(SETUP_CONFIG_PATH),
-    );
+    bytes = setupConfigDecoder.decode(readFileSync(SETUP_CONFIG_PATH));
     try {
       raw = JSON.parse(bytes);
-      diagnostics = inspectDocument(raw);
+      readable = readLegacyWebSizes(raw);
+      diagnostics = inspectDocument(readable);
     } catch {
       diagnostics = [
         { severity: "error", path: "", message: "Malformed JSON" },
@@ -1069,15 +1212,28 @@ export function inspectSetupConfig() {
   const writable = !diagnostics.some(
     (diagnostic) => diagnostic.severity === "error",
   );
-  return {
+  const result = {
     path: SETUP_CONFIG_PATH,
     source,
     bytes,
     raw,
     diagnostics,
     writable,
-    config: writable ? parseSetupConfig(raw) : DEFAULT_SETUP_CONFIG,
+    config: writable ? parseSetupConfig(readable) : DEFAULT_SETUP_CONFIG,
   };
+  if (fileStat && racyClean && source === "disk" && bytes !== undefined) {
+    cachedSetupInspection = {
+      dev: fileStat.dev,
+      ino: fileStat.ino,
+      size: fileStat.size,
+      mtimeNs: fileStat.mtimeNs,
+      ctimeNs: fileStat.ctimeNs,
+      result: { ...result, diagnostics: [...diagnostics] },
+    };
+  } else {
+    cachedSetupInspection = undefined;
+  }
+  return result;
 }
 
 export function formatSetupDiagnostics(result = inspectSetupConfig()) {
@@ -1667,6 +1823,7 @@ async function writeSetupBytes(bytes: string) {
     });
     const identity = await stat(tempPath);
     await rename(tempPath, SETUP_CONFIG_PATH);
+    cachedSetupInspection = undefined;
     return identity;
   } catch (error) {
     await unlink(tempPath).catch(() => undefined);
@@ -1699,7 +1856,7 @@ export function formatSetupConfig(config = loadSetupConfig()) {
     config.childExecutions.maxActive === undefined
       ? "Session child executions: unbounded (disabled)"
       : `Session child executions: ${config.childExecutions.maxActive} active slots shared by Workflow, Direct Subagent, and BTW`,
-    `UI: Web theme ${config.ui.webTheme} · palette ${config.ui.webAppearance.palette} · accent ${config.ui.webAppearance.accent || "theme default"} / background ${config.ui.webAppearance.background || "theme default"} / foreground ${config.ui.webAppearance.foreground || "theme default"} · font ${config.ui.webAppearance.font} · chat ${config.ui.webChatWidth}px / ${config.ui.webChatFontSize}px / thinking ${config.ui.webExpandThinking ? "expanded" : "collapsed"} · panes ${config.ui.webSidebarWidth}px / ${config.ui.webAuxiliaryWidth}px · sidebar ${config.ui.webSidebarGrouping} / chats ${config.ui.webChatsSort} / pinned ${config.ui.webPinnedSort} / projects in recents ${config.ui.webProjectsInRecents ? "on" : "off"} · large header ${config.ui.showHeader ? "on" : "off"} · custom footer ${footer}`,
+    `UI: Web theme ${config.ui.webTheme} · palette ${config.ui.webAppearance.palette} · accent ${config.ui.webAppearance.accent || "theme default"} / background ${config.ui.webAppearance.background || "theme default"} / foreground ${config.ui.webAppearance.foreground || "theme default"} · font ${config.ui.webAppearance.font} · chat ${config.ui.webChatWidthAuto ? "auto" : `${config.ui.webChatWidth}px`} / ${config.ui.webChatFontSize}px / thinking ${config.ui.webExpandThinking ? "expanded" : "collapsed"} · panes ${config.ui.webSidebarWidth}px / ${config.ui.webAuxiliaryWidthAuto ? "auto" : `${config.ui.webAuxiliaryWidth}px`} · sidebar ${config.ui.webSidebarGrouping} / chats ${config.ui.webChatsSort} / pinned ${config.ui.webPinnedSort} / projects in recents ${config.ui.webProjectsInRecents ? "on" : "off"} · large header ${config.ui.showHeader ? "on" : "off"} · custom footer ${footer}`,
     `Web follow-up behavior: ${config.ui.webFollowUpBehavior === "steer" ? "steer the active turn" : "queue for the next turn (default)"}`,
     `Subagent results: ${config.ui.subagentResultDisplay === "full" ? "full by default" : "compact status summary (Ctrl+O expands full output)"}`,
     `Bash operations: ${config.ui.bashToolDisplay === "full" ? "expanded by default" : "one-line activity summary (Ctrl+O restores native evidence)"}`,

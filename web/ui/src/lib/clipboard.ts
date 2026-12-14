@@ -1,6 +1,8 @@
 // Adapted from QuinnWan's clipboard fallback in PR #352.
-export async function copyText(text: string, targetDocument = document) {
-  const document = targetDocument;
+export async function copyText(
+  text: string,
+  targetDocument = globalThis.document,
+) {
   const window =
     (targetDocument.defaultView as (Window & typeof globalThis) | null) ??
     globalThis.window;
@@ -11,7 +13,7 @@ export async function copyText(text: string, targetDocument = document) {
   } catch {
     // Older browsers and non-secure origins may only support the click fallback.
   }
-  const active = document.activeElement;
+  const active = targetDocument.activeElement;
   const selection = window.getSelection();
   const ranges = selection
     ? Array.from({ length: selection.rangeCount }, (_, i) =>
@@ -26,15 +28,15 @@ export async function copyText(text: string, targetDocument = document) {
           direction: active.selectionDirection,
         }
       : null;
-  const area = document.createElement("textarea");
+  const area = targetDocument.createElement("textarea");
   area.value = text;
   area.readOnly = true;
   area.style.cssText = "position:fixed;opacity:0;pointer-events:none";
   try {
-    document.body.append(area);
+    targetDocument.body.append(area);
     area.focus({ preventScroll: true });
     area.select();
-    return document.execCommand("copy");
+    return targetDocument.execCommand("copy");
   } catch {
     return false;
   } finally {

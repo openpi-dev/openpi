@@ -17,8 +17,8 @@ import {
   WEB_PROMPT_IMAGE_MAX_BASE64_CHARS,
   WEB_PROMPT_IMAGE_MAX_BYTES,
 } from "../../../../protocol/types.ts";
-import { WebClient } from "../../protocol/client.ts";
 import { ImageViewport } from "../../components/ImageViewport.tsx";
+import { WebClient } from "../../protocol/client.ts";
 import { ArtifactContext } from "../artifacts/context.ts";
 import { useWorkbarReadingState } from "../workbar/workbar-reading-state.ts";
 import "./session-sources.css";

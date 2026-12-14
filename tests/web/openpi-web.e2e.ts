@@ -1,3 +1,4 @@
+import { expectPrompt } from "./composer-browser.ts";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -181,7 +182,7 @@ for (const firstControl of ["settings", "thinking"] as const) {
     const thinking = page.locator(".model-picker > button");
     await expect(settings).toBeEnabled();
     await expect(thinking).toBeEnabled();
-    await page.locator(".workspace-picker").click();
+    await page.locator(".workspace-picker:not(.hero-mode-picker)").click();
     await page
       .getByRole("menuitem", { name: "First use", exact: true })
       .click();
@@ -192,15 +193,23 @@ for (const firstControl of ["settings", "thinking"] as const) {
       const dialog = page.getByRole("dialog", { name: "设置", exact: true });
       await expect(dialog).toBeVisible();
       await expect(
-        dialog.getByRole("heading", { name: "常规", exact: true }),
+        dialog.getByRole("heading", { name: "通用设置", exact: true }),
       ).toBeVisible();
       await dialog.getByRole("button", { name: "关闭", exact: true }).click();
     };
     const chooseThinking = async () => {
       await thinking.click();
-      await page.getByRole("slider", { name: "思考等级" }).press("Home");
-      await expect(thinking).toHaveAccessibleName(/思考等级: low/);
-      await page.keyboard.press("Escape");
+      await page.getByRole("menuitem", { name: /^推理等级/ }).click();
+      const high = page.getByRole("menuitemradio", {
+        name: "High",
+        exact: true,
+      });
+      await expect(high).toBeFocused();
+      await high.press("ArrowUp");
+      const low = page.getByRole("menuitemradio", { name: "Low", exact: true });
+      await expect(low).toBeFocused();
+      await low.press("Enter");
+      await expect(thinking).toHaveAccessibleName(/推理等级: low/);
     };
     if (firstControl === "settings") {
       await openSettings();
@@ -211,7 +220,7 @@ for (const firstControl of ["settings", "thinking"] as const) {
     }
     expect(creations).toBe(1);
     expect(prompts).toEqual([]);
-    await expect(input).toHaveValue("Keep my first message");
+    await expectPrompt(input, "Keep my first message");
     await page.unrouteAll({ behavior: "wait" });
   });
 }
@@ -376,11 +385,19 @@ for (const width of [1280, 390]) {
       "console.log(messages, greeting, longLine);",
     ].join("\n");
     await page.setViewportSize({ width, height: 800 });
-    await page.addInitScript(() => {
+    await page.addInitScript((simulateDenial) => {
+      let denyNext = simulateDenial;
+      if (simulateDenial) document.execCommand = () => false;
       Object.defineProperty(navigator, "clipboard", {
         configurable: true,
         value: {
           writeText(text: string) {
+            if (denyNext) {
+              denyNext = false;
+              return Promise.reject(
+                new DOMException("Denied", "NotAllowedError"),
+              );
+            }
             (
               window as Window & {
                 __openPiCopiedCode?: string;
@@ -390,7 +407,7 @@ for (const width of [1280, 390]) {
           },
         },
       });
-    });
+    }, width === 390);
     await page.route("**/events?**", (route) =>
       route.fulfill({
         contentType: "text/event-stream",
@@ -457,7 +474,19 @@ for (const width of [1280, 390]) {
       .poll(() => scroll.evaluate((element) => element.scrollLeft))
       .toBeGreaterThan(0);
 
+    if (width === 390) {
+      await copy.click();
+      await expect(block.getByRole("status")).toHaveText(
+        "无法复制代码，请选中后手动复制。",
+      );
+      await expect(copy).toBeEnabled();
+      await expect(copy).toBeFocused();
+      expect(
+        await block.evaluate((el) => el.scrollWidth - el.clientWidth),
+      ).toBeLessThanOrEqual(1);
+    }
     await copy.click();
+    await expect(block.getByRole("status")).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "代码已复制", exact: true }),
     ).toBeVisible();
@@ -513,14 +542,14 @@ for (const viewport of [
       );
     });
     expect(admissions).toBe(0);
-    await expect(input).toHaveValue("组合输入");
+    await expectPrompt(input, "组合输入");
     await input.evaluate((element) =>
       element.dispatchEvent(
         new CompositionEvent("compositionend", { bubbles: true }),
       ),
     );
     await input.press("Shift+Enter");
-    await expect(input).toHaveValue("组合输入\n");
+    await expectPrompt(input, "组合输入\n");
     await input.fill("多行草稿\n".repeat(12));
     const send = page.getByRole("button", { name: "发送", exact: true });
     await expect(send).toBeVisible();
@@ -657,7 +686,9 @@ async function openWorkbench(page: Page) {
     }
   });
   await page.goto(authenticatedPath, { waitUntil: "domcontentloaded" });
-  await expect(page.getByRole("textbox", { name: "描述任务" })).toBeVisible();
+  await expect(
+    page.getByRole("textbox", { name: /^(描述任务|选择工作区)$/ }),
+  ).toBeVisible();
   const landingDock = page.locator(".landing .composer-dock");
   if (await landingDock.isVisible())
     await expect(landingDock).toHaveCSS("opacity", "1");
@@ -680,17 +711,10 @@ async function openWorkbarTool(page: Page, name: string) {
   const trigger = page.locator(
     'button.task-tools-trigger[aria-label="打开工具"]',
   );
-  if (!(await trigger.isVisible())) await showTaskChrome(page);
-  const opensMenu = (await trigger.getAttribute("aria-haspopup")) === "menu";
-  await trigger.click();
   const workbar = page.locator(".workbar-panel");
-  if (opensMenu) {
-    await page
-      .getByRole("menu", { name: "打开工具" })
-      .getByRole("menuitem", { name: new RegExp(`^${name}`, "u") })
-      .click();
-    await expect(workbar).toBeVisible();
-    return workbar;
+  if (!(await workbar.isVisible())) {
+    if (!(await trigger.isVisible())) await showTaskChrome(page);
+    await trigger.click();
   }
   await expect(workbar).toBeVisible();
   const existingTab = workbar
@@ -699,13 +723,10 @@ async function openWorkbarTool(page: Page, name: string) {
   if (await existingTab.isVisible().catch(() => false)) {
     await existingTab.click();
   } else {
-    await workbar
-      .getByRole("button", { name: "打开工具", exact: true })
-      .click();
-    await page
-      .getByRole("menu", { name: "打开工具" })
-      .getByRole("menuitem", { name: new RegExp(`^${name}`, "u") })
-      .click();
+    await workbar.locator(".workbar-add-tab").click();
+    const label =
+      name === "终端" ? /^(?:新建)?终端/u : new RegExp(`^${name}`, "u");
+    await page.getByRole("menuitem", { name: label }).click();
   }
   return workbar;
 }
@@ -719,24 +740,24 @@ test("desktop panes resize by pointer and collapse beyond their thresholds", asy
   const conversation = page.locator(".conversation-shell");
   const sidebarHandle = page.getByRole("separator", { name: "调整侧边栏宽度" });
   await sidebarHandle.press("Enter");
-  await expect(sidebar).toHaveCSS("width", "260px");
-  await expect(sidebarHandle).toHaveAttribute("aria-valuemin", "220");
-  await expect(sidebarHandle).toHaveAttribute("aria-valuemax", "520");
+  await expect(sidebar).toHaveCSS("width", "280px");
+  await expect(sidebarHandle).toHaveAttribute("aria-valuemin", "264");
+  await expect(sidebarHandle).toHaveAttribute("aria-valuemax", "420");
   await sidebarHandle.press("Home");
-  await expect(sidebarHandle).toHaveAttribute("aria-valuenow", "220");
-  await expect(sidebar).toHaveCSS("width", "220px");
+  await expect(sidebarHandle).toHaveAttribute("aria-valuenow", "264");
+  await expect(sidebar).toHaveCSS("width", "264px");
   await sidebarHandle.press("Enter");
-  await expect(sidebar).toHaveCSS("width", "260px");
+  await expect(sidebar).toHaveCSS("width", "280px");
   const initialSidebar = await sidebar.boundingBox();
   const initialConversation = await conversation.boundingBox();
   expect(initialSidebar).not.toBeNull();
   expect(initialConversation).not.toBeNull();
 
   await sidebarHandle.press("ArrowRight");
-  await expect(sidebarHandle).toHaveAttribute("aria-valuenow", "276");
-  await expect(sidebar).toHaveCSS("width", "276px");
+  await expect(sidebarHandle).toHaveAttribute("aria-valuenow", "296");
+  await expect(sidebar).toHaveCSS("width", "296px");
   await sidebarHandle.press("Enter");
-  await expect(sidebar).toHaveCSS("width", "260px");
+  await expect(sidebar).toHaveCSS("width", "280px");
 
   await dragPane(page, "left", 80);
   await expect
@@ -754,11 +775,11 @@ test("desktop panes resize by pointer and collapse beyond their thresholds", asy
   const workbar = await openWorkbarTool(page, "文件");
   const workbarHandle = page.getByRole("separator", { name: "调整工具栏宽度" });
   await workbarHandle.press("Enter");
-  await expect(workbarHandle).toHaveAttribute("aria-valuenow", "520");
+  await expect(workbarHandle).toHaveAttribute("aria-valuenow", "648");
   await workbarHandle.press("ArrowLeft");
-  await expect(workbarHandle).toHaveAttribute("aria-valuenow", "536");
+  await expect(workbarHandle).toHaveAttribute("aria-valuenow", "664");
   await workbarHandle.press("Enter");
-  await expect(workbarHandle).toHaveAttribute("aria-valuenow", "520");
+  await expect(workbarHandle).toHaveAttribute("aria-valuenow", "648");
   const centerBeforeRightDrag = await conversation.boundingBox();
   await dragPane(page, "right", -70);
   await expect
@@ -776,7 +797,7 @@ test("desktop panes resize by pointer and collapse beyond their thresholds", asy
   await expect(conversation).toBeVisible();
   await expect(page.locator('[data-pane-resizer="right"]')).toHaveCount(1);
 
-  await dragPane(page, "right", 420);
+  await dragPane(page, "right", 540);
   await expect(workbar).toBeHidden();
   await expect(page.locator('[data-pane-resizer="right"]')).toHaveCount(0);
 });
@@ -788,21 +809,25 @@ test("left divider follows visible sidebar between desktop breakpoints", async (
   await openWorkbench(page);
   const sidebar = page.locator(".session-sidebar");
   const left = page.locator('[data-pane-resizer="left"]');
-  await expect(sidebar).toBeVisible();
+  await expect(sidebar).toHaveCSS("width", "56px");
+  await expect(left).toHaveCount(0);
+  await sidebar.getByRole("button", { name: "展开侧边栏" }).click();
   await expect(left).toBeVisible();
   await left.press("Enter");
-  await expect(sidebar).toHaveCSS("width", "260px");
-  await dragPane(page, "left", 80);
-  await expect(sidebar).toHaveCSS("width", "340px");
-  await dragPane(page, "left", -60);
   await expect(sidebar).toHaveCSS("width", "280px");
+  await dragPane(page, "left", 80);
+  await expect(sidebar).toHaveCSS("width", "360px");
+  await dragPane(page, "left", -60);
+  await expect(sidebar).toHaveCSS("width", "300px");
   await page.setViewportSize({ width: 760, height: 900 });
   await expect(sidebar).toBeHidden();
   await expect(left).toHaveCount(0);
   await page.setViewportSize({ width: 1000, height: 900 });
+  await sidebar.getByRole("button", { name: "展开侧边栏" }).click();
   await expect(left).toBeVisible();
-  await openWorkbarTool(page, "文件");
-  await expect(sidebar).toBeHidden();
+  const panel = await openWorkbarTool(page, "文件");
+  await expect(panel).toBeVisible();
+  await expect(sidebar).toHaveCSS("width", "300px");
   await expect(left).toHaveCount(0);
 });
 
@@ -814,20 +839,20 @@ test("left divider still expands after the workbar takes the main view", async (
   const sidebar = page.locator(".session-sidebar");
   const left = page.locator('[data-pane-resizer="left"]');
   await left.press("Enter");
-  await expect(sidebar).toHaveCSS("width", "260px");
+  await expect(sidebar).toHaveCSS("width", "280px");
   const workbar = await openWorkbarTool(page, "文件");
   const right = page.locator('[data-pane-resizer="right"]');
   await right.press("Enter");
-  await expect(right).toHaveAttribute("aria-valuenow", "520");
+  await expect(right).toHaveAttribute("aria-valuenow", "648");
   await right.press("End");
-  await expect(right).toHaveAttribute("aria-valuenow", "720");
+  await expect(right).toHaveAttribute("aria-valuenow", "760");
   await dragPane(page, "right", -100);
   await expect(right).toHaveCount(0);
   await expect(page.locator(".app-shell")).toHaveClass(/center-collapsed/);
-  await expect(left).toHaveAttribute("aria-valuemax", "520");
-  const composer = page.locator(".composer textarea");
+  await expect(left).toHaveAttribute("aria-valuemax", "420");
+  const composer = page.getByRole("textbox", { name: "描述任务" });
   await composer.fill("keep drafting while resizing");
-  const textarea = await composer.elementHandle();
+  const originalEditor = await composer.elementHandle();
 
   const bounds = await left.boundingBox();
   expect(bounds).not.toBeNull();
@@ -839,32 +864,32 @@ test("left divider still expands after the workbar takes the main view", async (
     ),
   ).toBe("left");
   await dragPane(page, "left", 80);
-  await expect(sidebar).toHaveCSS("width", "340px");
-  await expect(composer).toHaveValue("keep drafting while resizing");
+  await expect(sidebar).toHaveCSS("width", "360px");
+  await expectPrompt(composer, "keep drafting while resizing");
   expect(
     await composer.evaluate(
       (element, initial) => element === initial,
-      textarea,
+      originalEditor,
     ),
   ).toBe(true);
   const save = page.waitForResponse(
     (response) =>
       response.url().endsWith("/api/settings/preferences") &&
       response.request().method() === "POST" &&
-      response.request().postDataJSON().sidebarWidth === 280,
+      response.request().postDataJSON().sidebarWidth === 300,
   );
   await dragPane(page, "left", -60);
-  await expect(sidebar).toHaveCSS("width", "280px");
+  await expect(sidebar).toHaveCSS("width", "300px");
   await save;
   await workbar.getByRole("button", { name: "返回聊天", exact: true }).click();
   await expect(right).toHaveCount(1);
   await workbar
     .getByRole("button", { name: "收起工具栏", exact: true })
     .click();
-  await expect(sidebar).toHaveCSS("width", "280px");
+  await expect(sidebar).toHaveCSS("width", "300px");
   await page.reload();
-  await expect(sidebar).toHaveCSS("width", "280px");
-  await expect(composer).toHaveValue("keep drafting while resizing");
+  await expect(sidebar).toHaveCSS("width", "300px");
+  await expectPrompt(composer, "keep drafting while resizing");
 });
 
 test("refreshing an open diff preserves the draft and composer focus", async ({
@@ -918,7 +943,7 @@ test("refreshing an open diff preserves the draft and composer focus", async ({
   await input.focus();
   await input.press("End");
   await input.pressSequentially(" safely");
-  await expect(input).toHaveValue("Keep editing this draft safely");
+  await expectPrompt(input, "Keep editing this draft safely");
 });
 
 test("file reference validation can be cancelled without changing the draft", async ({
@@ -956,7 +981,7 @@ test("file reference validation can be cancelled without changing the draft", as
     await expect(cancel).toBeEnabled();
     await cancel.click();
     await expect(dialog).toBeHidden();
-    await expect(input).toHaveValue("Keep this draft");
+    await expectPrompt(input, "Keep this draft");
   } finally {
     release();
     await page.unrouteAll({ behavior: "wait" });
@@ -1018,11 +1043,17 @@ test("side conversation shows one editor in narrow layouts and preserves both dr
     .click();
   await expect(sideInput).toHaveValue("Keep the side conversation draft");
 
-  for (const width of [783, 320]) {
+  // At 783px the rail leaves enough room for both editors. At the phone
+  // breakpoint the workbar owns the viewport, including when tabs change.
+  await page.setViewportSize({ width: 783, height: 900 });
+  await expect(mainInput).toBeVisible();
+  await expect(sideInput).toBeVisible();
+  await expectPrompt(mainInput, "Keep the main conversation draft");
+  for (const width of [767, 320]) {
     await page.setViewportSize({ width, height: 900 });
     await expect(mainInput).toBeHidden();
     await expect(sideInput).toBeVisible();
-    await expect(page.locator("textarea:visible")).toHaveCount(1);
+    await expect(page.locator(".composer").getByRole("textbox")).toHaveCount(1);
     await expect(sideInput).toHaveValue("Keep the side conversation draft");
     await sideInput.click();
     await expect(sideInput).toBeFocused();
@@ -1040,9 +1071,11 @@ test("side conversation shows one editor in narrow layouts and preserves both dr
 
   await workbar.getByRole("button", { name: "打开工具", exact: true }).click();
   await page.getByRole("menuitem", { name: /^浏览器/u }).click();
-  await expect(mainInput).toBeVisible();
-  await expect(mainInput).toHaveValue("Keep the main conversation draft");
-  await expect(page.locator("textarea:visible")).toHaveCount(1);
+  await expect(mainInput).toBeHidden();
+  await expect(sideInput).toBeHidden();
+  await expect(
+    workbar.locator('[data-kind="browser"][data-active]'),
+  ).toBeVisible();
   await workbar
     .locator(".workbar-tab > button:first-child")
     .filter({ hasText: "侧边对话" })
@@ -1050,18 +1083,17 @@ test("side conversation shows one editor in narrow layouts and preserves both dr
   await expect(mainInput).toBeHidden();
   await expect(sideInput).toHaveValue("Keep the side conversation draft");
 
-  await workbar.getByRole("button", { name: "返回聊天" }).click();
+  await workbar.getByRole("button", { name: "退出全屏" }).click();
   await expect(mainInput).toBeVisible();
-  await expect(mainInput).toHaveValue("Keep the main conversation draft");
-  await expect(mainInput).toBeFocused();
-  await expect(page.locator("textarea:visible")).toHaveCount(1);
+  await expectPrompt(mainInput, "Keep the main conversation draft");
+  await expect(page.locator(".composer").getByRole("textbox")).toHaveCount(1);
 
   await page.setViewportSize({ width: 1440, height: 900 });
   await openWorkbarTool(page, "侧边对话");
   await expect(mainInput).toBeVisible();
   await expect(sideInput).toBeVisible();
   await expect(sideInput).toHaveValue("Keep the side conversation draft");
-  await expect(mainInput).toHaveValue("Keep the main conversation draft");
+  await expectPrompt(mainInput, "Keep the main conversation draft");
 });
 
 test("workbar exposes its tools and completes a side conversation lifecycle", async ({
@@ -1147,9 +1179,15 @@ test("workbar exposes its tools and completes a side conversation lifecycle", as
   await page
     .locator('button.task-tools-trigger[aria-label="打开工具"]')
     .click();
-  const toolsMenu = page.getByRole("menu", { name: "打开工具" });
-  await expect(toolsMenu.getByRole("menuitem")).toHaveCount(6);
-  for (const name of ["侧边对话", "变更", "终端", "浏览器", "文件", "来源"]) {
+  const start = page.getByRole("region", { name: "打开工具" });
+  await expect(
+    start.getByRole("button", { name: /^工作区文件/u }),
+  ).toBeVisible();
+  await expect(start.getByRole("button", { name: /^新建终端/u })).toBeVisible();
+  await start.getByRole("button", { name: "更多工具" }).click();
+  const toolsMenu = page.getByRole("menu", { name: "更多工具" });
+  await expect(toolsMenu.getByRole("menuitem")).toHaveCount(4);
+  for (const name of ["侧边对话", "变更", "浏览器", "来源"]) {
     await expect(
       toolsMenu.getByRole("menuitem", { name: new RegExp(`^${name}`, "u") }),
     ).toBeVisible();
@@ -1195,6 +1233,9 @@ test("workbar exposes its tools and completes a side conversation lifecycle", as
     .poll(() => actions.map((action) => action.action))
     .toEqual(["spawn-btw", "send-btw", "cancel-btw"]);
   await expect(workbar.getByRole("button", { name: "停止" })).toHaveCount(0);
+  await page.screenshot({
+    path: test.info().outputPath("side-chat-interrupted.png"),
+  });
   expect(
     (await new AxeBuilder({ page }).include(".workbar-panel").analyze())
       .violations,
@@ -1315,11 +1356,11 @@ test("model configuration drafts survive switching settings tabs", async ({
   await openWorkbench(page);
   await page.getByRole("button", { name: "设置", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "设置" });
-  const generalTab = dialog.getByRole("tab", { name: "常规", exact: true });
+  const generalTab = dialog.getByRole("tab", { name: "通用设置", exact: true });
   await generalTab.focus();
   await page.keyboard.press("ArrowDown");
   await expect(
-    dialog.getByRole("tab", { name: "外观", exact: true }),
+    dialog.getByRole("tab", { name: "模型", exact: true }),
   ).toBeFocused();
   await dialog.getByRole("tab", { name: "模型", exact: true }).click();
   await dialog
@@ -1335,10 +1376,10 @@ test("model configuration drafts survive switching settings tabs", async ({
   await dialog
     .getByRole("textbox", { name: "模型 1 名称", exact: true })
     .fill("Unfinished model");
-  await dialog.getByRole("tab", { name: "技能", exact: true }).click();
+  await generalTab.click();
   await page.keyboard.press("End");
   await expect(
-    dialog.getByRole("tab", { name: "浏览器", exact: true }),
+    dialog.getByRole("tab", { name: "模型", exact: true }),
   ).toBeFocused();
   await page.keyboard.press("Home");
   await expect(generalTab).toBeFocused();
@@ -1376,7 +1417,12 @@ test("native iframe browser supports input, selection, scrolling and independent
     await page.setViewportSize({ width: 1440, height: 900 });
     await openWorkbench(page);
     const workbar = await openWorkbarTool(page, "浏览器");
-    const active = workbar.locator(".browser-page:not([hidden])");
+    const active = workbar.locator(
+      ".workbar-tool-panel:not([hidden]) .browser-workspace",
+    );
+    const tabs = workbar.locator(
+      '.workbar-tab[data-kind="browser"] > button:first-child',
+    );
     const navigate = async (url: string) => {
       await active.getByRole("textbox", { name: "浏览器地址" }).fill(url);
       await active
@@ -1420,33 +1466,23 @@ test("native iframe browser supports input, selection, scrolling and independent
     await expect(frame.getByRole("textbox", { name: "Editor" })).toHaveValue(
       "original",
     );
-    await workbar
-      .getByRole("tablist", { name: "网页标签页" })
-      .getByRole("tab")
-      .first()
-      .click();
+    await expect(tabs).toHaveCount(2);
+    await tabs.first().click();
     await expect(frame.getByRole("textbox", { name: "Editor" })).toHaveValue(
       "原生中文输入",
     );
     const browserScroll = await frame
       .locator("body")
       .evaluate((body) => body.ownerDocument.defaultView?.scrollY);
-    await workbar
-      .getByRole("button", { name: "打开工具", exact: true })
-      .click();
-    await page
-      .getByRole("menu")
-      .getByRole("menuitem", { name: /^文件/u })
-      .click();
-    await expect(workbar.locator('div[data-tool="browser"]')).toHaveAttribute(
-      "inert",
-      "",
-    );
+    await openWorkbarTool(page, "文件");
+    await expect(
+      workbar.locator('div[data-tool="browser"][inert]'),
+    ).toHaveCount(2);
     await expect(workbar.locator("iframe")).toHaveCount(2);
     await workbar
-      .locator(".workbar-tab")
-      .getByRole("button", { name: "浏览器", exact: true })
+      .locator('.workbar-tab[data-kind="files"] .workbar-tab-close')
       .click();
+    await expect(tabs.first()).toHaveAttribute("aria-pressed", "true");
     await expect(frame.getByRole("textbox", { name: "Editor" })).toHaveValue(
       "原生中文输入",
     );
@@ -1489,25 +1525,31 @@ test("native iframe browser supports input, selection, scrolling and independent
     await expect(frame.getByRole("textbox", { name: "Editor" })).toHaveValue(
       "original",
     );
+    await workbar
+      .getByRole("button", { name: "收起工具栏", exact: true })
+      .hover();
+    await expect(
+      workbar.getByRole("tooltip").filter({ hasText: "收起工具栏" }),
+    ).toBeVisible();
     await navigate(`${origin}/blocked`);
     await expect(active.locator("iframe")).toHaveAttribute(
       "src",
       `${origin}/blocked`,
     );
-    await expect(active.getByText(/遇到空白页/)).toBeVisible();
-    await expect(
-      active.getByRole("button", { name: "在外部浏览器打开" }),
-    ).toBeEnabled();
-    const tablist = workbar.getByRole("tablist", { name: "网页标签页" });
-    await tablist.getByRole("tab").first().focus();
+    const external = active.getByRole("button", { name: "在外部浏览器打开" });
+    await expect(external).toBeEnabled();
+    await external.hover();
+    await expect(page.getByText(/遇到空白页/).first()).toBeVisible();
+    await tabs.first().focus();
     await page.keyboard.press("End");
-    await expect(tablist.getByRole("tab").last()).toBeFocused();
+    await expect(tabs.last()).toBeFocused();
     await page.keyboard.press("Delete");
     await expect(workbar.locator("iframe")).toHaveCount(1);
-    await expect(tablist.getByRole("tab")).toBeFocused();
+    await expect(tabs).toBeFocused();
     await page.keyboard.press("Delete");
     await expect(workbar.locator("iframe")).toHaveCount(0);
-    await expect(tablist.getByRole("tab", { name: "新标签页" })).toBeFocused();
+    await expect(workbar.locator(".workbar-launcher")).toBeVisible();
+    await expect(workbar.locator(".workbar-add-tab")).toBeFocused();
     await expect(workbar.locator("video, .browser-viewport")).toHaveCount(0);
     expect(browserRequests).toEqual([]);
   } finally {
@@ -1587,7 +1629,12 @@ test.describe("installed browser enhancement", () => {
       await page.setViewportSize({ width: 1440, height: 900 });
       await openWorkbench(page);
       const workbar = await openWorkbarTool(page, "浏览器");
-      const active = workbar.locator(".browser-page:not([hidden])");
+      const active = workbar.locator(
+        ".workbar-tool-panel:not([hidden]) .browser-workspace",
+      );
+      const tabs = workbar.locator(
+        '.workbar-tab[data-kind="browser"] > button:first-child',
+      );
       const addressBar = active.getByRole("textbox", { name: "浏览器地址" });
       const frame = active.frameLocator("iframe");
       const clickInFrame = async (target: Locator) => {
@@ -1604,9 +1651,7 @@ test.describe("installed browser enhancement", () => {
       await expect(frame.getByRole("textbox", { name: "Editor" })).toHaveValue(
         "original",
       );
-      await expect(
-        workbar.getByRole("tab", { name: "Native /start", exact: true }),
-      ).toBeVisible();
+      await expect(tabs.first()).toHaveAttribute("title", /Native \/start$/u);
       expect(
         await frame
           .locator("body")
@@ -1655,33 +1700,28 @@ test.describe("installed browser enhancement", () => {
         frame.getByRole("button", { name: "SPA", exact: true }),
       );
       await expect(addressBar).toHaveValue(`${origin}/spa`);
-      await expect(
-        workbar.getByRole("tab", { name: "SPA title", exact: true }),
-      ).toBeVisible();
+      await expect(tabs.first()).toHaveAttribute("title", /SPA title$/u);
       await clickInFrame(
         frame.getByRole("link", { name: "New link", exact: true }),
       );
-      await expect(
-        workbar.getByRole("tablist", { name: "网页标签页" }).getByRole("tab"),
-      ).toHaveCount(2);
+      await expect(tabs).toHaveCount(2);
       await expect(addressBar).toHaveValue(`${origin}/popup`);
-      await expect(
-        workbar.getByRole("tab", { name: "Native /popup", exact: true }),
-      ).toBeVisible();
+      await expect(tabs.last()).toHaveText("Native /popup");
+      // Both short titles must fit when the strip has space. Inline-size
+      // containment used to reduce each one to a single visible character.
+      await expect(tabs.locator("span")).toHaveCount(2);
+      for (const label of await tabs.locator("span").all()) {
+        expect(
+          await label.evaluate((el) => el.scrollWidth <= el.clientWidth),
+        ).toBe(true);
+      }
       expect(context.pages()).toHaveLength(1);
       await clickInFrame(
         frame.getByRole("button", { name: "Script popup", exact: true }),
       );
-      await expect(
-        workbar.getByRole("tablist", { name: "网页标签页" }).getByRole("tab"),
-      ).toHaveCount(3);
+      await expect(tabs).toHaveCount(3);
       await expect(addressBar).toHaveValue(`${origin}/script-target`);
-      await expect(
-        workbar.getByRole("tab", {
-          name: "Native /script-target",
-          exact: true,
-        }),
-      ).toBeVisible();
+      await expect(tabs.last()).toHaveText("Native /script-target");
       expect(context.pages()).toHaveLength(1);
       await clickInFrame(
         frame.getByRole("link", { name: "Cross origin", exact: true }),
@@ -1689,9 +1729,7 @@ test.describe("installed browser enhancement", () => {
       await expect(addressBar).toHaveValue(
         origin.replace("127.0.0.1", "localhost") + "/final",
       );
-      await expect(
-        workbar.getByRole("tab", { name: "Native /final", exact: true }),
-      ).toBeVisible();
+      await expect(tabs.last()).toHaveText("Native /final");
       // The title can arrive before the external script attaches its click handler.
       await expect
         .poll(() => frame.locator("body").evaluate(() => document.readyState))
@@ -1706,9 +1744,7 @@ test.describe("installed browser enhancement", () => {
         await clickInFrame(
           frame.getByRole("link", { name: "New link", exact: true }),
         );
-        await expect(
-          workbar.getByRole("tablist", { name: "网页标签页" }).getByRole("tab"),
-        ).toHaveCount(count);
+        await expect(tabs).toHaveCount(count);
         await expect(
           frame.getByRole("textbox", { name: "Editor" }),
         ).toBeVisible();
@@ -1716,9 +1752,7 @@ test.describe("installed browser enhancement", () => {
       await clickInFrame(
         frame.getByRole("link", { name: "New link", exact: true }),
       );
-      await expect(
-        workbar.locator(".browser-workspace > [role=status]"),
-      ).toContainText("8");
+      await expect(workbar.getByRole("alert")).toContainText("8");
       expect(context.pages()).toHaveLength(1);
 
       const cspErrors: string[] = [];
@@ -1744,15 +1778,20 @@ test.describe("installed browser enhancement", () => {
         .poll(() => blocked.some((error) => /X-Frame-Options/i.test(error)))
         .toBe(true);
       await outsider.close();
-      await workbar
-        .getByRole("button", { name: "关闭 浏览器", exact: true })
-        .click();
+      const closeBrowser = workbar.locator(
+        '.workbar-tab[data-kind="browser"] .workbar-tab-close',
+      );
+      for (let count = 8; count > 0; count--) {
+        await expect(tabs).toHaveCount(count);
+        await closeBrowser.last().click();
+      }
+      await expect(tabs).toHaveCount(0);
       await expect
         .poll(() =>
           worker.evaluate("chrome.declarativeNetRequest.getSessionRules()"),
         )
         .toEqual([]);
-      await workbar.getByRole("button", { name: /^浏览器/u }).click();
+      await openWorkbarTool(page, "浏览器");
       await expect(active.getByText(/浏览增强已开启/)).toBeVisible();
       const retired: string[] = [];
       page.on("console", (message) => retired.push(message.text()));
@@ -1849,20 +1888,10 @@ test("production workbench is local, keyboard-operable, and accessible", async (
   await expect(page.locator('script[src*="@vite/client"]')).toHaveCount(0);
   await expect.poll(() => externalRequests).toEqual([]);
 
-  const logo = page.getByRole("button", {
-    name: "Replay OpenPI logo animation",
-  });
-  await logo.click();
-  await expect
-    .poll(
-      () =>
-        logo
-          .locator(".pixel-mark i")
-          .first()
-          .evaluate((node) => getComputedStyle(node).opacity),
-      { timeout: 1_500 },
-    )
-    .not.toBe("0");
+  const logo = page.locator(".dsh-hero-title");
+  await expect(logo.locator(".dsh-hero-name")).toHaveText("OpenPI");
+  await expect(logo.locator(".pixel-mark i")).toHaveCount(10);
+  await expect(logo.locator(".pixel-mark i").first()).toBeVisible();
 
   const modelControl = page.locator(".composer-toolbar .model-picker > button");
   await expect(modelControl).toHaveCount(1);
@@ -1908,23 +1937,20 @@ for (const theme of ["light", "dark"] as const) {
       name: "新建会话",
       exact: true,
     });
-    await page
-      .locator(".task-header")
-      .getByRole("button", { name: "收起侧边栏" })
-      .click();
+    await sidebar.getByRole("button", { name: "收起侧边栏" }).click();
     const expand = page.getByRole("button", { name: "展开侧边栏" });
     await expect(expand).toBeVisible();
     await expect(create).toBeVisible();
-    await expect(create).toHaveAccessibleDescription("新建会话");
+    await expect(create).toHaveAccessibleName("新建会话");
     await expect(settings).toBeVisible();
     await expect(sidebar.locator(".workspace-tree")).toBeHidden();
     await expect(sidebar).toHaveCSS("width", "56px");
     const createBox = await create.boundingBox();
     const expandBox = await expand.boundingBox();
     if (!createBox || !expandBox) throw new Error("rail actions are missing");
-    expect(createBox.width).toBe(40);
-    expect(createBox.height).toBe(40);
-    expect(createBox.y - expandBox.y - expandBox.height).toBe(8);
+    expect(createBox.width).toBe(36);
+    expect(createBox.height).toBe(36);
+    expect(createBox.y - expandBox.y - expandBox.height).toBe(12);
     expect(Math.abs(createBox.x - expandBox.x)).toBeLessThanOrEqual(1);
     await create.focus();
     await expect(create).toBeFocused();
@@ -1937,10 +1963,7 @@ for (const theme of ["light", "dark"] as const) {
 
     await expand.click();
     await expect(settings).toBeVisible();
-    await page
-      .locator(".task-header")
-      .getByRole("button", { name: "收起侧边栏" })
-      .click();
+    await sidebar.getByRole("button", { name: "收起侧边栏" }).click();
     await expect(sidebar.locator(".workspace-tree")).toBeHidden();
 
     // Carry the desktop collapsed state across the responsive boundary.
@@ -1958,7 +1981,7 @@ for (const theme of ["light", "dark"] as const) {
     await sidebar.getByRole("button", { name: "收起侧边栏" }).click();
 
     await page.setViewportSize({ width: 1280, height: 800 });
-    await page.getByRole("button", { name: "执行轨迹", exact: true }).click();
+    await page.getByRole("tab", { name: "轨迹", exact: true }).click();
     const switcher = page.locator(".conversation-view-switch");
     const switchBox = await switcher.boundingBox();
     const buttons = await switcher.locator("button").all();
@@ -2074,7 +2097,22 @@ test("discovers and completes Pi commands without submitting unsupported command
   });
   await expect(unavailableOption).toBeDisabled();
   await expect(unavailableOption).toContainText("此扩展命令尚未接入 Web");
-  const menu = page.locator(".slash-command-menu");
+  const menu = page.locator(".slash-command-menu:visible");
+  // Force a short, narrow list so the keyboard selection must scroll.
+  await page.setViewportSize({ width: 320, height: 540 });
+  await expect
+    .poll(() => menu.evaluate((el) => el.scrollHeight > el.clientHeight))
+    .toBe(true);
+  await expect(menu).toHaveAttribute("data-overflow-below", "");
+  expect(
+    await listbox
+      .locator("strong")
+      .evaluateAll((names) =>
+        names.every(
+          (el) => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth + 1,
+        ),
+      ),
+  ).toBe(true);
   // The entry transition moves the menu; measure its settled placement.
   await expect
     .poll(() =>
@@ -2092,14 +2130,14 @@ test("discovers and completes Pi commands without submitting unsupported command
   const composerBox = await page.locator(".composer").boundingBox();
   expect(menuBox).not.toBeNull();
   expect(composerBox).not.toBeNull();
-  expect(menuBox!.height).toBeLessThanOrEqual(225);
+  expect(menuBox!.height).toBeLessThanOrEqual(400);
   if ((await menu.getAttribute("data-placement")) === "above") {
     expect(menuBox!.y + menuBox!.height).toBeLessThanOrEqual(
-      composerBox!.y - 7 + 1, // Allow one device pixel of subpixel rounding.
+      composerBox!.y - 4 + 1, // Allow one device pixel of subpixel rounding.
     );
   } else {
     expect(menuBox!.y).toBeGreaterThanOrEqual(
-      composerBox!.y + composerBox!.height + 7,
+      composerBox!.y + composerBox!.height + 4 - 1,
     );
   }
   expect(menuBox!.y).toBeGreaterThanOrEqual(0);
@@ -2132,7 +2170,7 @@ test("discovers and completes Pi commands without submitting unsupported command
   expect(flippedMenuBox).not.toBeNull();
   expect(shiftedComposerBox).not.toBeNull();
   expect(flippedMenuBox!.y + flippedMenuBox!.height).toBeLessThanOrEqual(
-    shiftedComposerBox!.y - 7 + 1, // Allow one device pixel of subpixel rounding.
+    shiftedComposerBox!.y - 4 + 1, // Allow one device pixel of subpixel rounding.
   );
   await input.fill("/extension");
   const extension = page.getByRole("option", { name: /\/extension:setup/u });
@@ -2142,13 +2180,24 @@ test("discovers and completes Pi commands without submitting unsupported command
   await input.fill("/rev");
   await expect(page.getByRole("option", { name: /\/review/u })).toBeVisible();
   await input.press("Enter");
-  await expect(input).toHaveValue("/review ");
+  const expectCommand = async (name: string) => {
+    await expect(input.locator("[data-composer-command]")).toHaveAttribute(
+      "data-composer-command",
+      name,
+    );
+    await expect
+      .poll(() =>
+        input.evaluate((el) => el.textContent?.replace(/\u200b/gu, "")),
+      )
+      .toBe(`/${name} `);
+  };
+  await expectCommand("review");
   expect(prompts).toEqual([]);
   expect(commandReads).toBe(1);
 
   await input.fill("/");
   await page.getByRole("option", { name: /\/release/u }).click();
-  await expect(input).toHaveValue("/release ");
+  await expectCommand("release");
   expect(prompts).toEqual([]);
   expect(commandReads).toBe(1);
   await expect(page.locator("body")).not.toContainText("/private/project");
@@ -2159,6 +2208,134 @@ test.describe("touch viewport", () => {
     hasTouch: true,
     isMobile: true,
     viewport: { width: 390, height: 844 },
+  });
+
+  test("narrow drafts open file references without sending and keep the selected tab in reach", async ({
+    page,
+  }) => {
+    const prompts: string[] = [];
+    await page.route("**/api/prompt", (route) => {
+      prompts.push(route.request().method());
+      return route.abort();
+    });
+    await installConversationEntry(page);
+    await openWorkbench(page);
+    await page.setViewportSize({ width: 320, height: 844 });
+    const editor = page.getByRole("textbox", { name: "描述任务" });
+    const draft =
+      "Check [README.md](<README.md>) and [package.json](<package.json>)";
+    await editor.focus();
+    await editor.pressSequentially(draft);
+    const workspace = page.getByRole("button", { name: /^打开工作区文件/u });
+    await expect(workspace).toBeVisible();
+    const toolbar = page.locator(".composer-toolbar");
+    await expect
+      .poll(() =>
+        toolbar.evaluate((row) => {
+          const actions = [
+            ".composer-context-trigger",
+            ".composer-workspace-label",
+            ".model-selector > button",
+            ".composer-send-group",
+          ].map((selector) =>
+            row.querySelector(selector)?.getBoundingClientRect(),
+          );
+          const first = actions[0];
+          return Boolean(
+            first &&
+              actions.every(
+                (box, index) =>
+                  box &&
+                  box.width > 0 &&
+                  Math.abs(
+                    box.y + box.height / 2 - first.y - first.height / 2,
+                  ) < 2 &&
+                  (!index || actions[index - 1]!.right <= box.left),
+              ),
+          );
+        }),
+      )
+      .toBe(true);
+    const panel = page.locator(".workbar-panel");
+    const active = panel.locator(".workbar-tab[data-active]");
+    const close = panel.getByRole("button", {
+      name: "收起工具栏",
+      exact: true,
+    });
+    const readme = page.getByRole("button", { name: "预览文件 README.md" });
+    await readme.focus();
+    await readme.press("Enter");
+    await expect(active).toContainText("README.md");
+    await close.tap();
+    await page.getByRole("button", { name: "预览文件 package.json" }).tap();
+    await expect(active).toContainText("package.json");
+    await active.locator("button").first().press("ArrowLeft");
+    await expect(active).toContainText("README.md");
+    await expect
+      .poll(() =>
+        active.evaluate((tab) => {
+          const rect = tab.getBoundingClientRect();
+          const strip = tab.closest(".workbar-tabs")!.getBoundingClientRect();
+          return rect.left > strip.left && rect.right < strip.right;
+        }),
+      )
+      .toBe(true);
+    await close.tap();
+    await workspace.tap();
+    await expect(active).toContainText("文件");
+    await close.tap();
+    await expect(readme).toBeVisible();
+    await expect(editor).toContainText("Check README.md and package.json");
+    expect(prompts).toEqual([]);
+  });
+
+  test("touch split panes keep short titles and close buttons visible alongside the tool menu", async ({
+    page,
+  }) => {
+    await installConversationEntry(page);
+    await openWorkbench(page);
+    const workbar = await openWorkbarTool(page, "文件");
+    await workbar.getByRole("button", { name: "向右分屏" }).tap();
+    const right = workbar.locator(".workbar-pane").nth(1);
+    await right.getByRole("button", { name: "更多工具" }).tap();
+    await page.getByRole("menuitem", { name: /^浏览器/u }).tap();
+    const selected = workbar.locator(".workbar-tab[data-active]");
+    await expect(selected).toHaveCount(2);
+    for (const width of [1200, 390, 360]) {
+      await page.setViewportSize({ width, height: 844 });
+      await expect
+        .poll(() =>
+          selected.evaluateAll((tabs) =>
+            tabs.map((tab) => {
+              const strip = tab
+                .closest(".workbar-tabs")!
+                .getBoundingClientRect();
+              const rect = tab.getBoundingClientRect();
+              const label = tab.querySelector("span")!;
+              const close = tab
+                .querySelector(".workbar-tab-close")!
+                .getBoundingClientRect();
+              return (
+                rect.width >= 100 &&
+                rect.left >= strip.left - 1 &&
+                rect.right <= strip.right + 1 &&
+                label.clientWidth >= label.scrollWidth &&
+                label.getBoundingClientRect().right <= close.left + 1
+              );
+            }),
+          ),
+        )
+        .toEqual([true, true]);
+    }
+    await right.getByRole("button", { name: "分区选项" }).tap();
+    await expect(
+      page.getByRole("menuitem", { name: "收起工具栏" }),
+    ).toBeVisible();
+    await page.getByRole("menuitem", { name: "合并分区" }).tap();
+    await expect(workbar.locator(".workbar-pane")).toHaveCount(1);
+    await expect(
+      workbar.getByRole("button", { name: "收起工具栏" }),
+    ).toBeVisible();
   });
 
   test("keeps navigation and dialogs inside the mobile viewport", async ({
@@ -2210,6 +2387,41 @@ test.describe("touch viewport", () => {
   });
 });
 
+for (const width of [1440, 390]) {
+  test(`plugin details return to the same row without shifting the list at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 500 });
+    const requests = await openWorkbench(page);
+    if (width === 390)
+      await page.getByRole("button", { name: "打开侧边栏" }).click();
+    await page.getByRole("button", { name: "插件", exact: true }).click();
+    const list = page.locator(".dsh-plugin-page");
+    const help = list.getByRole("button", { name: "插件说明" });
+    const skill = list.locator('[data-plugin-view="skills"]');
+    await expect(help).toBeVisible();
+    await expect(skill).toBeVisible();
+    await expect(list.getByRole("button", { name: "刷新状态" })).toBeEnabled();
+
+    const rowY = () => skill.evaluate((row) => row.getBoundingClientRect().top);
+    const initial = await rowY();
+    const offset = 100;
+    await list.evaluate((element, top) => element.scrollTo({ top }), offset);
+    await expect(help).toBeHidden();
+    await expect.poll(rowY).toBe(initial - offset);
+    await skill.click();
+    await list.getByRole("button", { name: "返回插件概览" }).click();
+    await expect(skill).toBeFocused();
+    await expect(help).toBeHidden();
+    await expect.poll(rowY).toBe(initial - offset);
+
+    await list.evaluate((element) => element.scrollTo({ top: 0 }));
+    await expect(help).toBeVisible();
+    await expect.poll(rowY).toBe(initial);
+    expect(requests).toEqual([]);
+  });
+}
+
 for (const width of [320, 390]) {
   test(`mobile sidebar contains keyboard focus at ${width}px`, async ({
     page,
@@ -2230,7 +2442,7 @@ for (const width of [320, 390]) {
     await expect.poll(async () => (await sidebar.boundingBox())?.x).toBe(0);
 
     const first = sidebar.getByRole("button", {
-      name: "查看动态",
+      name: "OpenPI · 新建会话",
       exact: true,
     });
     const projectOptions = sidebar.getByRole("button", {
@@ -2259,7 +2471,7 @@ for (const width of [320, 390]) {
           const search = sidebar.getByRole("button", { name: "搜索会话" });
           await search.click();
           await expect(
-            page.getByRole("searchbox", { name: "搜索消息内容" }),
+            sidebar.getByRole("searchbox", { name: "搜索会话", exact: true }),
           ).toBeFocused();
           await page.keyboard.press("Escape");
           await expect(search).toBeFocused();
@@ -2280,10 +2492,7 @@ for (const width of [320, 390]) {
     }
     await expect(close).toBeFocused();
     await page.keyboard.press("Shift+Tab");
-    await expect(
-      sidebar.getByRole("button", { name: "搜索会话", exact: true }),
-    ).toBeFocused();
-    await first.focus();
+    await expect(first).toBeFocused();
     await page.keyboard.press("Shift+Tab");
     await expect(last).toBeFocused();
     await page.keyboard.press("Tab");
@@ -2307,7 +2516,13 @@ for (const width of [320, 390]) {
     }
 
     const menu = sidebar.getByRole("button", { name: "工作区选项" });
-    await menu.focus();
+    const workspace = sidebar.locator(".workspace-label");
+    await workspace.focus();
+    await page.keyboard.press("Tab");
+    await expect(menu).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+    await expect(workspace).toBeFocused();
+    await page.keyboard.press("Tab");
     await page.keyboard.press("Enter");
     await expect(
       page.getByRole("menuitem", { name: "置顶项目" }),
@@ -2388,10 +2603,11 @@ test("mobile sidebar releases focus isolation when resized to desktop", async ({
   );
   await page.getByRole("textbox", { name: "描述任务" }).focus();
   await expect(page.getByRole("textbox", { name: "描述任务" })).toBeFocused();
-  await page
-    .locator(".task-header")
-    .getByRole("button", { name: "收起侧边栏" })
-    .click();
+  const sidebar = page.locator(".session-sidebar");
+  await sidebar.getByRole("button", { name: "收起侧边栏" }).click();
+  await expect(
+    sidebar.getByRole("button", { name: "展开侧边栏" }),
+  ).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.locator(".session-sidebar")).not.toBeVisible();
   await trigger.click();
@@ -2399,8 +2615,15 @@ test("mobile sidebar releases focus isolation when resized to desktop", async ({
   await expect(trigger).toBeFocused();
   await trigger.click();
   await page.locator(".sidebar-scrim").click({ position: { x: 380, y: 400 } });
-  await expect(page.locator(".session-sidebar")).not.toBeVisible();
+  await expect(sidebar).not.toBeVisible();
   await expect(trigger).toBeFocused();
+  await page.setViewportSize({ width: 1280, height: 844 });
+  const expand = sidebar.getByRole("button", { name: "展开侧边栏" });
+  await expect(expand).toBeVisible();
+  await expand.click();
+  await expect(
+    sidebar.getByRole("button", { name: "收起侧边栏" }),
+  ).toBeVisible();
 });
 
 test("mobile sidebar keeps keyboard focus inside when an archived row disappears", async ({
@@ -2466,11 +2689,9 @@ test.describe("reduced motion", () => {
 
   test("renders the logo in its final static state", async ({ page }) => {
     await openWorkbench(page);
-    const logo = page.getByRole("button", {
-      name: "Replay OpenPI logo animation",
-    });
+    const logo = page.locator(".dsh-hero-title");
     const state = await logo.evaluate((element) => {
-      const word = element.querySelector<HTMLElement>(".brand-word");
+      const word = element.querySelector<HTMLElement>(".dsh-hero-name");
       const pixel = element.querySelector<HTMLElement>(".pixel-mark i");
       return {
         pixelAnimation: pixel ? getComputedStyle(pixel).animationName : "",
@@ -2663,7 +2884,7 @@ test("recovers an unknown prompt admission only after an explicit user decision"
       .filter({ hasText: "无法确认上次发送的消息是否已被接收" }),
   ).toBeVisible();
   await expect(page.getByRole("button", { name: "刷新状态" })).toHaveCount(0);
-  await expect(draft).toHaveValue("可能产生副作用的请求");
+  await expectPrompt(draft, "可能产生副作用的请求");
   await expect(page.getByText("正在准备任务...", { exact: true })).toHaveCount(
     0,
   );
@@ -2681,7 +2902,7 @@ test("recovers an unknown prompt admission only after an explicit user decision"
   await expect.poll(() => promptRequests.length).toBe(3);
   expect(promptRequests[2]?.commandId).not.toBe(promptRequests[0]?.commandId);
   expect(promptRequests[2]?.retry).toBe(false);
-  await expect(draft).toHaveValue("");
+  await expectPrompt(draft, "");
   await expect(
     page.getByText("无法确认上次发送的消息是否已被接收。", {
       exact: true,
@@ -2866,15 +3087,10 @@ test("inspects session-scoped runtime and subagent details on desktop and mobile
     const settingsNavigation = providerSettings.getByRole("tablist", {
       name: "设置导航",
     });
-    const selectSettings = async (id: "models" | "general", label: string) => {
-      if (width <= 640)
-        await providerSettings
-          .getByRole("combobox", { name: "设置导航" })
-          .selectOption(id);
-      else
-        await settingsNavigation
-          .getByRole("tab", { name: label, exact: true })
-          .click();
+    const selectSettings = async (label: string) => {
+      await settingsNavigation
+        .getByRole("tab", { name: label, exact: true })
+        .click();
     };
     await expect(
       providerSettings.getByRole("heading", { name: "常规" }),
@@ -2882,7 +3098,7 @@ test("inspects session-scoped runtime and subagent details on desktop and mobile
     await expect(
       providerSettings.getByRole("button", { name: "打开运行详情" }),
     ).toBeVisible();
-    await selectSettings("models", "模型");
+    await selectSettings("模型");
     await expect(
       providerSettings.getByRole("button", {
         name: "编辑 Example",
@@ -2893,14 +3109,14 @@ test("inspects session-scoped runtime and subagent details on desktop and mobile
     await expect
       .poll(() => reads.filter((x) => x === "providers/auth-status").length)
       .toBe(width === 1280 ? 1 : 2);
-    await selectSettings("general", "常规");
+    await selectSettings("通用设置");
     await expect(
       providerSettings.getByRole("heading", { name: "常规" }),
     ).toBeVisible();
     await expect(
       providerSettings.getByRole("button", { name: "打开运行详情" }),
     ).toBeVisible();
-    await selectSettings("models", "模型");
+    await selectSettings("模型");
     await expect(
       providerSettings.getByRole("button", {
         name: "编辑 Example",
@@ -3025,7 +3241,7 @@ test("adds validated file references without hiding the prompt contract", async 
       .getByRole("textbox", { name: "工作区文件路径" })
       .fill("README.md");
     await dialog.getByRole("button", { name: "插入引用" }).click();
-    await expect(draft).toHaveValue("[README.md](<README.md>)");
+    await expectPrompt(draft, "[README.md](<README.md>)");
     await expect(draft).toBeFocused();
 
     await page.getByRole("button", { name: "添加上下文" }).click();
@@ -3041,7 +3257,7 @@ test("adds validated file references without hiding the prompt contract", async 
       .fill("../outside.txt");
     await dialog.getByRole("button", { name: "插入引用" }).click();
     await expect(dialog).toContainText("请选择当前会话工作区内的文件。");
-    await expect(draft).toHaveValue("[README.md](<README.md>)");
+    await expectPrompt(draft, "[README.md](<README.md>)");
     await expect(dialog).toHaveCSS("opacity", "1");
     expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
     await page.screenshot({
@@ -3065,7 +3281,7 @@ test("trajectory inspects bounded prompt and tool evidence on desktop and mobile
   await page.route("**/api/snapshot**", async (route) => {
     const response = await route.fetch();
     const snapshot = await response.json();
-    const entries = Array.from({ length: 55 }, (_, index) => ({
+    const entries = Array.from({ length: 155 }, (_, index) => ({
       id: `user-${index}`,
       type: "message",
       timestamp: "2026-09-07T00:00:00Z",
@@ -3134,21 +3350,29 @@ test("trajectory inspects bounded prompt and tool evidence on desktop and mobile
     }),
   );
   await openWorkbench(page);
-  await page.getByRole("button", { name: "执行轨迹", exact: true }).click();
-  const view = page.getByRole("region", { name: "执行轨迹", exact: true });
-  await expect(view.locator(".trajectory-record")).toHaveCount(50);
+  await page.getByRole("tab", { name: "轨迹", exact: true }).click();
+  const view = page.getByRole("region", { name: "轨迹", exact: true });
+  const ledger = view.locator(".trajectory-ledger");
+  const table = ledger.getByRole("table");
+  await expect(table).toHaveAttribute("data-total-rows", "158");
+  await expect(table).toHaveAttribute("data-virtualized", "true");
+  await expect(view.getByText(/省略 4 条记录/)).toBeVisible();
+  await ledger.evaluate((element) => {
+    element.scrollTop = 0;
+  });
+  await expect(table.locator('[data-record-key="user-0"]')).toBeInViewport();
+  const call = table.getByRole("row").filter({ hasText: "printf hello" });
+  await expect(call).toHaveCount(0);
+  await ledger.evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+  });
+  await expect(call).toBeInViewport();
+  await call.press("Enter");
   await expect(view.locator(".trajectory-inspector")).toContainText(
     "printf hello",
   );
   await expect(view.locator(".trajectory-inspector")).toContainText(
     "工具已返回结果。",
-  );
-  await expect(view.getByText(/省略 4 条记录/)).toBeVisible();
-  await view.getByRole("button", { name: /显示更早记录/ }).click();
-  await expect(view.locator(".trajectory-record")).toHaveCount(58);
-  await view.locator(".trajectory-record").filter({ hasText: "bash" }).click();
-  await expect(view.locator(".trajectory-inspector")).toContainText(
-    "printf hello",
   );
   await expect(view.locator(".trajectory-inspector")).toContainText(
     '<script>alert("evidence")</script>',
@@ -3156,11 +3380,8 @@ test("trajectory inspects bounded prompt and tool evidence on desktop and mobile
   await expect(view.locator("script")).toHaveCount(0);
   await view.getByRole("button", { name: "关闭", exact: true }).click();
   await expect(view.locator(".trajectory-inspector")).toHaveCount(0);
-  const selectedRecord = view.locator(
-    '.trajectory-record[aria-pressed="true"]',
-  );
-  await expect(selectedRecord).toBeFocused();
-  await selectedRecord.click();
+  await expect(call).toBeFocused();
+  await call.click();
   await expect(view.locator(".trajectory-inspector")).toBeVisible();
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 900 });
@@ -3180,7 +3401,7 @@ test("trajectory inspects bounded prompt and tool evidence on desktop and mobile
       animations: "disabled",
     });
   }
-  await page.getByRole("button", { name: "对话", exact: true }).click();
+  await page.getByRole("tab", { name: "对话", exact: true }).click();
   await expect(view).toHaveCount(0);
 });
 
@@ -3332,28 +3553,27 @@ for (const theme of ["light", "dark"] as const) {
     });
     await page.setViewportSize({ width: 1440, height: 1000 });
     await openWorkbench(page);
-    await page.getByRole("button", { name: "执行轨迹", exact: true }).click();
-    const view = page.getByRole("region", { name: "执行轨迹", exact: true });
+    await page.getByRole("tab", { name: "轨迹", exact: true }).click();
+    const view = page.getByRole("region", { name: "轨迹", exact: true });
     const ledger = view.locator(".trajectory-ledger");
-    const inspector = view.getByRole("region", {
+    const inspector = view.getByRole("complementary", {
       name: "记录详情",
       exact: true,
     });
-    const changes = view.locator(".trajectory-event-group details");
-    await view.locator('[data-record-key="inspect"]').click();
+    await ledger.locator('tr[data-record-key="inspect"]').click();
     await inspector.getByRole("tab", { name: "用量", exact: true }).click();
     await expect(inspector.getByRole("tabpanel")).toContainText("900");
     await expect(inspector.getByRole("tabpanel")).toContainText(
       "fixture-model",
     );
-    await view.locator('li[data-nested="true"] .trajectory-record').click();
+    await ledger.locator('tr[data-nested="true"]').click();
     await expect(inspector.getByRole("tabpanel")).toContainText(
       "未保存其结果正文",
     );
     await inspector.getByRole("tab", { name: "时间", exact: true }).click();
     await expect(inspector.getByRole("tabpanel")).toContainText("1.23 s");
     await expect(inspector.getByRole("tabpanel")).toContainText("未记录");
-    const overview = view.locator(".trajectory-overview svg");
+    const overview = view.getByRole("application", { name: "总览" });
     const bounds = (await overview.boundingBox())!;
     await page.mouse.move(
       bounds.x + bounds.width * 0.35,
@@ -3365,23 +3585,25 @@ for (const theme of ["light", "dark"] as const) {
       bounds.y + bounds.height / 2,
     );
     await page.mouse.up();
-    await expect(view.getByRole("button", { name: "清除选区" })).toBeVisible();
-    await expect(
-      view.locator('li[data-outside-range="true"] > .trajectory-record.user'),
-    ).toBeVisible();
-    await view.getByRole("searchbox", { name: "搜索已加载记录" }).fill("read");
-    await expect(view.getByRole("button", { name: "清除选区" })).toHaveCount(0);
-    await view.getByRole("searchbox", { name: "搜索已加载记录" }).fill("");
-    await expect(changes).toHaveJSProperty("open", false);
-    await changes.locator("summary").click();
-    await view.getByRole("button", { name: /切换模型/ }).click();
-    await inspector.getByText("记录信息", { exact: true }).click();
-    await expect(inspector).toContainText("model_change");
-    await changes.locator("summary").click();
-    await view
-      .locator(".trajectory-record.call")
-      .filter({ hasText: "read" })
-      .click();
+    await expect(ledger).toHaveAttribute("data-range", "true");
+    const question = ledger.locator('tr[data-record-key="question"]');
+    await expect(question).toHaveAttribute("data-timeline-focus", "outside");
+    const search = view.getByRole("searchbox", { name: "搜索已加载记录" });
+    await search.fill("read");
+    await expect(question).toHaveCount(0);
+    await expect(ledger).toHaveAttribute("data-range", "true");
+    await search.fill("");
+    await expect(question).toHaveAttribute("data-timeline-focus", "outside");
+    await question.click();
+    await expect(ledger).not.toHaveAttribute("data-range", "true");
+    await ledger.getByRole("cell", { name: "切换模型", exact: true }).click();
+    await inspector.getByRole("tab", { name: "来源", exact: true }).click();
+    await expect(inspector.getByRole("tabpanel")).toContainText("model_change");
+    const read = ledger.getByRole("row").filter({ hasText: "package.json" });
+    await view.getByRole("button", { name: "收起所有调用" }).click();
+    await expect(read).toHaveCount(0);
+    await view.getByRole("button", { name: "展开所有调用" }).click();
+    await read.click();
     await inspector.getByRole("tab", { name: "输入", exact: true }).click();
     await expect(inspector.getByRole("tabpanel")).toContainText("package.json");
     await expect(inspector.getByRole("tabpanel")).not.toContainText("项目使用");
@@ -3395,28 +3617,34 @@ for (const theme of ["light", "dark"] as const) {
     await expect(inspector.getByRole("tabpanel")).not.toContainText(
       "package.json",
     );
-    const search = view.getByRole("searchbox", { name: "搜索已加载记录" });
     await search.fill("配置与类型检查通过");
-    await expect(view.locator(".trajectory-record")).toHaveCount(1);
+    const result = ledger.getByRole("row");
+    await expect(result).toHaveCount(1);
+    await expect(result).toContainText("配置与类型检查通过");
+    await result.click();
+    await inspector.getByRole("tab", { name: "输入", exact: true }).click();
     await expect(inspector).toContainText("bun run check");
     await search.fill("");
     for (const width of [1440, 900, 390]) {
-      await page.setViewportSize({ width, height: 1000 });
-      await view
-        .locator(".trajectory-record.call")
-        .filter({ hasText: "read" })
+      await inspector
+        .getByRole("button", { name: "关闭", exact: true })
         .click();
+      await page.setViewportSize({ width, height: 1000 });
+      await read.click();
       await expect(inspector).toBeVisible();
+      const frame = (await view.locator(".trajectory-body").boundingBox())!;
       const left = (await ledger.boundingBox())!;
       const right = (await inspector.boundingBox())!;
-      if (width === 1440) {
-        expect(right.y).toBeCloseTo(left.y, 0);
+      expect(right.y).toBeCloseTo(left.y, 0);
+      expect(right.x + right.width).toBeCloseTo(frame.x + frame.width, 0);
+      if (width === 390) {
         expect(right.x).toBeGreaterThan(left.x);
-        expect(right.x + right.width).toBeLessThanOrEqual(
-          left.x + left.width + 1,
-        );
+        expect(right.x).toBeLessThan(left.x + left.width);
+        expect(right.width).toBeLessThanOrEqual(frame.width * 0.92 + 1);
+      } else {
+        expect(right.x).toBeGreaterThanOrEqual(left.x + left.width - 1);
         expect(left.width).toBeGreaterThan(right.width);
-      } else expect(right.y).toBeGreaterThanOrEqual(left.y + left.height);
+      }
       expect(
         await view.evaluate((node) => node.scrollWidth <= node.clientWidth),
       ).toBe(true);
@@ -3553,10 +3781,10 @@ test("model picker distinguishes same-named models before choosing a directory",
       name: "Shared model (provider-beta/two)",
     }),
   ).toBeVisible();
+  // Short model lists start at the selected model without a search field.
   await expect(
     page.getByRole("textbox", { name: "搜索可用模型", exact: true }),
-  ).toBeFocused();
-  await page.keyboard.press("ArrowDown");
+  ).toHaveCount(0);
   await expect(
     page.getByRole("option", {
       name: "Shared model (provider-alpha/one)",
@@ -3574,10 +3802,9 @@ test("model picker distinguishes same-named models before choosing a directory",
       name: "Shared model (provider-beta/two)",
     }),
   ).toBeEnabled();
-  await expect(page.getByRole("textbox", { name: "描述任务" })).toHaveAttribute(
-    "readonly",
-    "",
-  );
+  await expect(
+    page.getByRole("textbox", { name: "选择工作区", exact: true }),
+  ).not.toBeEditable();
   expect(modelWrites).toBe(0);
 });
 
@@ -3813,7 +4040,7 @@ test("workspace selection survives refresh and creates the exact native Session 
       });
     });
     await openWorkbench(page);
-    const picker = page.locator(".workspace-picker");
+    const picker = page.locator(".workspace-picker:not(.hero-mode-picker)");
     await picker.click();
     await page
       .getByRole("menuitem", { name: workspaceName, exact: true })
@@ -3835,7 +4062,7 @@ test("workspace selection survives refresh and creates the exact native Session 
     await input.fill("Only work in the selected repository");
     await Promise.all([input.press("Enter"), input.press("Enter")]);
     await expect.poll(() => prompts.length).toBe(1);
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     const after = await page.request.get("/api/snapshot", { headers });
     const current = await after.json();
     expect(current.selectedSession.cwd).toBe(canonicalWorkspace);
@@ -3916,7 +4143,7 @@ test("a delayed creation receipt never retargets the first prompt to another tab
     });
 
     await openWorkbench(page);
-    const picker = page.locator(".workspace-picker");
+    const picker = page.locator(".workspace-picker:not(.hero-mode-picker)");
     await picker.click();
     await page
       .getByRole("menuitem", { name: workspaceNameA, exact: true })
@@ -3926,7 +4153,7 @@ test("a delayed creation receipt never retargets the first prompt to another tab
     await page.getByRole("button", { name: "发送", exact: true }).click();
 
     await expect(page.locator(".notice")).toContainText("no longer active");
-    await expect(composer).toHaveValue("Only edit repository A");
+    await expectPrompt(composer, "Only edit repository A");
     expect(promptRequests).toEqual([]);
     expect(createdSessionId).toEqual(expect.any(String));
     expect(externalSessionId).toEqual(expect.any(String));
@@ -3943,17 +4170,18 @@ test("a delayed creation receipt never retargets the first prompt to another tab
   }
 });
 
-async function clickThinkingLevel(page: Page, index: number) {
-  const slider = page.getByRole("slider", { name: "思考等级" });
-  const bounds = await slider.boundingBox();
-  if (!bounds) throw new Error("Thinking slider is not visible");
-  const max = Number(await slider.getAttribute("max"));
-  await slider.click({
-    position: {
-      x: 14 + ((bounds.width - 28) * index) / max,
-      y: bounds.height / 2,
-    },
-  });
+async function openThinkingOptions(page: Page) {
+  await page.locator(".model-picker > button").click();
+  await page.getByRole("menuitem", { name: /^推理等级/ }).click();
+  const menu = page.getByRole("menu", { name: "推理等级", exact: true });
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
+async function clickThinkingLevel(page: Page, name: string) {
+  const menu = await openThinkingOptions(page);
+  await menu.getByRole("menuitemradio", { name, exact: true }).click();
+  await expect(menu).toBeHidden();
 }
 
 test.describe("thinking picker", () => {
@@ -3973,29 +4201,30 @@ test.describe("thinking picker", () => {
     ).toBeVisible();
   });
 
-  test("opens with the confirmed level and only the native supported stops", async ({
+  test("opens with the confirmed level and only the native supported choices", async ({
     page,
   }) => {
     await installThinkingFixture(page);
     await openWorkbench(page);
-    const picker = page.locator(".model-picker > button");
-    await expect(picker).toBeEnabled();
-    await picker.click();
+    const menu = await openThinkingOptions(page);
+    await expect(menu.getByRole("menuitemradio")).toHaveText([
+      "Off",
+      "Low",
+      "High",
+      "Max",
+    ]);
+    await expect(menu.getByRole("menuitemradio", { checked: true })).toHaveText(
+      "Off",
+    );
     await expect(
-      page.locator('[role="dialog"]:has(.thinking-controls)'),
-    ).toBeVisible();
-    const slider = page.getByRole("slider", { name: "思考等级" });
-    await expect(slider).toHaveValue("0");
-    await expect(slider).toHaveAttribute("max", "3");
-    await expect(slider).toHaveAttribute("aria-valuetext", "Off");
-    await expect(page.locator(".thinking-reset")).toBeDisabled();
+      menu.getByRole("menuitemradio", { name: "Off" }),
+    ).toBeFocused();
   });
 
   test("selecting the confirmed level issues no write", async ({ page }) => {
     const fixture = await installThinkingFixture(page);
     await openWorkbench(page);
-    await page.locator(".model-picker > button").click();
-    await clickThinkingLevel(page, 0);
+    await clickThinkingLevel(page, "Off");
     await expect(page.locator(".model-picker-wrap")).toHaveAttribute(
       "data-level",
       "off",
@@ -4012,8 +4241,7 @@ test.describe("thinking picker", () => {
   }) => {
     const fixture = await installThinkingFixture(page);
     await openWorkbench(page);
-    await page.locator(".model-picker > button").click();
-    await clickThinkingLevel(page, 2);
+    await clickThinkingLevel(page, "High");
     await expect(page.locator(".model-picker-wrap")).toHaveAttribute(
       "data-level",
       "high",
@@ -4031,18 +4259,32 @@ test.describe("thinking picker", () => {
     ]);
   });
 
-  test("is keyboard-operable and cancels with Escape", async ({ page }) => {
+  test("keyboard navigation writes only on activation and Escape restores both focus levels", async ({
+    page,
+  }) => {
     const fixture = await installThinkingFixture(page);
     await openWorkbench(page);
     const picker = page.locator(".model-picker > button");
-    await picker.focus();
-    await page.keyboard.press("Enter");
-    await expect(page.getByRole("slider", { name: "思考等级" })).toBeFocused();
+    const effort = page.getByRole("menuitem", { name: /^推理等级/ });
+    await picker.press("Enter");
+    await expect(page.getByRole("menuitem", { name: /^模型/ })).toBeFocused();
+    await page.keyboard.press("ArrowDown");
+    await expect(effort).toBeFocused();
     await page.keyboard.press("ArrowRight");
+    await expect(
+      page.getByRole("menuitemradio", { name: "Off" }),
+    ).toBeFocused();
+    await page.keyboard.press("ArrowDown");
+    await expect(
+      page.getByRole("menuitemradio", { name: "Low" }),
+    ).toBeFocused();
+    expect(fixture.posts).toEqual([]);
+    await page.keyboard.press("Enter");
     await expect(page.locator(".model-picker-wrap")).toHaveAttribute(
       "data-level",
       "low",
     );
+    await expect(picker).toBeFocused();
     expect(fixture.posts).toEqual([
       {
         sessionId: MOCK_SESSION_ID,
@@ -4050,15 +4292,19 @@ test.describe("thinking picker", () => {
         level: "low",
       },
     ]);
-
+    await openThinkingOptions(page);
     await expect(
-      page.locator('[role="dialog"]:has(.thinking-controls)'),
-    ).toBeVisible();
+      page.getByRole("menuitemradio", { name: "Low" }),
+    ).toBeFocused();
+    await page.keyboard.press("End");
+    await expect(
+      page.getByRole("menuitemradio", { name: "Max" }),
+    ).toBeFocused();
     await page.keyboard.press("Escape");
-    await expect(
-      page.locator('[role="dialog"]:has(.thinking-controls)'),
-    ).toBeHidden();
+    await expect(effort).toBeFocused();
+    await page.keyboard.press("Escape");
     await expect(picker).toBeFocused();
+    await expect(picker).toHaveAttribute("aria-expanded", "false");
     expect(fixture.posts).toHaveLength(1);
   });
 
@@ -4067,13 +4313,11 @@ test.describe("thinking picker", () => {
   }) => {
     const fixture = await installThinkingFixture(page);
     await openWorkbench(page);
-    const picker = page.locator(".model-picker > button");
     fixture.holdNextPost();
-    await picker.click();
-    await clickThinkingLevel(page, 1);
+    await clickThinkingLevel(page, "Low");
     await expect.poll(() => fixture.posts.length, { timeout: 5_000 }).toBe(1);
 
-    await clickThinkingLevel(page, 2);
+    await clickThinkingLevel(page, "High");
     await expect(page.locator(".model-picker-wrap")).toHaveAttribute(
       "data-pending",
       "true",
@@ -4107,8 +4351,7 @@ test.describe("thinking picker", () => {
     const fixture = await installThinkingFixture(page);
     fixture.failNextPost(500, { error: "Mock thinking failure" });
     await openWorkbench(page);
-    await page.locator(".model-picker > button").click();
-    await clickThinkingLevel(page, 2);
+    await clickThinkingLevel(page, "High");
     await expect(page.getByRole("alert")).toContainText(
       "Mock thinking failure",
     );
@@ -4132,8 +4375,7 @@ test.describe("thinking picker", () => {
       error: "thinking control is unavailable",
     });
     await openWorkbench(page);
-    await page.locator(".model-picker > button").click();
-    await clickThinkingLevel(page, 1);
+    await clickThinkingLevel(page, "Low");
     await expect(page.getByRole("alert")).toContainText(
       "thinking control is unavailable",
     );
@@ -4165,9 +4407,9 @@ test.describe("thinking picker", () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await openWorkbench(page);
     await expect(page.locator(".model-picker > button")).toBeVisible();
-    await page.locator(".model-picker > button").click();
+    await openThinkingOptions(page);
     const popup = await page
-      .locator('[role="dialog"]:has(.thinking-controls)')
+      .locator('[role="dialog"]:has(.thinking-menu)')
       .boundingBox();
     expect(popup!.x).toBeGreaterThanOrEqual(0);
     expect(popup!.x + popup!.width).toBeLessThanOrEqual(390);
@@ -4178,15 +4420,14 @@ test.describe("thinking picker", () => {
     expect(width.scroll).toBeLessThanOrEqual(width.client);
   });
 
-  test("has an accessible trigger and an accessible slider", async ({
+  test("has an accessible trigger and an accessible list of reasoning levels", async ({
     page,
   }) => {
     await installThinkingFixture(page);
     await openWorkbench(page);
     const picker = page.locator(".model-picker > button");
-    await expect(picker).toHaveAccessibleName(/思考等级.*off/);
-    await picker.click();
-    await expect(page.getByRole("slider", { name: "思考等级" })).toBeVisible();
+    await expect(picker).toHaveAccessibleName(/推理等级.*off/);
+    await openThinkingOptions(page);
     // Core animates the outer Layer wrapper, above the dialog node. Axe must
     // inspect the settled foreground rather than a partially transparent frame.
     await expect
@@ -4218,53 +4459,59 @@ test.describe("thinking picker", () => {
     expect(accessibility.violations).toEqual([]);
   });
 
-  test("previews a drag and writes only on release; Escape discards the preview", async ({
+  test("pointer exploration and dismissal do not commit a level before a click", async ({
     page,
   }) => {
     const fixture = await installThinkingFixture(page);
     await openWorkbench(page);
-    await page.locator(".model-picker > button").click();
-    const slider = page.getByRole("slider", { name: "思考等级" });
-    const bounds = (await slider.boundingBox())!;
-    const y = bounds.y + bounds.height / 2;
-    await page.mouse.move(bounds.x + 14, y);
+    const menu = await openThinkingOptions(page);
+    const max = menu.getByRole("menuitemradio", { name: "Max", exact: true });
+    await max.hover();
+    await expect(
+      menu.getByRole("menuitemradio", { name: "Off", exact: true }),
+    ).toBeChecked();
     await page.mouse.down();
-    await page.mouse.move(bounds.x + bounds.width - 14, y, { steps: 8 });
-    await expect(slider).toHaveAttribute("aria-valuetext", "Max");
+    await page.mouse.move(8, 8, { steps: 8 });
+    await page.mouse.up();
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
     expect(fixture.posts).toEqual([]);
     await page.keyboard.press("Escape");
-    await page.mouse.up();
-    await expect(
-      page.locator('[role="dialog"]:has(.thinking-controls)'),
-    ).toBeHidden();
-    expect(fixture.posts).toEqual([]);
-    await page.locator(".model-picker > button").click();
-    await page.mouse.move(bounds.x + 14, y);
-    await page.mouse.down();
-    await page.mouse.move(bounds.x + bounds.width - 14, y, { steps: 8 });
-    await page.mouse.up();
+    await clickThinkingLevel(page, "Max");
     await expect
       .poll(() => fixture.posts.map((post) => post.level))
       .toEqual(["max"]);
   });
 
-  test("reset restores the level from when the popover opened", async ({
+  test("reopening preserves the confirmed choice and allows returning to the original level", async ({
     page,
   }) => {
     const fixture = await installThinkingFixture(page, { level: "low" });
     await openWorkbench(page);
-    await page.locator(".model-picker > button").click();
-    await clickThinkingLevel(page, 3);
-    const reset = page.getByRole("button", { name: "恢复打开时的等级（Low）" });
-    await expect(reset).toBeEnabled();
-    await reset.click();
+    await clickThinkingLevel(page, "Max");
+    await expect
+      .poll(() => fixture.posts.map((post) => post.level))
+      .toEqual(["max"]);
+    const menu = await openThinkingOptions(page);
     await expect(
-      page.getByRole("slider", { name: "思考等级" }),
-    ).toHaveAttribute("aria-valuetext", "Low");
-    await expect(reset).toBeDisabled();
+      menu.getByRole("menuitemradio", { name: "Max" }),
+    ).toBeChecked();
+    await menu.getByRole("menuitemradio", { name: "Low" }).click();
     await expect
       .poll(() => fixture.posts.map((post) => post.level))
       .toEqual(["max", "low"]);
+    await expect(page.locator(".model-picker-wrap")).toHaveAttribute(
+      "data-level",
+      "low",
+    );
+    await expect(page.locator(".model-picker-wrap")).toHaveAttribute(
+      "data-pending",
+      "false",
+    );
+    await openThinkingOptions(page);
+    await expect(
+      menu.getByRole("menuitemradio", { name: "Low" }),
+    ).toBeChecked();
   });
 
   test("toggles closed and preserves the clicked composer focus on light dismissal", async ({
@@ -4273,7 +4520,7 @@ test.describe("thinking picker", () => {
     const fixture = await installThinkingFixture(page);
     await openWorkbench(page);
     const trigger = page.locator(".model-picker > button");
-    const popup = page.locator('[role="dialog"]:has(.thinking-controls)');
+    const popup = page.locator('[role="dialog"]:has(.model-picker-root)');
     await trigger.click();
     await expect(popup).toBeVisible();
     await trigger.click();
@@ -4285,7 +4532,7 @@ test.describe("thinking picker", () => {
     await expect(popup).toBeHidden();
     await expect(composer).toBeFocused();
     await page.keyboard.type("Keep composing");
-    await expect(composer).toHaveValue("Keep composing");
+    await expectPrompt(composer, "Keep composing");
     expect(fixture.posts).toEqual([]);
   });
 
@@ -4294,10 +4541,11 @@ test.describe("thinking picker", () => {
   }) => {
     const fixture = await installThinkingFixture(page);
     await openWorkbench(page);
-    await page.locator(".model-picker > button").click();
-    await page.locator(".thinking-model-link").click();
+    await openThinkingOptions(page);
+    await page.getByRole("button", { name: "推理等级", exact: true }).click();
+    await page.getByRole("menuitem", { name: /^模型/ }).click();
     await expect(
-      page.locator('[role="dialog"]:has(.thinking-controls)'),
+      page.locator('[role="dialog"]:has(.thinking-menu)'),
     ).toHaveCount(0);
     await expect(page.getByRole("listbox", { name: "选择模型" })).toBeVisible();
     await expect(page.locator(".model-provider-heading")).toHaveText("mock");
@@ -4316,8 +4564,8 @@ test.describe("thinking picker", () => {
     });
     await page.setViewportSize({ width: 1440, height: 900 });
     await openWorkbench(page);
-    await page.locator(".model-picker > button").click();
-    const popup = page.locator('[role="dialog"]:has(.thinking-controls)');
+    await openThinkingOptions(page);
+    const popup = page.locator('[role="dialog"]:has(.thinking-menu)');
     await expect(popup).toBeVisible();
     await popup.screenshot({
       path: testInfo.outputPath("thinking-popover-light.png"),
@@ -4331,6 +4579,14 @@ test.describe("thinking picker", () => {
     });
     await page.emulateMedia({ colorScheme: "light" });
     await page.setViewportSize({ width: 390, height: 844 });
+    // During the slide-out, a child with its own visibility can leak through
+    // the hidden drawer even after the sidebar becomes inert.
+    const drawer = page.locator(".session-sidebar");
+    await expect(drawer).toHaveAttribute("inert", "");
+    await expect(
+      drawer.locator(".workspace-heading > .workspace-heading-label"),
+    ).toBeHidden();
+    await expect(drawer.locator(".workspace-actions")).toBeHidden();
     await page.screenshot({
       path: testInfo.outputPath("thinking-composer-mobile.png"),
     });

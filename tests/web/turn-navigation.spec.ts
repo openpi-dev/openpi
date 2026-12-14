@@ -82,10 +82,13 @@ function fixture(count: number, jump = false) {
   return { items, root, node, view, onNavigate };
 }
 
-it("shows every native landmark, including first/last, and hides fewer than four", () => {
-  const small = fixture(3);
+it("shows every native landmark from two turns onward, including first/last", () => {
+  const small = fixture(1);
   expect(screen.queryByRole("navigation")).toBeNull();
   small.view.unmount();
+  const pair = fixture(2);
+  expect(screen.getAllByRole("button")).toHaveLength(2);
+  pair.view.unmount();
   const large = fixture(130);
   const buttons = screen.getAllByRole("button");
   expect(buttons).toHaveLength(130);
@@ -103,12 +106,12 @@ it("shows every native landmark, including first/last, and hides fewer than four
 it("uses the scrollport safe area and reserves Jump's measured rectangle", () => {
   fixture(5, true);
   const rail = screen.getByRole("navigation");
-  expect(rail.style.top).toBe("338px");
-  expect(rail.style.maxHeight).toBe("440px");
+  expect(rail.style.top).toBe("334px");
+  expect(rail.style.maxHeight).toBe("384px");
   expect(
     Number.parseFloat(rail.style.top) +
       Number.parseFloat(rail.style.maxHeight) / 2,
-  ).toBe(580 - 10 - 12);
+  ).toBe(580 - 10 - 12 - 32);
 });
 
 it("keeps hover separate from the reading marker and dismisses the one preview with Escape", async () => {
@@ -137,7 +140,7 @@ it("keeps hover separate from the reading marker and dismisses the one preview w
       document.querySelector<HTMLElement>(".turn-preview-layer")!.style,
       "positionArea",
     ),
-  ).toBe("self-inline-start");
+  ).toBe("self-inline-end");
   expect(buttons[0]?.getAttribute("aria-current")).toBe("location");
   act(() => buttons[3]!.focus());
   expect(document.querySelectorAll(".turn-preview")).toHaveLength(1);
@@ -187,15 +190,15 @@ it("keeps the same current native tick reachable after prepend without moving th
     name: i18n.t("conversationTurnPosition", { position: 1 }),
   });
   vi.spyOn(rail, "getBoundingClientRect").mockReturnValue(
-    new DOMRect(952, 130, 36, 44),
+    new DOMRect(12, 130, 28, 44),
   );
   vi.spyOn(active, "getBoundingClientRect").mockReturnValue(
-    new DOMRect(956, 190, 26, 11),
+    new DOMRect(12, 190, 28, 11),
   );
   const older = document.createElement("article");
   older.dataset.historyEntry = "older";
   vi.spyOn(older, "getBoundingClientRect").mockReturnValue(
-    new DOMRect(0, -80, 900, 140),
+    new DOMRect(80, -80, 840, 140),
   );
   root.prepend(older);
   view.rerender(node([{ entryId: "older", title: "Older prompt" }, ...items]));
@@ -281,12 +284,12 @@ it("leaves consumed and composing Alt arrows with the focused input", () => {
   expect(onNavigate).not.toHaveBeenCalled();
 });
 
-it("keeps Alt navigation available when only the right rail gutter is narrow", async () => {
+it("keeps Alt navigation available when only the left rail gutter is narrow", async () => {
   vi.useFakeTimers();
   const { root, onNavigate } = fixture(8);
   const prompt = root.firstElementChild as HTMLElement;
   vi.spyOn(prompt, "getBoundingClientRect").mockReturnValue(
-    new DOMRect(80, 120, 896, 140),
+    new DOMRect(24, 120, 896, 140),
   );
   fireEvent.resize(window);
   await act(() => vi.advanceTimersByTimeAsync(20));
@@ -324,10 +327,10 @@ it("does not pull the internal rail back to the latest tick when a historical pr
     name: i18n.t("conversationTurnPosition", { position: 1 }),
   });
   vi.spyOn(rail, "getBoundingClientRect").mockReturnValue(
-    new DOMRect(952, 130, 36, 100),
+    new DOMRect(12, 130, 28, 100),
   );
   vi.spyOn(active, "getBoundingClientRect").mockReturnValue(
-    new DOMRect(952, -90, 36, 10),
+    new DOMRect(12, -90, 28, 10),
   );
   rail.scrollTop = 220;
   view.rerender(
@@ -358,14 +361,14 @@ it.each(["focus", "hover"])(
       '[data-turn-entry="native-50"]',
     )!;
     vi.spyOn(rail, "getBoundingClientRect").mockReturnValue(
-      new DOMRect(952, 130, 36, 44),
+      new DOMRect(12, 130, 28, 44),
     );
     vi.spyOn(current, "getBoundingClientRect").mockReturnValue(
-      new DOMRect(952, -90, 36, 10),
+      new DOMRect(12, -90, 28, 10),
     );
     let addedHeight = 0;
     vi.spyOn(historic, "getBoundingClientRect").mockImplementation(
-      () => new DOMRect(952, 370 + addedHeight - rail.scrollTop, 36, 10),
+      () => new DOMRect(12, 370 + addedHeight - rail.scrollTop, 28, 10),
     );
     if (interaction === "focus") act(() => historic.focus());
     else {
@@ -396,13 +399,13 @@ it("does not move the rail under a captured drag when the transcript current cha
   const { root, view } = fixture(8);
   const rail = screen.getByRole("navigation");
   vi.spyOn(rail, "getBoundingClientRect").mockReturnValue(
-    new DOMRect(952, 130, 36, 44),
+    new DOMRect(12, 130, 28, 44),
   );
   const nextCurrent = view.container.querySelector<HTMLElement>(
     '[data-turn-entry="native-2"]',
   )!;
   vi.spyOn(nextCurrent, "getBoundingClientRect").mockReturnValue(
-    new DOMRect(952, -90, 36, 10),
+    new DOMRect(12, -90, 28, 10),
   );
   const pointer = new Event("pointerdown", { bubbles: true });
   Object.defineProperties(pointer, {
@@ -465,20 +468,28 @@ it("captures the native button so ordinary mouse clicks retain their target and 
   expect(captured).toBe(false);
 });
 
-it("measures the 48px right gutter instead of shrinking message content to fit a rail", async () => {
-  vi.useFakeTimers();
-  const { root } = fixture(5);
-  const rail = screen.getByRole("navigation");
-  vi.spyOn(root.firstElementChild!, "getBoundingClientRect").mockReturnValue(
-    new DOMRect(80, 120, 873, 140),
-  );
-  fireEvent.resize(window);
-  await act(() => vi.advanceTimersByTimeAsync(20));
-  expect(rail.style.visibility).toBe("hidden");
-  vi.spyOn(root.firstElementChild!, "getBoundingClientRect").mockReturnValue(
-    new DOMRect(80, 120, 872, 140),
-  );
-  fireEvent.resize(window);
-  await act(() => vi.advanceTimersByTimeAsync(20));
-  expect(rail.style.visibility).toBe("visible");
-});
+it.each([
+  { surface: "main", gutter: 74 },
+  { surface: "subagent", gutter: 48 },
+])(
+  "places the $surface rail at a $gutter px left gutter without shrinking the transcript",
+  async ({ surface, gutter }) => {
+    vi.useFakeTimers();
+    const { root } = fixture(5);
+    if (surface === "subagent")
+      root.parentElement!.className = "subagent-conversation";
+    const rail = screen.getByRole("navigation");
+    vi.spyOn(root.firstElementChild!, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(gutter - 1, 120, 921 - gutter, 140),
+    );
+    fireEvent.resize(window);
+    await act(() => vi.advanceTimersByTimeAsync(20));
+    expect(rail.style.visibility).toBe("hidden");
+    vi.spyOn(root.firstElementChild!, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(gutter, 120, 920 - gutter, 140),
+    );
+    fireEvent.resize(window);
+    await act(() => vi.advanceTimersByTimeAsync(20));
+    expect(rail.style.visibility).toBe("visible");
+  },
+);

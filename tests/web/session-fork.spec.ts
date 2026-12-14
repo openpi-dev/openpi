@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { enterPrompt, readPrompt } from "./composer-editor-fixture.ts";
 import {
   cleanup,
   fireEvent,
@@ -697,9 +698,11 @@ it("restores a rejected rerun's revised draft and original image in the new comp
   ).toBe(false);
   await waitFor(() =>
     expect(
-      screen.getByRole<HTMLTextAreaElement>("textbox", {
-        name: i18n.t("describeTask"),
-      }).value,
+      readPrompt(
+        screen.getByRole<HTMLElement>("textbox", {
+          name: i18n.t("describeTask"),
+        }),
+      ),
     ).toBe("Keep this revised draft"),
   );
   expect(screen.getByText("original.png")).toBeTruthy();
@@ -795,10 +798,10 @@ it("forks the exact message into a new empty composer, preserves the original dr
     );
   }
   render(createElement(Conversation));
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+  const input = screen.getByRole<HTMLElement>("textbox", {
     name: i18n.t("describeTask"),
   });
-  fireEvent.change(input, { target: { value: "Keep original draft" } });
+  enterPrompt(input, "Keep original draft");
   const button = screen.getAllByRole("button", {
     name: i18n.t("forkMessage"),
   })[0]!;
@@ -811,9 +814,9 @@ it("forks the exact message into a new empty composer, preserves the original dr
     expect(store.getState().selectedPath).toBe("/project/child.jsonl"),
   );
   expect(store.getState().notice).toBeNull();
-  expect(input.value).toBe("Keep original draft");
+  expect(readPrompt(input)).toBe("Keep original draft");
   confirmChild(snapshot("child", "/project/child.jsonl"));
-  await waitFor(() => expect(input.value).toBe(""));
+  await waitFor(() => expect(readPrompt(input)).toBe(""));
   expect(store.getState().notice).toEqual({
     kind: "success",
     message: i18n.t("forkSessionCreated"),
@@ -821,7 +824,7 @@ it("forks the exact message into a new empty composer, preserves the original dr
   expect(fork).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(anchor));
   expect(prompt).not.toHaveBeenCalled();
   store.setState({ snapshot: snapshot(), selectedPath: anchor.sessionPath });
-  await waitFor(() => expect(input.value).toBe("Keep original draft"));
+  await waitFor(() => expect(readPrompt(input)).toBe("Keep original draft"));
   store.setState({ liveRunning: true });
   expect(await store.getState().actions.forkMessage(anchor)).toBe(false);
   expect(store.getState().notice).toBe(i18n.t("forkSessionUnavailable"));

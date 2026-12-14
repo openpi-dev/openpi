@@ -1,10 +1,10 @@
 import { Server } from "lucide-react";
 import alibaba from "./provider-icons/alibaba.svg?inline";
 import bedrock from "./provider-icons/amazon-bedrock.svg?inline";
-import anthropic from "./provider-icons/claude-code.png?inline";
 import antigravity from "./provider-icons/antigravity.svg?inline";
 import azure from "./provider-icons/azure.svg?inline";
 import cerebras from "./provider-icons/cerebras.svg?inline";
+import anthropic from "./provider-icons/claude-code.png?inline";
 import cloudflare from "./provider-icons/cloudflare.svg?inline";
 import cohere from "./provider-icons/cohere.svg?inline";
 import cursor from "./provider-icons/cursor.svg?inline";

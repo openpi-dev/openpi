@@ -6,8 +6,8 @@ import {
   cleanup,
   fireEvent,
   render,
+  waitFor as rtlWaitFor,
   screen,
-  waitFor,
   within,
 } from "@testing-library/react";
 import { createElement } from "react";
@@ -27,8 +27,15 @@ import { i18n } from "../../web/ui/src/i18n.ts";
 import { WebClient } from "../../web/ui/src/protocol/client.ts";
 import { createWebStore, webStore } from "../../web/ui/src/store/web-store.ts";
 import { installCheckVisibilityFixture } from "./check-visibility-fixture.ts";
+import {
+  enterPrompt,
+  promptStart,
+  readPrompt,
+} from "./composer-editor-fixture.ts";
 
 installCheckVisibilityFixture();
+const waitFor = <T>(callback: () => T | Promise<T>) =>
+  rtlWaitFor(callback, { interval: 2 });
 const truncation = {
   bytes: 0,
   maxBytes: 4 * 1024 * 1024,
@@ -169,8 +176,23 @@ async function open(tool: "files" | "browser" | "review") {
   const picker = await screen.findByRole(menu ? "menu" : "region", {
     name: i18n.t("openTools"),
   });
+  if (!menu && tool === "files") {
+    fireEvent.click(
+      within(picker).getByRole("button", {
+        name: new RegExp(`^${i18n.t("workbarWorkspaceFiles")}`),
+      }),
+    );
+    return;
+  }
+  if (!menu)
+    fireEvent.click(
+      within(picker).getByRole("button", { name: i18n.t("workbarMoreTools") }),
+    );
+  const options = menu
+    ? picker
+    : await screen.findByRole("menu", { name: i18n.t("workbarMoreTools") });
   fireEvent.click(
-    within(picker).getByRole(menu ? "menuitem" : "button", {
+    within(options).getByRole("menuitem", {
       name: new RegExp(
         `^${i18n.t(tool === "review" ? "changeEvidence" : tool)}`,
       ),
@@ -186,7 +208,7 @@ async function open(tool: "files" | "browser" | "review") {
 // at the same 1s budget; this does not extend it.
 async function paintFrame() {
   await new Promise<void>((resolve) => {
-    setTimeout(resolve, 20);
+    setTimeout(resolve, 0);
   });
   await act(async () => {
     await new Promise<void>((resolve) => {
@@ -227,6 +249,51 @@ async function painted(assert: () => void) {
     }
   }
 }
+
+it("uses the transcript viewport for docking and leaves the full height to trajectory", async () => {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  const widths = { shell: 1075, viewport: 1067 };
+  const clientWidth = Object.getOwnPropertyDescriptor(
+    Element.prototype,
+    "clientWidth",
+  )!.get!;
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(
+    function (this: Element) {
+      if (this.matches(".conversation-shell")) return widths.shell;
+      if (this.matches(".transcript-surface > .conversation"))
+        return widths.viewport;
+      return clientWidth.call(this);
+    },
+  );
+  const view = render(createElement(Providers, null, createElement(App)));
+  const shell = view.container.querySelector<HTMLElement>(
+    ".conversation-shell",
+  )!;
+  const panel = () => shell.querySelector('[data-session-panel="docked"]');
+  expect(panel()).toBeNull();
+  widths.viewport = 1068;
+  await act(async () => {
+    shell.classList.add("resized");
+  });
+  await waitFor(() => expect(panel()).toBeTruthy());
+  expect(shell.style.getPropertyValue("--session-panel-shift")).toBe("316px");
+  fireEvent.click(screen.getByRole("tab", { name: i18n.t("trajectory") }));
+  expect(panel()).toBeNull();
+  fireEvent.click(
+    screen.getByRole("button", { name: i18n.t("sessionOverview") }),
+  );
+  expect(document.querySelector('[data-session-panel="overlay"]')).toBeTruthy();
+  fireEvent.click(screen.getByRole("tab", { name: i18n.t("chatView") }));
+  expect(panel()).toBeTruthy();
+  expect(document.querySelector('[data-session-panel="overlay"]')).toBeNull();
+});
 
 it("dismisses only the focused Files tooltip before its preview and Workbar, leaving outside Settings Escape alone", async () => {
   const current = snapshot("/workspace/tooltip-escape.jsonl", "tooltip-escape");
@@ -283,7 +350,15 @@ it("dismisses only the focused Files tooltip before its preview and Workbar, lea
   expect(fireEvent.keyDown(copy, { key: "Escape" })).toBe(false);
   expect(view.container.querySelector(".artifact-panel")).toBeNull();
   expect(workbar.hidden).toBe(false);
-  const search = screen.getByRole("textbox", { name: i18n.t("filesSearch") });
+  const search = screen.getByRole("button", { name: i18n.t("filesSearch") });
+  fireEvent.click(search);
+  const input = screen.getByRole("textbox", { name: i18n.t("filesSearch") });
+  act(() => input.focus());
+  expect(fireEvent.keyDown(input, { key: "Escape" })).toBe(false);
+  expect(
+    screen.queryByRole("textbox", { name: i18n.t("filesSearch") }),
+  ).toBeNull();
+  expect(view.container.querySelector(".workbar-panel")).not.toBeNull();
   act(() => search.focus());
   expect(fireEvent.keyDown(search, { key: "Escape" })).toBe(false);
   expect(view.container.querySelector(".workbar-panel")).toBeNull();
@@ -416,9 +491,10 @@ it("quotes an exact deleted line through the workbar into the existing chat draf
     },
   });
   const view = render(createElement(Providers, null, createElement(App)));
-  const composer =
-    view.container.querySelector<HTMLTextAreaElement>(".composer textarea")!;
-  fireEvent.change(composer, { target: { value: "Please reconsider this." } });
+  const composer = view.container.querySelector<HTMLElement>(
+    ".composer [data-composer-input]",
+  )!;
+  enterPrompt(composer, "Please reconsider this.");
   await open("review");
   fireEvent.click(await paintedRole(screen, "button", /example\.ts/u));
   fireEvent.click(
@@ -430,16 +506,18 @@ it("quotes an exact deleted line through the workbar into the existing chat draf
     screen.getByRole("button", { name: i18n.t("reviewQuoteLine") }),
   );
   await waitFor(() => expect(document.activeElement).toBe(composer));
-  expect(view.container.querySelector(".composer textarea")).toBe(composer);
-  expect(composer.value).toContain("Please reconsider this.\n\n");
-  expect(composer.value).toContain(
+  expect(view.container.querySelector(".composer [data-composer-input]")).toBe(
+    composer,
+  );
+  expect(readPrompt(composer)).toContain("Please reconsider this.\n\n");
+  expect(readPrompt(composer)).toContain(
     i18n.t("sourceFeedbackOld", {
       path: "src/example.ts",
       line: 10,
     }),
   );
-  expect(composer.value).toContain("> old exact text");
-  expect(composer.selectionStart).toBe(composer.value.length);
+  expect(readPrompt(composer)).toContain("> old exact text");
+  expect(promptStart(composer)).toBe(readPrompt(composer).length);
   expect(send).not.toHaveBeenCalled();
 });
 
@@ -468,29 +546,28 @@ it("keeps one composer and its draft through focused tools and Back to chat", as
     },
   });
   const view = render(createElement(Providers, null, createElement(App)));
-  const composer =
-    view.container.querySelector<HTMLTextAreaElement>(".composer textarea")!;
-  fireEvent.change(composer, { target: { value: "Draft beside my work" } });
+  const composer = view.container.querySelector<HTMLElement>(
+    ".composer [data-composer-input]",
+  )!;
+  enterPrompt(composer, "Draft beside my work");
   await open("review");
-  fireEvent.click(
-    screen.getByRole("button", { name: i18n.t("gitReviewExpand") }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Fullscreen" }));
   expect(
     view.container
       .querySelector(".app-shell")
-      ?.classList.contains("center-collapsed"),
+      ?.classList.contains("workbar-fullscreen"),
   ).toBe(true);
-  expect(view.container.querySelector(".composer textarea")).toBe(composer);
-  fireEvent.click(
-    screen.getByRole("button", { name: i18n.t("workbarBackToChat") }),
+  expect(view.container.querySelector(".composer [data-composer-input]")).toBe(
+    composer,
   );
+  fireEvent.click(screen.getByRole("button", { name: "Exit fullscreen" }));
   await waitFor(() => expect(document.activeElement).toBe(composer));
   expect(
     view.container
       .querySelector(".app-shell")
-      ?.classList.contains("center-collapsed"),
+      ?.classList.contains("workbar-fullscreen"),
   ).toBe(false);
-  expect(composer.value).toBe("Draft beside my work");
+  expect(readPrompt(composer)).toBe("Draft beside my work");
   expect(view.container.querySelectorAll(".composer")).toHaveLength(1);
 });
 
@@ -517,7 +594,9 @@ it("hydrates saved widths, clamps small windows without saving, and saves explic
             sidebarWidth:
               patch.sidebarWidth ?? current.preferences.sidebarWidth,
             auxiliaryWidth:
-              patch.auxiliaryWidth ?? current.preferences.auxiliaryWidth,
+              patch.auxiliaryWidth === "auto"
+                ? 520
+                : (patch.auxiliaryWidth ?? current.preferences.auxiliaryWidth),
           },
         },
       });
@@ -624,12 +703,64 @@ it("bounds remembered tools to 32 exact Session identities while keeping a recen
   expect(reloaded.container.querySelector(".workbar-panel")).toBeNull();
 }, 20_000);
 
+it("restores the reading position of the same file after inspecting subagents", async () => {
+  Object.defineProperty(window, "innerWidth", {
+    configurable: true,
+    value: 1600,
+  });
+  const current = snapshot();
+  current.runtime.capabilities = {
+    subagents: {
+      items: [
+        {
+          id: "child",
+          title: "Inspect files",
+          status: "running",
+          createdAt: 1,
+        },
+      ],
+      omitted: 0,
+      truncated: false,
+    },
+  };
+  webStore.setState({ snapshot: current });
+  const view = render(createElement(Providers, null, createElement(App)));
+  await open("files");
+  fireEvent.click(await paintedRole(screen, "button", "README.md"));
+  await paintedRole(screen, "heading", "Read me");
+  const reading = () =>
+    view.container.querySelector<HTMLElement>(".artifact-panel-body");
+  reading()!.scrollTop = 175;
+  fireEvent.scroll(reading()!);
+  fireEvent.click(
+    screen.getByRole("button", { name: i18n.t("sessionOverview") }),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: new RegExp("^" + i18n.t("subagentDetails")),
+    }),
+  );
+  const panel = await screen.findByRole("complementary", {
+    name: i18n.t("subagentDetails"),
+  });
+  expect(view.container.querySelector(".workbar-panel")).toBeNull();
+  fireEvent.click(within(panel).getByRole("button", { name: i18n.t("close") }));
+  await paintedRole(screen, "heading", "Read me");
+  expect(reading()?.scrollTop).toBe(175);
+  expect(
+    view.container.querySelector(".workbar-tab[data-active=true]")?.textContent,
+  ).toContain("README.md");
+});
+
 it("reattaches a Session's file position after a copied same-ID Session, releasing the old preview", async () => {
   const view = render(createElement(Providers, null, createElement(App)));
   await open("files");
   fireEvent.click(await paintedRole(screen, "button", "README.md"));
   await paintedRole(screen, "heading", "Read me");
-  const tree = view.container.querySelector<HTMLElement>(".file-tree")!;
+  fireEvent.click(
+    screen.getByRole("button", { name: i18n.t("filesShowTree") }),
+  );
+  const tree = screen.getByRole("region", { name: i18n.t("filesExplorer") });
   const preview = view.container.querySelector<HTMLElement>(
     ".artifact-panel-body",
   )!;
@@ -663,7 +794,7 @@ it("reattaches a Session's file position after a copied same-ID Session, releasi
   ).toBe("README");
   await painted(() =>
     expect(
-      view.container.querySelector<HTMLElement>(".file-tree")!.scrollTop,
+      screen.getByRole("region", { name: i18n.t("filesExplorer") }).scrollTop,
     ).toBe(84),
   );
   expect(
@@ -674,7 +805,7 @@ it("reattaches a Session's file position after a copied same-ID Session, releasi
     vi.mocked(WebClient.prototype.resolveArtifact),
   ).toHaveBeenLastCalledWith(
     "session-a",
-    "/workspace/README.md",
+    "README.md",
     undefined,
     expect.any(AbortSignal),
   );
@@ -704,33 +835,128 @@ it("preserves browser address and tabs through detachment without retaining live
     { target: { value: "https://example.com/unsent" } },
   );
   expect(frame.isConnected).toBe(true);
-  fireEvent.click(screen.getByRole("tab", { name: "example.com" }));
+  fireEvent.click(screen.getByRole("button", { name: i18n.t("browser") }));
   expect(
-    view.container.querySelector(".browser-page:not([hidden]) iframe"),
+    view.container.querySelector("[data-tool=browser]:not([hidden]) iframe"),
   ).toBe(frame);
   expect(frame.contentDocument?.querySelector("input")?.value).toBe(
     "Unsubmitted page form",
   );
-  fireEvent.click(screen.getByRole("tab", { name: i18n.t("browserNewTab") }));
+  fireEvent.click(
+    screen.getByRole("button", { name: `${i18n.t("browser")} 2` }),
+  );
   await select("/workspace/b.jsonl", "session-b");
   expect(frame.isConnected).toBe(false);
   expect(view.container.querySelector("iframe")).toBeNull();
   await select("/workspace/a.jsonl");
-  expect(view.container.querySelectorAll(".browser-tab")).toHaveLength(2);
+  expect(
+    view.container.querySelectorAll('.workbar-tab[data-kind="browser"]'),
+  ).toHaveLength(2);
   expect(
     screen.getByRole<HTMLInputElement>("textbox", {
       name: i18n.t("browserAddress"),
     }).value,
   ).toBe("https://example.com/unsent");
   expect(
-    view.container.querySelector(".browser-page:not([hidden]) iframe"),
+    view.container.querySelector("[data-tool=browser]:not([hidden]) iframe"),
   ).toBeNull();
-  fireEvent.click(screen.getByRole("tab", { name: "example.com" }));
+  fireEvent.click(screen.getByRole("button", { name: i18n.t("browser") }));
   expect(view.container.querySelector("iframe")?.getAttribute("src")).toBe(
     "https://example.com/first",
   );
 });
 
+it.each([true, false])(
+  "restores the last acknowledged width and mode after a failed drag (auto=%s)",
+  async (auto) => {
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1600,
+    });
+    const current = snapshot();
+    current.preferences = {
+      theme: "system",
+      sidebarWidth: 296,
+      auxiliaryWidth: 520,
+      auxiliaryWidthAuto: auto,
+      chatWidth: 820,
+      chatWidthAuto: auto,
+    };
+    webStore.setState({ snapshot: current });
+    const save = vi
+      .spyOn(original.actions, "savePreferences")
+      .mockRejectedValue(new Error("offline"));
+    const view = render(createElement(Providers, null, createElement(App)));
+    await open("browser");
+    const shell = view.container.querySelector<HTMLElement>(".app-shell")!;
+    const width = () => shell.style.getPropertyValue("--auxiliary-width");
+    expect(width()).toBe(auto ? "720px" : "520px");
+    expect(
+      document.documentElement.style.getPropertyValue(
+        "--conversation-content-width",
+      ),
+    ).toBe(auto ? "clamp(680px, 64cqi, 880px)" : "820px");
+    const handle = screen.getByRole("separator", {
+      name: i18n.t("resizeWorkbar"),
+    });
+    fireEvent.keyDown(handle, { key: "ArrowRight" });
+    expect(width()).toBe(auto ? "704px" : "504px");
+    await waitFor(() =>
+      expect(save).toHaveBeenCalledExactlyOnceWith({
+        auxiliaryWidth: auto ? 704 : 504,
+      }),
+    );
+    await waitFor(() => expect(width()).toBe(auto ? "720px" : "520px"));
+  },
+);
+
+it("restores adaptive sizing on reset and preserves it when a new drag is cancelled", async () => {
+  Object.defineProperty(window, "innerWidth", {
+    configurable: true,
+    value: 1600,
+  });
+  const current = snapshot();
+  current.preferences = {
+    theme: "system",
+    auxiliaryWidth: 520,
+    auxiliaryWidthAuto: false,
+  };
+  webStore.setState({ snapshot: current });
+  const save = vi
+    .spyOn(original.actions, "savePreferences")
+    .mockResolvedValue(undefined);
+  const view = render(createElement(Providers, null, createElement(App)));
+  await open("browser");
+  const width = () =>
+    view.container
+      .querySelector<HTMLElement>(".app-shell")!
+      .style.getPropertyValue("--auxiliary-width");
+  expect(width()).toBe("520px");
+  const handle = screen.getByRole("separator", {
+    name: i18n.t("resizeWorkbar"),
+  });
+  fireEvent.doubleClick(handle);
+  await waitFor(() =>
+    expect(save).toHaveBeenCalledExactlyOnceWith({ auxiliaryWidth: "auto" }),
+  );
+  expect(width()).toBe("720px");
+  Object.assign(handle, {
+    setPointerCapture: vi.fn(),
+    hasPointerCapture: () => false,
+  });
+  fireEvent.pointerDown(handle, { button: 0, pointerId: 4, clientX: 880 });
+  fireEvent.pointerMove(handle, { pointerId: 4, clientX: 1000 });
+  expect(width()).toBe("600px");
+  fireEvent.keyDown(handle, { key: "Escape" });
+  expect(width()).toBe("720px");
+  Object.defineProperty(window, "innerWidth", {
+    configurable: true,
+    value: 1440,
+  });
+  fireEvent(window, new Event("resize"));
+  await waitFor(() => expect(width()).toBe("648px"));
+  expect(save).toHaveBeenCalledOnce();
+});
 it("keeps a resized width when save completes with a stale refreshed snapshot", async () => {
   Object.defineProperty(window, "innerWidth", {
     configurable: true,
@@ -755,9 +981,9 @@ it("keeps a resized width when save completes with a stale refreshed snapshot", 
     screen.getByRole("separator", { name: i18n.t("resizeSidebar") }),
     { key: "Enter" },
   );
-  expect(shell.style.getPropertyValue("--sidebar-width")).toBe("260px");
+  expect(shell.style.getPropertyValue("--sidebar-width")).toBe("280px");
   await waitFor(() => expect(save).toHaveBeenCalledOnce());
-  expect(shell.style.getPropertyValue("--sidebar-width")).toBe("260px");
+  expect(shell.style.getPropertyValue("--sidebar-width")).toBe("280px");
 });
 
 it("keeps the latest operator width when later snapshots contain an older saved choice", async () => {
@@ -783,7 +1009,9 @@ it("keeps the latest operator width when later snapshots contain an older saved 
             sidebarWidth:
               patch.sidebarWidth ?? current.preferences.sidebarWidth,
             auxiliaryWidth:
-              patch.auxiliaryWidth ?? current.preferences.auxiliaryWidth,
+              patch.auxiliaryWidth === "auto"
+                ? 520
+                : (patch.auxiliaryWidth ?? current.preferences.auxiliaryWidth),
           },
         },
       });
@@ -795,17 +1023,12 @@ it("keeps the latest operator width when later snapshots contain an older saved 
   });
   fireEvent.keyDown(handle, { key: "ArrowRight" });
   await waitFor(() =>
-    expect(save).toHaveBeenCalledExactlyOnceWith({
-      sidebarWidth: 296,
-      auxiliaryWidth: 520,
-    }),
+    // 520 is the untouched host default, so the auto (45%) width is not saved.
+    expect(save).toHaveBeenCalledExactlyOnceWith({ sidebarWidth: 296 }),
   );
   fireEvent.keyDown(handle, { key: "Enter" });
   await waitFor(() =>
-    expect(save).toHaveBeenLastCalledWith({
-      sidebarWidth: 260,
-      auxiliaryWidth: 520,
-    }),
+    expect(save).toHaveBeenLastCalledWith({ sidebarWidth: 280 }),
   );
   await act(async () => {
     webStore.setState({
@@ -816,12 +1039,12 @@ it("keeps the latest operator width when later snapshots contain an older saved 
       },
     });
   });
-  expect(shell.style.getPropertyValue("--sidebar-width")).toBe("260px");
+  expect(shell.style.getPropertyValue("--sidebar-width")).toBe("280px");
   expect(save).toHaveBeenCalledTimes(2);
 });
 
-it.each([220, 230])(
-  "renders the canonical saved sidebar width %i and supports keyboard minimum 220",
+it.each([264, 300])(
+  "renders the canonical saved sidebar width %i and supports keyboard minimum 264",
   async (width) => {
     Object.defineProperty(window, "innerWidth", {
       configurable: true,
@@ -843,15 +1066,12 @@ it.each([220, 230])(
       name: i18n.t("resizeSidebar"),
     });
     expect(shell.style.getPropertyValue("--sidebar-width")).toBe(`${width}px`);
-    expect(handle.getAttribute("aria-valuemin")).toBe("220");
+    expect(handle.getAttribute("aria-valuemin")).toBe("264");
     fireEvent.keyDown(handle, { key: "Home" });
-    expect(shell.style.getPropertyValue("--sidebar-width")).toBe("220px");
-    if (width !== 220)
+    expect(shell.style.getPropertyValue("--sidebar-width")).toBe("264px");
+    if (width !== 264)
       await waitFor(() =>
-        expect(save).toHaveBeenCalledWith({
-          sidebarWidth: 220,
-          auxiliaryWidth: 520,
-        }),
+        expect(save).toHaveBeenCalledWith({ sidebarWidth: 264 }),
       );
   },
 );

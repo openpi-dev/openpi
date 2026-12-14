@@ -10,6 +10,13 @@ it does not install or activate the package's desktop helper.
 
 ## Project origins and acknowledgments
 
+The Web shell, sidebar, composer, conversation views, workbench and settings
+adapt the [DeepSeek Harness client](https://github.com/deepseek-ai/deepseek-harness/tree/741a7ae1a55f760398cf93ae3fd9dbd97cb07e90/packages/client)
+at revision `741a7ae1a55f760398cf93ae3fd9dbd97cb07e90`. OpenPI maps its
+design tokens and interactions to Pi Sessions, commands and capabilities.
+The MIT notice is included in
+[`web/ui/src/dsh-design-system.css`](web/ui/src/dsh-design-system.css).
+
 The Web execution trajectory adapts the compact ledger, three-lane overview,
 range selection, and record inspector of DeepSeek Harness at revision
 `d743267388641bc76f17c45ce8b4c231aed1d32c`, from

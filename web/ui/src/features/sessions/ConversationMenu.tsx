@@ -10,6 +10,7 @@ import {
   Copy,
   Eye,
   GitBranch,
+  Link2,
   Monitor,
   MoreHorizontal,
   Pencil,
@@ -25,7 +26,7 @@ import type { WebSessionSummary } from "../../../../protocol/types.ts";
 import type { WebSessionForkOptions } from "../../../../runtime/types.ts";
 import { copyText } from "../../lib/clipboard.ts";
 import { sessionTitle } from "../../lib/format.ts";
-import type { WebClient } from "../../protocol/client.ts";
+import { WebClient } from "../../protocol/client.ts";
 import type { WebStoreActions } from "../../store/web-store.ts";
 
 type MenuSession = Pick<
@@ -81,6 +82,174 @@ export function captureSidebarFocus(trigger: HTMLElement | null) {
     });
 }
 
+type SharingProps = {
+  session: Pick<MenuSession, "id" | "path" | "cwd">;
+  connected: boolean;
+  onNotice: (message: string, error?: boolean) => void;
+};
+
+function useSessionSharing({
+  session,
+  connected,
+  onNotice,
+  client,
+  open,
+}: SharingProps & {
+  client: Pick<
+    WebClient,
+    "sessionMarkdown" | "sessionOpenTargets" | "openSessionIn"
+  >;
+  open: boolean;
+}) {
+  const { t } = useTranslation();
+  const [targets, setTargets] = useState<
+    { id: string; label: string }[] | null
+  >(null);
+  const [targetsError, setTargetsError] = useState(false);
+  const link = () => {
+    const url = new URL("/", window.location.origin);
+    url.searchParams.set("sessionPath", session.path);
+    url.searchParams.set("sessionId", session.id);
+    return url.href;
+  };
+
+  useEffect(() => {
+    if (!open || !session.cwd || !connected) {
+      setTargets(null);
+      return;
+    }
+    let cancelled = false;
+    setTargets(null);
+    setTargetsError(false);
+    void client
+      .sessionOpenTargets(session.path, session.id)
+      .then((response) => {
+        if (!cancelled) setTargets(response.targets);
+      })
+      .catch(() => {
+        if (!cancelled) setTargetsError(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, connected, open, session.cwd, session.id, session.path]);
+
+  const copy = async (kind: "link" | "markdown" | "cwd" | "id") => {
+    try {
+      const text =
+        kind === "id"
+          ? session.id
+          : kind === "link"
+            ? link()
+            : kind === "cwd"
+              ? session.cwd
+              : (await client.sessionMarkdown(session.path, session.id))
+                  .markdown;
+      const copied = await copyText(text);
+      onNotice(t(copied ? "sidebarCopied" : "sidebarCopyFailed"), !copied);
+    } catch {
+      onNotice(t("sidebarCopyFailed"), true);
+    }
+  };
+  const destinations: DropdownMenuOption[] = [
+    {
+      id: "new-window",
+      label: t("sidebarNewWindow"),
+      icon: <SquareArrowOutUpRight />,
+      onClick: () => {
+        window.open(link(), "_blank", "noopener,noreferrer");
+      },
+    },
+    ...(session.cwd && connected && (targets == null || targets.length > 0)
+      ? [
+          {
+            id: "open-in",
+            label: t("sidebarOpenIn"),
+            icon: <ArrowUpRight />,
+            items: targets?.map((target) => ({
+              id: target.id,
+              label: target.label,
+              onClick: () => {
+                void client
+                  .openSessionIn(session.path, session.id, target.id)
+                  .catch(() => onNotice(t("sidebarOpenFailed"), true));
+              },
+            })) ?? [
+              {
+                id: "open-in-loading",
+                label: t(
+                  targetsError ? "sidebarAppsFailed" : "sidebarAppsLoading",
+                ),
+                isDisabled: true,
+              },
+            ],
+          },
+        ]
+      : []),
+  ];
+  return { copy, destinations };
+}
+
+export function ConversationActions({
+  session,
+  connected,
+  onNotice,
+}: SharingProps) {
+  const { t } = useTranslation();
+  const [client] = useState(() => new WebClient());
+  const [open, setOpen] = useState(false);
+  const { copy, destinations } = useSessionSharing({
+    session,
+    connected,
+    onNotice,
+    client,
+    open,
+  });
+  const items: DropdownMenuOption[] = [
+    {
+      id: "markdown",
+      label: t("sessionCopyMarkdown"),
+      icon: <Copy />,
+      isDisabled: !connected,
+      onClick: () => void copy("markdown"),
+    },
+    {
+      id: "link",
+      label: t("sidebarCopyLink"),
+      icon: <Link2 />,
+      onClick: () => void copy("link"),
+    },
+    {
+      id: "id",
+      label: t("sessionCopyId"),
+      icon: <Copy />,
+      onClick: () => void copy("id"),
+    },
+    { type: "divider" },
+    ...destinations,
+  ];
+  return (
+    <DropdownMenu
+      button={{
+        label: t("sessionMoreActions"),
+        tooltip: t("sessionMoreActions"),
+        icon: <MoreHorizontal aria-hidden="true" />,
+        isIconOnly: true,
+        variant: "ghost",
+        className: "task-tools-trigger task-conversation-actions",
+      }}
+      items={open ? items : []}
+      className="sidebar-action-menu"
+      menuWidth={190}
+      placement="below"
+      alignment="end"
+      hasChevron={false}
+      isMenuOpen={open}
+      onOpenChange={setOpen}
+    />
+  );
+}
+
 export function ConversationMenu({
   session,
   archived,
@@ -119,13 +288,15 @@ export function ConversationMenu({
   const { t } = useTranslation();
   const root = useRef<HTMLSpanElement>(null);
   const mounted = useRef(true);
-  const targetRequest = useRef(0);
   const deleting = useRef(false);
   const [open, setOpen] = useState(false);
-  const [targets, setTargets] = useState<
-    { id: string; label: string }[] | null
-  >(null);
-  const [targetsError, setTargetsError] = useState(false);
+  const { copy, destinations } = useSessionSharing({
+    session,
+    connected,
+    onNotice,
+    client,
+    open,
+  });
   const [forking, setForking] = useState(false);
   const [forkOptions, setForkOptions] = useState<WebSessionForkOptions | null>(
     null,
@@ -165,18 +336,11 @@ export function ConversationMenu({
   const pinned = session.pinOrder !== undefined;
   const restoreFocus = () =>
     captureSidebarFocus(root.current?.querySelector("button") ?? null);
-  const link = () => {
-    const url = new URL("/", window.location.origin);
-    url.searchParams.set("sessionPath", session.path);
-    url.searchParams.set("sessionId", session.id);
-    return url.href;
-  };
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
-      targetRequest.current++;
     };
   }, []);
 
@@ -191,29 +355,8 @@ export function ConversationMenu({
     // A reused pathname with a new native identity is a different menu target.
     // Keep an existing delete confirmation frozen so its mismatch stays visible.
     setOpen(false);
-    setTargets(null);
     setForkOptions(null);
   }, [session.id, session.path]);
-
-  useEffect(() => {
-    if (!open || !session.cwd || !connected) return;
-    const request = ++targetRequest.current;
-    setTargets(null);
-    setTargetsError(false);
-    void client
-      .sessionOpenTargets(session.path, session.id)
-      .then((response) => {
-        if (mounted.current && targetRequest.current === request)
-          setTargets(response.targets);
-      })
-      .catch(() => {
-        if (mounted.current && targetRequest.current === request)
-          setTargetsError(true);
-      });
-    return () => {
-      targetRequest.current++;
-    };
-  }, [client, connected, open, session.cwd, session.id, session.path]);
 
   useEffect(() => {
     if (!open || archived || !connected) return;
@@ -246,20 +389,6 @@ export function ConversationMenu({
     void onArchive().then(focus, focus);
   };
 
-  const copy = async (kind: "link" | "markdown" | "cwd") => {
-    try {
-      const text =
-        kind === "link"
-          ? link()
-          : kind === "cwd"
-            ? session.cwd
-            : (await client.sessionMarkdown(session.path, session.id)).markdown;
-      const copied = await copyText(text);
-      onNotice(t(copied ? "sidebarCopied" : "sidebarCopyFailed"), !copied);
-    } catch {
-      onNotice(t("sidebarCopyFailed"), true);
-    }
-  };
   const fork = async (environment: "local" | "worktree" = "local") => {
     if (forking || forkReason) return;
     if (environment === "worktree" && !forkOptions?.worktree) return;
@@ -418,40 +547,7 @@ export function ConversationMenu({
       ],
     },
     { type: "divider" },
-    {
-      id: "new-window",
-      label: t("sidebarNewWindow"),
-      icon: <SquareArrowOutUpRight />,
-      onClick: () => {
-        window.open(link(), "_blank", "noopener,noreferrer");
-      },
-    },
-    ...(session.cwd && connected && (targets == null || targets.length > 0)
-      ? [
-          {
-            id: "open-in",
-            label: t("sidebarOpenIn"),
-            icon: <ArrowUpRight />,
-            items: targets?.map((target) => ({
-              id: target.id,
-              label: target.label,
-              onClick: () => {
-                void client
-                  .openSessionIn(session.path, session.id, target.id)
-                  .catch(() => onNotice(t("sidebarOpenFailed"), true));
-              },
-            })) ?? [
-              {
-                id: "open-in-loading",
-                label: t(
-                  targetsError ? "sidebarAppsFailed" : "sidebarAppsLoading",
-                ),
-                isDisabled: true,
-              },
-            ],
-          },
-        ]
-      : []),
+    ...destinations,
     { type: "divider" },
     {
       id: archived ? "restore" : "archive",
@@ -471,6 +567,7 @@ export function ConversationMenu({
       id: "delete",
       label: t("sidebarDelete"),
       icon: <Trash2 />,
+      variant: "destructive",
       isDisabled: Boolean(busyReason),
       description: busyReason,
       onClick: () => {

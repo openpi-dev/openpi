@@ -660,6 +660,12 @@ test("post-edit stays off or preserved unless the setup request changes it", asy
   assert.equal(loadSetupConfig().ui.webChatWidth, 960);
   assert.equal(loadSetupConfig().ui.webSidebarWidth, 320);
   assert.equal(loadSetupConfig().ui.webAuxiliaryWidth, 600);
+  await apply({ ui_web_chat_width: 820, ui_web_auxiliary_width: 520 });
+  assert.equal(loadSetupConfig().ui.webChatWidthAuto, false);
+  assert.equal(loadSetupConfig().ui.webAuxiliaryWidthAuto, false);
+  await apply({ ui_web_chat_width: "auto", ui_web_auxiliary_width: "auto" });
+  assert.equal(loadSetupConfig().ui.webChatWidthAuto, true);
+  assert.equal(loadSetupConfig().ui.webAuxiliaryWidthAuto, true);
   assert.equal(loadSetupConfig().ui.webChatFontSize, 16);
   assert.equal(loadSetupConfig().ui.webExpandThinking, true);
   assert.equal(loadSetupConfig().ui.webSidebarGrouping, "list");

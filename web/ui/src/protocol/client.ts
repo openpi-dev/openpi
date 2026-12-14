@@ -34,10 +34,10 @@ import {
   type WebInteractiveTerminalEvent,
   type WebModelSearchResult,
   type WebModelSummary,
-  type WebPromptDelivery,
-  type WebPromptImage,
   type WebPromptAdmissionState,
+  type WebPromptDelivery,
   type WebPromptIdentity,
+  type WebPromptImage,
   type WebSessionHistoryPage,
   type WebSessionProjection,
   type WebSessionPromptHistoryPage,
@@ -48,6 +48,7 @@ import {
   type WebSidebarPinTarget,
   type WebSnapshot,
   type WebThinkingState,
+  type WebTranscriptArchiveFilter,
 } from "../../../protocol/types.ts";
 import type { WebProjectTrustStatus } from "../../../runtime/trust-status.ts";
 import type {
@@ -55,14 +56,14 @@ import type {
   WebModelConfigurations,
   WebModelDefaults,
   WebProviderAuthProjection,
-  WebWorktreeReleaseRequest,
-  WebWorktreeReleaseResult,
   WebRetainedWorktrees,
   WebSessionDeleteRequest,
   WebSessionDeleteResult,
+  WebSessionForkOptions,
   WebSessionForkRequest,
   WebSessionForkResult,
-  WebSessionForkOptions,
+  WebWorktreeReleaseRequest,
+  WebWorktreeReleaseResult,
 } from "../../../runtime/types.ts";
 import type { WebTranscriptSearchResponse } from "../../../search/transcript-search.ts";
 
@@ -229,10 +230,21 @@ export class WebClient {
 
   searchTranscripts(
     query: string,
-    options: { includeArchived?: boolean; signal?: AbortSignal } = {},
+    options: {
+      archiveFilter?: WebTranscriptArchiveFilter;
+      includeArchived?: boolean;
+      signal?: AbortSignal;
+    } = {},
   ) {
     const params = new URLSearchParams({ q: query });
-    if (options.includeArchived) params.set("includeArchived", "1");
+    if (options.archiveFilter !== undefined) {
+      params.set("archiveFilter", options.archiveFilter);
+      if (options.archiveFilter !== "exclude") {
+        params.set("includeArchived", "1");
+      }
+    } else if (options.includeArchived) {
+      params.set("includeArchived", "1");
+    }
     return this.request<WebTranscriptSearchResponse>(
       `/api/sessions/search?${params}`,
       { signal: options.signal },

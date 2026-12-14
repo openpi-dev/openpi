@@ -3,6 +3,7 @@ import test from "node:test";
 import { parseSetupConfig } from "../../extensions/shared/setup-config.ts";
 import {
   projectWebSettingsResources,
+  projectGlobalSettingsResources,
   projectWebSetupConfig,
 } from "../../web/runtime/settings-catalog.ts";
 
@@ -12,6 +13,65 @@ const packageSource = {
   origin: "package" as const,
   baseDir: "/packages/openpi",
 };
+
+test("global discovery never projects active-workspace or temporary resources and diagnostics", () => {
+  const sources = [
+    { ...packageSource, source: "private-project", scope: "project" as const },
+    { ...packageSource, source: "temporary", scope: "temporary" as const },
+    packageSource,
+  ];
+  const catalog = projectGlobalSettingsResources(
+    {
+      getExtensions: () => ({
+        extensions: sources.map((sourceInfo) => ({
+          sourceInfo,
+          path: sourceInfo.source,
+          tools: new Map(),
+          commands: new Map(),
+        })),
+        errors: [{ path: "private-project", error: "private-project" }],
+      }),
+      getSkills: () => ({
+        skills: sources.map((sourceInfo) => ({
+          sourceInfo,
+          name: sourceInfo.source,
+          filePath: sourceInfo.source,
+          description: "",
+          disableModelInvocation: false,
+        })),
+        diagnostics: ["private-project"],
+      }),
+      getPrompts: () => ({
+        prompts: sources.map((sourceInfo) => ({
+          sourceInfo,
+          name: sourceInfo.source,
+        })),
+      }),
+      getThemes: () => ({
+        themes: sources.map((sourceInfo) => ({
+          sourceInfo,
+          name: sourceInfo.source,
+        })),
+      }),
+    },
+    { packages: [], errors: [] },
+  );
+  assert.deepEqual(catalog.totals, {
+    extensions: 1,
+    skills: 1,
+    prompts: 1,
+    themes: 1,
+  });
+  assert.deepEqual(
+    catalog.skills.map((skill) => skill.scope),
+    ["user"],
+  );
+  assert.deepEqual(
+    catalog.plugins.map((plugin) => plugin.scope),
+    ["user"],
+  );
+  assert.doesNotMatch(JSON.stringify(catalog), /private-project|temporary/u);
+});
 
 test("projects bounded Pi resources into the settings catalog", () => {
   const catalog = projectWebSettingsResources({

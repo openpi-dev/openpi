@@ -29,6 +29,8 @@ export const WEB_MAX_WORKSPACES = 250;
 export const WEB_MAX_MODELS = 250;
 export const WEB_MAX_ARCHIVED_SESSION_PAGE = 50;
 export const WEB_MAX_ARCHIVED_SESSION_QUERY = 160;
+/** Client-safe transcript search query cap (shared by host search and UI inputs). */
+export const WEB_TRANSCRIPT_SEARCH_MAX_QUERY_CHARACTERS = 200;
 export const WEB_MAX_ARCHIVED_SESSION_CURSOR = 512;
 export const WEB_MAX_ARCHIVED_SESSION_SCAN = 5_000;
 export const WEB_MAX_ARCHIVED_SESSION_CWD = 4_096;
@@ -267,6 +269,8 @@ export interface WebOpenPiSetupProjection {
     webTheme: WebThemePreference;
     webAppearance?: WebAppearancePreference;
     webChatWidth: number;
+    webChatWidthAuto?: boolean;
+    webAuxiliaryWidthAuto?: boolean;
     webSidebarWidth?: number;
     webAuxiliaryWidth?: number;
     webChatFontSize: number;
@@ -316,6 +320,35 @@ export interface WebArchivedSessionQuery {
   readonly cwd?: string;
 }
 
+export type WebTranscriptArchiveFilter = "exclude" | "all" | "only";
+export type WebTranscriptSearchSource = "web" | "terminal";
+export type WebTranscriptMatchSource =
+  | "user"
+  | "assistant"
+  | "tool_call"
+  | "tool_result";
+
+export interface WebTranscriptSearchHit {
+  sessionId: string;
+  sessionName?: string;
+  sessionPath: string;
+  workspace: string;
+  sessionSource: WebTranscriptSearchSource;
+  archived?: boolean;
+  messageId: string;
+  turnId?: string;
+  parentId?: string;
+  timestamp?: string;
+  source: WebTranscriptMatchSource;
+  toolName?: string;
+  snippet: string;
+  snippetFormat: "plain-text";
+  snippetTruncated: boolean;
+  lineOffset: number;
+}
+
+export type WebTranscriptSearchMatch = WebTranscriptSearchHit;
+
 export interface WebSettingsPreferencesPatch {
   hiddenThinkingLevels?: readonly ReasoningLevel[];
   thinkingLevelVisibility?: { level: ReasoningLevel; visible: boolean };
@@ -330,9 +363,9 @@ export interface WebSettingsPreferencesPatch {
   projectsInRecents?: boolean;
   theme?: WebThemePreference;
   appearance?: Partial<WebAppearancePreference>;
-  chatWidth?: number;
+  chatWidth?: number | "auto";
   sidebarWidth?: number;
-  auxiliaryWidth?: number;
+  auxiliaryWidth?: number | "auto";
   chatFontSize?: number;
   expandThinking?: boolean;
   followUpBehavior?: "followUp" | "steer";
@@ -613,6 +646,8 @@ export interface WebSnapshot {
     appearance?: WebAppearancePreference;
     /** Optional for compatibility with snapshots emitted before Web display preferences existed. */
     chatWidth?: number;
+    chatWidthAuto?: boolean;
+    auxiliaryWidthAuto?: boolean;
     sidebarWidth?: number;
     auxiliaryWidth?: number;
     chatFontSize?: number;

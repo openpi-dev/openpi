@@ -43,36 +43,32 @@ function mount() {
   return { ...view, actions };
 }
 
-it("expires after eight seconds, pausing while the pointer or keyboard is inside", () => {
+it("holds for six seconds, then fades out on schedule even when hovered or focused", () => {
   vi.useFakeTimers();
   const { actions } = mount();
   const toast = screen.getByRole("status");
+  const [undo, view] = screen.getAllByRole("button");
+  expect(undo?.textContent).toBe(i18n.t("archiveNoticeUndo"));
+  expect(view?.textContent).toBe(i18n.t("archiveNoticeView"));
   act(() => {
     vi.advanceTimersByTime(3000);
   });
   fireEvent.mouseEnter(toast);
+  fireEvent.focus(undo!);
   act(() => {
-    vi.advanceTimersByTime(9000);
+    vi.advanceTimersByTime(3000);
   });
   expect(actions.dismissArchiveNotice).not.toHaveBeenCalled();
-  fireEvent.mouseLeave(toast);
-  const undo = screen.getByRole("button", {
-    name: i18n.t("archiveNoticeUndo"),
-  });
-  fireEvent.focus(undo);
   act(() => {
-    vi.advanceTimersByTime(9000);
-  });
-  expect(actions.dismissArchiveNotice).not.toHaveBeenCalled();
-  fireEvent.blur(undo, { relatedTarget: document.body });
-  act(() => {
-    vi.advanceTimersByTime(4999);
+    vi.advanceTimersByTime(999);
   });
   expect(actions.dismissArchiveNotice).not.toHaveBeenCalled();
   act(() => {
     vi.advanceTimersByTime(1);
   });
-  expect(actions.dismissArchiveNotice).toHaveBeenCalledWith("receipt-a");
+  expect(actions.dismissArchiveNotice).toHaveBeenCalledExactlyOnceWith(
+    "receipt-a",
+  );
 });
 
 it("keeps a pending or failed undo available and retries only that archived Session", async () => {
@@ -85,7 +81,7 @@ it("keeps a pending or failed undo available and retries only that archived Sess
     }),
   );
   const undo = screen.getByRole("button", {
-    name: i18n.t("archiveNoticeUndo"),
+    name: `${i18n.t("archiveNoticeUndo")} · Archived task`,
   });
   fireEvent.click(undo);
   fireEvent.click(undo);
@@ -116,7 +112,9 @@ it("views the exact archived Session and closes without restoring it", async () 
   const { actions } = mount();
   await act(async () => {
     fireEvent.click(
-      screen.getByRole("button", { name: i18n.t("archiveNoticeView") }),
+      screen.getByRole("button", {
+        name: `${i18n.t("archiveNoticeView")} · Archived task`,
+      }),
     );
   });
   expect(actions.selectSession).toHaveBeenCalledWith("/a.jsonl", "session-a");

@@ -1,0 +1,2115 @@
+/**
+ * OpenPI Web — DeepSeek Harness visual design system layer.
+ *
+ * Design tokens, color palette scales, elevation shadows, corner curvature,
+ * scrollbar skin, and surface geometry are adapted from DeepSeek Harness
+ * (https://github.com/deepseek-ai/deepseek-harness), licensed under the MIT License:
+ *
+ * Copyright (c) 2026 DeepSeek
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ */
+
+/* ==========================================================================
+ * 1. Design Platform Tokens, Radii, Elevation, Typography & Scrollbars
+ * ========================================================================== */
+
+:root {
+  /* Static neutral-bluish scale */
+  --dsw-static-neutral-bluish-00: rgb(255, 255, 255);
+  --dsw-static-neutral-bluish-50: rgb(249, 250, 251);
+  --dsw-static-neutral-bluish-55: rgb(245, 247, 250);
+  --dsw-static-neutral-bluish-60: rgb(245, 246, 247);
+  --dsw-static-neutral-bluish-75: rgb(241, 243, 245);
+  --dsw-static-neutral-bluish-90: rgb(237, 240, 244);
+  --dsw-static-neutral-bluish-100: rgb(235, 238, 242);
+  --dsw-static-neutral-bluish-150: rgb(233, 236, 242);
+  --dsw-static-neutral-bluish-200: rgb(225, 229, 238);
+  --dsw-static-neutral-bluish-300: rgb(207, 211, 214);
+  --dsw-static-neutral-bluish-400: rgb(173, 178, 184);
+  --dsw-static-neutral-bluish-500: rgb(151, 157, 166);
+  --dsw-static-neutral-bluish-600: rgb(129, 133, 140);
+  --dsw-static-neutral-bluish-700: rgb(97, 102, 107);
+  --dsw-static-neutral-bluish-750: rgb(67, 69, 74);
+  --dsw-static-neutral-bluish-800: rgb(53, 54, 56);
+  --dsw-static-neutral-bluish-850: rgb(44, 44, 46);
+  --dsw-static-neutral-bluish-875: rgb(35, 35, 36);
+  --dsw-static-neutral-bluish-900: rgb(27, 27, 28);
+  --dsw-static-neutral-bluish-950: rgb(21, 21, 23);
+  --dsw-static-neutral-bluish-1000: rgb(15, 17, 21);
+
+  /* Static accent blue scale */
+  --dsw-static-deepseek-50: rgb(237, 243, 254);
+  --dsw-static-deepseek-100: rgb(228, 237, 253);
+  --dsw-static-deepseek-200: rgb(211, 226, 255);
+  --dsw-static-deepseek-400: rgb(122, 170, 255);
+  --dsw-static-deepseek-450: rgb(86, 134, 254);
+  --dsw-static-deepseek-500: rgb(65, 118, 230);
+  --dsw-static-deepseek-800: rgb(52, 65, 91);
+
+  /* Static neutral scrollbar tones */
+  --dsw-static-neutral-200: rgb(229, 229, 229);
+  --dsw-static-neutral-300: rgb(212, 212, 212);
+  --dsw-static-neutral-550: rgb(101, 103, 107);
+  --dsw-static-neutral-600: rgb(84, 85, 87);
+  --dsw-static-neutral-700: rgb(60, 60, 61);
+
+  /* Radius scale */
+  --dsw-radius-xs: 4px;
+  --dsw-radius-sm: 8px;
+  --dsw-radius-md: 12px;
+  --dsw-radius-lg: 16px;
+  --dsw-radius-xl: 20px;
+  --dsw-radius-panel: 28px;
+
+  /* Motion */
+  --ds-ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --ds-transition-duration: 0.2s;
+  --ds-transition-duration-fast: 0.1s;
+  --ds-transition-duration-slow: 0.3s;
+
+  /* Typography */
+  --openpi-default-font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --dsh-font-code: "SF Mono", "JetBrains Mono", "Fira Code", Consolas,
+    "Liberation Mono", Menlo, Courier, "PingFang SC", "Microsoft YaHei";
+  --weight-body: 400;
+  --weight-label: 500;
+  --weight-heading: 600;
+  --reading-leading: 1.714;
+  --reading-tracking: 0;
+
+  /* Light-mode DSH semantic aliases */
+  --dsw-alias-bg-base: var(--page);
+  --dsw-alias-bg-layer-1: var(--page);
+  --dsw-alias-bg-layer-2: var(--surface-raised);
+  --dsw-alias-bg-mask-1: rgba(0, 0, 0, 0.24);
+  --dsw-mask-blur: none;
+  --dsw-menu-backdrop-filter: blur(40px) saturate(150%);
+  --dsw-alias-border-l1: rgba(0, 0, 0, 0.04);
+  --dsw-alias-border-l2: rgba(0, 0, 0, 0.10);
+  --dsw-alias-border-l3: rgba(0, 0, 0, 0.12);
+  --dsw-alias-border-l4: rgba(0, 0, 0, 0.16);
+  --dsw-alias-label-caption: var(--dsw-static-neutral-bluish-400);
+  --dsw-specific-bubble: var(--dsw-static-deepseek-50);
+  --dsw-specific-input-major: var(--surface-input);
+  --dsw-specific-selector: var(--dsw-static-neutral-bluish-60);
+  --dsw-alias-interactive-bg-hover: rgba(38, 49, 72, 0.06);
+  --dsw-alias-interactive-bg-hover-solid: var(--dsw-static-neutral-bluish-75);
+  --dsw-alias-button-elevated-fill: var(--dsw-static-neutral-bluish-00);
+  --dsw-alias-button-floating-hover: var(--dsw-static-neutral-bluish-75);
+  --dsw-alias-button-info-fill: var(--dsw-static-deepseek-500);
+  --dsw-alias-button-info-hover: var(--dsw-static-deepseek-400);
+  --dsw-alias-markdown-code-block: var(--dsw-static-neutral-bluish-50);
+  --dsw-alias-markdown-code-block-banner: var(--dsw-static-neutral-bluish-50);
+  --dsw-alias-markdown-inline-code: rgb(250, 250, 250);
+  --dsw-menu-surface-fill: rgba(252, 253, 254, 0.70);
+  --dsw-alias-file-diff-added-bg: rgb(230, 244, 231);
+  --dsw-alias-file-diff-added-gutter: rgb(237, 247, 237);
+  --dsw-alias-file-diff-added-marker: rgb(1, 162, 65);
+  --dsw-alias-file-diff-deleted-bg: rgb(252, 230, 226);
+  --dsw-alias-file-diff-deleted-gutter: rgb(253, 236, 233);
+  --dsw-alias-file-diff-deleted-marker: rgb(186, 39, 35);
+  --dsw-alias-scrollbar-bg-l1: var(--dsw-static-neutral-200);
+  --dsw-alias-scrollbar-hover-l1: var(--dsw-static-neutral-300);
+  --dsw-alias-scrollbar-bg-l2: var(--dsw-static-neutral-200);
+  --dsw-alias-scrollbar-hover-l2: var(--dsw-static-neutral-300);
+
+  /* Shared label / state aliases (slices may rescope; fallbacks stay palette-aware) */
+  --dsw-alias-label-primary: var(--text);
+  --dsw-alias-label-secondary: var(--muted);
+  --dsw-alias-label-tertiary: var(--subtle);
+  --dsw-alias-state-business-primary: var(--accent);
+  --dsw-alias-state-business-tertiary: color-mix(in srgb, var(--accent) 10%, var(--page));
+  --dsw-alias-state-success-primary: var(--healthy);
+  --dsw-alias-state-warn-label: var(--warning);
+  --dsw-alias-link: var(--accent);
+  --dsw-alias-card-fill: color-mix(in srgb, var(--text) 2%, var(--page));
+  --dsw-alias-bg-layer-3: var(--surface-raised);
+  --dsw-alias-bg-module-platform: var(--sidebar);
+  --dsw-alias-appearance-selected-fill: var(--sidebar-active);
+  --dsw-alias-appearance-selected-border: var(--muted);
+
+  /* Small text needs stronger contrast than the corresponding icon or fill. */
+  --subtle-text: light-dark(color-mix(in srgb, var(--subtle) 40%, var(--muted)), var(--subtle));
+  --accent-text: light-dark(color-mix(in srgb, var(--accent) 91%, var(--text)), var(--accent));
+  --success-text: light-dark(color-mix(in srgb, var(--dsw-alias-state-success-primary) 70%, var(--text)), var(--dsw-alias-state-success-primary));
+  --deletion-text: light-dark(color-mix(in srgb, var(--error) 94%, var(--text)), var(--error));
+
+  /* Focus ring geometry (DSH ui-theme focus.css) */
+  --dsw-focus-ring-width: 2px;
+  --dsw-focus-ring-color: var(--focus, var(--accent));
+
+  /* Elevation stroke color (rebindable per surface) */
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l4);
+}
+
+/* Default light palette mapping (does not override mist/rose/pine or user inline styles) */
+:root:not([data-theme="dark"]):not([data-theme="pine"]):not([data-palette="mist"]):not([data-palette="rose"]):not([data-palette="pine"]) {
+  --page: #ffffff;
+  --sidebar: rgb(249, 250, 251);
+  --sidebar-hover: rgba(38, 49, 72, 0.06);
+  --sidebar-active: rgb(235, 238, 242);
+  --border: rgba(0, 0, 0, 0.10);
+  --border-strong: rgba(0, 0, 0, 0.16);
+  --text: rgb(15, 17, 21);
+  --muted: rgb(97, 102, 107);
+  --subtle: rgb(129, 133, 140);
+  --accent: rgb(65, 118, 230);
+  --focus: rgb(65, 118, 230);
+  --healthy: rgb(34, 197, 94);
+  --error: rgb(236, 19, 19);
+  --warning: rgb(221, 134, 41);
+  --surface-panel: rgb(249, 250, 251);
+  --surface-input: #ffffff;
+  --surface-raised: #ffffff;
+  --dsw-alias-link: var(--dsw-static-deepseek-500);
+  --dsw-alias-card-fill: rgb(250, 250, 250);
+  --dsw-alias-state-business-tertiary: var(--dsw-static-deepseek-100);
+  --dsw-alias-state-success-primary: rgb(1, 162, 65);
+  --dsw-alias-state-warn-label: rgb(221, 134, 41);
+  --dsw-alias-appearance-selected-fill: var(--dsw-static-neutral-bluish-100);
+  --dsw-alias-appearance-selected-border: var(--dsw-static-neutral-bluish-700);
+}
+
+/* Default dark palette mapping (does not override mist/rose/pine or user inline styles) */
+:root[data-theme="dark"]:not([data-palette]),
+:root[data-theme="dark"][data-palette="default"] {
+  --page: rgb(21, 21, 23);
+  --sidebar: rgb(27, 27, 28);
+  --sidebar-hover: rgba(255, 255, 255, 0.07);
+  --sidebar-active: rgb(67, 69, 74);
+  --border: rgba(255, 255, 255, 0.10);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --text: rgb(249, 250, 251);
+  --muted: rgb(207, 211, 214);
+  --subtle: rgb(151, 157, 166);
+  --accent: rgb(122, 170, 255);
+  --focus: rgb(122, 170, 255);
+  --healthy: rgb(34, 197, 94);
+  --error: rgb(242, 90, 90);
+  --warning: rgb(245, 158, 11);
+  --surface-panel: rgb(35, 35, 36);
+  --surface-input: rgb(44, 44, 46);
+  --surface-raised: rgb(44, 44, 46);
+  --dsw-alias-link: var(--dsw-static-deepseek-400);
+  --dsw-alias-card-fill: rgb(33, 33, 35);
+  --dsw-alias-bg-layer-3: var(--dsw-static-neutral-bluish-800);
+  --dsw-alias-bg-module-platform: var(--dsw-static-neutral-bluish-800);
+  --dsw-alias-state-business-tertiary: var(--dsw-static-deepseek-800);
+  --dsw-alias-state-success-primary: rgb(65, 201, 119);
+  --dsw-alias-state-warn-label: rgb(245, 158, 11);
+  --dsw-alias-appearance-selected-fill: var(--dsw-static-neutral-bluish-750);
+  --dsw-alias-appearance-selected-border: var(--dsw-static-neutral-bluish-500);
+}
+
+/* Dark-mode DSH semantic aliases */
+:root:is([data-theme="dark"], [data-theme="pine"]) {
+  --dsw-alias-bg-layer-1: var(--dsw-static-neutral-bluish-875);
+  --dsw-alias-bg-layer-2: var(--surface-raised);
+  --dsw-alias-bg-mask-1: rgba(0, 0, 0, 0.50);
+  --dsw-alias-border-l1: rgba(255, 255, 255, 0.06);
+  --dsw-alias-border-l2: rgba(255, 255, 255, 0.12);
+  --dsw-alias-border-l3: rgba(255, 255, 255, 0.16);
+  --dsw-alias-border-l4: rgba(255, 255, 255, 0.20);
+  --dsw-alias-label-caption: var(--dsw-static-neutral-bluish-600);
+  --dsw-alias-label-tertiary: var(--dsw-static-neutral-bluish-400);
+  --dsw-specific-bubble: var(--dsw-static-neutral-bluish-850);
+  --dsw-specific-selector: var(--dsw-static-neutral-bluish-800);
+  --dsw-alias-interactive-bg-hover: rgba(255, 255, 255, 0.08);
+  --dsw-alias-interactive-bg-hover-solid: var(--dsw-static-neutral-bluish-800);
+  --dsw-alias-button-elevated-fill: var(--dsw-static-neutral-bluish-850);
+  --dsw-alias-button-floating-hover: var(--dsw-static-neutral-bluish-800);
+  --dsw-alias-button-info-fill: var(--dsw-static-deepseek-400);
+  --dsw-alias-button-info-hover: var(--dsw-static-deepseek-500);
+  --dsw-alias-markdown-code-block: var(--dsw-static-neutral-bluish-900);
+  --dsw-alias-markdown-code-block-banner: var(--dsw-static-neutral-bluish-850);
+  --dsw-alias-markdown-inline-code: rgb(41, 41, 41);
+  --dsw-menu-surface-fill: rgba(48, 49, 54, 0.64);
+  --dsw-alias-file-diff-added-bg: rgb(31, 49, 36);
+  --dsw-alias-file-diff-added-gutter: rgb(19, 32, 22);
+  --dsw-alias-file-diff-added-marker: rgb(65, 201, 119);
+  --dsw-alias-file-diff-deleted-bg: rgb(60, 31, 27);
+  --dsw-alias-file-diff-deleted-gutter: rgb(40, 19, 14);
+  --dsw-alias-file-diff-deleted-marker: rgb(250, 66, 62);
+  --dsw-alias-scrollbar-bg-l1: var(--dsw-static-neutral-700);
+  --dsw-alias-scrollbar-hover-l1: var(--dsw-static-neutral-600);
+  --dsw-alias-scrollbar-bg-l2: var(--dsw-static-neutral-600);
+  --dsw-alias-scrollbar-hover-l2: var(--dsw-static-neutral-550);
+  --dsw-alias-state-business-tertiary: color-mix(in srgb, var(--accent) 16%, var(--page));
+  --weight-body: 400;
+  --weight-label: 500;
+  --weight-heading: 600;
+  --reading-leading: 1.714;
+  --reading-tracking: 0;
+}
+
+/* Custom palettes derive DSH surface tokens from active palette variables */
+:root:is([data-palette="mist"], [data-palette="rose"], [data-palette="pine"], [data-theme="mist"], [data-theme="rose"], [data-theme="pine"]) {
+  --dsw-specific-bubble: color-mix(in srgb, var(--accent) 11%, var(--page));
+  --dsw-specific-selector: color-mix(in srgb, var(--text) 5%, var(--page));
+  --dsw-alias-markdown-code-block: var(--sidebar);
+  --dsw-alias-markdown-code-block-banner: color-mix(in srgb, var(--text) 3%, var(--sidebar));
+  --dsw-alias-markdown-inline-code: color-mix(in srgb, var(--text) 6%, var(--page));
+  --dsw-alias-button-elevated-fill: var(--surface-raised);
+  --dsw-alias-button-floating-hover: var(--sidebar-hover);
+  --dsw-alias-button-info-fill: var(--accent);
+  --dsw-alias-button-info-hover: color-mix(in srgb, var(--accent) 82%, var(--page));
+  --dsw-menu-surface-fill: color-mix(in srgb, var(--surface-raised) 90%, transparent);
+}
+
+/* Clean dark canvas without background grid */
+:root[data-theme="dark"]:not([data-palette]) body,
+:root[data-theme="dark"][data-palette="default"] body {
+  background-image: none;
+}
+
+/* Elevation triplets declared per element so component rebindings of --dsw-elevation-stroke-color resolve */
+body,
+body * {
+  --dsw-elevation-stroke: 0 0 0 0.5px var(--dsw-elevation-stroke-color);
+  --dsw-elevation-panel:
+    var(--dsw-elevation-stroke), 0 3px 8px 0 rgba(0, 0, 0, 0.03), 0 0 16px 0 rgba(0, 0, 0, 0.02);
+  --dsw-elevation-prominent:
+    var(--dsw-elevation-stroke), 0 3px 8px 0 rgba(0, 0, 0, 0.04), 0 0 20px 0 rgba(0, 0, 0, 0.05);
+  --dsw-elevation-soft:
+    var(--dsw-elevation-stroke), 0 4px 16px 0 rgba(0, 0, 0, 0.03), 0 0 24px 0 rgba(0, 0, 0, 0.03);
+}
+
+/* Smooth superellipse corners where supported; circles/pills opt back into round */
+@supports (corner-shape: superellipse(1.5)) {
+  :root {
+    --dsw-corner-shape: superellipse(1.5);
+  }
+
+  *,
+  *::before,
+  *::after {
+    corner-shape: var(--dsw-corner-shape);
+  }
+
+  :is(
+    .composer-m02 .composer-context-trigger,
+    .composer-m02 .send-button,
+    .landing .composer-m02 .composer-context-trigger,
+    .landing .composer-m02 .send-button,
+    .browser-navigation,
+    .browser-toolbar button,
+    .browser-tab button:not([role="tab"]),
+    .browser-add-tab,
+    .settings-status-badge,
+    .settings-follow-up-choices,
+    .settings-follow-up-choices span,
+    .settings-select-check,
+    .settings-archive-row > button,
+    .settings-archive-toolbar select,
+    .settings-archive-group-heading > small,
+    .appearance-color-dot,
+    .thinking-slider,
+    .thinking-slider-dots > span,
+    .thinking-reset,
+    .question-choice-number,
+    .sidebar-unread-dot,
+    .terminal-status-dot,
+    .terminal-scroll-bottom,
+    .conversation-waiting-dots i,
+    .status-mark.running i,
+    .activity-chip-dot,
+    .conversation-running-dot,
+    .session-fork-progress-spinner,
+    .connection-state::before
+  ) {
+    corner-shape: round;
+  }
+}
+
+/* Scrollbar skin matching DSH scrollbar.css (mutually exclusive Firefox / WebKit paths) */
+body {
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l1);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l1);
+  --dsh-scrollbar-width: 5px;
+  background-color: var(--page);
+  color: var(--text);
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  body,
+  body * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--dsh-scrollbar-thumb) transparent;
+  }
+}
+
+@supports selector(::-webkit-scrollbar) {
+  /* Chromium ignores ::-webkit-scrollbar once scrollbar-width/color are set, so every
+   * legacy or slice-level thin-scrollbar declaration is reset to the shared DSH skin.
+   * Selectors mirror the specificity of the declarations they neutralise. */
+  .workspace-tree,
+  .conversation,
+  .sidebar-navigation,
+  .provider-settings-main [role="tabpanel"],
+  .models-page,
+  #settings-panel-browser,
+  .process-sequence-scroll,
+  .subagent-transcript,
+  .question-card-body,
+  .models-picker-list,
+  #session-sidebar .sidebar-navigation,
+  .dsh-settings-grid .provider-settings-main [role="tabpanel"],
+  .dsh-settings-grid .models-page,
+  .dsh-settings-grid #settings-panel-browser {
+    scrollbar-width: auto;
+    scrollbar-color: auto;
+  }
+}
+
+/* Single focus-ring baseline: components keep their own offsets, colour/width are shared. */
+:focus-visible {
+  outline-color: var(--dsw-focus-ring-color);
+  outline-width: var(--dsw-focus-ring-width);
+}
+
+/* DSH inline notice: soft tinted section banners instead of saturated status fills. */
+.astryx-banner[data-container="section"][data-status] {
+  --dsh-banner-tone: var(--accent);
+  min-height: 40px;
+  padding: 8px 10px 8px 12px;
+  border: 0;
+  border-bottom: 0.5px solid color-mix(in srgb, var(--dsh-banner-tone) 22%, transparent);
+  border-radius: 0;
+  background: color-mix(in srgb, var(--dsh-banner-tone) 7%, var(--page));
+  color: var(--text);
+  font-size: 13px;
+}
+
+.astryx-banner[data-container="section"][data-status="error"] {
+  --dsh-banner-tone: var(--error);
+}
+
+.astryx-banner[data-container="section"][data-status="warning"] {
+  --dsh-banner-tone: var(--warning);
+}
+
+.astryx-banner[data-container="section"][data-status="success"] {
+  --dsh-banner-tone: var(--healthy);
+}
+
+.astryx-banner[data-container="section"][data-status] .astryx-banner-icon {
+  color: var(--dsh-banner-tone);
+  font-size: 16px;
+}
+
+.astryx-banner[data-container="section"][data-status] > div:nth-child(2) > div:first-child {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+::-webkit-scrollbar {
+  width: var(--dsh-scrollbar-width);
+  height: var(--dsh-scrollbar-width);
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsh-scrollbar-thumb);
+  background-clip: content-box;
+}
+
+@media (hover: hover) {
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: var(--dsh-scrollbar-thumb-hover);
+  }
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+/* ==========================================================================
+ * 2. Left Sidebar (aligned with DSH SidebarRoot.module.css)
+ * ========================================================================== */
+
+.app-shell:has(.conversation-shell.landing) .session-sidebar,
+.session-sidebar.session-sidebar {
+  --sidebar-row-height: 32px;
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+  padding: 6px 8px;
+  background: var(--sidebar);
+  border-right: 0.5px solid var(--dsw-alias-border-l3);
+  color: var(--text);
+  font-size: 14px;
+}
+
+@media (width > 760px) {
+  .session-sidebar.session-sidebar {
+    padding-top: 6px;
+  }
+
+  .session-sidebar .sidebar-brand {
+    height: 56px;
+    min-height: 56px;
+    margin: 0;
+    padding: 0 4px 0 8px;
+    border-bottom: 0;
+  }
+}
+
+.session-sidebar .sidebar-brand-title {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 24px;
+  letter-spacing: 0.01em;
+}
+
+.session-sidebar .sidebar-header-actions :is(.icon-button, .collapse-button),
+.session-sidebar .icon-button,
+.session-sidebar .collapse-button {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--muted);
+}
+
+.session-sidebar .sidebar-header-actions :is(.icon-button, .collapse-button):hover,
+.session-sidebar .icon-button:hover,
+.session-sidebar .collapse-button:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--text);
+}
+
+.session-sidebar .new-session-button {
+  height: 38px;
+  margin: 0 3px 10px;
+  padding: 8px 12px;
+  gap: 6px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-button-elevated-fill);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 22px;
+  box-shadow: none;
+  transition: background-color var(--ds-transition-duration-fast) var(--ds-ease-in-out);
+}
+
+.session-sidebar .new-session-button:hover:not(:disabled),
+:root:is([data-theme="dark"], [data-theme="pine"]) .session-sidebar .new-session-button:hover:not(:disabled) {
+  border-color: var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-button-floating-hover);
+}
+
+.session-sidebar .new-session-button svg {
+  width: 16px;
+  height: 16px;
+  color: var(--text);
+  stroke-width: 1.8;
+}
+
+.session-sidebar .sidebar-content-search {
+  min-height: 32px;
+  padding: 5px 10px;
+  border-radius: var(--dsw-radius-md);
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.session-sidebar .sidebar-content-search:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--text);
+}
+
+.session-sidebar :is(.workspace-heading-label, .sidebar-section-label) {
+  color: var(--subtle);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.session-sidebar .workspace-button {
+  min-height: 32px;
+  height: 32px;
+  border-radius: var(--dsw-radius-md);
+}
+
+.session-sidebar .workspace-button:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.session-sidebar .workspace-label[aria-current="location"] .workspace-folder {
+  color: var(--accent);
+}
+
+.session-sidebar .session-row {
+  border-radius: var(--dsw-radius-md);
+}
+
+.session-sidebar .session {
+  height: 32px;
+  min-height: 32px;
+  border-radius: var(--dsw-radius-md);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.session-sidebar .session:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.session-sidebar .session.active {
+  background: var(--sidebar-active);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.session-sidebar :is(.session-state-completed, .session-state-unread),
+.sidebar-unread-dot {
+  color: var(--accent);
+  background: var(--accent);
+}
+
+.session-sidebar :is(.session-state-completed, .session-state-unread) {
+  background: transparent;
+}
+
+.session-sidebar .sidebar-activity-toggle[aria-pressed="true"] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.session-sidebar .sidebar-footer {
+  padding-top: 6px;
+}
+
+.session-sidebar .sidebar-settings-button {
+  width: 100%;
+  height: 40px;
+  padding: 0 10px;
+  border-radius: var(--dsw-radius-md);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.session-sidebar .sidebar-settings-button:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--text);
+}
+
+/* Stage 1 structural rows: brand, new session, panel list, fade, footer */
+.session-sidebar .dsh-sidebar-brand {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 60px;
+  min-height: 60px;
+  margin: 0;
+  padding: 0 4px 0 10px;
+  border-bottom: 0;
+}
+
+.session-sidebar .dsh-sidebar-brand-title {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 24px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.session-sidebar .dsh-sidebar-collapse {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--muted);
+}
+
+.session-sidebar .dsh-sidebar-collapse svg {
+  width: 16px;
+  height: 16px;
+}
+
+.session-sidebar .dsh-new-session-btn {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-start;
+  height: 38px;
+  min-height: 38px;
+  margin: 0 3px 6px;
+  border-radius: var(--dsw-radius-md);
+}
+
+.session-sidebar .dsh-panel-list {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 0;
+  margin: 0 3px 10px;
+}
+
+.session-sidebar .dsh-panel-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 38px;
+  min-height: 38px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--dsw-radius-md);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  line-height: 22px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--ds-transition-duration-fast) var(--ds-ease-in-out);
+}
+
+.session-sidebar .dsh-panel-item:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.session-sidebar .dsh-panel-item.is-active,
+.session-sidebar .dsh-panel-item.sidebar-activity-toggle[aria-pressed="true"] {
+  background: var(--sidebar-active);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.session-sidebar .dsh-panel-item-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--text);
+  stroke-width: 1.8;
+}
+
+.session-sidebar .dsh-panel-item-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.session-sidebar .dsh-panel-item-badge {
+  flex: none;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-button-info-fill);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  text-align: center;
+}
+
+.session-sidebar .dsh-sidebar-fade {
+  position: relative;
+  z-index: 2;
+  display: block;
+  flex: none;
+  height: 24px;
+  margin-top: -24px;
+  background: linear-gradient(to bottom, transparent, var(--sidebar));
+  pointer-events: none;
+}
+
+.session-sidebar .dsh-sidebar-footer {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 4px;
+}
+
+.session-sidebar .dsh-sidebar-footer-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 12px;
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.session-sidebar .dsh-sidebar-settings-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 42px;
+  padding: 0 12px;
+  border-radius: var(--dsw-radius-md);
+}
+
+.session-sidebar .dsh-sidebar-settings-btn svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* Collapsed 56px rail geometry is owned by features/sessions/session-sidebar.css. */
+
+/* DSH shell is flat: solid sidebar column, 0.5px rule, flush working canvas
+   (overrides the inset themed frame from styles.css at >= 1024px). */
+@media (min-width: 1024px) {
+  .app-shell {
+    background: var(--sidebar);
+  }
+
+  .app-shell > .session-sidebar.session-sidebar {
+    background: var(--sidebar);
+    border-right: 0.5px solid var(--dsw-alias-border-l3);
+  }
+
+  .app-shell > .conversation-shell,
+  .app-shell.with-workbar-panel > .workbar-panel {
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  .app-shell.with-workbar-panel > .workbar-panel {
+    border-left: 0.5px solid var(--dsw-alias-border-l3);
+  }
+
+  .provider-settings-sidebar {
+    background: transparent;
+  }
+}
+
+/* ==========================================================================
+ * 3. Top Header & Conversation / Trajectory Underline Tabs
+ *    (DSH ConversationRoot .header: 10px inset + 30px title row + 10px gap
+ *    + 25px tab row + 0.5px rule = ~76px combined)
+ * ========================================================================== */
+
+.conversation-shell {
+  background: var(--page);
+}
+
+.task-header {
+  gap: 8px;
+  min-height: 40px;
+  padding: 10px 12px 0 20px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l3);
+  background: var(--page);
+}
+
+.conversation-shell:has(.conversation-view-row) .task-header {
+  min-height: 40px;
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.task-header > .task-identity {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 30px;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.task-header .task-identity h1 {
+  flex: 0 1 auto;
+  margin: 0 8px;
+  min-width: 0;
+  max-width: 220px;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+  text-overflow: ellipsis;
+}
+
+.task-header .task-mode {
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  margin-left: 4px;
+  flex:none;
+  color:var(--subtle-text);
+  font-size:12px;
+  line-height:18px;
+}
+.task-header .task-mode svg {width:14px; height:14px; stroke-width:1.6;}
+@container (max-width: 640px) {
+  .task-header .task-mode {display:none;}
+}
+.task-header .task-tools-trigger {
+  display:grid;
+  place-items:center;
+  flex:0 0 28px;
+  width:28px;min-width:28px;height:28px;
+  padding:6px;
+  color:var(--subtle);
+}
+.task-header .task-tools-trigger svg {width:16px;height:16px;}
+.conversation-view-row .conversation-more-views {
+  width:22px;min-width:22px;height:22px;
+  margin-top:0;
+  padding:0;
+  color:var(--muted);
+}
+.conversation-view-row .conversation-more-views svg {width:13px;height:13px;}
+.conversation-view-row .conversation-more-views[aria-expanded="true"] {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.task-tools-trigger,
+.session-usage-trigger {
+  border-radius: var(--dsw-radius-sm);
+}
+
+.task-tools-trigger:hover:not(:disabled),
+.session-usage-trigger:hover,
+.session-usage-trigger[aria-expanded="true"] {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.conversation-view-row {
+  min-height: 0;
+  margin: 0;
+  padding: 0 28px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l3);
+  background: var(--page);
+}
+
+/* DSH ConversationRoot .tabs: 13/16 labels, 35px click target extended 10px
+   either side, 2px underline under the selected tab. */
+.conversation-view-switch {
+  display: flex;
+  gap: 12px;
+  min-height: 35px;
+  margin: 0 0 0 -10px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.conversation-view-switch::before {
+  display: none;
+}
+
+.conversation-view-switch button[role="tab"] {
+  position: relative;
+  min-height: 35px;
+  padding: 9px 10px 10px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--subtle-text);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 16px;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+.conversation-view-switch button[role="tab"]:hover {
+  background: transparent;
+  color: var(--muted);
+}
+
+.conversation-view-switch button[role="tab"][aria-selected="true"] {
+  background: transparent;
+  color: var(--accent-text);
+  box-shadow: none;
+}
+
+.conversation-view-switch button[role="tab"][aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 10px -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+.conversation-view-switch button[role="tab"]:focus-visible {
+  outline-offset: -2px;
+  border-radius: var(--dsw-radius-sm);
+}
+
+@media (max-width: 700px) {
+  .conversation-view-row {
+    padding-left: 12px;
+  }
+}
+
+/* ==========================================================================
+ * 4. Transcript, User Message Bubble & Markdown Typography
+ * ========================================================================== */
+
+.conversation .message-row.user .message-content {
+  max-width: min(70.2%, 640px);
+}
+
+.conversation .message-row.user .message-body {
+  padding: 10px 16px;
+  border: 0;
+  border-radius: var(--dsw-radius-xl);
+  background: var(--dsw-specific-bubble);
+  color: var(--text);
+  line-height: 22px;
+  box-shadow: none;
+}
+
+.conversation .message-row.response .markdown {
+  line-height: var(--reading-leading);
+  letter-spacing: var(--reading-tracking);
+}
+
+.conversation .message-row.response .markdown h1 {
+  font-size: calc(var(--conversation-font-size) + 7px);
+  line-height: calc(var(--conversation-font-size) + 16px);
+  font-weight: 700;
+}
+
+.conversation .message-row.response .markdown h2 {
+  font-size: calc(var(--conversation-font-size) + 5px);
+  line-height: calc(var(--conversation-font-size) + 14px);
+  font-weight: 700;
+}
+
+.conversation .message-row.response .markdown h3 {
+  font-size: calc(var(--conversation-font-size) + 4px);
+  line-height: calc(var(--conversation-font-size) + 12px);
+  font-weight: 700;
+}
+
+.conversation .message-row.response .markdown :not(pre) > code {
+  padding: 1px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--dsw-alias-markdown-inline-code);
+  color: var(--text);
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: var(--dsh-inline-code-font-size, calc(var(--dsh-code-font-size, 11px) + 1px));
+}
+
+.conversation .markdown-code-block {
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-markdown-code-block);
+  overflow: hidden;
+}
+
+.conversation .markdown-code-toolbar {
+  min-height: 36px;
+  padding: 8px 14px;
+  border-bottom: 0;
+  background: var(--dsw-alias-markdown-code-block-banner);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.conversation .markdown-code-block .markdown-code-language {
+  color: var(--text);
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: 11px;
+}
+
+.conversation .markdown-code-block pre {
+  padding: 12px 16px 16px;
+  background: var(--dsw-alias-markdown-code-block);
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: var(--dsh-code-font-size, 11px);
+  line-height: calc(var(--dsh-code-font-size, 11px) + 8px);
+}
+
+.conversation .markdown-code-block pre code {
+  font-family: var(--dsh-code-font-family, var(--font-mono, var(--dsh-font-code)));
+  font-size: var(--dsh-code-font-size, 11px);
+  line-height: calc(var(--dsh-code-font-size, 11px) + 8px);
+}
+
+.conversation .markdown-code-block[data-collapsible]:not([data-expanded]) .markdown-code-body::after {
+  background: linear-gradient(transparent, var(--dsw-alias-markdown-code-block));
+}
+
+.conversation .markdown-code-expand {
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.conversation .markdown-table-scroll {
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+}
+
+.conversation .markdown blockquote {
+  border-left: 2px solid var(--dsw-alias-border-l4);
+  border-radius: 0 var(--dsw-radius-sm) var(--dsw-radius-sm) 0;
+  background: var(--dsw-alias-markdown-code-block);
+  color: var(--muted);
+}
+
+/* ==========================================================================
+ * 5. Tool Call Rows, Thinking Rows & Expanded Evidence Cards
+ * ========================================================================== */
+
+.conversation :is(.tool-evidence-card, .tool-line, .thinking-line, .process-sequence:not(.single-process)) > summary {
+  min-height: 26px;
+  padding: 1px 4px;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--subtle);
+  font-size: max(12px, calc(var(--conversation-font-size) - 1px));
+  line-height: 24px;
+  transition: color var(--ds-transition-duration-fast) ease;
+}
+
+.conversation :is(.tool-evidence-card, .tool-line, .thinking-line, .process-sequence:not(.single-process)) > summary:hover {
+  background: transparent;
+  color: var(--muted);
+}
+
+.conversation .process-sequence[open]:not(.single-process) > summary,
+.conversation .tool-evidence-card[open] > summary {
+  background: transparent;
+  color: var(--muted);
+}
+
+.conversation .process-sequence-title strong {
+  color: inherit;
+  font-weight: 400;
+}
+
+.conversation :is(.tool-icon, .evidence-icon) {
+  width: 16px;
+  height: 16px;
+  color: inherit;
+}
+
+.conversation :is(.tool-icon, .evidence-icon) svg {
+  width: 14px;
+  height: 14px;
+}
+
+.conversation .tool-line:not(.error):not(.warn) .tool-name,
+.conversation .tool-line:not(.error):not(.warn):not([data-tool="read"]):not([data-tool="write"]):not([data-tool="edit"]) .tool-name,
+.conversation .tool-kind {
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: 400;
+}
+
+.conversation .evidence-filename {
+  text-decoration: underline dotted;
+  text-decoration-color: currentColor;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+.conversation .process-sequence-body {
+  margin: 4px 0 6px 8px;
+  padding-left: 14px;
+  border-left: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.conversation .thinking-evidence {
+  padding: 4px 0 4px 22px;
+  border-left: 0;
+  color: var(--subtle);
+}
+
+.conversation .evidence-content {
+  margin: 4px 0 8px 22px;
+}
+
+.conversation .evidence-shell,
+.conversation .evidence-content :is(.evidence-lines, .evidence-log),
+.conversation .tool-evidence,
+:root .conversation .tool-line .tool-evidence {
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-markdown-code-block);
+  color: var(--muted);
+  font-family: var(--dsh-font-code);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+:root .conversation .tool-line .tool-evidence {
+  margin: 4px 0 8px 22px;
+  padding: 12px 16px;
+}
+
+.conversation .evidence-shell figcaption {
+  min-height: 36px;
+  padding: 6px 14px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-markdown-code-block-banner);
+}
+
+.conversation .evidence-shell .evidence-shell-command {
+  padding: 12px 16px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+  color: var(--text);
+}
+
+.conversation .evidence-shell .evidence-shell-output {
+  padding: 12px 16px;
+  color: var(--muted);
+}
+
+.conversation .evidence-process-meta {
+  border-radius: 6px;
+  background: var(--dsw-specific-selector);
+}
+
+/* ==========================================================================
+ * 6. Composer & Hero Input (aligned with DSH InputBar + HeroShell)
+ * ========================================================================== */
+
+.conversation-shell:not(.landing) .composer-dock {
+  padding: 18px 16px 12px;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--page) 0%, transparent) 0px,
+    var(--page) 36px
+  );
+}
+
+.composer.composer-m02,
+.landing .composer.composer-m02 {
+  max-width: calc(var(--conversation-content-width) + 32px);
+  min-height: 98px;
+  padding: 10px 12px 10px 14px;
+  border: 0;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-panel);
+  background: var(--dsw-specific-input-major);
+  box-shadow: var(--dsw-elevation-soft);
+  transition: box-shadow var(--ds-transition-duration-fast) ease, background-color var(--ds-transition-duration-fast) ease;
+}
+
+.composer.composer-m02:focus-within,
+.landing .composer.composer-m02:focus-within {
+  border-color: transparent;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l4);
+  box-shadow: var(--dsw-elevation-soft);
+}
+
+.composer.composer-m02.dormant,
+.landing .composer.composer-m02.dormant {
+  --dsw-elevation-stroke-color: transparent;
+  border: 1px dashed var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-panel);
+  background: var(--dsw-specific-input-major);
+  box-shadow: var(--dsw-elevation-soft);
+}
+
+.composer.composer-m02.dormant:hover,
+.landing .composer.composer-m02.dormant:hover {
+  border-color: var(--accent);
+  background: var(--dsw-specific-input-major);
+}
+
+.composer.composer-m02.is-dragging {
+  --dsw-elevation-stroke-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 4%, var(--dsw-specific-input-major));
+  box-shadow: inset 0 0 0 1px var(--accent), var(--dsw-elevation-soft);
+}
+
+form.composer-m02 textarea {
+  line-height: 24px;
+  caret-color: var(--accent);
+}
+
+form.composer-m02 textarea::placeholder {
+  color: var(--dsw-alias-label-caption);
+}
+
+.composer-m02 .composer-toolbar,
+.landing .composer-m02 .composer-toolbar {
+  min-height: 34px;
+  margin-top: 6px;
+  padding-top: 4px;
+  border-top: 0;
+}
+
+.composer-m02 .composer-context-trigger,
+.landing .composer-m02 .composer-context-trigger {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-specific-selector);
+  color: var(--text);
+}
+
+.composer-m02 .composer-context-trigger:hover:not(:disabled),
+.landing .composer-m02 .composer-context-trigger:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover-solid);
+  color: var(--text);
+}
+
+.composer-m02 .model-selector > button {
+  min-height: 28px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.composer-m02 .model-selector > button:hover,
+.composer-m02 .model-picker.is-open {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--text);
+}
+
+.composer-m02 .send-button,
+.landing .composer-m02 .send-button,
+.composer-m02 .send-button:not(:disabled),
+.landing .composer-m02 .send-button:not(:disabled) {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-button-info-fill);
+  color: #ffffff;
+}
+
+.composer-m02 .send-button:hover:not(:disabled),
+.landing .composer-m02 .send-button:hover:not(:disabled) {
+  background: var(--dsw-alias-button-info-hover);
+}
+
+.composer-m02 .send-button:disabled,
+.landing .composer-m02 .send-button:disabled {
+  background: var(--dsw-alias-button-info-fill);
+  color: #ffffff;
+  opacity: 0.4;
+}
+
+/* Textarea no longer reserves room for the removed expand button */
+form.composer-m02 .composer-editor textarea {
+  padding-right: 4px;
+}
+
+/* Hero empty state: one pure-flex centered stack (DSH HeroShell .root/.stack) */
+.conversation-shell.dsh-hero-stage > * {
+  flex: none;
+}
+
+.conversation-shell.dsh-hero-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  /* Mirror the scrollport's stable scrollbar gutter and 2px edge. */
+  --hero-end-gutter: calc(2px + var(--dsh-scrollbar-width, 5px));
+  --hero-inline: 16px;
+}
+
+.conversation-shell.dsh-hero-stage > .landing-conversation {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  margin-top: auto;
+  padding: 0 calc(var(--hero-inline) + var(--hero-end-gutter)) 24px var(--hero-inline);
+  overflow: visible;
+}
+
+.conversation-shell.dsh-hero-stage > .composer-dock {
+  position: static;
+  inset: auto;
+  width: 100%;
+  margin-bottom: auto;
+  padding: 0 calc(var(--hero-inline) + var(--hero-end-gutter)) 32px var(--hero-inline);
+  align-items: center;
+  gap: 8px;
+}
+
+.conversation-shell.dsh-hero-stage .composer.composer-m02 {
+  width: 100%;
+}
+
+.dsh-hero-header {
+  transform: none;
+  padding: 0;
+}
+
+/* Short viewports scroll the Hero stack instead of clipping the composer. */
+@media (max-height: 560px) {
+  .conversation-shell.dsh-hero-stage {
+    overflow-y: auto;
+  }
+}
+
+/* DSH HeroShell: 34x25 mark, 10px gap, 26/32 500 name, 7px to a subtle badge. */
+.dsh-hero-title {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 0;
+  color: var(--text);
+  font-size: 26px;
+  font-weight: 500;
+  line-height: 32px;
+  letter-spacing: 0;
+}
+
+.dsh-hero-mark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 25px;
+}
+
+.dsh-hero-mark .brand-lockup {
+  font-size: 0;
+}
+
+.dsh-hero-mark .brand-word {
+  display: none;
+}
+
+.dsh-hero-mark .pixel-mark {
+  margin: 0;
+  transform: scale(1.19);
+}
+
+.dsh-hero-name {
+  flex: none;
+}
+
+.dsh-hero-badge {
+  align-self: center;
+  margin: 0 0 0 -2px;
+  padding: 1px 7px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-state-business-tertiary);
+  color: color-mix(in srgb, var(--text) 51%, var(--accent));
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.dsh-hero-workspace-bar {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  max-width: calc(var(--conversation-content-width) + 32px);
+  min-width: 0;
+  margin-inline: auto;
+  padding-left: 8px;
+}
+
+.dsh-hero-workspace-bar .workspace-picker {
+  max-width: min(100%, 360px) !important;
+  height: 28px !important;
+  padding-inline: 8px !important;
+  border-radius: var(--dsw-radius-sm) !important;
+  color: var(--text) !important;
+  font-size: 13px !important;
+  font-weight: 500;
+}
+
+.dsh-hero-workspace-bar .workspace-picker:hover,
+.dsh-hero-workspace-bar .workspace-picker[aria-expanded="true"] {
+  background: var(--dsw-alias-interactive-bg-hover) !important;
+}
+
+/* Plan chip geometry is owned by features/composer/composer.css. */
+
+/* DSH InputBar .dock: centered ContextMeter row under the chat card. */
+.dsh-composer-footer-dock {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  width: 100%;
+  max-width: calc(var(--conversation-content-width) + 32px);
+  min-height: 22px;
+  margin: 0 auto;
+  padding: 4px 8px 0;
+}
+
+.dsh-usage-dock {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: var(--dsw-alias-label-caption);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.dsh-context-trigger {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+  padding: 1px 6px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-caption);
+  font: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 20px;
+  cursor: pointer;
+}
+
+.dsh-context-trigger:hover,
+.dsh-context-trigger[aria-expanded="true"] {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--muted);
+}
+
+.dsh-context-ring {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.dsh-context-ring-track {
+  stroke: var(--dsw-alias-border-l3);
+}
+
+.dsh-context-ring-value {
+  stroke: var(--muted);
+  transition: stroke-dashoffset var(--ds-transition-duration-slow) var(--ds-ease-in-out);
+}
+
+/* ==========================================================================
+ * 7. Popovers, Menus, Selectors & Modals
+ * ========================================================================== */
+
+.slash-command-menu,
+.composer-action-menu {
+  border: 0;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-menu-surface-fill);
+  backdrop-filter: var(--dsw-menu-backdrop-filter);
+  box-shadow: var(--dsw-elevation-prominent);
+}
+
+.astryx-popover-surface:has(> .sidebar-action-menu),
+.astryx-complex-selector-popup:has(.model-search-panel),
+.astryx-complex-selector-popup:has(.thinking-controls) {
+  border: 0 !important;
+  border-radius: var(--dsw-radius-lg) !important;
+  background: var(--dsw-menu-surface-fill) !important;
+  backdrop-filter: var(--dsw-menu-backdrop-filter);
+  box-shadow: var(--dsw-elevation-panel) !important;
+}
+
+.sidebar-action-menu .astryx-dropdown-menu[role="menu"] {
+  border: 0;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-menu-surface-fill);
+  backdrop-filter: var(--dsw-menu-backdrop-filter);
+  box-shadow: var(--dsw-elevation-panel);
+}
+
+/* Keep settings dropdown background equal to --surface-raised for theme parity assertions */
+.astryx-dropdown-menu:is(.settings-select-menu, .configuration-menu, .configuration-level-menu) {
+  border: 0 !important;
+  border-radius: var(--dsw-radius-lg) !important;
+  background: var(--surface-raised) !important;
+  box-shadow: var(--dsw-elevation-panel) !important;
+}
+
+dialog[aria-modal="true"] {
+  border: 0;
+  border-radius: var(--dsw-radius-panel);
+  background: var(--surface-raised);
+  box-shadow: var(--dsw-elevation-prominent);
+  color: var(--text);
+}
+
+dialog[aria-modal="true"]::backdrop {
+  background: var(--dsw-alias-bg-mask-1);
+  backdrop-filter: none;
+}
+
+.dialog-actions button {
+  height: 36px;
+  border-radius: var(--dsw-radius-md);
+}
+
+.dialog-actions .primary {
+  background: var(--text);
+  color: var(--page);
+}
+
+/* ==========================================================================
+ * 8. Right Workbar, Diff Review, Subagents, Turn Navigation & Questions
+ * ========================================================================== */
+
+.workbar-panel,
+.review-panel,
+.subagent-panel {
+  border-left: 0.5px solid var(--dsw-alias-border-l3);
+  background: var(--page);
+}
+
+/* Workbar dock tabbar, turn-changes and question-card geometry are owned by
+   features/workbar/workbar.css, features/transcript/turn-changes.css and
+   features/transcript/conversation-reading.css. */
+
+/* Diff line colors matching DSH DiffBlock / file-diff tokens */
+.review-panel .diff-line.add,
+.review-panel .diff-line[data-kind="add"],
+.review-panel .review-diff-line.add,
+.review-panel tr[data-change="add"] td {
+  background: var(--dsw-alias-file-diff-added-bg);
+}
+
+.review-panel .diff-line.add,
+.review-panel .diff-line[data-kind="add"],
+.review-panel .review-diff-line.add {
+  box-shadow: inset 3px 0 0 var(--dsw-alias-file-diff-added-marker);
+}
+
+.review-panel .diff-line.add .diff-line-number,
+.review-panel .diff-line[data-kind="add"] .diff-line-number {
+  background: var(--dsw-alias-file-diff-added-gutter);
+}
+
+.review-panel .diff-line.del,
+.review-panel .diff-line[data-kind="del"],
+.review-panel .review-diff-line.del,
+.review-panel tr[data-change="del"] td {
+  background: var(--dsw-alias-file-diff-deleted-bg);
+}
+
+.review-panel .diff-line.del,
+.review-panel .diff-line[data-kind="del"],
+.review-panel .review-diff-line.del {
+  box-shadow: inset 3px 0 0 var(--dsw-alias-file-diff-deleted-marker);
+}
+
+.review-panel .diff-line.del .diff-line-number,
+.review-panel .diff-line[data-kind="del"] .diff-line-number {
+  background: var(--dsw-alias-file-diff-deleted-gutter);
+}
+
+.turn-preview-layer {
+  border: 0;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--surface-raised);
+  box-shadow: var(--dsw-elevation-panel);
+}
+
+/* ==========================================================================
+ * 9. Settings Workbench (aligned with DSH SettingsRoot.module.css)
+ * ========================================================================== */
+
+.provider-settings-dialog {
+  width: min(824px, calc(100vw - 48px)) !important;
+  max-width: min(824px, calc(100vw - 48px)) !important;
+  max-height: min(800px, calc(100dvh - 48px)) !important;
+  overflow: clip !important;
+  border: 0 !important;
+  border-radius: var(--dsw-radius-panel) !important;
+  background: var(--dsw-alias-bg-layer-2) !important;
+  box-shadow: var(--dsw-elevation-prominent) !important;
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+}
+
+.provider-settings-dialog :has(> .provider-settings-surface.dsh-settings-grid) {
+  height: 100% !important;
+  min-height: 0 !important;
+  overflow: clip !important;
+}
+
+.provider-settings-dialog::backdrop {
+  background: var(--dsw-alias-bg-mask-1);
+  backdrop-filter: none;
+}
+
+.provider-settings-surface.dsh-settings-grid {
+  display: grid;
+  grid-template-columns: 212px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-areas:
+    "title header"
+    "nav options";
+  width: 100%;
+  height: min(800px, calc(100dvh - 48px));
+  min-height: 0;
+  overflow: clip;
+  border-radius: var(--dsw-radius-panel);
+  background: var(--dsw-alias-bg-layer-2);
+}
+
+.dsh-settings-title-cell {
+  grid-area: title;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 22px 12px 8px 24px;
+}
+
+.dsh-settings-title-cell .provider-settings-title {
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 24px;
+  letter-spacing: 0;
+}
+
+.dsh-settings-header-cell {
+  grid-area: header;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 54px;
+  min-width: 0;
+  padding: 20px 14px 8px 24px;
+  box-sizing: border-box;
+}
+
+.dsh-settings-header-cell .dsh-settings-header-action {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--text);
+}
+
+.dsh-settings-header-cell .dsh-settings-header-action:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.dsh-settings-header-cell .dsh-settings-header-action svg {
+  width: 16px;
+  height: 16px;
+}
+
+.dsh-settings-nav-cell {
+  grid-area: nav;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 10px 12px 0;
+  overflow-y: auto;
+  background: transparent;
+}
+
+.dsh-settings-nav-list.provider-settings-navigation {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 0 16px;
+  overflow: visible;
+}
+
+.dsh-settings-nav-item.provider-settings-tab {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 40px;
+  min-height: 40px;
+  padding: 9px 16px 9px 12px;
+  border: 0;
+  border-radius: var(--dsw-radius-md);
+  background: transparent;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 22px;
+  text-align: left;
+  box-shadow: none;
+}
+
+.dsh-settings-nav-item.provider-settings-tab > svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--text);
+}
+
+.dsh-settings-nav-item.provider-settings-tab > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.dsh-settings-nav-item.provider-settings-tab:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.dsh-settings-nav-item.provider-settings-tab.is-active,
+.dsh-settings-nav-item.provider-settings-tab[aria-selected="true"] {
+  background: var(--sidebar-active);
+  color: var(--text);
+  font-weight: 400;
+}
+
+.dsh-settings-nav-item.provider-settings-tab::before,
+.dsh-settings-nav-item.provider-settings-tab[aria-selected="true"]::before {
+  display: none;
+}
+
+.dsh-settings-options-cell {
+  grid-area: options;
+  min-width: 0;
+  min-height: 0;
+  background: transparent;
+}
+
+.provider-settings-main :is(.settings-control-group, .configuration-group, .browser-settings-card),
+.appearance-card,
+.settings-general-panel .settings-chat-controls,
+.settings-general-panel .settings-summary-list {
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-xl);
+  box-shadow: none;
+}
+
+.dsh-settings-options-cell :is(.settings-content-page, .settings-general-panel, .settings-configuration-panel) {
+  width: 100%;
+  padding: 8px 24px 32px 24px;
+}
+
+.dsh-settings-options-cell .settings-page-heading {
+  margin-bottom: 16px;
+}
+
+.dsh-settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dsh-settings-group-title {
+  margin: 0;
+  padding: 0 4px;
+  color: var(--subtle);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.appearance-card.dsh-settings-card,
+.dsh-settings-card {
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-xl);
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: none;
+}
+
+.dsh-appearance-mode-card {
+  padding: 16px 20px;
+}
+
+.dsh-appearance-mode-title {
+  margin: 0 0 8px;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 22px;
+}
+
+.dsh-theme-cubes {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.dsh-theme-cube {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 20px 12px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-xl);
+  background: var(--dsw-specific-selector);
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  cursor: pointer;
+  transition: background-color var(--ds-transition-duration-fast) ease, border-color var(--ds-transition-duration-fast) ease;
+}
+
+.dsh-theme-cube svg {
+  width: 16px;
+  height: 16px;
+}
+
+.dsh-theme-cube:hover:not(.is-active) {
+  background: var(--dsw-alias-interactive-bg-hover-solid);
+  color: var(--text);
+}
+
+.dsh-theme-cube.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--dsw-alias-bg-layer-2));
+  color: var(--accent);
+  box-shadow: inset 0 0 0 0.5px var(--accent);
+}
+
+/* Preserve browser-settings e2e contract (.browser-settings-detached .browser-settings-guide: 14px) */
+.browser-settings-detached .browser-settings-guide {
+  border-radius: 14px;
+}
+
+/* <768px settings layout (full-screen modal, horizontal nav) is owned by
+   features/settings/settings-workbench.css; only release the desktop frame here.
+   768px itself keeps the desktop 720x800 modal (DSH breakpoint is 767px). */
+@media (max-width: 767px) {
+  .provider-settings-dialog {
+    width: 100vw !important;
+    max-width: none !important;
+    height: 100dvh !important;
+    max-height: 100dvh !important;
+    border-radius: 0 !important;
+  }
+
+  /* DSH drawer: mask-1 backdrop (24% light / 50% dark), 28x28 toggle. */
+  .app-shell.sidebar-open .sidebar-scrim {
+    background: var(--dsw-alias-bg-mask-1);
+  }
+
+  .conversation-shell > .task-header {
+    padding-left: 12px;
+  }
+
+  .conversation-shell.global-panel-open > .task-header {
+    min-height: 48px;
+    padding-block: 11px 9px;
+    border-bottom: 0;
+  }
+
+  .task-header .task-header-menu.sidebar-shell-toggle {
+    flex: 0 0 28px;
+    width: 28px;
+    height: 28px;
+    border-radius: var(--dsw-radius-sm);
+  }
+
+  .task-header .task-header-menu.sidebar-shell-toggle svg {
+    stroke-width: 1.6;
+    width: 16px;
+    height: 16px;
+  }
+}
+
+/* ==========================================================================
+ * 10. Shell integration: Hero header row, floating trajectory composer,
+ *     question takeover of the composer slot, main-area global panels
+ * ========================================================================== */
+
+/* DSH ConversationHeader keeps an empty 40px row above the Hero stack. */
+.conversation-shell.landing > .task-header {
+  display: flex;
+  min-height: 40px;
+  border-bottom: 0;
+}
+
+.task-header .workbar-launch-trigger {
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  padding: 6px;
+}
+.task-header .workbar-launch-trigger svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 1.6;
+}
+
+.conversation-shell.landing > .task-header > :not(.sidebar-shell-toggle, .workbar-launch-trigger):not(:has(.sidebar-shell-toggle, .workbar-launch-trigger)) {
+  visibility: hidden;
+}
+
+/* DSH HeroShell collapses the footer dock only while it has nothing to show. */
+.conversation-shell.landing > .composer-dock > .dsh-composer-footer-dock:empty {
+  display: none;
+}
+
+/* Workbar fullscreen owns the whole viewport: sidebar and center step out of
+   layout, focus and the accessibility tree until it is exited. */
+.app-shell.workbar-fullscreen .session-sidebar,
+.app-shell.workbar-fullscreen .conversation-shell {
+  visibility: hidden;
+}
+
+/* DSH ConversationRoot: the trajectory composer floats over full-height content. */
+.conversation-shell.composer-overlay:not(:has(> .question-panel .question-card)) {
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+
+.conversation-shell.composer-overlay:not(:has(> .question-panel .question-card)) > .composer-dock {
+  position: absolute;
+  inset: auto 0 0;
+  z-index: 8;
+  padding: 28px 16px 12px;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--dsw-alias-bg-layer-1) 0%, transparent) 0px,
+    color-mix(in srgb, var(--dsw-alias-bg-layer-1) 86%, transparent) 40px,
+    var(--dsw-alias-bg-layer-1) 64px
+  );
+  pointer-events: none;
+}
+
+.conversation-shell.composer-overlay > .composer-dock > * {
+  pointer-events: auto;
+}
+
+/* A pending ask_user question owns the composer slot; the draft stays mounted. */
+.conversation-shell:has(> .question-panel .question-card) > .composer-dock > form.composer {
+  display: none;
+}
+
+.question-composer-stop {
+  display: none;
+}
+
+.conversation-shell:has(> .question-panel .question-card) > .question-composer-stop {
+  display: flex;
+  justify-content: center;
+  padding: 0 16px 4px;
+}
+
+.question-composer-stop > button {
+  min-height: 28px;
+  padding: 0 12px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-button-elevated-fill);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 20px;
+  cursor: pointer;
+}
+
+.question-composer-stop > button:hover:not(:disabled) {
+  background: var(--dsw-alias-button-floating-hover);
+}
+
+/* DSH computeColumns(): when available < 300px, collapse the ordinary
+   rightbar track to 0 before compressing a saved sidebar width (e.g. a saved
+   420px sidebar keeps 420 / 604 / 0 at 1024px). Below 768px the Workbar is
+   an auto-fullscreen sheet instead. */
+@media (min-width: 768px) {
+  .app-shell.auxiliary-track-collapsed:not(.center-collapsed) {
+    grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  }
+
+  .app-shell.auxiliary-track-collapsed.sidebar-collapsed:not(.center-collapsed) {
+    grid-template-columns: 56px minmax(0, 1fr);
+  }
+
+  .app-shell.auxiliary-track-collapsed:not(.center-collapsed) > :is(.workbar-panel, .subagent-panel, .artifact-panel) {
+    display: none;
+  }
+}
+
+/* Main-area global panels (Plugins) replace the conversation column. */
+.conversation-shell.global-panel-open {
+  display: flex;
+  flex-direction: column;
+}
+
+.conversation-shell.global-panel-open > .dsh-plugin-page {
+  flex: 1;
+  min-height: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer.composer-m02,
+  .landing .composer.composer-m02,
+  .session-sidebar .new-session-button,
+  .session-sidebar .dsh-panel-item,
+  .dsh-theme-cube,
+  .dsh-context-ring-value,
+  .conversation :is(.tool-evidence-card, .tool-line, .thinking-line, .process-sequence:not(.single-process)) > summary {
+    transition: none;
+  }
+}

@@ -4,8 +4,8 @@ import {
   cleanup,
   fireEvent,
   render,
+  waitFor as rtlWaitFor,
   screen,
-  waitFor,
   within,
 } from "@testing-library/react";
 import { createElement } from "react";
@@ -135,12 +135,16 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
+const waitFor = <T>(callback: () => T | Promise<T>) =>
+  rtlWaitFor(callback, { interval: 2 });
+
 function mount(
   overrides: Partial<Parameters<typeof ProviderSettingsPage>[0]> = {},
 ) {
-  const props = {
+  const props: Parameters<typeof ProviderSettingsPage>[0] = {
     sessionId: "session-a",
     cwd: "/fixture",
+    entry: "models",
     models: [],
     thinkingLevel: "medium",
     theme: "light" as const,
@@ -160,8 +164,6 @@ function mount(
       createElement(ProviderSettingsPage, next),
     );
   const view = render(element());
-  if (!overrides.entry)
-    fireEvent.click(screen.getByRole("tab", { name: i18n.t("modelSettings") }));
   return {
     ...view,
     props,
@@ -458,10 +460,10 @@ it("keeps the active account flow visible until native cancellation settles", as
     screen.getByRole("button", { name: i18n.t("accountLoginStart") }),
   );
   await screen.findByText("FIXTURE-CODE");
-  const skills = screen.getByRole<HTMLButtonElement>("tab", {
-    name: i18n.t("skillsSettings"),
+  const general = screen.getByRole<HTMLButtonElement>("tab", {
+    name: i18n.t("generalSettings"),
   });
-  await waitFor(() => expect(skills.disabled).toBe(true));
+  await waitFor(() => expect(general.disabled).toBe(true));
   for (const name of [
     "accountLoginTab",
     "providerAddCatalog",
@@ -471,15 +473,15 @@ it("keeps the active account flow visible until native cancellation settles", as
       screen.getByRole<HTMLButtonElement>("button", { name: i18n.t(name) })
         .disabled,
     ).toBe(true);
-  fireEvent.click(skills);
+  fireEvent.click(general);
   expect(screen.getByText("FIXTURE-CODE")).toBeTruthy();
   fireEvent.click(
     screen.getByRole("button", { name: i18n.t("accountLoginCancel") }),
   );
-  expect(skills.disabled).toBe(true);
+  expect(general.disabled).toBe(true);
   state = { ...state!, status: "cancelled" };
   await act(async () => cancellation.resolve(state!));
-  await waitFor(() => expect(skills.disabled).toBe(false));
+  await waitFor(() => expect(general.disabled).toBe(false));
 });
 
 it("edits K/M capacities without rewriting keystrokes and keeps independent expanded rows", async () => {

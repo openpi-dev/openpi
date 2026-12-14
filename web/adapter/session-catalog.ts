@@ -2,8 +2,16 @@ import { open, readdir, stat, type FileHandle } from "node:fs/promises";
 import { basename, join, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { WEB_SESSION_FORK } from "../protocol/session-fork.ts";
-import { WEB_TURN_TIMING_ENTRY } from "../protocol/turn-timing.ts";
+import {
+  readSessionFork,
+  WEB_SESSION_FORK,
+  type WebSessionForkMetadata,
+} from "../protocol/session-fork.ts";
+import {
+  readSessionTurnEvidence,
+  readTurnTiming,
+  WEB_TURN_TIMING_ENTRY,
+} from "../protocol/turn-timing.ts";
 
 /** Archive search only inspects this prefix of the first user message. */
 const CATALOG_FIRST_MESSAGE_CHARS = 2_000;
@@ -64,6 +72,13 @@ type CachedFile = {
   byId: Map<string, CompactNode>;
   leafId: string | null;
   resolvedCwd: string;
+  hasForkEntry: boolean;
+  turnTimingNodes: CompactNode[];
+  forkComputed?: boolean;
+  forkValue?: WebSessionForkMetadata;
+  turnEvidenceNoLegacy?: ReturnType<typeof readSessionTurnEvidence>;
+  turnEvidenceWithLegacy?: ReturnType<typeof readSessionTurnEvidence>;
+  acknowledgedResults?: Map<string, ReturnType<typeof readSessionTurnEvidence>["results"]>;
 };
 
 type SharedScan = {
@@ -224,6 +239,10 @@ export class SessionCatalog {
   branch(path: string, sessionId: string, fromId?: string) {
     const cached = this.cached(path, sessionId);
     if (!cached) return undefined;
+    return this.branchOf(cached, fromId);
+  }
+
+  private branchOf(cached: CachedFile, fromId?: string) {
     const start = fromId ?? cached.leafId;
     const nodes: CompactNode[] = [];
     const seen = new Set<string>();
@@ -244,6 +263,78 @@ export class SessionCatalog {
 
   cwd(path: string, sessionId: string) {
     return this.cached(path, sessionId)?.resolvedCwd;
+  }
+
+  fork(path: string, sessionId: string) {
+    const cached = this.cached(path, sessionId);
+    if (!cached || !cached.hasForkEntry) return undefined;
+    if (!cached.forkComputed) {
+      cached.forkValue = readSessionFork(
+        this.branchOf(cached),
+        sessionId,
+        cached.resolvedCwd,
+      );
+      cached.forkComputed = true;
+    }
+    return cached.forkValue;
+  }
+
+  turnEvidence(
+    path: string,
+    sessionId: string,
+    acknowledged?: { commandId: string; finishedAt: number },
+  ) {
+    const cached = this.cached(path, sessionId);
+    if (!cached) return undefined;
+    if (cached.turnTimingNodes.length === 0) {
+      return {
+        native: { lastTurn: undefined, results: [] as ReturnType<typeof readSessionTurnEvidence>["results"] },
+        acknowledgedResults: acknowledged ? [acknowledged] : [],
+      };
+    }
+    const includeLegacy = Boolean(acknowledged);
+    let native = includeLegacy
+      ? cached.turnEvidenceWithLegacy
+      : cached.turnEvidenceNoLegacy;
+    if (!native) {
+      native = readSessionTurnEvidence(
+        this.branchOf(cached),
+        sessionId,
+        includeLegacy,
+      );
+      if (includeLegacy) cached.turnEvidenceWithLegacy = native;
+      else cached.turnEvidenceNoLegacy = native;
+    }
+    let acknowledgedResults: { commandId: string; finishedAt: number }[] =
+      acknowledged ? [acknowledged] : [];
+    if (acknowledged) {
+      const readEntry = cached.turnTimingNodes.find((node) => {
+        const timing = readTurnTiming(node.data);
+        return (
+          timing?.sessionId === sessionId &&
+          timing.commandId === acknowledged.commandId &&
+          timing.finishedAt === acknowledged.finishedAt
+        );
+      });
+      if (readEntry) {
+        cached.acknowledgedResults ??= new Map();
+        let results = cached.acknowledgedResults.get(readEntry.id);
+        if (!results) {
+          results = readSessionTurnEvidence(
+            this.branchOf(cached, readEntry.id),
+            sessionId,
+            true,
+          ).results;
+          if (cached.acknowledgedResults.size >= 8) {
+            const oldest = cached.acknowledgedResults.keys().next().value;
+            if (oldest !== undefined) cached.acknowledgedResults.delete(oldest);
+          }
+          cached.acknowledgedResults.set(readEntry.id, results);
+        }
+        acknowledgedResults = results;
+      }
+    }
+    return { native, acknowledgedResults };
   }
 
   private cached(path: string, sessionId: string) {
@@ -423,6 +514,8 @@ export class SessionCatalog {
     let lastActivity: number | undefined;
     const nodes: CompactNode[] = [];
     const byId = new Map<string, CompactNode>();
+    let hasForkEntry = false;
+    const turnTimingNodes: CompactNode[] = [];
     const consume = (line: string) => {
       if (!line.trim()) return;
       let value: unknown;
@@ -471,8 +564,11 @@ export class SessionCatalog {
         return;
       }
       if (!id) return;
-      const keepData = entry.type === "custom" &&
-        (entry.customType === WEB_SESSION_FORK || entry.customType === WEB_TURN_TIMING_ENTRY);
+      const isFork =
+        entry.type === "custom" && entry.customType === WEB_SESSION_FORK;
+      const isTurnTiming =
+        entry.type === "custom" && entry.customType === WEB_TURN_TIMING_ENTRY;
+      const keepData = isFork || isTurnTiming;
       const node: CompactNode = {
         id,
         parentId,
@@ -480,6 +576,8 @@ export class SessionCatalog {
         ...(entry.type === "custom" && typeof entry.customType === "string" ? { customType: entry.customType } : {}),
         ...(keepData ? { data: entry.data } : {}),
       };
+      if (isFork) hasForkEntry = true;
+      if (isTurnTiming) turnTimingNodes.push(node);
       nodes.push(node);
       byId.set(id, node);
     };
@@ -540,6 +638,8 @@ export class SessionCatalog {
       byId,
       leafId: nodes.at(-1)?.id ?? null,
       resolvedCwd: cwd ? resolve(cwd) : resolve(process.cwd()),
+      hasForkEntry,
+      turnTimingNodes,
     };
     this.remember(path, cached);
     return cached;

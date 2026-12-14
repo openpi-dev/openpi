@@ -6,29 +6,45 @@ import {
   Globe2,
   Plus,
   RefreshCw,
-  X,
 } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { browserAddress } from "./browser-address.ts";
 import { useBrowserBridge } from "./browser-bridge.ts";
 import { useWorkbarReadingState } from "./workbar-reading-state.ts";
 
-// Fixed resource bound, not a persisted user preference.
-const MAX_PAGES = 8;
+import { browserReadingIdForTab, MAX_BROWSER_TABS } from "./workbar-tabs.ts";
+type BrowserTabActions = {
+  onNewTab?: (url?: string) => void;
+  tabLimitReached?: boolean;
+};
 
 function DirectBrowserPage({
+  onNewTab,
+  tabLimitReached,
   onTitle,
-  onOpen,
+  onReady,
   initialUrl = "",
   readingId,
-}: {
+  active = true,
+}: BrowserTabActions & {
   onTitle: (title: string) => void;
-  onOpen: (url: string) => void;
+  onReady?: (open: ((url: string) => string | undefined) | undefined) => void;
   initialUrl?: string;
   readingId: number;
+  active?: boolean;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const isZh = (i18n.resolvedLanguage ?? i18n.language ?? "en")
+    .toLowerCase()
+    .startsWith("zh");
   const prefix = useId();
   const addressInput = useRef<HTMLInputElement>(null);
   const reading = useWorkbarReadingState();
@@ -54,58 +70,92 @@ function DirectBrowserPage({
         index: page.index,
       };
   }, [reading, readingId, draft, page]);
+  const containerId = `${prefix}-container`;
   const pageId = `${prefix}-${page.revision}`;
+  const revisionRef = useRef(page.revision);
+  const loading = Boolean(url) && !page.loaded && !page.unknown;
+
+  const navigate = useCallback(
+    (history: string[], index: number) => {
+      const next = history[index];
+      if (!next) return;
+      lastKnownUrl.current = next;
+      const nextRevision = revisionRef.current + 1;
+      revisionRef.current = nextRevision;
+      setPage({
+        history,
+        index,
+        revision: nextRevision,
+        loaded: false,
+        unknown: false,
+      });
+      setDraft(next);
+      setError(null);
+      onTitle(new URL(next).host);
+      return `${prefix}-${nextRevision}`;
+    },
+    [onTitle, prefix],
+  );
+
+  const openAddress = useCallback(
+    (rawUrl: string) => {
+      const next = browserAddress(rawUrl, window.location.origin);
+      if (!next) {
+        setError(t("browserAddressNotAllowed"));
+        return undefined;
+      }
+      if (next === url) return navigate(page.history, page.index);
+      const history = [...page.history.slice(0, page.index + 1), next].slice(
+        -64,
+      );
+      return navigate(history, history.length - 1);
+    },
+    [navigate, page.history, page.index, t, url],
+  );
+  const openAddressRef = useRef(openAddress);
+  openAddressRef.current = openAddress;
+  useEffect(() => {
+    if (!active) {
+      onReady?.(undefined);
+      return;
+    }
+    onReady?.((targetUrl) => openAddressRef.current(targetUrl));
+    return () => onReady?.(undefined);
+  }, [active, onReady]);
+
   const bridge = useBrowserBridge(
     pageId,
     (state) => {
       lastKnownUrl.current = state.url;
       const cached = reading?.browser?.pages[readingId];
       if (cached)
-        cached.history = cached.history.map((url, index) =>
-          index === cached.index ? state.url : url,
+        cached.history = cached.history.map((item, index) =>
+          index === cached.index ? state.url : item,
         );
       if (document.activeElement !== addressInput.current) setDraft(state.url);
       onTitle(state.title || new URL(state.url).host);
     },
-    onOpen,
+    (nextUrl) => {
+      if (!active) return;
+      if (onNewTab) onNewTab(nextUrl);
+      else openAddressRef.current(nextUrl);
+    },
   );
   const currentUrl = bridge.page?.url ?? url;
-
-  const navigate = (history: string[], index: number) => {
-    const next = history[index];
-    if (!next) return;
-    lastKnownUrl.current = next;
-    setPage((current) => ({
-      history,
-      index,
-      revision: current.revision + 1,
-      loaded: false,
-      unknown: false,
-    }));
-    setDraft(next);
-    setError(null);
-    onTitle(new URL(next).host);
-  };
+  const addressStale = Boolean(currentUrl) && draft.trim() !== currentUrl;
 
   return (
-    <div className="browser-tool browser-direct-tool">
+    <div
+      id={containerId}
+      data-openpi-browser-target={url ? pageId : undefined}
+      className="browser-tool browser-direct-tool"
+      aria-busy={loading || undefined}
+    >
       <form
         className="browser-toolbar"
         onSubmit={(event) => {
           event.preventDefault();
-          const next = browserAddress(draft, window.location.origin);
-          if (!next) {
-            setError(t("browserAddressNotAllowed"));
-            return;
-          }
-          if (next === url) navigate(page.history, page.index);
-          else {
-            const history = [
-              ...page.history.slice(0, page.index + 1),
-              next,
-            ].slice(-64);
-            navigate(history, history.length - 1);
-          }
+          openAddress(draft);
         }}
       >
         <div className="browser-navigation">
@@ -160,28 +210,59 @@ function DirectBrowserPage({
             </button>
           </Tooltip>
         </div>
-        <input
-          ref={addressInput}
-          aria-label={t("browserAddress")}
-          title={t(bridge.page ? "browserAddress" : "browserEnteredAddress")}
-          value={draft}
-          placeholder="https://"
-          spellCheck={false}
-          onChange={(event) => {
-            setDraft(event.currentTarget.value);
-            setError(null);
-          }}
-        />
-        <Tooltip content={t("browserGo")} placement="below">
-          <button
-            type="submit"
-            aria-label={t("browserGo")}
-            disabled={!draft.trim()}
+        <div className="browser-address-box">
+          <input
+            ref={addressInput}
+            className="browser-address"
+            aria-label={t("browserAddress")}
+            title={t(bridge.page ? "browserAddress" : "browserEnteredAddress")}
+            value={draft}
+            placeholder="https://"
+            spellCheck={false}
+            data-stale={addressStale ? "true" : undefined}
+            onChange={(event) => {
+              setDraft(event.currentTarget.value);
+              setError(null);
+            }}
+          />
+          <Tooltip content={t("browserGo")} placement="below">
+            <button
+              type="submit"
+              className="browser-address-go"
+              aria-label={t("browserGo")}
+              disabled={!draft.trim()}
+            >
+              <ArrowRight aria-hidden="true" />
+            </button>
+          </Tooltip>
+        </div>
+        {onNewTab && (
+          <Tooltip
+            content={
+              tabLimitReached
+                ? t("browserTabLimit", { count: MAX_BROWSER_TABS })
+                : t("browserAddTab")
+            }
+            placement="below"
           >
-            <ArrowRight aria-hidden="true" />
-          </button>
-        </Tooltip>
-        <Tooltip content={t("openExternalBrowser")} placement="below">
+            <button
+              type="button"
+              aria-label={t("browserAddTab")}
+              disabled={tabLimitReached}
+              onClick={() => onNewTab()}
+            >
+              <Plus aria-hidden="true" />
+            </button>
+          </Tooltip>
+        )}
+        <Tooltip
+          content={
+            currentUrl && !bridge.page
+              ? t("browserDirectHint")
+              : t("openExternalBrowser")
+          }
+          placement="below"
+        >
           <button
             type="button"
             aria-label={t("openExternalBrowser")}
@@ -201,13 +282,15 @@ function DirectBrowserPage({
             {error}
           </p>
         )}
-        {page.unknown && !bridge.page && (
-          <p className="browser-notice" role="status">
-            {t("browserLocationUnknown")}
-          </p>
-        )}
       </div>
-      <div className="browser-direct-viewport">
+      <div className="browser-direct-viewport" aria-busy={loading || undefined}>
+        {loading && (
+          <div className="browser-loading-bar" role="status" aria-live="polite">
+            <span className="browser-loading-label">
+              {isZh ? "正在加载页面…" : "Loading page…"}
+            </span>
+          </div>
+        )}
         {url ? (
           <iframe
             key={page.revision}
@@ -232,207 +315,84 @@ function DirectBrowserPage({
             }
           />
         ) : (
-          <div className="workbar-empty">
+          <div className="browser-placeholder">
             <Globe2 aria-hidden="true" />
-            <strong>{t("browserReady")}</strong>
-            <p>{t("browserDirectDescription")}</p>
+            <span>{t("browserReady")}</span>
+            <small className="browser-permission-note">
+              {bridge.ready
+                ? isZh
+                  ? "浏览增强已开启 · 受限站点可在外部浏览器打开"
+                  : "Enhanced mode · Open restricted sites externally"
+                : isZh
+                  ? "沙箱内嵌预览 · 受限站点可在外部浏览器打开"
+                  : "Sandboxed embed · Open restricted sites externally"}
+            </small>
           </div>
         )}
       </div>
-      <p className="browser-notice">
-        {t(bridge.ready ? "browserEnhancedHint" : "browserDirectHint")}
-      </p>
+      {url && page.unknown && !bridge.page && (
+        <p className="browser-notice" role="status">
+          {t("browserLocationUnknown")}
+        </p>
+      )}
     </div>
   );
 }
 
 export function BrowserPanel({
+  tabId,
+  initialUrl,
+  active = true,
   onReady,
-}: {
+  onTitleChange,
+  onNewTab,
+  tabLimitReached,
+}: BrowserTabActions & {
+  tabId?: string;
+  initialUrl?: string;
+  active?: boolean;
   onReady?: (open: ((url: string) => string | undefined) | undefined) => void;
-} = {}) {
-  const { t } = useTranslation();
-  const prefix = useId();
+  onTitleChange?: (title: string) => void;
+}) {
   const reading = useWorkbarReadingState();
-  const [tabs, setTabs] = useState<
-    { id: number; title: string; initialUrl?: string }[]
-  >(reading?.browser?.tabs ?? [{ id: 0, title: "" }]);
-  const nextId = useRef(Math.max(...tabs.map((tab) => tab.id)) + 1);
-  const tabsRef = useRef(tabs);
-  tabsRef.current = tabs;
-  const [blockedUrl, setBlockedUrl] = useState<string>();
-  const [selected, setSelected] = useState(reading?.browser?.selected ?? 0);
+  const readingId = browserReadingIdForTab(tabId);
+  const savedTab = reading?.browser?.tabs.find((item) => item.id === readingId);
+  const [title, setTitle] = useState(savedTab?.title ?? "");
+  const handleTitle = useCallback(
+    (nextTitle: string) => {
+      setTitle(nextTitle);
+      onTitleChange?.(nextTitle);
+    },
+    [onTitleChange],
+  );
   useLayoutEffect(() => {
-    if (reading)
-      reading.browser = { tabs, selected, pages: reading.browser?.pages ?? {} };
-  }, [reading, tabs, selected]);
-  const focusTab = (id: number) => {
-    requestAnimationFrame(() =>
-      document.getElementById(`${prefix}-tab-${id}`)?.focus(),
-    );
-  };
-  const add = (url = "") => {
-    if (tabsRef.current.length >= MAX_PAGES) {
-      if (url) setBlockedUrl(url);
-      return undefined;
-    }
-    const tab = {
-      id: nextId.current++,
-      title: url ? new URL(url).host : "",
-      initialUrl: url,
+    if (!reading) return;
+    const existingTabs = reading.browser?.tabs ?? [];
+    const others = existingTabs.filter((item) => item.id !== readingId);
+    reading.browser = {
+      tabs: [
+        ...others,
+        {
+          id: readingId,
+          title,
+          ...(initialUrl ? { initialUrl } : {}),
+        },
+      ],
+      selected: active ? readingId : (reading.browser?.selected ?? readingId),
+      pages: reading.browser?.pages ?? {},
     };
-    const next = [...tabsRef.current, tab];
-    tabsRef.current = next;
-    setTabs(next);
-    setSelected(tab.id);
-    setBlockedUrl(undefined);
-    focusTab(tab.id);
-    return `${prefix}-page-${tab.id}`;
-  };
-  const addRef = useRef(add);
-  addRef.current = add;
-  useEffect(() => {
-    onReady?.((url) => addRef.current(url));
-    return () => onReady?.(undefined);
-  }, [onReady]);
-  const close = (id: number) => {
-    if (reading?.browser) delete reading.browser.pages[id];
-    setBlockedUrl(undefined);
-    const remaining = tabs.filter((tab) => tab.id !== id);
-    if (!remaining.length) {
-      const blank = { id: nextId.current++, title: "" };
-      setTabs([blank]);
-      setSelected(blank.id);
-      focusTab(blank.id);
-    } else {
-      setTabs(remaining);
-      if (selected === id) {
-        const index = tabs.findIndex((tab) => tab.id === id);
-        const fallback = remaining[Math.min(index, remaining.length - 1)]!;
-        setSelected(fallback.id);
-        focusTab(fallback.id);
-      }
-    }
-  };
+  }, [reading, readingId, title, initialUrl, active]);
   return (
     <div className="browser-workspace">
-      <div className="browser-tabs-header">
-        <div
-          role="tablist"
-          aria-label={t("browserTabs")}
-          className="browser-tabs"
-          onKeyDown={(event) => {
-            if (
-              !(event.target instanceof HTMLElement) ||
-              event.target.getAttribute("role") !== "tab"
-            )
-              return;
-            const targetId = event.target.id;
-            const index = tabs.findIndex(
-              (tab) => `${prefix}-tab-${tab.id}` === targetId,
-            );
-            let next = index;
-            if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
-            else if (event.key === "ArrowLeft")
-              next = (index + tabs.length - 1) % tabs.length;
-            else if (event.key === "Home") next = 0;
-            else if (event.key === "End") next = tabs.length - 1;
-            else if (event.key === "Delete") {
-              event.preventDefault();
-              event.stopPropagation();
-              close(tabs[index]!.id);
-              return;
-            } else return;
-            event.preventDefault();
-            event.stopPropagation();
-            setSelected(tabs[next]!.id);
-            focusTab(tabs[next]!.id);
-          }}
-        >
-          {tabs.map((tab) => (
-            <div
-              className="browser-tab"
-              key={tab.id}
-              data-active={tab.id === selected}
-            >
-              <button
-                type="button"
-                role="tab"
-                id={`${prefix}-tab-${tab.id}`}
-                aria-selected={tab.id === selected}
-                aria-controls={`${prefix}-page-${tab.id}`}
-                tabIndex={tab.id === selected ? 0 : -1}
-                onClick={() => setSelected(tab.id)}
-              >
-                <Globe2 aria-hidden="true" />
-                <span>{tab.title || t("browserNewTab")}</span>
-              </button>
-              <Tooltip content={t("close")} placement="below">
-                <button
-                  type="button"
-                  aria-label={t("browserCloseTab", {
-                    title: tab.title || t("browserNewTab"),
-                  })}
-                  onClick={() => close(tab.id)}
-                >
-                  <X aria-hidden="true" />
-                </button>
-              </Tooltip>
-            </div>
-          ))}
-        </div>
-        <Tooltip
-          content={
-            tabs.length >= MAX_PAGES
-              ? t("browserTabLimit", { count: MAX_PAGES })
-              : t("browserAddTab")
-          }
-          placement="below"
-        >
-          <button
-            type="button"
-            className="browser-add-tab"
-            aria-label={t("browserAddTab")}
-            disabled={tabs.length >= MAX_PAGES}
-            onClick={() => add()}
-          >
-            <Plus aria-hidden="true" />
-          </button>
-        </Tooltip>
-      </div>
-      {blockedUrl && (
-        <p className="browser-notice" role="status">
-          {t("browserTabLimit", { count: MAX_PAGES })} ·{" "}
-          <a href={blockedUrl} target="_blank" rel="noopener noreferrer">
-            {t("openExternalBrowser")}
-          </a>
-        </p>
-      )}
-      <div className="browser-pages">
-        {tabs.map((tab) => (
-          <div
-            role="tabpanel"
-            id={`${prefix}-page-${tab.id}`}
-            aria-labelledby={`${prefix}-tab-${tab.id}`}
-            className="browser-page"
-            hidden={selected !== tab.id}
-            key={tab.id}
-          >
-            <DirectBrowserPage
-              readingId={tab.id}
-              initialUrl={tab.initialUrl}
-              onOpen={add}
-              onTitle={(title) =>
-                setTabs((current) =>
-                  current.map((item) =>
-                    item.id === tab.id ? { ...item, title } : item,
-                  ),
-                )
-              }
-            />
-          </div>
-        ))}
-      </div>
+      <DirectBrowserPage
+        readingId={readingId}
+        onNewTab={onNewTab}
+        tabLimitReached={tabLimitReached}
+        initialUrl={initialUrl ?? savedTab?.initialUrl}
+        active={active}
+        onReady={onReady}
+        onTitle={handleTitle}
+      />
     </div>
   );
 }

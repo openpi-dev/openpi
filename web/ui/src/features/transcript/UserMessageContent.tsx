@@ -1,10 +1,11 @@
 import type { Element, Text } from "hast";
+import { ChevronDown } from "lucide-react";
 import type { Root, RootContent } from "mdast";
-import { ChevronDown, FileText } from "lucide-react";
 import { useContext, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown, { type Components } from "react-markdown";
 import { sourceReferenceTokens } from "../../../../protocol/session-sources.ts";
+import { FileLinkIcon } from "../../components/FileIcon.tsx";
 import { ArtifactContext } from "../artifacts/context.ts";
 import "./user-message-content.css";
 
@@ -74,7 +75,7 @@ function UserFileReference({
           artifacts?.open(reference, artifacts.parent, event.currentTarget)
         }
       >
-        <FileText aria-hidden="true" />
+        <FileLinkIcon path={path} />
         <span>{name}</span>
       </button>
       <button

@@ -333,8 +333,8 @@ Safety here is a runtime constraint, not a prompt.
 | Browser control (`browser_control` / `browser_embedded` / `browser_default` / `browser_external`) | `false` / `true` / `embedded` / `[]` |
 | Web theme | `system`; also `light` / `dark`; legacy `mist` / `rose` / `pine` palettes still honored |
 | Web appearance (`ui.webAppearance`) | palette `default`; accent/background/foreground `""` (theme colors); font `codex` |
-| Web chat width / chat font size | 820px / 14px; ranges 820–2000px / 12–24px |
-| Web sidebar width / auxiliary pane width | 260px (range 220–520px) / 520px (range 360–720px) |
+| Web chat width / chat font size | Auto / 14px (fixed ranges 820–2000px / 10–22px) |
+| Web sidebar width / auxiliary pane width | 280px (264–420px) / Auto (45% of viewport, fixed range 300–1200px) |
 | Web thinking blocks | Collapsed by default |
 | Web follow-up behavior (`ui_web_follow_up_behavior`) | `followUp` (queue); `steer` (guide the active turn) also available |
 | Hidden thinking levels (`web_hidden_thinking_levels`) | `[]` — every natively supported level shown, current selection unchanged |
@@ -350,7 +350,9 @@ Safety here is a runtime constraint, not a prompt.
 
 </details>
 
-<!-- config-contract: codeMode.enabled webSearch.enabled webSearch.modelSupport response.verbosity response.reasoningSummary suggestions.enabled suggestions.model workflows.enabled workflows.concurrency workflows.maxAgentCalls childExecutions childExecutions.maxActive browser.control browser.embedded browser.defaultBrowser browser.externalBrowsers ui.webTheme ui.webAppearance ui.webChatWidth ui.webSidebarWidth ui.webAuxiliaryWidth ui.webChatFontSize ui.webExpandThinking ui.webFollowUpBehavior ui.webHiddenThinkingLevels ui.webPinnedSort ui.webSidebarGrouping ui.webChatsSort ui.webProjectsInRecents ui.showHeader ui.customFooter ui.footerStyle ui.footerLines ui.subagentResultDisplay ui.bashToolDisplay ui.fileMutationDisplay postEdit.command subagents.roleModels -->
+<!-- config-contract: codeMode.enabled webSearch.enabled webSearch.modelSupport response.verbosity response.reasoningSummary suggestions.enabled suggestions.model workflows.enabled workflows.concurrency workflows.maxAgentCalls childExecutions childExecutions.maxActive browser.control browser.embedded browser.defaultBrowser browser.externalBrowsers ui.webTheme ui.webAppearance ui.webChatWidth ui.webChatWidthAuto ui.webSidebarWidth ui.webAuxiliaryWidth ui.webAuxiliaryWidthAuto ui.webChatFontSize ui.webExpandThinking ui.webFollowUpBehavior ui.webHiddenThinkingLevels ui.webPinnedSort ui.webSidebarGrouping ui.webChatsSort ui.webProjectsInRecents ui.showHeader ui.customFooter ui.footerStyle ui.footerLines ui.subagentResultDisplay ui.bashToolDisplay ui.fileMutationDisplay postEdit.command subagents.roleModels -->
+
+Web starts with automatic chat width and automatic tool pane width. An explicit 820px chat or 520px tool pane stays fixed across browsers using the same configuration. Ask `/openpi-setup` to restore either width to auto. Older sidebar and font sizes are adapted [when loading existing settings](SETUP.md) and saved on the next explicit configuration change.
 
 Settings → General saves the follow-up default in `ui.webFollowUpBehavior`. The composer override and Command/Ctrl+Enter change only one message. After the active turn ends, the next explicit submit starts a normal turn; the draft is never sent automatically. `/openpi-setup` edits the same preference.
 

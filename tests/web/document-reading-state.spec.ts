@@ -4,8 +4,8 @@ import {
   cleanup,
   fireEvent,
   render,
+  waitFor as rtlWaitFor,
   screen,
-  waitFor,
 } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -21,6 +21,10 @@ import { WebClient } from "../../web/ui/src/protocol/client.ts";
 import { installCheckVisibilityFixture } from "./check-visibility-fixture.ts";
 
 installCheckVisibilityFixture();
+const waitFor = <T>(
+  callback: () => T | Promise<T>,
+  options?: Parameters<typeof rtlWaitFor>[1],
+) => rtlWaitFor(callback, { interval: 2, ...options });
 const fixture = vi.hoisted(() => ({
   name: "report.pdf",
   revision: "a".repeat(64),
@@ -138,6 +142,12 @@ function panel(
       onRestoreConversation: () => {},
       onClose: () => {},
     }),
+  );
+}
+function returnToDocument() {
+  // The Files tool is the navigator. Opening a document creates a separate tab.
+  fireEvent.click(
+    screen.getByRole("button", { name: fixture.name, pressed: false }),
   );
 }
 async function openPdf() {
@@ -307,7 +317,7 @@ it("restores PDF page and zoom through a real Files → Browser → Files remoun
   view.rerender(panel("browser", 1));
   expect(screen.queryByRole("img")).toBeNull();
   expect(destroy).toHaveBeenCalledTimes(1);
-  view.rerender(panel("files", 2));
+  returnToDocument();
   await screen.findByRole("img");
   await waitFor(() => expectPdf(2, "125%"));
   expect(WebClient.prototype.downloadArtifact).toHaveBeenCalledTimes(2);
@@ -319,7 +329,7 @@ it("resets reading controls when the same path has a new native revision", async
   fireEvent.click(screen.getByRole("button", { name: i18n.t("filesZoomIn") }));
   view.rerender(panel("browser", 1));
   fixture.revision = "b".repeat(64);
-  view.rerender(panel("files", 2));
+  returnToDocument();
   await screen.findByRole("img");
   await waitFor(() => expectPdf(1, "100%"));
 });
@@ -331,6 +341,7 @@ it("does not carry a document position into a Session with the same id and anoth
   await openPdf();
   await waitFor(() => expectPdf(1, "100%"));
   view.rerender(panel("files", 2));
+  returnToDocument();
   await screen.findByRole("img");
   await waitFor(() => expectPdf(2, "100%"));
 });
@@ -369,7 +380,7 @@ it("keeps the selected worksheet across the same tool remount", async () => {
   fireEvent.click(await screen.findByRole("button", { name: fixture.name }));
   fireEvent.click(await screen.findByRole("button", { name: "Second sheet" }));
   view.rerender(panel("browser", 1));
-  await act(async () => view.rerender(panel("files", 2)));
+  returnToDocument();
   await screen.findByRole("button", { name: "Second sheet" });
   expect(
     screen

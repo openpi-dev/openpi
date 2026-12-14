@@ -193,10 +193,12 @@ it.each([
     const rendered = render(view(value));
     const row = rendered.container.querySelector(
       scope === "nested"
-        ? 'li[data-nested="true"] .trajectory-record'
-        : ".trajectory-record.call",
+        ? 'tr[data-nested="true"]'
+        : 'tr[data-record-key="a:call:0"]',
     )!;
-    expect(row.querySelector(".trajectory-preview")?.textContent).toBe(target);
+    expect(row.querySelector(".trajectory-tool-args")?.textContent).toBe(
+      target,
+    );
     fireEvent.click(row);
     fireEvent.click(
       screen.getByRole("tab", { name: i18n.t("trajectoryInputTab") }),
@@ -220,9 +222,7 @@ it.each([true, false])(
     child.call.arguments = "{}";
     if (omitted) child.argumentsOmitted = true;
     const rendered = render(view(value));
-    const row = rendered.container.querySelector(
-      'li[data-nested="true"] .trajectory-record',
-    )!;
+    const row = rendered.container.querySelector('tr[data-nested="true"]')!;
     if (omitted) expect(row.textContent).not.toContain("{}");
     fireEvent.click(row);
     for (const tab of ["trajectorySummary", "trajectoryInputTab"]) {
@@ -289,9 +289,7 @@ it.each(["cancelled", "timed_out"] as const)(
     ).toBe(state);
     const rendered = render(view(value));
     fireEvent.click(
-      rendered.container.querySelector(
-        'li[data-nested="true"] .trajectory-record',
-      )!,
+      rendered.container.querySelector('tr[data-nested="true"]')!,
     );
     expect(
       rendered.container.querySelector(
@@ -303,8 +301,8 @@ it.each(["cancelled", "timed_out"] as const)(
 
 it("shows a nested success independently of a later model failure and reports recorded timing only", () => {
   const rendered = render(view());
-  const child = rendered.container.querySelector<HTMLButtonElement>(
-    'li[data-nested="true"] .trajectory-record',
+  const child = rendered.container.querySelector<HTMLTableRowElement>(
+    'tr[data-nested="true"]',
   )!;
   expect(child.textContent).toContain("1.23 s");
   fireEvent.click(child);
@@ -328,16 +326,20 @@ it("shows a nested success independently of a later model failure and reports re
 
 it("opens per-response usage through keyboard overview selection and keeps exact JSON inspectable", () => {
   const rendered = render(view());
-  fireEvent.keyDown(
-    rendered.container.querySelector('[data-record-key="a"]')!,
-    { key: "Enter" },
-  );
+  const timeline = screen.getByRole("application", {
+    name: i18n.t("trajectoryOverview"),
+  });
+  fireEvent.keyDown(timeline, { key: "ArrowRight" });
+  fireEvent.keyDown(timeline, { key: "ArrowRight" });
+  fireEvent.keyDown(timeline, { key: "Enter" });
   fireEvent.click(
     screen.getByRole("tab", { name: i18n.t("trajectoryUsageTab") }),
   );
   expect(screen.getByRole("tabpanel").textContent).toContain("fixture-model");
   expect(screen.getByRole("tabpanel").textContent).toContain("900");
-  fireEvent.click(rendered.container.querySelector(".trajectory-record.call")!);
+  fireEvent.click(
+    rendered.container.querySelector('tr[data-record-key="a:call:0"]')!,
+  );
   fireEvent.click(
     screen.getByRole("tab", { name: i18n.t("trajectoryInputTab") }),
   );

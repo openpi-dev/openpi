@@ -5,11 +5,13 @@ import { WebBrowserBroker, validBrowserPages, validBrowserIdentity } from "./bro
 import { isBrowserId, isBrowserList, isExternalBrowser } from "../../extensions/shared/browser-config.ts";
 import { installedBrowsers, browserSetupAction, browserExtensionPath, portableBrowserExtensionPath, BROWSER_EXTENSION_VERSION } from "./browser-setup.ts";
 import {
+  createHash,
   randomBytes,
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { open, readFile, stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { listenBrowserPort } from "./browser-port.ts";
 import { openSessionDirectory, sessionOpenTargets } from "./session-open.ts";
@@ -29,7 +31,7 @@ import {
   webCapabilityDetail,
   webCapabilitySnapshot,
 } from "../../extensions/shared/web-observer-registry.ts";
-import { DEFAULT_WEB_APPEARANCE, inspectSetupConfig, isDetailDisplay, isFooterStyle, isHiddenThinkingLevels, isWebAppearancePreference, isWebTheme, loadSetupConfig, updateSetupConfig } from "../../extensions/shared/setup-config.ts";
+import { DEFAULT_WEB_APPEARANCE, MAX_WEB_CHAT_WIDTH, MIN_WEB_CHAT_WIDTH, webWidthPatch, MAX_WEB_AUXILIARY_WIDTH, MAX_WEB_CHAT_FONT_SIZE, MAX_WEB_SIDEBAR_WIDTH, MIN_WEB_AUXILIARY_WIDTH, MIN_WEB_CHAT_FONT_SIZE, MIN_WEB_SIDEBAR_WIDTH, inspectSetupConfig, isDetailDisplay, isFooterStyle, isHiddenThinkingLevels, isWebAppearancePreference, isWebTheme, loadSetupConfig, updateSetupConfig } from "../../extensions/shared/setup-config.ts";
 import { projectWebSetupConfig, projectWebSetupInspection } from "../runtime/settings-catalog.ts";
 import { validModelConfiguration, validProviderConfigurationChange } from "../runtime/model-configuration.ts";
 import { projectPlanControl } from "../../extensions/plan-mode/control.ts";
@@ -103,6 +105,119 @@ const DEFAULT_SSE_HEARTBEAT_MS = 15_000;
 const SERVER_CLOSE_DRAIN_MS = 500;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
 const MAX_PROMPT_ADMISSIONS = 128;
+const STATIC_ASSET_CACHE_MAX_ENTRIES = 64;
+const STATIC_ASSET_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const HEARTBEAT_RECORD = ": heartbeat\n\n";
+const HEARTBEAT_RECORD_BYTES = Buffer.byteLength(HEARTBEAT_RECORD);
+const CONNECTED_RECORD = ": connected\n\n";
+const CONNECTED_RECORD_BYTES = Buffer.byteLength(CONNECTED_RECORD);
+
+type CachedStaticAsset = {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  body: Buffer;
+  etag: string;
+};
+
+const staticAssetCache = new Map<string, CachedStaticAsset>();
+let staticAssetCacheBytes = 0;
+
+function sameStaticAssetIdentity(
+  left: Pick<CachedStaticAsset, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs">,
+  right: Pick<BigIntStats, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs">,
+) {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
+}
+
+function deleteStaticAssetCacheEntry(file: string) {
+  const existing = staticAssetCache.get(file);
+  if (!existing) return;
+  staticAssetCache.delete(file);
+  staticAssetCacheBytes -= existing.body.byteLength;
+}
+
+async function loadStaticAsset(file: string): Promise<CachedStaticAsset> {
+  const fileUrl = new URL(file, UI_ROOT);
+  let info: BigIntStats;
+  try {
+    info = await stat(fileUrl, { bigint: true });
+  } catch (error) {
+    deleteStaticAssetCacheEntry(file);
+    throw error;
+  }
+  const existing = staticAssetCache.get(file);
+  if (existing && sameStaticAssetIdentity(existing, info)) {
+    staticAssetCache.delete(file);
+    staticAssetCache.set(file, existing);
+    return existing;
+  }
+  const handle = await open(fileUrl, "r");
+  let before: BigIntStats;
+  let body: Buffer;
+  let after: BigIntStats;
+  try {
+    before = await handle.stat({ bigint: true });
+    body = await handle.readFile();
+    after = await handle.stat({ bigint: true });
+  } finally {
+    await handle.close();
+  }
+  const etag = `"${createHash("sha256").update(body).digest("hex").slice(0, 24)}"`;
+  const entry: CachedStaticAsset = {
+    dev: after.dev,
+    ino: after.ino,
+    size: after.size,
+    mtimeNs: after.mtimeNs,
+    ctimeNs: after.ctimeNs,
+    body,
+    etag,
+  };
+  deleteStaticAssetCacheEntry(file);
+  if (
+    sameStaticAssetIdentity(before, after) &&
+    body.byteLength === Number(after.size) &&
+    body.byteLength <= STATIC_ASSET_CACHE_MAX_BYTES
+  ) {
+    staticAssetCache.set(file, entry);
+    staticAssetCacheBytes += body.byteLength;
+    while (
+      staticAssetCache.size > STATIC_ASSET_CACHE_MAX_ENTRIES ||
+      staticAssetCacheBytes > STATIC_ASSET_CACHE_MAX_BYTES
+    ) {
+      const oldest = staticAssetCache.keys().next().value;
+      if (oldest === undefined) break;
+      deleteStaticAssetCacheEntry(oldest);
+    }
+  }
+  return entry;
+}
+
+function ifNoneMatchMatches(
+  header: string | string[] | undefined,
+  etag: string,
+) {
+  if (!header) return false;
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  for (const part of raw.split(",")) {
+    const candidate = part.trim();
+    if (!candidate) continue;
+    if (candidate === "*") return true;
+    const normalized = candidate.startsWith("W/")
+      ? candidate.slice(2).trim()
+      : candidate;
+    if (normalized === etag) return true;
+  }
+  return false;
+}
 const LIVE_MESSAGE_EVENTS = new Set([
   "message_start",
   "message_update",
@@ -236,7 +351,12 @@ export class WebHost {
     ServerResponse,
     ReturnType<typeof setInterval>
   >();
-  private readonly events: WebEvent[] = [];
+  private readonly events: {
+    event: WebEvent;
+    record: string;
+    recordBytes: number;
+  }[] = [];
+  private cachedIndexHtml?: { etag: string; body: Buffer };
   private sequence = 0;
   private liveTools: LiveToolEvidence[] = [];
   private readonly artifacts: ArtifactReader;
@@ -446,11 +566,12 @@ export class WebHost {
       };
       serialized = JSON.stringify(event);
     }
-    this.events.push(event);
-    if (this.events.length > WEB_MAX_EVENTS) this.events.shift();
     const record = `id: ${event.sequence}\ndata: ${serialized}\n\n`;
+    const recordBytes = Buffer.byteLength(record);
+    this.events.push({ event, record, recordBytes });
+    if (this.events.length > WEB_MAX_EVENTS) this.events.shift();
     for (const client of this.clients) {
-      this.writeSseRecord(client, record);
+      this.writeSseRecord(client, record, recordBytes);
     }
     this.onEvent?.(event.type, event.detail);
     traceWeb("sse_event", {
@@ -662,10 +783,21 @@ export class WebHost {
       ) {
         return this.json(response, 403, { error: "Open the local Web address directly in your browser." });
       }
-      const template = await readFile(new URL("index.html", UI_ROOT), "utf8");
-      const body = template.replace("<head>", `<head><meta name="openpi-web-token" content="${this.token.toString("hex")}">`);
+      const asset = await loadStaticAsset("index.html");
+      if (this.cachedIndexHtml?.etag !== asset.etag) {
+        const template = asset.body.toString("utf8");
+        const rendered = template.replace(
+          "<head>",
+          `<head><meta name="openpi-web-token" content="${this.token.toString("hex")}">`,
+        );
+        this.cachedIndexHtml = {
+          etag: asset.etag,
+          body: Buffer.from(rendered, "utf8"),
+        };
+      }
       response.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": this.cachedIndexHtml.body.byteLength,
         "Cache-Control": "no-store",
         "Content-Security-Policy":
           "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src http: https: 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
@@ -675,7 +807,7 @@ export class WebHost {
         "X-Frame-Options": "DENY",
         "X-Content-Type-Options": "nosniff",
       });
-      response.end(body);
+      response.end(this.cachedIndexHtml.body);
       return;
     }
     if (
@@ -690,16 +822,26 @@ export class WebHost {
           error: "static assets accept GET only",
         });
       const file = url.pathname.slice(1);
-      const body = await readFile(new URL(file, UI_ROOT));
+      const asset = await loadStaticAsset(file);
+      if (ifNoneMatchMatches(request.headers["if-none-match"], asset.etag)) {
+        response.writeHead(304, {
+          ETag: asset.etag,
+          "Cache-Control": "no-cache",
+        });
+        response.end();
+        return;
+      }
       response.writeHead(200, {
         "Content-Type": file.endsWith(".css")
           ? "text/css; charset=utf-8"
           : file.endsWith(".svg")
             ? "image/svg+xml; charset=utf-8"
             : "text/javascript; charset=utf-8",
-        "Cache-Control": "no-store",
+        "Content-Length": asset.body.byteLength,
+        ETag: asset.etag,
+        "Cache-Control": "no-cache",
       });
-      response.end(body);
+      response.end(asset.body);
       return;
     }
     if (!this.authorized(request))
@@ -1417,10 +1559,10 @@ export class WebHost {
         (projectsInRecents !== undefined && typeof projectsInRecents !== "boolean") ||
         (theme !== undefined && !isWebTheme(theme)) ||
         (appearance !== undefined && !isWebAppearancePatch(appearance)) ||
-        (chatWidth !== undefined && (typeof chatWidth !== "number" || !Number.isInteger(chatWidth) || chatWidth < 820 || chatWidth > 2000)) ||
-        (sidebarWidth !== undefined && (typeof sidebarWidth !== "number" || !Number.isInteger(sidebarWidth) || sidebarWidth < 220 || sidebarWidth > 520)) ||
-        (auxiliaryWidth !== undefined && (typeof auxiliaryWidth !== "number" || !Number.isInteger(auxiliaryWidth) || auxiliaryWidth < 360 || auxiliaryWidth > 720)) ||
-        (chatFontSize !== undefined && (typeof chatFontSize !== "number" || !Number.isInteger(chatFontSize) || chatFontSize < 12 || chatFontSize > 24)) ||
+        (chatWidth !== undefined && chatWidth !== "auto" && (typeof chatWidth !== "number" || !Number.isInteger(chatWidth) || chatWidth < MIN_WEB_CHAT_WIDTH || chatWidth > MAX_WEB_CHAT_WIDTH)) ||
+        (sidebarWidth !== undefined && (typeof sidebarWidth !== "number" || !Number.isInteger(sidebarWidth) || sidebarWidth < MIN_WEB_SIDEBAR_WIDTH || sidebarWidth > MAX_WEB_SIDEBAR_WIDTH)) ||
+        (auxiliaryWidth !== undefined && auxiliaryWidth !== "auto" && (typeof auxiliaryWidth !== "number" || !Number.isInteger(auxiliaryWidth) || auxiliaryWidth < MIN_WEB_AUXILIARY_WIDTH || auxiliaryWidth > MAX_WEB_AUXILIARY_WIDTH)) ||
+        (chatFontSize !== undefined && (typeof chatFontSize !== "number" || !Number.isInteger(chatFontSize) || chatFontSize < MIN_WEB_CHAT_FONT_SIZE || chatFontSize > MAX_WEB_CHAT_FONT_SIZE)) ||
         (expandThinking !== undefined && typeof expandThinking !== "boolean")) {
         return this.json(response, 400, { error: "Invalid Web appearance preferences" });
       }
@@ -1436,9 +1578,8 @@ export class WebHost {
               ...current.ui,
               ...(theme !== undefined ? { webTheme: theme } : migratePalette ? { webTheme: legacyPalette === "pine" ? "dark" : "light" } : {}),
               ...(appearancePatch || migratePalette ? { webAppearance: { ...current.ui.webAppearance, ...(migratePalette ? { palette: legacyPalette } : {}), ...appearancePatch } } : {}),
-              ...(chatWidth !== undefined ? { webChatWidth: chatWidth } : {}),
+              ...webWidthPatch(chatWidth, auxiliaryWidth),
               ...(sidebarWidth !== undefined ? { webSidebarWidth: sidebarWidth } : {}),
-              ...(auxiliaryWidth !== undefined ? { webAuxiliaryWidth: auxiliaryWidth } : {}),
               ...(chatFontSize !== undefined ? { webChatFontSize: chatFontSize } : {}),
               ...(expandThinking !== undefined ? { webExpandThinking: expandThinking } : {}),
               ...(followUpBehavior !== undefined ? { webFollowUpBehavior: followUpBehavior } : {}),
@@ -2074,6 +2215,30 @@ export class WebHost {
       }
       return this.json(response, 200, this.runtime.listCommands());
     }
+    if (url.pathname === "/api/settings/catalog/global") {
+      // Read-only browsing without a Session or workspace: never selects,
+      // creates, or marks a Session, and never trusts a project scope.
+      if ([...url.searchParams.keys()].length > 0) {
+        return this.json(response, 400, {
+          code: "INVALID_SETTINGS_CATALOG_REQUEST",
+          error: "the global settings catalog takes no parameters",
+        });
+      }
+      if (!this.runtime.listGlobalSettingsResources) {
+        return this.json(response, 501, {
+          code: "SETTINGS_CATALOG_UNAVAILABLE",
+          error: "Pi settings resources are unavailable",
+        });
+      }
+      const inspectedSetup = inspectSetupConfig();
+      const resources = this.runtime.listGlobalSettingsResources();
+      const setupErrors = inspectedSetup.diagnostics.filter((diagnostic) => diagnostic.severity === "error").length;
+      return this.json(response, 200, {
+        sessionId: "",
+        ...projectWebSetupInspection(inspectedSetup),
+        resources: { ...resources, diagnostics: { ...resources.diagnostics, settingsErrors: (resources.diagnostics.settingsErrors ?? 0) + setupErrors } },
+      });
+    }
     if (url.pathname === "/api/settings/catalog") {
       if (
         diagnosticSession === null ||
@@ -2260,11 +2425,20 @@ export class WebHost {
     if (url.pathname === "/api/sessions/search" && request.method === "GET") {
       const query = url.searchParams.get("q") ?? "";
       const archived = url.searchParams.get("includeArchived");
+      const archiveFilterParam = url.searchParams.get("archiveFilter");
+      const archiveFilter =
+        archiveFilterParam === "exclude" ||
+        archiveFilterParam === "all" ||
+        archiveFilterParam === "only"
+          ? archiveFilterParam
+          : undefined;
       if (!query.trim() || query.length > WEB_TRANSCRIPT_SEARCH_MAX_QUERY_CHARACTERS ||
         /[\u0000-\u001f\u007f]/u.test(query) ||
         (archived !== null && archived !== "1") ||
-        [...url.searchParams.keys()].some((key) => !["q", "includeArchived"].includes(key)) ||
-        url.searchParams.getAll("q").length !== 1 || url.searchParams.getAll("includeArchived").length > 1) {
+        (archiveFilterParam !== null && !archiveFilter) ||
+        [...url.searchParams.keys()].some((key) => !["q", "includeArchived", "archiveFilter"].includes(key)) ||
+        url.searchParams.getAll("q").length !== 1 || url.searchParams.getAll("includeArchived").length > 1 ||
+        url.searchParams.getAll("archiveFilter").length > 1) {
         return this.json(response, 400, { code: "INVALID_TRANSCRIPT_QUERY", error: "A bounded message query is required" });
       }
       const controller = new AbortController();
@@ -2272,7 +2446,11 @@ export class WebHost {
       request.once("aborted", abort);
       response.once("close", abort);
       try {
-        return this.json(response, 200, await this.adapter.searchTranscripts(query, { includeArchived: archived === "1", signal: controller.signal }));
+        return this.json(response, 200, await this.adapter.searchTranscripts(query, {
+          ...(archiveFilter ? { archiveFilter } : {}),
+          includeArchived: archived === "1",
+          signal: controller.signal,
+        }));
       } finally {
         request.off("aborted", abort);
         response.off("close", abort);
@@ -2539,8 +2717,10 @@ export class WebHost {
           theme: setup.ui.webTheme,
           appearance: { ...setup.ui.webAppearance },
           chatWidth: setup.ui.webChatWidth,
+          chatWidthAuto: setup.ui.webChatWidthAuto,
           sidebarWidth: setup.ui.webSidebarWidth,
           auxiliaryWidth: setup.ui.webAuxiliaryWidth,
+          auxiliaryWidthAuto: setup.ui.webAuxiliaryWidthAuto,
           chatFontSize: setup.ui.webChatFontSize,
           expandThinking: setup.ui.webExpandThinking,
           followUpBehavior: setup.ui.webFollowUpBehavior,
@@ -2565,23 +2745,27 @@ export class WebHost {
       for (const session of snapshot.sessions) {
         if (session.execution && session.id === waitingSessionId && this.adapter.isCurrentSession(session)) session.execution.waitingForInput = true;
       }
-      let finalBytes = jsonByteLength(snapshot);
+      let body = JSON.stringify(snapshot);
+      let finalBytes = Buffer.byteLength(body);
       while (finalBytes > WEB_MAX_SNAPSHOT_BYTES && snapshot.runtime.liveTools?.length) {
         snapshot.runtime.liveTools = snapshot.runtime.liveTools.slice(1);
         snapshot.truncation.truncated = true;
-        finalBytes = jsonByteLength(snapshot);
+        body = JSON.stringify(snapshot);
+        finalBytes = Buffer.byteLength(body);
       }
       while (finalBytes > WEB_MAX_SNAPSHOT_BYTES && snapshot.selectedExecution?.liveTools.length) {
         snapshot.selectedExecution.liveTools = snapshot.selectedExecution.liveTools.slice(1);
         snapshot.selectedExecution.liveToolsOmitted++;
         snapshot.truncation.truncated = true;
-        finalBytes = jsonByteLength(snapshot);
+        body = JSON.stringify(snapshot);
+        finalBytes = Buffer.byteLength(body);
       }
       while (snapshot.truncation.bytes !== finalBytes) {
         snapshot.truncation.bytes = finalBytes;
-        finalBytes = jsonByteLength(snapshot);
+        body = JSON.stringify(snapshot);
+        finalBytes = Buffer.byteLength(body);
       }
-      return this.json(response, 200, snapshot);
+      return this.jsonRaw(response, 200, body, finalBytes);
     }
     if (url.pathname === "/api/session/prompt-history" || url.pathname === "/api/session/prompt-preview") {
       if (request.method !== "GET") return this.json(response, 405, { error: "GET required" });
@@ -3132,8 +3316,8 @@ export class WebHost {
       });
     }
     const cursor = queryCursor.value ?? headerCursor.value;
-    const oldestCursor = this.events[0]?.sequence
-      ? this.events[0].sequence - 1
+    const oldestCursor = this.events[0]?.event.sequence
+      ? this.events[0].event.sequence - 1
       : this.sequence;
     if (
       cursor === undefined ||
@@ -3153,16 +3337,14 @@ export class WebHost {
         error: "too many event clients",
       });
     }
-    const replay = this.events
-      .filter((event) => event.sequence > cursor)
-      .map(
-        (event) =>
-          `id: ${event.sequence}\ndata: ${JSON.stringify(event)}\n\n`,
-      );
-    const replayBytes = replay.reduce(
-      (bytes, record) => bytes + Buffer.byteLength(record),
-      Buffer.byteLength(": connected\n\n"),
-    );
+    const replay: string[] = [];
+    let replayBytes = CONNECTED_RECORD_BYTES;
+    for (let index = 0; index < this.events.length; index++) {
+      const entry = this.events[index]!;
+      if (entry.event.sequence <= cursor) continue;
+      replay.push(entry.record);
+      replayBytes += entry.recordBytes;
+    }
     if (replayBytes > MAX_SSE_REPLAY_BYTES) {
       return this.json(response, 409, {
         code: "RESYNC_REQUIRED",
@@ -3176,25 +3358,29 @@ export class WebHost {
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
     });
-    response.write(": connected\n\n");
+    response.write(CONNECTED_RECORD);
     // The complete replay is bounded before headers. A false return only means
     // Node buffered the write; finishing this synchronous replay preserves
     // ordering without treating normal backpressure as a broken client.
     for (const record of replay) response.write(record);
     this.clients.add(response);
     const heartbeat = setInterval(() => {
-      this.writeSseRecord(response, ": heartbeat\n\n");
+      this.writeSseRecord(response, HEARTBEAT_RECORD, HEARTBEAT_RECORD_BYTES);
     }, this.sseHeartbeatMs);
     heartbeat.unref();
     this.clientHeartbeats.set(response, heartbeat);
     response.on("close", () => this.removeSseClient(response));
   }
 
-  private writeSseRecord(response: ServerResponse, record: string) {
+  private writeSseRecord(
+    response: ServerResponse,
+    record: string,
+    recordBytes = Buffer.byteLength(record),
+  ) {
     if (
       response.destroyed ||
       response.writableEnded ||
-      response.writableLength + Buffer.byteLength(record) > MAX_SSE_BUFFER_BYTES
+      response.writableLength + recordBytes > MAX_SSE_BUFFER_BYTES
     ) {
       this.removeSseClient(response, "destroy");
       return;
@@ -3253,21 +3439,32 @@ export class WebHost {
     return operation;
   }
 
-  private json(response: ServerResponse, status: number, value: unknown, maxBytes = WEB_MAX_SNAPSHOT_BYTES) {
-    let body = JSON.stringify(value);
-    if (Buffer.byteLength(body) > maxBytes) {
+  private jsonRaw(
+    response: ServerResponse,
+    status: number,
+    body: string,
+    bodyBytes: number,
+    maxBytes = WEB_MAX_SNAPSHOT_BYTES,
+  ) {
+    if (bodyBytes > maxBytes) {
       status = 500;
       body = JSON.stringify({
         code: "RESPONSE_TOO_LARGE",
         error: "response exceeded the Web protocol byte limit",
         maxBytes,
       });
+      bodyBytes = Buffer.byteLength(body);
     }
     response.writeHead(status, {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
-      "Content-Length": Buffer.byteLength(body),
+      "Content-Length": bodyBytes,
     });
     response.end(body);
+  }
+
+  private json(response: ServerResponse, status: number, value: unknown, maxBytes = WEB_MAX_SNAPSHOT_BYTES) {
+    const body = JSON.stringify(value);
+    this.jsonRaw(response, status, body, Buffer.byteLength(body), maxBytes);
   }
 }

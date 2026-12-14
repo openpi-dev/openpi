@@ -1,10 +1,10 @@
 import type { BigIntStats } from "node:fs";
-import { open, stat, type FileHandle } from "node:fs/promises";
+import { type FileHandle, open, stat } from "node:fs/promises";
 import { scheduler } from "node:timers/promises";
 import {
-  sessionEntryToContextMessages,
   type SessionEntry,
   type SessionHeader,
+  sessionEntryToContextMessages,
 } from "@earendil-works/pi-coding-agent";
 
 export const PREVIEW_MAX_MESSAGES = 80;
@@ -113,23 +113,29 @@ async function* readLinesReverse(
 ): AsyncGenerator<ParsedLine> {
   let position = size;
   let pending = Buffer.alloc(0);
+  const readBuf = Buffer.allocUnsafe(
+    Math.min(PREVIEW_READ_CHUNK_BYTES, Math.max(1, size)),
+  );
 
   while (position > 0) {
     throwIfAborted(signal);
-    const start = Math.max(0, position - PREVIEW_READ_CHUNK_BYTES);
-    const chunk = Buffer.allocUnsafe(position - start);
-    const { bytesRead } = await handle.read(chunk, 0, chunk.length, start);
-    if (bytesRead !== chunk.length) {
+    const start = Math.max(0, position - readBuf.length);
+    const readLength = position - start;
+    const { bytesRead } = await handle.read(readBuf, 0, readLength, start);
+    if (bytesRead !== readLength) {
       throw new Error(
         `Session file changed while preview was loading: ${path}`,
       );
     }
     onRead(bytesRead);
-    const combined = Buffer.concat([chunk, pending]);
+    const chunk = readBuf.subarray(0, bytesRead);
+    const combined =
+      pending.length === 0 ? chunk : Buffer.concat([chunk, pending]);
     let lineEnd = combined.length;
 
-    for (let index = combined.length - 1; index >= 0; index--) {
-      if (combined[index] !== 0x0a) continue;
+    while (lineEnd > 0) {
+      const index = combined.lastIndexOf(0x0a, lineEnd - 1);
+      if (index === -1) break;
       const offset = start + index + 1;
       const value = decodeLine(
         path,
@@ -140,7 +146,10 @@ async function* readLinesReverse(
       lineEnd = index;
     }
 
-    pending = Buffer.from(combined.subarray(0, lineEnd));
+    pending =
+      lineEnd > 0
+        ? Buffer.from(combined.subarray(0, lineEnd))
+        : Buffer.alloc(0);
     if (pending.length > PREVIEW_MAX_LINE_BYTES) {
       throw previewFormatError(path, start, "line exceeds 8388608 bytes");
     }
@@ -162,23 +171,27 @@ async function* readLinesForward(
   let position = 0;
   let pending = Buffer.alloc(0);
   let pendingOffset = 0;
+  const readBuf = Buffer.allocUnsafe(
+    Math.min(PREVIEW_READ_CHUNK_BYTES, Math.max(1, size)),
+  );
 
   while (position < size) {
     throwIfAborted(signal);
-    const readLength = Math.min(PREVIEW_READ_CHUNK_BYTES, size - position);
-    const chunk = Buffer.allocUnsafe(readLength);
-    const { bytesRead } = await handle.read(chunk, 0, readLength, position);
+    const readLength = Math.min(readBuf.length, size - position);
+    const { bytesRead } = await handle.read(readBuf, 0, readLength, position);
     if (bytesRead !== readLength) {
       throw new Error(
         `Session file changed while preview was loading: ${path}`,
       );
     }
     onRead(bytesRead);
-    const combined = Buffer.concat([pending, chunk]);
+    const chunk = readBuf.subarray(0, bytesRead);
+    const combined =
+      pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
     let lineStart = 0;
 
-    for (let index = 0; index < combined.length; index++) {
-      if (combined[index] !== 0x0a) continue;
+    let index = combined.indexOf(0x0a, lineStart);
+    while (index !== -1) {
       const offset = pendingOffset + lineStart;
       const value = decodeLine(
         path,
@@ -187,9 +200,13 @@ async function* readLinesForward(
       );
       if (value) yield { offset, value };
       lineStart = index + 1;
+      index = combined.indexOf(0x0a, lineStart);
     }
 
-    pending = Buffer.from(combined.subarray(lineStart));
+    pending =
+      lineStart < combined.length
+        ? Buffer.from(combined.subarray(lineStart))
+        : Buffer.alloc(0);
     pendingOffset = position + readLength - pending.length;
     if (pending.length > PREVIEW_MAX_LINE_BYTES) {
       throw previewFormatError(

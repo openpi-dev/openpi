@@ -5,8 +5,8 @@ import {
   cleanup,
   fireEvent,
   render,
+  waitFor as rtlWaitFor,
   screen,
-  waitFor,
 } from "@testing-library/react";
 import { type ComponentProps, createElement } from "react";
 import { I18nextProvider } from "react-i18next";
@@ -24,19 +24,30 @@ import type {
   WebSnapshot,
 } from "../../web/protocol/types.ts";
 import { Composer } from "../../web/ui/src/features/composer/Composer.tsx";
+import * as draftStorageModule from "../../web/ui/src/features/composer/composer-draft-storage.ts";
 import {
   type ComposerDraft,
   type ComposerDraftStorage,
   createComposerDraftMemory,
 } from "../../web/ui/src/features/composer/composer-drafts.ts";
-import * as draftStorageModule from "../../web/ui/src/features/composer/composer-draft-storage.ts";
-import type { StagedPromptImage } from "../../web/ui/src/features/composer/image-attachments.ts";
 import type { StagedPromptFile } from "../../web/ui/src/features/composer/file-attachments.ts";
+import type { StagedPromptImage } from "../../web/ui/src/features/composer/image-attachments.ts";
 import { i18n } from "../../web/ui/src/i18n.ts";
 import { WebClient } from "../../web/ui/src/protocol/client.ts";
 import type { EventStreamOptions } from "../../web/ui/src/protocol/event-stream.ts";
 import { createWebStore } from "../../web/ui/src/store/web-store.ts";
+import {
+  enterPrompt,
+  isPromptDisabled,
+  isPromptReadOnly,
+  promptStart,
+  readPrompt,
+} from "./composer-editor-fixture.ts";
 
+const waitFor = <T>(
+  callback: () => T | Promise<T>,
+  options?: Parameters<typeof rtlWaitFor>[1],
+) => rtlWaitFor(callback, { interval: 2, ...options });
 type Props = ComponentProps<typeof Composer>;
 let savedDrafts: Map<string, unknown>;
 let storageReadFailure = false;
@@ -187,7 +198,7 @@ function setup(overrides: Partial<Props> = {}) {
       ),
     );
   const view = render(node());
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+  const input = screen.getByRole<HTMLElement>("textbox", {
     name: i18n.t("describeTask"),
   });
   return {
@@ -214,6 +225,68 @@ function setup(overrides: Partial<Props> = {}) {
   };
 }
 
+it("keeps a selected slash command separate from adjacent arguments across Sessions and reload", async () => {
+  const commandDiscovery = {
+    sessionId: "A",
+    status: "ready",
+    commands: [
+      { name: "plan", source: "extension", availability: "available" },
+    ],
+    totalAvailable: 1,
+    commandsOmitted: 0,
+    error: null,
+  } satisfies NonNullable<Props["commandDiscovery"]>;
+  const first = setup({ commandDiscovery });
+  const editor = first.input;
+  fireEvent.focus(editor);
+  editor.textContent = "/plan ";
+  fireEvent.input(editor);
+  const chip = () => document.querySelector('[data-composer-command="plan"]');
+  expect(chip()).toBeTruthy();
+  const line = chip()!.parentElement!;
+  line.replaceChildren(chip()!, document.createTextNode("abc"));
+  fireEvent.input(editor);
+  first.select("B");
+  expect(chip()).toBeNull();
+  first.select("A");
+  expect(chip()).toBeTruthy();
+  await waitFor(() =>
+    expect([...savedDrafts.values()]).toContainEqual(
+      expect.objectContaining({ prompt: "/planabc", commandName: "plan" }),
+    ),
+  );
+  first.unmount();
+  const reloaded = setup({ commandDiscovery });
+  await waitFor(() => expect(chip()).toBeTruthy());
+  fireEvent.keyDown(reloaded.input, { key: "Enter" });
+  await waitFor(() =>
+    expect(reloaded.sendPrompt).toHaveBeenCalledExactlyOnceWith("/plan abc"),
+  );
+});
+
+it("does not reinterpret a replacement word that starts with the previous chip name", async () => {
+  const view = setup({
+    commandDiscovery: {
+      sessionId: "A",
+      status: "ready",
+      commands: [
+        { name: "plan", source: "extension", availability: "available" },
+      ],
+      totalAvailable: 1,
+      commandsOmitted: 0,
+      error: null,
+    },
+  });
+  enterPrompt(view.input, "/plan ");
+  expect(view.input.querySelector("[data-composer-command]")).toBeTruthy();
+  enterPrompt(view.input, "/planet");
+  expect(view.input.querySelector("[data-composer-command]")).toBeNull();
+  fireEvent.keyDown(view.input, { key: "Enter" });
+  await waitFor(() =>
+    expect(view.sendPrompt).toHaveBeenCalledExactlyOnceWith("/planet"),
+  );
+});
+
 it("chooses native current-turn steering explicitly and clears only an accepted draft", async () => {
   const current = snapshot();
   current.runtime = { ...current.runtime, status: "running" };
@@ -229,7 +302,7 @@ it("chooses native current-turn steering explicitly and clears only an accepted 
     liveRunning: true,
     actions: { ...createWebStore().getState().actions, sendPrompt },
   });
-  fireEvent.change(view.input, { target: { value: "change the approach" } });
+  enterPrompt(view.input, "change the approach");
   fireEvent.click(screen.getByRole("button", { name: i18n.t("sendNextTurn") }));
   fireEvent.click(
     screen.getByRole("menuitem", { name: i18n.t("steerCurrentTurn") }),
@@ -246,10 +319,10 @@ it("chooses native current-turn steering explicitly and clears only an accepted 
       },
     ),
   );
-  expect(view.input.value).toBe("change the approach");
+  expect(readPrompt(view.input)).toBe("change the approach");
   sendPrompt.mockResolvedValueOnce(true);
   fireEvent.keyDown(view.input, { key: "Enter" });
-  await waitFor(() => expect(view.input.value).toBe(""));
+  await waitFor(() => expect(readPrompt(view.input)).toBe(""));
 });
 
 it("keeps a steering draft when its turn ends and sends normally only on the next explicit submit", async () => {
@@ -264,14 +337,14 @@ it("keeps a steering draft when its turn ends and sends normally only on the nex
     },
     liveRunning: true,
   });
-  fireEvent.change(view.input, { target: { value: "keep this instruction" } });
+  enterPrompt(view.input, "keep this instruction");
   fireEvent.click(screen.getByRole("button", { name: i18n.t("sendNextTurn") }));
   fireEvent.click(
     screen.getByRole("menuitem", { name: i18n.t("steerCurrentTurn") }),
   );
   view.update({ activeTurn: null, snapshot: snapshot(), liveRunning: false });
   expect(view.sendPrompt).not.toHaveBeenCalled();
-  expect(view.input.value).toBe("keep this instruction");
+  expect(readPrompt(view.input)).toBe("keep this instruction");
   expect(
     screen.queryByRole("button", { name: i18n.t("steerCurrentTurn") }),
   ).toBeNull();
@@ -299,13 +372,13 @@ it("uses the saved follow-up preference and inverts it for one keyboard submissi
   expect(
     screen.getByRole("button", { name: i18n.t("steerCurrentTurn") }),
   ).toBeTruthy();
-  fireEvent.change(view.input, { target: { value: "do this next" } });
+  enterPrompt(view.input, "do this next");
   fireEvent.keyDown(view.input, { key: "Enter", metaKey: true });
   await waitFor(() =>
     expect(view.sendPrompt).toHaveBeenLastCalledWith("do this next"),
   );
-  await waitFor(() => expect(view.input.value).toBe(""));
-  fireEvent.change(view.input, { target: { value: "change this step" } });
+  await waitFor(() => expect(readPrompt(view.input)).toBe(""));
+  enterPrompt(view.input, "change this step");
   fireEvent.keyDown(view.input, { key: "Enter" });
   await waitFor(() =>
     expect(view.sendPrompt).toHaveBeenLastCalledWith(
@@ -336,14 +409,15 @@ it("shows steering and next-turn queues from exact Session execution facts", () 
     pendingSteeringReceipt: 9,
     pendingFollowUpsReceipt: 8,
   });
+  const queueLabel = `${i18n.t("pendingFollowUpsHint", { count: 1 })} · ${i18n.t("pendingSteeringHint", { count: 2 })}`;
   expect(
     screen.getByRole("region", {
-      name: i18n.t("pendingFollowUpsHint", { count: 1 }),
+      name: queueLabel,
     }).textContent,
   ).toContain(i18n.t("composerSteeringCount", { count: 2 }));
   fireEvent.click(
     screen.getByRole("button", {
-      name: i18n.t("pendingFollowUpsHint", { count: 1 }),
+      name: queueLabel,
     }),
   );
   expect(
@@ -363,7 +437,8 @@ it("shows steering and next-turn queues from exact Session execution facts", () 
 
 it("appends exact old-line feedback to the existing draft and focuses it, without opening source tools or sending", () => {
   const view = setup();
-  fireEvent.change(view.input, { target: { value: "Please check this" } });
+  enterPrompt(view.input, "Please check this");
+  act(() => screen.getByRole("button", { name: "Reader control" }).focus());
   const feedback = {
     filePath: "src/example.ts",
     side: "old" as const,
@@ -378,13 +453,13 @@ it("appends exact old-line feedback to the existing draft and focuses it, withou
       feedback,
     },
   });
-  expect(view.input.value).toBe(
+  expect(readPrompt(view.input)).toBe(
     `Please check this\n\n[example.ts](<src/example.ts>) — ${i18n.t("sourceFeedbackOld", { path: "src/example.ts", line: 11 })}\n>   return oldValue;`,
   );
   expect(document.activeElement).not.toBe(view.input);
   return waitFor(() => {
     expect(document.activeElement).toBe(view.input);
-    expect(view.input.selectionStart).toBe(view.input.value.length);
+    expect(promptStart(view.input)).toBe(readPrompt(view.input).length);
     expect(view.sendPrompt).not.toHaveBeenCalled();
     expect(screen.queryByRole("menu")).toBeNull();
   });
@@ -392,7 +467,7 @@ it("appends exact old-line feedback to the existing draft and focuses it, withou
 
 it("does not put stale copied-Session feedback into another draft", () => {
   const view = setup();
-  fireEvent.change(view.input, { target: { value: "my draft" } });
+  enterPrompt(view.input, "my draft");
   view.update({
     addSourcesRequest: {
       sessionId: "A",
@@ -406,7 +481,7 @@ it("does not put stale copied-Session feedback into another draft", () => {
       },
     },
   });
-  expect(view.input.value).toBe("my draft");
+  expect(readPrompt(view.input)).toBe("my draft");
   expect(view.sendPrompt).not.toHaveBeenCalled();
 });
 
@@ -458,59 +533,59 @@ function deferred<T>() {
 
 it("restores Session text, settled images and caret without taking reader focus", async () => {
   const view = setup();
-  fireEvent.change(view.input, {
-    target: { value: "alpha", selectionStart: 2 },
-  });
+  enterPrompt(view.input, "alpha", 2);
   await paste();
   const reader = screen.getByRole("button", { name: "Reader control" });
   reader.focus();
   view.select("B");
-  expect(view.input.value).toBe("");
+  expect(readPrompt(view.input)).toBe("");
   expect(screen.queryByText("draft.png")).toBeNull();
-  fireEvent.change(view.input, { target: { value: "bravo" } });
+  enterPrompt(view.input, "bravo");
+  act(() => reader.focus());
   view.select("A");
-  expect(view.input.value).toBe("alpha");
+  expect(readPrompt(view.input)).toBe("alpha");
   expect(screen.getByText("draft.png")).toBeTruthy();
-  expect(view.input.selectionStart).toBe(2);
   expect(document.activeElement).toBe(reader);
+  await act(async () => view.input.focus());
+  expect(promptStart(view.input)).toBe(2);
   view.select("B");
-  expect(view.input.value).toBe("bravo");
+  expect(readPrompt(view.input)).toBe("bravo");
 });
 
 it("freezes the canonical owner while a requested selection is pending or fails", async () => {
   const view = setup();
-  fireEvent.change(view.input, { target: { value: "alpha" } });
+  enterPrompt(view.input, "alpha");
   await paste();
   view.update({ selectedPath: "/workspace/b.jsonl", sessionSwitching: true });
-  expect(view.input.value).toBe("alpha");
-  expect(view.input.disabled).toBe(true);
+  expect(readPrompt(view.input)).toBe("alpha");
+  expect(isPromptDisabled(view.input)).toBe(true);
   expect(screen.getByText("draft.png")).toBeTruthy();
   view.update({ selectedPath: "/workspace/a.jsonl", sessionSwitching: false });
-  expect(view.input.value).toBe("alpha");
-  expect(view.input.disabled).toBe(false);
+  expect(readPrompt(view.input)).toBe("alpha");
+  expect(isPromptDisabled(view.input)).toBe(false);
   expect(screen.getByText("draft.png")).toBeTruthy();
 });
 
 it("keeps copied same-ID Session files in different draft buckets", async () => {
   const view = setup();
-  fireEvent.change(view.input, { target: { value: "original file" } });
+  enterPrompt(view.input, "original file");
   await paste();
   view.select("A", "/workspace/copy.jsonl");
-  expect(view.input.value).toBe("");
+  expect(readPrompt(view.input)).toBe("");
   expect(screen.queryByText("draft.png")).toBeNull();
-  fireEvent.change(view.input, { target: { value: "copied file" } });
+  enterPrompt(view.input, "copied file");
   view.select("A");
-  expect(view.input.value).toBe("original file");
+  expect(readPrompt(view.input)).toBe("original file");
   expect(screen.getByText("draft.png")).toBeTruthy();
   view.select("A", "/workspace/copy.jsonl");
-  expect(view.input.value).toBe("copied file");
+  expect(readPrompt(view.input)).toBe("copied file");
 });
 
 it.each(["other", "missing"])(
   "uses confirmed native identity when its cwd has a %s workspace registration",
   (registration) => {
     const view = setup();
-    fireEvent.change(view.input, { target: { value: "A draft" } });
+    enterPrompt(view.input, "A draft");
     const other = snapshot("B", "/unregistered/b.jsonl");
     other.selectedSession!.cwd = "/unregistered";
     other.sessions[0]!.cwd = "/unregistered";
@@ -520,7 +595,7 @@ it.each(["other", "missing"])(
       selectedPath: "/unregistered/b.jsonl",
       selectedWorkspace: registration === "other" ? "/other" : null,
     });
-    expect(view.input.value).toBe("");
+    expect(readPrompt(view.input)).toBe("");
     const observer: WebSnapshot = {
       ...other,
       currentSessionId: "A",
@@ -531,19 +606,19 @@ it.each(["other", "missing"])(
       ],
     };
     view.update({ snapshot: observer });
-    expect(view.input.value).toBe("");
-    expect(view.input.disabled || view.input.readOnly).toBe(
+    expect(readPrompt(view.input)).toBe("");
+    expect(isPromptDisabled(view.input) || isPromptReadOnly(view.input)).toBe(
       registration === "missing",
     );
     view.update({ selectedWorkspace: "/workspace" });
     view.select("A");
-    expect(view.input.value).toBe("A draft");
+    expect(readPrompt(view.input)).toBe("A draft");
   },
 );
 
 it("retains an editable draft across control loss and a rejected reactivation", async () => {
   const view = setup();
-  fireEvent.change(view.input, { target: { value: "alpha" } });
+  enterPrompt(view.input, "alpha");
   await paste();
   const observer = snapshot();
   observer.currentSessionId = "B";
@@ -551,14 +626,14 @@ it("retains an editable draft across control loss and a rejected reactivation", 
   observer.sessions[0]!.controller = "none";
   observer.sessions.push(snapshot("B", "/workspace/b.jsonl").sessions[0]!);
   view.update({ snapshot: observer });
-  expect(view.input.disabled).toBe(false);
-  expect(view.input.value).toBe("alpha");
+  expect(isPromptDisabled(view.input)).toBe(false);
+  expect(readPrompt(view.input)).toBe("alpha");
   expect(screen.getByText("draft.png")).toBeTruthy();
   fireEvent.keyDown(view.input, { key: "Enter" });
   expect(view.sendPrompt).not.toHaveBeenCalled();
   view.update({ snapshot: snapshot() });
-  expect(view.input.disabled).toBe(false);
-  expect(view.input.value).toBe("alpha");
+  expect(isPromptDisabled(view.input)).toBe(false);
+  expect(readPrompt(view.input)).toBe("alpha");
 });
 
 it.each([true, false])(
@@ -569,15 +644,15 @@ it.each([true, false])(
     const view = setup({
       actions: { ...createWebStore().getState().actions, sendPrompt },
     });
-    fireEvent.change(view.input, { target: { value: "alpha" } });
+    enterPrompt(view.input, "alpha");
     await paste();
     fireEvent.click(screen.getByRole("button", { name: i18n.t("send") }));
     view.select("B");
-    fireEvent.change(view.input, { target: { value: "bravo" } });
+    enterPrompt(view.input, "bravo");
     await act(async () => receipt.resolve(accepted));
-    expect(view.input.value).toBe("bravo");
+    expect(readPrompt(view.input)).toBe("bravo");
     view.select("A");
-    expect(view.input.value).toBe(accepted ? "" : "alpha");
+    expect(readPrompt(view.input)).toBe(accepted ? "" : "alpha");
     expect(Boolean(screen.queryByText("draft.png"))).toBe(!accepted);
   },
 );
@@ -591,10 +666,10 @@ it("does not let an old pending send suppress a different Session draft", async 
   const view = setup({
     actions: { ...createWebStore().getState().actions, sendPrompt },
   });
-  fireEvent.change(view.input, { target: { value: "alpha" } });
+  enterPrompt(view.input, "alpha");
   fireEvent.click(screen.getByRole("button", { name: i18n.t("send") }));
   view.select("B");
-  fireEvent.change(view.input, { target: { value: "bravo" } });
+  enterPrompt(view.input, "bravo");
   await act(async () =>
     fireEvent.click(screen.getByRole("button", { name: i18n.t("send") })),
   );
@@ -602,10 +677,10 @@ it("does not let an old pending send suppress a different Session draft", async 
     "alpha",
     "bravo",
   ]);
-  expect(view.input.value).toBe("");
+  expect(readPrompt(view.input)).toBe("");
   await act(async () => receipt.resolve(false));
   view.select("A");
-  expect(view.input.value).toBe("alpha");
+  expect(readPrompt(view.input)).toBe("alpha");
 });
 
 it("preserves attachment edits when the captured send is accepted", async () => {
@@ -616,13 +691,13 @@ it("preserves attachment edits when the captured send is accepted", async () => 
       sendPrompt: () => receipt.promise,
     },
   });
-  fireEvent.change(view.input, { target: { value: "alpha" } });
+  enterPrompt(view.input, "alpha");
   await paste(image("original.png"));
   fireEvent.click(screen.getByRole("button", { name: i18n.t("send") }));
   fireEvent.click(screen.getByRole("button", { name: /^Remove attachment/u }));
   await paste(image("edited.png"));
   await act(async () => receipt.resolve(true));
-  expect(view.input.value).toBe("alpha");
+  expect(readPrompt(view.input)).toBe("alpha");
   expect(screen.getByText("edited.png")).toBeTruthy();
 });
 
@@ -630,7 +705,7 @@ it.each([true, false])(
   "keeps a pending import bound to the canonical owner until confirmation (%s)",
   async (finishBeforeConfirmation) => {
     const view = setup();
-    fireEvent.change(view.input, { target: { value: "alpha" } });
+    enterPrompt(view.input, "alpha");
     const read = deferred<ArrayBuffer>();
     const file = image("pending.png");
     Object.defineProperty(file, "arrayBuffer", {
@@ -645,10 +720,10 @@ it.each([true, false])(
     if (finishBeforeConfirmation) await act(async () => read.resolve(bytes));
     view.select("B");
     if (!finishBeforeConfirmation) await act(async () => read.resolve(bytes));
-    expect(view.input.value).toBe("");
+    expect(readPrompt(view.input)).toBe("");
     expect(screen.queryByText("pending.png")).toBeNull();
     view.select("A");
-    expect(view.input.value).toBe("alpha");
+    expect(readPrompt(view.input)).toBe("alpha");
     expect(Boolean(screen.queryByText("pending.png"))).toBe(
       finishBeforeConfirmation,
     );
@@ -657,27 +732,27 @@ it.each([true, false])(
 
 it("copies explicit new-session intent without moving A or leaking into an existing B", async () => {
   const view = setup();
-  fireEvent.change(view.input, { target: { value: "alpha" } });
+  enterPrompt(view.input, "alpha");
   await paste();
   view.update({
     workspaceDraft: true,
     selectedPath: null,
     sessionSwitching: true,
   });
-  expect(view.input.value).toBe("alpha");
+  expect(readPrompt(view.input)).toBe("alpha");
   expect(screen.getByText("draft.png")).toBeTruthy();
-  fireEvent.change(view.input, { target: { value: "new workspace draft" } });
+  enterPrompt(view.input, "new workspace draft");
   view.select("B");
-  expect(view.input.value).toBe("");
+  expect(readPrompt(view.input)).toBe("");
   expect(screen.queryByText("draft.png")).toBeNull();
   view.select("A");
-  expect(view.input.value).toBe("alpha");
+  expect(readPrompt(view.input)).toBe("alpha");
   view.update({
     workspaceDraft: true,
     selectedPath: null,
     sessionSwitching: true,
   });
-  expect(view.input.value).toBe("new workspace draft");
+  expect(readPrompt(view.input)).toBe("new workspace draft");
   const path = "/workspace/created.jsonl";
   view.update({
     workspaceDraft: false,
@@ -691,19 +766,19 @@ it("copies explicit new-session intent without moving A or leaking into an exist
       workspacePath: "/workspace",
     },
   });
-  expect(view.input.value).toBe("new workspace draft");
+  expect(readPrompt(view.input)).toBe("new workspace draft");
   expect(screen.getByText("draft.png")).toBeTruthy();
-  fireEvent.change(view.input, { target: { value: "created Session edit" } });
-  expect(view.input.value).toBe("created Session edit");
+  enterPrompt(view.input, "created Session edit");
+  expect(readPrompt(view.input)).toBe("created Session edit");
   await act(async () =>
     fireEvent.click(screen.getByRole("button", { name: i18n.t("send") })),
   );
   expect(view.sendPrompt).toHaveBeenCalledWith("created Session edit", [
     expect.objectContaining({ name: "draft.png" }),
   ]);
-  expect(view.input.value).toBe("");
+  expect(readPrompt(view.input)).toBe("");
   view.select("A");
-  expect(view.input.value).toBe("alpha");
+  expect(readPrompt(view.input)).toBe("alpha");
   expect(screen.getByText("draft.png")).toBeTruthy();
 });
 
@@ -711,7 +786,7 @@ it.each(["missing", "id", "path", "workspace"])(
   "does not hand a workspace draft to a Session with a %s creation receipt",
   async (mismatch) => {
     const view = setup({ workspaceDraft: true });
-    fireEvent.change(view.input, { target: { value: "new draft" } });
+    enterPrompt(view.input, "new draft");
     await paste();
     const path = "/workspace/created.jsonl";
     view.update({
@@ -728,31 +803,31 @@ it.each(["missing", "id", "path", "workspace"])(
               workspacePath: mismatch === "workspace" ? "/other" : "/workspace",
             },
     });
-    expect(view.input.value).toBe("");
+    expect(readPrompt(view.input)).toBe("");
     expect(screen.queryByText("draft.png")).toBeNull();
     view.update({
       workspaceDraft: true,
       selectedPath: null,
       createdSession: null,
     });
-    expect(view.input.value).toBe("new draft");
+    expect(readPrompt(view.input)).toBe("new draft");
     expect(screen.getByText("draft.png")).toBeTruthy();
   },
 );
 
 it("does not overwrite an independent nonempty workspace draft with A", () => {
   const view = setup({ workspaceDraft: true });
-  fireEvent.change(view.input, { target: { value: "workspace original" } });
+  enterPrompt(view.input, "workspace original");
   view.select("A");
-  fireEvent.change(view.input, { target: { value: "A original" } });
+  enterPrompt(view.input, "A original");
   view.update({
     workspaceDraft: true,
     selectedPath: null,
     sessionSwitching: true,
   });
-  expect(view.input.value).toBe("workspace original");
+  expect(readPrompt(view.input)).toBe("workspace original");
   view.select("A");
-  expect(view.input.value).toBe("A original");
+  expect(readPrompt(view.input)).toBe("A original");
 });
 
 it("clears the first submitted revision after an exact creation handoff", async () => {
@@ -764,7 +839,7 @@ it("clears the first submitted revision after an exact creation handoff", async 
       sendPrompt: () => receipt.promise,
     },
   });
-  fireEvent.change(view.input, { target: { value: "new draft" } });
+  enterPrompt(view.input, "new draft");
   await paste();
   fireEvent.click(screen.getByRole("button", { name: i18n.t("send") }));
   const path = "/workspace/created.jsonl";
@@ -779,15 +854,15 @@ it("clears the first submitted revision after an exact creation handoff", async 
       workspacePath: "/workspace",
     },
   });
-  expect(view.input.value).toBe("new draft");
+  expect(readPrompt(view.input)).toBe("new draft");
   await act(async () => receipt.resolve(true));
-  expect(view.input.value).toBe("");
+  expect(readPrompt(view.input)).toBe("");
   expect(screen.queryByText("draft.png")).toBeNull();
 });
 
 it("restores visible recovery images and sends explicit [] after removing all of them", async () => {
   const view = setup({ promptAdmissionRecovery: recovery() });
-  expect(view.input.value).toBe("original");
+  expect(readPrompt(view.input)).toBe("original");
   expect(screen.getByText("original.png")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: /^Remove attachment/u }));
   await act(async () =>
@@ -811,7 +886,7 @@ it("preserves new attachments when late evidence admits the original recovery re
       images: original.images,
     },
   });
-  expect(view.input.value).toBe("original");
+  expect(readPrompt(view.input)).toBe("original");
   expect(screen.getByText("new-unsent.png")).toBeTruthy();
   expect(view.acknowledge).toHaveBeenCalledExactlyOnceWith(original.commandId);
 });
@@ -826,7 +901,7 @@ it("clears untouched recovery only for its exact native Session identity", () =>
       sessionPath: "/workspace/copy.jsonl",
     },
   });
-  expect(view.input.value).toBe("original");
+  expect(readPrompt(view.input)).toBe("original");
   expect(screen.getByText("original.png")).toBeTruthy();
 });
 
@@ -837,7 +912,7 @@ it("clears an untouched recovery revision when native acceptance arrives", () =>
     promptAdmissionRecovery: null,
     promptAdmissionResolution: original,
   });
-  expect(view.input.value).toBe("");
+  expect(readPrompt(view.input)).toBe("");
   expect(screen.queryByText("original.png")).toBeNull();
 });
 
@@ -846,13 +921,13 @@ it("keeps the unknown-admission draft when navigation cancels recovery", () => {
   view.update({ promptAdmissionRecovery: null });
   view.select("B");
   view.select("A");
-  expect(view.input.value).toBe("original");
+  expect(readPrompt(view.input)).toBe("original");
   expect(screen.getByText("original.png")).toBeTruthy();
 });
 
 it("restores a new native recovery command into an empty owner after other drafts were edited", () => {
   const view = setup();
-  fireEvent.change(view.input, { target: { value: "A draft" } });
+  enterPrompt(view.input, "A draft");
   view.select("B");
   const original = {
     ...recovery(),
@@ -862,15 +937,15 @@ it("restores a new native recovery command into an empty owner after other draft
     images: [],
   };
   view.update({ promptAdmissionRecovery: original });
-  expect(view.input.value).toBe("original");
-  fireEvent.change(view.input, { target: { value: "" } });
+  expect(readPrompt(view.input)).toBe("original");
+  enterPrompt(view.input, "");
   view.update({ promptAdmissionRecovery: { ...original, phase: "checking" } });
-  expect(view.input.value).toBe("");
+  expect(readPrompt(view.input)).toBe("");
   view.update({ promptAdmissionRecovery: null });
   view.select("A");
   view.select("B");
   view.update({ promptAdmissionRecovery: { ...original, phase: "ready" } });
-  expect(view.input.value).toBe("");
+  expect(readPrompt(view.input)).toBe("");
   view.update({
     promptAdmissionRecovery: {
       ...original,
@@ -878,25 +953,25 @@ it("restores a new native recovery command into an empty owner after other draft
       content: "next draft",
     },
   });
-  expect(view.input.value).toBe("next draft");
+  expect(readPrompt(view.input)).toBe("next draft");
 });
 
 it("rejects a 33rd nonempty draft without dropping stored content and allows freeing space", () => {
   const view = setup();
   for (let index = 0; index < 32; index++) {
     view.select(`S${index}`);
-    fireEvent.change(view.input, { target: { value: `draft ${index}` } });
+    enterPrompt(view.input, `draft ${index}`);
   }
   view.select("extra");
-  fireEvent.change(view.input, { target: { value: "rejected" } });
-  expect(view.input.value).toBe("");
+  enterPrompt(view.input, "rejected");
+  expect(readPrompt(view.input)).toBe("");
   expect(screen.getByRole("alert").textContent).toBe(i18n.t("draftLimit"));
   view.select("S0");
-  expect(view.input.value).toBe("draft 0");
-  fireEvent.change(view.input, { target: { value: "" } });
+  expect(readPrompt(view.input)).toBe("draft 0");
+  enterPrompt(view.input, "");
   view.select("extra");
-  fireEvent.change(view.input, { target: { value: "accepted" } });
-  expect(view.input.value).toBe("accepted");
+  enterPrompt(view.input, "accepted");
+  expect(readPrompt(view.input)).toBe("accepted");
 });
 
 it("bounds text storage without overwriting the active draft", () => {
@@ -1024,21 +1099,22 @@ const owner = (id: string, path = `/workspace/${id.toLowerCase()}.jsonl`) =>
 it("restores text, source references, images and caret after a browser remount without submitting", async () => {
   const first = setup();
   const text = "Check @src/example.ts#L12 and this image";
-  fireEvent.change(first.input, { target: { value: text, selectionStart: 7 } });
+  enterPrompt(first.input, text, 7);
   await paste(image("restore.png"));
   first.select("B");
-  fireEvent.change(first.input, { target: { value: "other draft" } });
+  enterPrompt(first.input, "other draft");
   await waitFor(() => expect(savedDrafts.size).toBe(2));
   first.unmount();
   const reopened = setup();
-  await waitFor(() => expect(reopened.input.value).toBe(text));
-  expect(reopened.input.selectionStart).toBe(7);
+  await waitFor(() => expect(readPrompt(reopened.input)).toBe(text));
+  await act(async () => reopened.input.focus());
+  expect(promptStart(reopened.input)).toBe(7);
   expect(screen.getByText("restore.png")).toBeTruthy();
   expect(reopened.sendPrompt).not.toHaveBeenCalled();
   reopened.select("B");
-  expect(reopened.input.value).toBe("other draft");
+  expect(readPrompt(reopened.input)).toBe("other draft");
   reopened.select("A", "/workspace/copy.jsonl");
-  expect(reopened.input.value).toBe("");
+  expect(readPrompt(reopened.input)).toBe("");
 });
 
 it("merges hydration without replacing a new edit or an explicitly cleared owner", async () => {
@@ -1083,10 +1159,11 @@ it("keeps usable text and reports invalid attachments instead of restoring broke
     ],
   });
   const view = setup();
-  await waitFor(() => expect(view.input.value).toBe("important text"));
+  await waitFor(() => expect(readPrompt(view.input)).toBe("important text"));
   expect(screen.queryByText("lost.png")).toBeNull();
   expect(screen.getByText(i18n.t("draftStorageInvalid"))).toBeTruthy();
-  expect(view.input.selectionStart).toBe(4);
+  await act(async () => view.input.focus());
+  expect(promptStart(view.input)).toBe(4);
 });
 
 it("ignores malformed owners and oversized hydration records while preserving valid bounded drafts", async () => {
@@ -1121,9 +1198,9 @@ it("ignores malformed owners and oversized hydration records while preserving va
 it("warns and protects current content when persistence fails, then recovers on an explicit retry", async () => {
   storageWriteFailure = true;
   const view = setup();
-  fireEvent.change(view.input, { target: { value: "unsaved content" } });
+  enterPrompt(view.input, "unsaved content");
   await screen.findByText(i18n.t("draftStorageUnavailable"));
-  expect(view.input.value).toBe("unsaved content");
+  expect(readPrompt(view.input)).toBe("unsaved content");
   const leave = new Event("beforeunload", { cancelable: true });
   window.dispatchEvent(leave);
   expect(leave.defaultPrevented).toBe(true);
@@ -1142,13 +1219,13 @@ it("warns and protects current content when persistence fails, then recovers on 
 
 it("protects a failed accepted-send deletion, so reloading cannot silently resurrect its saved draft", async () => {
   const view = setup();
-  fireEvent.change(view.input, { target: { value: "send once" } });
+  enterPrompt(view.input, "send once");
   await waitFor(() => expect(savedDrafts.has(owner("A"))).toBe(true));
   storageWriteFailure = true;
   await act(async () =>
     fireEvent.click(screen.getByRole("button", { name: i18n.t("send") })),
   );
-  expect(view.input.value).toBe("");
+  expect(readPrompt(view.input)).toBe("");
   await screen.findByText(i18n.t("draftStorageUnavailable"));
   const leave = new Event("beforeunload", { cancelable: true });
   window.dispatchEvent(leave);
@@ -1161,7 +1238,7 @@ it("protects a failed accepted-send deletion, so reloading cannot silently resur
   view.unmount();
   const reopened = setup();
   await act(async () => {});
-  expect(reopened.input.value).toBe("");
+  expect(readPrompt(reopened.input)).toBe("");
   expect(reopened.sendPrompt).not.toHaveBeenCalled();
 });
 
@@ -1275,9 +1352,7 @@ it.each(["receipt", "event"] as const)(
       await waitFor(() =>
         expect([...savedDrafts.keys()]).toEqual(otherBackups),
       );
-      fireEvent.change(view.input, {
-        target: { value: "unrelated new draft" },
-      });
+      enterPrompt(view.input, "unrelated new draft");
       await waitFor(() =>
         expect(savedDrafts.get(owner("B"))).toMatchObject({
           prompt: "unrelated new draft",
@@ -1306,11 +1381,11 @@ it.each(["unknown", "blocked"] as const)(
     const view = setup({
       actions: { ...createWebStore().getState().actions, sendPrompt },
     });
-    fireEvent.change(view.input, { target: { value: "keep the diagram" } });
+    enterPrompt(view.input, "keep the diagram");
     await paste(image("diagram.png"));
     fireEvent.click(screen.getByRole("button", { name: i18n.t("send") }));
     await waitFor(() => expect(savedDrafts.has(heldKey)).toBe(true));
-    expect(view.input.value).toBe("");
+    expect(readPrompt(view.input)).toBe("");
     expect(
       screen.queryByRole("button", { name: i18n.t("restoreQueuedDraft") }),
     ).toBeNull();
@@ -1320,7 +1395,9 @@ it.each(["unknown", "blocked"] as const)(
     fireEvent.click(
       await screen.findByRole("button", { name: i18n.t("restoreQueuedDraft") }),
     );
-    await waitFor(() => expect(reopened.input.value).toBe("keep the diagram"));
+    await waitFor(() =>
+      expect(readPrompt(reopened.input)).toBe("keep the diagram"),
+    );
     expect(screen.getByText("diagram.png")).toBeTruthy();
     expect(reopened.sendPrompt).not.toHaveBeenCalled();
     if (reopenedState === "blocked")
@@ -1344,11 +1421,11 @@ it.each(["event", "reconnect"] as const)(
         sendPrompt: () => submission.promise,
       },
     });
-    fireEvent.change(view.input, { target: { value: "deliver once" } });
+    enterPrompt(view.input, "deliver once");
     await paste(image("delivered.png"));
     fireEvent.click(screen.getByRole("button", { name: i18n.t("send") }));
     if (proof === "event") {
-      fireEvent.change(view.input, { target: { value: "new unsent draft" } });
+      enterPrompt(view.input, "new unsent draft");
       fireEvent.click(
         screen.getByRole("button", { name: /^Remove attachment/u }),
       );
@@ -1369,16 +1446,18 @@ it.each(["event", "reconnect"] as const)(
       });
     } else {
       expect(savedDrafts.has(owner("A"))).toBe(false);
-      fireEvent.change(view.input, { target: { value: "new unsent draft" } });
+      enterPrompt(view.input, "new unsent draft");
       view.update({ activityObserved: false });
       state = "accepted";
       view.update({ activityObserved: true });
     }
     await waitFor(() => expect(savedDrafts.has(heldKey)).toBe(false));
-    expect(view.input.value).toBe("new unsent draft");
+    expect(readPrompt(view.input)).toBe("new unsent draft");
     view.unmount();
     const reopened = setup();
-    await waitFor(() => expect(reopened.input.value).toBe("new unsent draft"));
+    await waitFor(() =>
+      expect(readPrompt(reopened.input)).toBe("new unsent draft"),
+    );
     expect(screen.queryByText("delivered.png")).toBeNull();
     expect(
       screen.queryByRole("button", { name: i18n.t("restoreQueuedDraft") }),
@@ -1394,9 +1473,9 @@ it("retains a newer persisted revision when an older send receipt arrives", asyn
       sendPrompt: () => receipt.promise,
     },
   });
-  fireEvent.change(view.input, { target: { value: "original" } });
+  enterPrompt(view.input, "original");
   fireEvent.click(screen.getByRole("button", { name: i18n.t("send") }));
-  fireEvent.change(view.input, { target: { value: "new unsent intent" } });
+  enterPrompt(view.input, "new unsent intent");
   await act(async () => receipt.resolve(true));
   await waitFor(() =>
     expect((savedDrafts.get(owner("A")) as ComposerDraft)?.prompt).toBe(
@@ -1405,7 +1484,9 @@ it("retains a newer persisted revision when an older send receipt arrives", asyn
   );
   view.unmount();
   const reopened = setup();
-  await waitFor(() => expect(reopened.input.value).toBe("new unsent intent"));
+  await waitFor(() =>
+    expect(readPrompt(reopened.input)).toBe("new unsent intent"),
+  );
 });
 
 it("does not write over unread storage after an initial read failure, and hydrates other owners on retry", async () => {
@@ -1416,7 +1497,7 @@ it("does not write over unread storage after an initial read failure, and hydrat
   });
   storageReadFailure = true;
   const view = setup();
-  fireEvent.change(view.input, { target: { value: "A newly typed" } });
+  enterPrompt(view.input, "A newly typed");
   await screen.findByText(i18n.t("draftStorageUnavailable"));
   expect(savedDrafts.has(owner("A"))).toBe(false);
   storageReadFailure = false;
@@ -1425,7 +1506,7 @@ it("does not write over unread storage after an initial read failure, and hydrat
   );
   await waitFor(() => expect(savedDrafts.has(owner("A"))).toBe(true));
   view.select("B");
-  expect(view.input.value).toBe("B from before");
+  expect(readPrompt(view.input)).toBe("B from before");
 });
 
 it("keeps cited review identity and excerpt in the draft across later renders and bounds long excerpts", async () => {
@@ -1449,11 +1530,11 @@ it("keeps cited review identity and excerpt in the draft across later renders an
       },
     },
   });
-  const cited = view.input.value;
+  const cited = readPrompt(view.input);
   expect(cited).toContain(JSON.stringify(source));
   expect(cited).toContain("> old text");
   view.update({ snapshot: { ...snapshot(), cursor: 2 } });
-  expect(view.input.value).toBe(cited);
+  expect(readPrompt(view.input)).toBe(cited);
   view.update({
     addSourcesRequest: {
       sessionId: "A",
@@ -1469,13 +1550,13 @@ it("keeps cited review identity and excerpt in the draft across later renders an
       },
     },
   });
-  expect(view.input.value).toContain('"entryId":"result-entry"');
-  expect(view.input.value).toContain('"toolCallId":"plan-call"');
-  expect(view.input.value).toContain("x".repeat(8000));
-  expect(view.input.value).not.toContain("x".repeat(8001));
-  expect(view.input.value).toContain(i18n.t("sourceFeedbackTruncated"));
+  expect(readPrompt(view.input)).toContain('"entryId":"result-entry"');
+  expect(readPrompt(view.input)).toContain('"toolCallId":"plan-call"');
+  expect(readPrompt(view.input)).toContain("x".repeat(8000));
+  expect(readPrompt(view.input)).not.toContain("x".repeat(8001));
+  expect(readPrompt(view.input)).toContain(i18n.t("sourceFeedbackTruncated"));
   expect(view.sendPrompt).not.toHaveBeenCalled();
-  const submitted = view.input.value;
+  const submitted = readPrompt(view.input);
   fireEvent.click(screen.getByRole("button", { name: i18n.t("send") }));
   await waitFor(() => expect(view.sendPrompt).toHaveBeenCalledWith(submitted));
 });
@@ -1496,6 +1577,6 @@ it("rejects plan text whose own Session identity differs from its draft request"
       },
     },
   });
-  expect(view.input.value).toBe("");
+  expect(readPrompt(view.input)).toBe("");
   expect(view.sendPrompt).not.toHaveBeenCalled();
 });

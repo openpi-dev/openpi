@@ -24,9 +24,11 @@ import { SettingsSelect } from "./SettingsSelect.tsx";
 export function ArchivedChatsSettingsPanel({
   workspaces,
   onRestore,
+  embedded = false,
 }: {
   workspaces: WebWorkspaceSummary[];
   onRestore: (path: string) => Promise<boolean>;
+  embedded?: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const client = useMemo(() => new WebClient(), []);
@@ -193,8 +195,14 @@ export function ArchivedChatsSettingsPanel({
     ]),
   ];
   return (
-    <section className="settings-content-page settings-archive-panel">
-      <h1>{t("settingsArchivedChats")}</h1>
+    <section
+      className={
+        embedded
+          ? "settings-archive-embedded"
+          : "settings-content-page settings-archive-panel"
+      }
+    >
+      {!embedded && <h1>{t("settingsArchivedChats")}</h1>}
       <div className="settings-archive-toolbar">
         <label className="settings-archive-search">
           <Search aria-hidden="true" />

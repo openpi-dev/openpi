@@ -23,6 +23,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 beforeEach(() => {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
   vi.spyOn(actions, "setSessionRead").mockResolvedValue();
   vi.spyOn(window, "scrollTo").mockImplementation(() => {});
 });
@@ -436,17 +444,17 @@ it("the App defers acknowledgement during selection and trajectory until the loa
     expect(unread()).toHaveLength(1);
     act(() => webStore.setState({ snapshot: readSnapshot(value) }));
     expect(unread()).toHaveLength(0);
-    fireEvent.click(screen.getByRole("button", { name: i18n.t("trajectory") }));
+    fireEvent.click(screen.getByRole("tab", { name: i18n.t("trajectory") }));
     const next = snapshot("A", "turn-2", 3);
     act(() => webStore.setState({ snapshot: next }));
     expect(read).toHaveBeenCalledOnce();
     expect(unread()).toHaveLength(1);
     expect(
       screen
-        .getByRole("button", { name: i18n.t("trajectory") })
-        .getAttribute("aria-pressed"),
+        .getByRole("tab", { name: i18n.t("trajectory") })
+        .getAttribute("aria-selected"),
     ).toBe("true");
-    fireEvent.click(screen.getByRole("button", { name: i18n.t("chatView") }));
+    fireEvent.click(screen.getByRole("tab", { name: i18n.t("chatView") }));
     expect(read).toHaveBeenCalledTimes(2);
     expect(read).toHaveBeenLastCalledWith(
       next.sessions[0]!.path,

@@ -4,20 +4,20 @@ import { once } from "node:events";
 import {
   existsSync,
   linkSync,
-  mkdtempSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   renameSync,
-  rmSync,
   rmdirSync,
+  rmSync,
   statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import test from "node:test";
+import test, { describe } from "node:test";
 
 // getAgentDir() reads this at import time, so it must be set before the module
 // under test is loaded.
@@ -366,9 +366,19 @@ test("an update patches the document as it is on disk, not as it was read", asyn
   assert.deepEqual(replaced, []);
 });
 
-test("concurrent Pi processes preserve every read-modify-write update", async () => {
-  await saveSetupConfig(DEFAULT_SETUP_CONFIG);
-  const source = `
+describe("setup lock subprocess recovery and concurrency", {
+  concurrency: process.env.CI || process.platform === "win32" ? 1 : 2,
+}, () => {
+  test("concurrent Pi processes preserve every read-modify-write update", async () => {
+    const scenarioAgentDir = mkdtempSync(
+      join(tmpdir(), "my-pi-setup-concurrent-"),
+    );
+    const scenarioConfigPath = join(scenarioAgentDir, "my-pi-setup.json");
+    writeFileSync(
+      scenarioConfigPath,
+      `${JSON.stringify({ configVersion: 1, ...DEFAULT_SETUP_CONFIG }, null, 2)}\n`,
+    );
+    const source = `
 const { updateSetupConfig } = await import(process.env.SETUP_CONFIG_MODULE_URL);
 process.stdout.write("ready\\n");
 await new Promise((resolve) => process.stdin.once("data", resolve));
@@ -388,162 +398,231 @@ await updateSetupConfig((current) => {
 });
 `;
 
-  const children = Array.from({ length: 8 }, (_, update) => {
-    const child = spawn(
+    try {
+      const children = Array.from({ length: 8 }, (_, update) => {
+        const child = spawn(
+          process.execPath,
+          [
+            "--experimental-strip-types",
+            "--input-type=module",
+            "--eval",
+            source,
+          ],
+          {
+            env: {
+              ...process.env,
+              PI_CODING_AGENT_DIR: scenarioAgentDir,
+              SETUP_CONFIG_MODULE_URL: setupConfigModuleUrl,
+              SETUP_CONFIG_UPDATE: String(update),
+            },
+            stdio: ["pipe", "pipe", "pipe"],
+          },
+        );
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk: string) => {
+          stdout += chunk;
+        });
+        child.stderr.on("data", (chunk: string) => {
+          stderr += chunk;
+        });
+        const ready = new Promise<void>((resolve, reject) => {
+          const onData = () => {
+            if (!stdout.includes("ready\n")) return;
+            child.stdout.off("data", onData);
+            resolve();
+          };
+          child.stdout.on("data", onData);
+          child.once("error", reject);
+          child.once("exit", (code) => {
+            if (!stdout.includes("ready\n")) {
+              reject(new Error(`updater ${update} exited ${code}: ${stderr}`));
+            }
+          });
+        });
+        const completed = new Promise<void>((resolve, reject) => {
+          child.once("error", reject);
+          child.once("exit", (code) => {
+            if (code === 0) resolve();
+            else
+              reject(new Error(`updater ${update} exited ${code}: ${stderr}`));
+          });
+        });
+        return { child, ready, completed };
+      });
+
+      await Promise.all(children.map(({ ready }) => ready));
+      for (const { child } of children) child.stdin.end("update\n");
+      await Promise.all(children.map(({ completed }) => completed));
+
+      const config = parseSetupConfig(
+        JSON.parse(readFileSync(scenarioConfigPath, "utf8")),
+      );
+      assert.equal(config.workflows.concurrency, 17);
+      assert.equal(config.workflows.maxAgentCalls, 777);
+      assert.equal(config.ui.showHeader, true);
+      assert.equal(config.ui.customFooter, false);
+      assert.equal(config.ui.bashToolDisplay, "full");
+      assert.equal(config.postEdit.command, "npm run check");
+      assert.deepEqual(config.subagents.roleModels.explorer, {
+        provider: "test",
+        model: "explorer",
+      });
+      assert.deepEqual(config.subagents.roleModels.reviewer, {
+        provider: "test",
+        model: "reviewer",
+      });
+    } finally {
+      rmSync(scenarioAgentDir, { recursive: true, force: true });
+    }
+  });
+
+  test("a killed setup writer is recovered from its last heartbeat", {
+    timeout: 15_000,
+  }, async () => {
+    const scenarioAgentDir = mkdtempSync(join(tmpdir(), "my-pi-setup-killed-"));
+    const scenarioConfigPath = join(scenarioAgentDir, "my-pi-setup.json");
+    const scenarioLockPath = `${scenarioConfigPath}.lock`;
+    writeFileSync(
+      scenarioConfigPath,
+      `${JSON.stringify({ configVersion: 1, ...DEFAULT_SETUP_CONFIG }, null, 2)}\n`,
+    );
+    const holderSource = `
+const { writeFileSync } = await import("node:fs");
+const { updateSetupConfig } = await import(process.env.SETUP_CONFIG_MODULE_URL);
+await updateSetupConfig((current) => {
+  writeFileSync(1, "holding\\n");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+  return current;
+});
+`;
+    const waiterSource = `
+const { loadSetupConfig, updateSetupConfig } = await import(process.env.SETUP_CONFIG_MODULE_URL);
+const { config } = await updateSetupConfig((current) => ({
+  ...current,
+  ui: { ...current.ui, showHeader: true },
+}));
+process.stdout.write(JSON.stringify({
+  configShowHeader: config.ui.showHeader,
+  loadedShowHeader: loadSetupConfig().ui.showHeader,
+}) + "\\n");
+`;
+    const holder = spawn(
       process.execPath,
-      ["--experimental-strip-types", "--input-type=module", "--eval", source],
+      [
+        "--experimental-strip-types",
+        "--input-type=module",
+        "--eval",
+        holderSource,
+      ],
       {
         env: {
           ...process.env,
-          PI_CODING_AGENT_DIR: agentDir,
+          PI_CODING_AGENT_DIR: scenarioAgentDir,
           SETUP_CONFIG_MODULE_URL: setupConfigModuleUrl,
-          SETUP_CONFIG_UPDATE: String(update),
         },
-        stdio: ["pipe", "pipe", "pipe"],
+        stdio: ["ignore", "pipe", "pipe"],
       },
     );
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    let stdout = "";
+    holder.stdout.setEncoding("utf8");
+    holder.stderr.setEncoding("utf8");
     let stderr = "";
-    child.stdout.on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stderr.on("data", (chunk: string) => {
+    holder.stderr.on("data", (chunk: string) => {
       stderr += chunk;
     });
-    const ready = new Promise<void>((resolve, reject) => {
-      const onData = () => {
-        if (!stdout.includes("ready\n")) return;
-        child.stdout.off("data", onData);
-        resolve();
-      };
-      child.stdout.on("data", onData);
-      child.once("error", reject);
-      child.once("exit", (code) => {
-        if (!stdout.includes("ready\n")) {
-          reject(new Error(`updater ${update} exited ${code}: ${stderr}`));
-        }
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let stdout = "";
+        holder.stdout.on("data", (chunk: string) => {
+          stdout += chunk;
+          if (stdout.includes("holding\n")) resolve();
+        });
+        holder.once("error", reject);
+        holder.once("exit", (code) =>
+          reject(new Error(`lock holder exited ${code}: ${stderr}`)),
+        );
       });
-    });
-    const completed = new Promise<void>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("exit", (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`updater ${update} exited ${code}: ${stderr}`));
-      });
-    });
-    return { child, ready, completed };
-  });
-
-  await Promise.all(children.map(({ ready }) => ready));
-  for (const { child } of children) child.stdin.end("update\n");
-  await Promise.all(children.map(({ completed }) => completed));
-
-  const config = loadSetupConfig();
-  assert.equal(config.workflows.concurrency, 17);
-  assert.equal(config.workflows.maxAgentCalls, 777);
-  assert.equal(config.ui.showHeader, true);
-  assert.equal(config.ui.customFooter, false);
-  assert.equal(config.ui.bashToolDisplay, "full");
-  assert.equal(config.postEdit.command, "npm run check");
-  assert.deepEqual(config.subagents.roleModels.explorer, {
-    provider: "test",
-    model: "explorer",
-  });
-  assert.deepEqual(config.subagents.roleModels.reviewer, {
-    provider: "test",
-    model: "reviewer",
-  });
-});
-
-test("a killed setup writer is recovered from its last heartbeat", {
-  timeout: 15_000,
-}, async () => {
-  await saveSetupConfig(DEFAULT_SETUP_CONFIG);
-  const source = `
-const { writeFileSync } = await import("node:fs");
-const { updateSetupConfig } = await import(process.env.SETUP_CONFIG_MODULE_URL);
-await updateSetupConfig((current) => {
-  writeFileSync(1, "holding\\n");
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
-  return current;
-});
-`;
-  const holder = spawn(
-    process.execPath,
-    ["--experimental-strip-types", "--input-type=module", "--eval", source],
-    {
-      env: {
-        ...process.env,
-        PI_CODING_AGENT_DIR: agentDir,
-        SETUP_CONFIG_MODULE_URL: setupConfigModuleUrl,
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
-  holder.stdout.setEncoding("utf8");
-  holder.stderr.setEncoding("utf8");
-  let stderr = "";
-  holder.stderr.on("data", (chunk: string) => {
-    stderr += chunk;
-  });
-
-  try {
-    await new Promise<void>((resolve, reject) => {
-      let stdout = "";
-      holder.stdout.on("data", (chunk: string) => {
-        stdout += chunk;
-        if (stdout.includes("holding\n")) resolve();
-      });
-      holder.once("error", reject);
-      holder.once("exit", (code) =>
-        reject(new Error(`lock holder exited ${code}: ${stderr}`)),
+      assert.equal(existsSync(scenarioLockPath), true);
+      const frozen = statSync(scenarioLockPath).mtimeMs;
+      const killedAt = Date.now();
+      assert.ok(
+        killedAt - frozen < 3_000,
+        `heartbeat was already stale when the holder was killed (${killedAt - frozen}ms)`,
       );
-    });
-    assert.equal(existsSync(setupConfigLockPath), true);
-    const frozen = statSync(setupConfigLockPath).mtimeMs;
-    const killedAt = Date.now();
-    assert.ok(
-      killedAt - frozen < 3_000,
-      `heartbeat was already stale when the holder was killed (${killedAt - frozen}ms)`,
-    );
 
-    const exited = once(holder, "exit");
-    holder.kill("SIGKILL");
-    await exited;
-
-    const { config } = await updateSetupConfig((current) => ({
-      ...current,
-      ui: { ...current.ui, showHeader: true },
-    }));
-    const recoveredAt = Date.now();
-    assert.equal(config.ui.showHeader, true);
-    assert.equal(loadSetupConfig().ui.showHeader, true);
-    assert.equal(existsSync(setupConfigLockPath), false);
-    assert.ok(
-      recoveredAt >= frozen + 5_000 - 100,
-      `recovered ${recoveredAt - frozen}ms after the last heartbeat`,
-    );
-    assert.ok(
-      recoveredAt - killedAt < 8_000,
-      `recovery took ${recoveredAt - killedAt}ms`,
-    );
-  } finally {
-    if (holder.exitCode === null && holder.signalCode === null) {
       const exited = once(holder, "exit");
       holder.kill("SIGKILL");
       await exited;
-    }
-    removeLockArtifacts();
-  }
-});
 
-test("a waiting setup writer recovers after the lock owner dies", {
-  timeout: 15_000,
-}, async () => {
-  await saveSetupConfig(DEFAULT_SETUP_CONFIG);
-  const holderSource = `
+      const waiter = spawn(
+        process.execPath,
+        [
+          "--experimental-strip-types",
+          "--input-type=module",
+          "--eval",
+          waiterSource,
+        ],
+        {
+          env: {
+            ...process.env,
+            PI_CODING_AGENT_DIR: scenarioAgentDir,
+            SETUP_CONFIG_MODULE_URL: setupConfigModuleUrl,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      let waiterStdout = "";
+      let waiterStderr = "";
+      waiter.stdout.setEncoding("utf8");
+      waiter.stderr.setEncoding("utf8");
+      waiter.stdout.on("data", (chunk: string) => {
+        waiterStdout += chunk;
+      });
+      waiter.stderr.on("data", (chunk: string) => {
+        waiterStderr += chunk;
+      });
+      const [waiterCode] = await once(waiter, "exit");
+      const recoveredAt = Date.now();
+      assert.equal(waiterCode, 0, waiterStderr || waiterStdout);
+      const result = JSON.parse(waiterStdout.trim()) as {
+        configShowHeader: boolean;
+        loadedShowHeader: boolean;
+      };
+      assert.equal(result.configShowHeader, true);
+      assert.equal(result.loadedShowHeader, true);
+      assert.equal(existsSync(scenarioLockPath), false);
+      assert.ok(
+        recoveredAt >= frozen + 5_000 - 100,
+        `recovered ${recoveredAt - frozen}ms after the last heartbeat`,
+      );
+      assert.ok(
+        recoveredAt - killedAt < 8_000,
+        `recovery took ${recoveredAt - killedAt}ms`,
+      );
+    } finally {
+      if (holder.exitCode === null && holder.signalCode === null) {
+        const exited = once(holder, "exit");
+        holder.kill("SIGKILL");
+        await exited;
+      }
+      rmSync(scenarioAgentDir, { recursive: true, force: true });
+    }
+  });
+
+  test("a waiting setup writer recovers after the lock owner dies", {
+    timeout: 15_000,
+  }, async () => {
+    const scenarioAgentDir = mkdtempSync(join(tmpdir(), "my-pi-setup-waiter-"));
+    const scenarioConfigPath = join(scenarioAgentDir, "my-pi-setup.json");
+    const scenarioLockPath = `${scenarioConfigPath}.lock`;
+    writeFileSync(
+      scenarioConfigPath,
+      `${JSON.stringify({ configVersion: 1, ...DEFAULT_SETUP_CONFIG }, null, 2)}\n`,
+    );
+    const holderSource = `
 const { writeFileSync } = await import("node:fs");
 const { updateSetupConfig } = await import(process.env.SETUP_CONFIG_MODULE_URL);
 await updateSetupConfig((current) => {
@@ -552,7 +631,7 @@ await updateSetupConfig((current) => {
   return current;
 });
 `;
-  const waiterSource = `
+    const waiterSource = `
 const fs = await import("node:fs");
 const { syncBuiltinESMExports } = await import("node:module");
 const originalWatch = fs.default.watch;
@@ -567,91 +646,298 @@ const started = Date.now();
 await updateSetupConfig((current) => current);
 process.stdout.write(JSON.stringify({ result: "success", ms: Date.now() - started }) + "\\n");
 `;
-  const start = (source: string) => {
-    const child = spawn(
+    const start = (source: string) => {
+      const child = spawn(
+        process.execPath,
+        ["--experimental-strip-types", "--input-type=module", "--eval", source],
+        {
+          env: {
+            ...process.env,
+            PI_CODING_AGENT_DIR: scenarioAgentDir,
+            SETUP_CONFIG_MODULE_URL: setupConfigModuleUrl,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      // Subscribe at spawn time: recovery can finish before the holder's exit
+      // is observed, so a later once(waiter, "exit") could miss it entirely.
+      const exited = once(child, "exit");
+      void exited.catch(() => {});
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr.on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      const waitFor = (marker: string) =>
+        new Promise<void>((resolve, reject) => {
+          const check = () => {
+            if (!stdout.includes(marker)) return;
+            child.stdout.off("data", check);
+            resolve();
+          };
+          check();
+          child.stdout.on("data", check);
+          child.once("error", reject);
+          child.once("exit", (code) => {
+            if (!stdout.includes(marker))
+              reject(
+                new Error("child exited " + code + ": " + (stderr || stdout)),
+              );
+          });
+        });
+      return { child, exited, waitFor, output: () => ({ stdout, stderr }) };
+    };
+
+    const holder = start(holderSource);
+    let waiter: ReturnType<typeof start> | undefined;
+    try {
+      await holder.waitFor("holding\n");
+      waiter = start(waiterSource);
+      await waiter.waitFor("watching\n");
+      const frozen = statSync(scenarioLockPath).mtimeMs;
+      const killedAt = Date.now();
+      assert.ok(killedAt - frozen < 3_000);
+      holder.child.kill("SIGKILL");
+      await holder.exited;
+
+      await waiter.exited;
+      const recoveredAt = Date.now();
+      const { stdout, stderr } = waiter.output();
+      assert.equal(stderr, "");
+      const result = JSON.parse(stdout.split("\n").at(-2) ?? "");
+      assert.equal(result.result, "success");
+      assert.ok(
+        recoveredAt >= frozen + 5_000 - 100,
+        `waiter recovered ${recoveredAt - frozen}ms after the last heartbeat`,
+      );
+      assert.ok(
+        result.ms < 12_000,
+        "waiter exceeded the lease cap: " + result.ms,
+      );
+      assert.equal(existsSync(scenarioLockPath), false);
+    } finally {
+      for (const process of [holder, waiter]) {
+        if (!process) continue;
+        const { child } = process;
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+          await process.exited;
+        }
+      }
+      rmSync(scenarioAgentDir, { recursive: true, force: true });
+    }
+  });
+
+  test("a live holder keeps the setup lock across a blocked main thread", {
+    timeout: 20_000,
+  }, async () => {
+    const scenarioAgentDir = mkdtempSync(join(tmpdir(), "my-pi-setup-live-"));
+    const scenarioConfigPath = join(scenarioAgentDir, "my-pi-setup.json");
+    const scenarioLockPath = `${scenarioConfigPath}.lock`;
+    writeFileSync(
+      scenarioConfigPath,
+      `${JSON.stringify({ configVersion: 1, ...DEFAULT_SETUP_CONFIG }, null, 2)}\n`,
+    );
+    const holderSource = `
+const { writeFileSync } = await import("node:fs");
+const { updateSetupConfig } = await import(process.env.SETUP_CONFIG_MODULE_URL);
+await updateSetupConfig((current) => {
+  writeFileSync(1, "holding\\n");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);
+  return { ...current, ui: { ...current.ui, showHeader: true } };
+});
+writeFileSync(1, "released\\n");
+`;
+    const waiterSource = `
+const { loadSetupConfig, updateSetupConfig } = await import(process.env.SETUP_CONFIG_MODULE_URL);
+const waiterStarted = Date.now();
+let timedOut = false;
+try {
+  await updateSetupConfig((current) => ({
+    ...current,
+    ui: { ...current.ui, customFooter: false },
+  }));
+} catch (error) {
+  if (error instanceof Error && /Timed out waiting/.test(error.message)) {
+    timedOut = true;
+  } else {
+    throw error;
+  }
+}
+if (!timedOut) throw new Error("expected updateSetupConfig to time out");
+process.stdout.write(JSON.stringify({
+  waiterMs: Date.now() - waiterStarted,
+  customFooter: loadSetupConfig().ui.customFooter,
+}) + "\\n");
+`;
+    const holder = spawn(
       process.execPath,
-      ["--experimental-strip-types", "--input-type=module", "--eval", source],
+      [
+        "--experimental-strip-types",
+        "--input-type=module",
+        "--eval",
+        holderSource,
+      ],
       {
         env: {
           ...process.env,
-          PI_CODING_AGENT_DIR: agentDir,
+          PI_CODING_AGENT_DIR: scenarioAgentDir,
           SETUP_CONFIG_MODULE_URL: setupConfigModuleUrl,
         },
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
-    // Subscribe at spawn time: recovery can finish before the holder's exit
-    // is observed, so a later once(waiter, "exit") could miss it entirely.
-    const exited = once(child, "exit");
-    void exited.catch(() => {});
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    let stdout = "";
+    holder.stdout.setEncoding("utf8");
+    holder.stderr.setEncoding("utf8");
     let stderr = "";
-    child.stdout.on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stderr.on("data", (chunk: string) => {
+    holder.stderr.on("data", (chunk: string) => {
       stderr += chunk;
     });
-    const waitFor = (marker: string) =>
-      new Promise<void>((resolve, reject) => {
-        const check = () => {
-          if (!stdout.includes(marker)) return;
-          child.stdout.off("data", check);
-          resolve();
-        };
-        check();
-        child.stdout.on("data", check);
-        child.once("error", reject);
-        child.once("exit", (code) => {
-          if (!stdout.includes(marker))
-            reject(
-              new Error("child exited " + code + ": " + (stderr || stdout)),
-            );
+    const exited = once(holder, "exit");
+    void exited.catch(() => {});
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let stdout = "";
+        holder.stdout.on("data", (chunk: string) => {
+          stdout += chunk;
+          if (stdout.includes("holding\n")) resolve();
         });
+        holder.once("error", reject);
+        holder.once("exit", (code) =>
+          reject(new Error(`lock holder exited ${code}: ${stderr}`)),
+        );
       });
-    return { child, exited, waitFor, output: () => ({ stdout, stderr }) };
-  };
+      const before = statSync(scenarioLockPath).mtimeMs;
+      const held = readFileSync(scenarioLockPath, "utf8");
+      await delay(2_200);
+      const after = statSync(scenarioLockPath).mtimeMs;
+      assert.ok(
+        after >= before + 500,
+        `lock timestamp did not refresh during a blocked hold (${after - before}ms)`,
+      );
 
-  const holder = start(holderSource);
-  let waiter: ReturnType<typeof start> | undefined;
-  try {
-    await holder.waitFor("holding\n");
-    waiter = start(waiterSource);
-    await waiter.waitFor("watching\n");
-    const frozen = statSync(setupConfigLockPath).mtimeMs;
-    const killedAt = Date.now();
-    assert.ok(killedAt - frozen < 3_000);
-    holder.child.kill("SIGKILL");
-    await holder.exited;
-
-    await waiter.exited;
-    const recoveredAt = Date.now();
-    const { stdout, stderr } = waiter.output();
-    assert.equal(stderr, "");
-    const result = JSON.parse(stdout.split("\n").at(-2) ?? "");
-    assert.equal(result.result, "success");
-    assert.ok(
-      recoveredAt >= frozen + 5_000 - 100,
-      `waiter recovered ${recoveredAt - frozen}ms after the last heartbeat`,
-    );
-    assert.ok(
-      result.ms < 12_000,
-      "waiter exceeded the lease cap: " + result.ms,
-    );
-    assert.equal(existsSync(setupConfigLockPath), false);
-  } finally {
-    for (const process of [holder, waiter]) {
-      if (!process) continue;
-      const { child } = process;
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-        await process.exited;
+      const waiter = spawn(
+        process.execPath,
+        [
+          "--experimental-strip-types",
+          "--input-type=module",
+          "--eval",
+          waiterSource,
+        ],
+        {
+          env: {
+            ...process.env,
+            PI_CODING_AGENT_DIR: scenarioAgentDir,
+            SETUP_CONFIG_MODULE_URL: setupConfigModuleUrl,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      let waiterStdout = "";
+      let waiterStderr = "";
+      waiter.stdout.setEncoding("utf8");
+      waiter.stderr.setEncoding("utf8");
+      waiter.stdout.on("data", (chunk: string) => {
+        waiterStdout += chunk;
+      });
+      waiter.stderr.on("data", (chunk: string) => {
+        waiterStderr += chunk;
+      });
+      const [waiterCode] = await once(waiter, "exit");
+      assert.equal(waiterCode, 0, waiterStderr || waiterStdout);
+      const { waiterMs, customFooter } = JSON.parse(waiterStdout.trim()) as {
+        waiterMs: number;
+        customFooter: boolean;
+      };
+      assert.ok(waiterMs < 9_000, `live lock wait took ${waiterMs}ms`);
+      assert.equal(readFileSync(scenarioLockPath, "utf8"), held);
+      assert.equal(customFooter, true);
+      assert.equal(holder.exitCode, null);
+    } finally {
+      if (holder.exitCode === null && holder.signalCode === null) {
+        holder.kill("SIGKILL");
+        await exited;
       }
+      rmSync(scenarioAgentDir, { recursive: true, force: true });
     }
-    removeLockArtifacts();
-  }
+  });
+
+  test("unreadable, mismatched, and newer setup locks are never stolen", async () => {
+    const source = `
+const { existsSync, linkSync, readFileSync, rmSync, utimesSync, writeFileSync } = await import("node:fs");
+const { join } = await import("node:path");
+const scenario = process.env.SETUP_LOCK_SCENARIO;
+const agentDir = process.env.PI_CODING_AGENT_DIR;
+const lockPath = join(agentDir, "my-pi-setup.json.lock");
+const expire = () => {
+  const expired = new Date(Date.now() - 10_000);
+  utimesSync(lockPath, expired, expired);
+};
+if (scenario === "future") {
+  const owner = {
+    version: 99,
+    pid: process.pid,
+    createdAt: Date.now(),
+    token: "99999999-9999-4999-8999-999999999999",
+  };
+  const metadata = JSON.stringify(owner) + "\\n";
+  const claimPath = lockPath + ".owner." + owner.pid + "." + owner.token;
+  writeFileSync(claimPath, metadata);
+  linkSync(claimPath, lockPath);
+  expire();
+} else if (scenario === "mismatched") {
+  const owner = {
+    version: 2,
+    pid: process.pid,
+    createdAt: Date.now(),
+    token: "22222222-2222-4222-8222-222222222222",
+  };
+  const metadata = JSON.stringify(owner) + "\\n";
+  const claimPath = lockPath + ".owner." + owner.pid + "." + owner.token;
+  writeFileSync(lockPath, metadata);
+  writeFileSync(claimPath, metadata);
+  expire();
+} else {
+  writeFileSync(lockPath, "not trustworthy\\n");
+  expire();
+}
+const before = readFileSync(lockPath, "utf8");
+const { updateSetupConfig } = await import(process.env.SETUP_CONFIG_MODULE_URL);
+let mutated = false;
+try {
+  await updateSetupConfig((current) => {
+    mutated = true;
+    return current;
+  });
+  throw new Error("uncertain lock was stolen");
+} catch (error) {
+  if (!(error instanceof Error) || !error.message.includes("Timed out waiting")) throw error;
+}
+if (mutated) throw new Error("mutator ran under uncertain ownership");
+if (!existsSync(lockPath) || readFileSync(lockPath, "utf8") !== before) {
+  throw new Error("uncertain lock changed");
+}
+rmSync(agentDir, { recursive: true, force: true });
+process.stdout.write("preserved\\n");
+`;
+
+    const runs = ["unknown", "mismatched", "future"].map((scenario) => {
+      return runSetupConfigChildScenario({
+        source,
+        tempPrefix: `my-pi-setup-${scenario}-lock-`,
+        env: { SETUP_LOCK_SCENARIO: scenario },
+        failureLabel: `${scenario} owner check`,
+      });
+    });
+
+    await Promise.all(runs);
+  });
 });
 
 test("a stale setup lock is recovered even when its recorded pid is alive", async () => {
@@ -822,156 +1108,6 @@ test("a stale legacy recovery claim is taken over even if its pid is alive", asy
   } finally {
     removeLockArtifacts();
   }
-});
-
-test("a live holder keeps the setup lock across a blocked main thread", {
-  timeout: 20_000,
-}, async () => {
-  removeLockArtifacts();
-  await saveSetupConfig(DEFAULT_SETUP_CONFIG);
-  const source = `
-const { writeFileSync } = await import("node:fs");
-const { updateSetupConfig } = await import(process.env.SETUP_CONFIG_MODULE_URL);
-await updateSetupConfig((current) => {
-  writeFileSync(1, "holding\\n");
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);
-  return { ...current, ui: { ...current.ui, showHeader: true } };
-});
-writeFileSync(1, "released\\n");
-`;
-  const holder = spawn(
-    process.execPath,
-    ["--experimental-strip-types", "--input-type=module", "--eval", source],
-    {
-      env: {
-        ...process.env,
-        PI_CODING_AGENT_DIR: agentDir,
-        SETUP_CONFIG_MODULE_URL: setupConfigModuleUrl,
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
-  holder.stdout.setEncoding("utf8");
-  holder.stderr.setEncoding("utf8");
-  let stderr = "";
-  holder.stderr.on("data", (chunk: string) => {
-    stderr += chunk;
-  });
-  const exited = once(holder, "exit");
-  void exited.catch(() => {});
-
-  try {
-    await new Promise<void>((resolve, reject) => {
-      let stdout = "";
-      holder.stdout.on("data", (chunk: string) => {
-        stdout += chunk;
-        if (stdout.includes("holding\n")) resolve();
-      });
-      holder.once("error", reject);
-      holder.once("exit", (code) =>
-        reject(new Error(`lock holder exited ${code}: ${stderr}`)),
-      );
-    });
-    const before = statSync(setupConfigLockPath).mtimeMs;
-    const held = readFileSync(setupConfigLockPath, "utf8");
-    await delay(2_200);
-    const after = statSync(setupConfigLockPath).mtimeMs;
-    assert.ok(
-      after >= before + 500,
-      `lock timestamp did not refresh during a blocked hold (${after - before}ms)`,
-    );
-
-    const waiterStarted = Date.now();
-    await assert.rejects(
-      updateSetupConfig((current) => ({
-        ...current,
-        ui: { ...current.ui, customFooter: false },
-      })),
-      /Timed out waiting/,
-    );
-    const waiterMs = Date.now() - waiterStarted;
-    assert.ok(waiterMs < 9_000, `live lock wait took ${waiterMs}ms`);
-    assert.equal(readFileSync(setupConfigLockPath, "utf8"), held);
-    assert.equal(loadSetupConfig().ui.customFooter, true);
-    assert.equal(holder.exitCode, null);
-  } finally {
-    if (holder.exitCode === null && holder.signalCode === null) {
-      holder.kill("SIGKILL");
-      await exited;
-    }
-    removeLockArtifacts();
-  }
-});
-
-test("unreadable, mismatched, and newer setup locks are never stolen", async () => {
-  const source = `
-const { existsSync, linkSync, readFileSync, rmSync, utimesSync, writeFileSync } = await import("node:fs");
-const { join } = await import("node:path");
-const scenario = process.env.SETUP_LOCK_SCENARIO;
-const agentDir = process.env.PI_CODING_AGENT_DIR;
-const lockPath = join(agentDir, "my-pi-setup.json.lock");
-const expire = () => {
-  const expired = new Date(Date.now() - 10_000);
-  utimesSync(lockPath, expired, expired);
-};
-if (scenario === "future") {
-  const owner = {
-    version: 99,
-    pid: process.pid,
-    createdAt: Date.now(),
-    token: "99999999-9999-4999-8999-999999999999",
-  };
-  const metadata = JSON.stringify(owner) + "\\n";
-  const claimPath = lockPath + ".owner." + owner.pid + "." + owner.token;
-  writeFileSync(claimPath, metadata);
-  linkSync(claimPath, lockPath);
-  expire();
-} else if (scenario === "mismatched") {
-  const owner = {
-    version: 2,
-    pid: process.pid,
-    createdAt: Date.now(),
-    token: "22222222-2222-4222-8222-222222222222",
-  };
-  const metadata = JSON.stringify(owner) + "\\n";
-  const claimPath = lockPath + ".owner." + owner.pid + "." + owner.token;
-  writeFileSync(lockPath, metadata);
-  writeFileSync(claimPath, metadata);
-  expire();
-} else {
-  writeFileSync(lockPath, "not trustworthy\\n");
-  expire();
-}
-const before = readFileSync(lockPath, "utf8");
-const { updateSetupConfig } = await import(process.env.SETUP_CONFIG_MODULE_URL);
-let mutated = false;
-try {
-  await updateSetupConfig((current) => {
-    mutated = true;
-    return current;
-  });
-  throw new Error("uncertain lock was stolen");
-} catch (error) {
-  if (!(error instanceof Error) || !error.message.includes("Timed out waiting")) throw error;
-}
-if (mutated) throw new Error("mutator ran under uncertain ownership");
-if (!existsSync(lockPath) || readFileSync(lockPath, "utf8") !== before) {
-  throw new Error("uncertain lock changed");
-}
-rmSync(agentDir, { recursive: true, force: true });
-process.stdout.write("preserved\\n");
-`;
-
-  const runs = ["unknown", "mismatched", "future"].map((scenario) => {
-    return runSetupConfigChildScenario({
-      source,
-      tempPrefix: `my-pi-setup-${scenario}-lock-`,
-      env: { SETUP_LOCK_SCENARIO: scenario },
-      failureLabel: `${scenario} owner check`,
-    });
-  });
-
-  await Promise.all(runs);
 });
 
 test("a stored value that had to be normalized is reported, not hidden", async () => {
@@ -1235,17 +1371,81 @@ test("legacy system fonts resolve to Codex without rewriting preferences on read
   }
 });
 
+test("older sidebar and font sizes keep the whole setup usable and migrate only on an explicit save", async () => {
+  for (const configVersion of [undefined, 1]) {
+    for (const [sidebar, expectedSidebar, font, expectedFont] of [
+      [260, 280, 14, 14],
+      [220, 264, 23, 22],
+      [520, 420, 24, 22],
+      [350, 350, 16, 16],
+    ] as const) {
+      const raw = JSON.stringify({
+        configVersion,
+        codeMode: { enabled: true },
+        ui: {
+          webTheme: "dark",
+          webSidebarWidth: sidebar,
+          webChatFontSize: font,
+          webChatWidth: 820,
+          webAuxiliaryWidth: 520,
+        },
+        future: { keep: true },
+      });
+      writeFileSync(SETUP_CONFIG_PATH, raw);
+      const read = inspectSetupConfig();
+      assert.equal(read.writable, true);
+      assert.equal(read.config.codeMode.enabled, true);
+      assert.equal(read.config.ui.webTheme, "dark");
+      assert.equal(read.config.ui.webSidebarWidth, expectedSidebar);
+      assert.equal(read.config.ui.webChatFontSize, expectedFont);
+      assert.equal(read.config.ui.webChatWidthAuto, true);
+      assert.equal(read.config.ui.webAuxiliaryWidthAuto, true);
+      assert.equal(readFileSync(SETUP_CONFIG_PATH, "utf8"), raw);
+
+      const receipt = await updateSetupConfig((config) => ({
+        ...config,
+        ui: { ...config.ui, webExpandThinking: true },
+      }));
+      assert.equal(
+        receipt.replaced.includes("ui.webSidebarWidth"),
+        sidebar !== expectedSidebar,
+      );
+      assert.equal(
+        receipt.replaced.includes("ui.webChatFontSize"),
+        font !== expectedFont,
+      );
+      const saved = JSON.parse(readFileSync(SETUP_CONFIG_PATH, "utf8"));
+      assert.equal(saved.ui.webSidebarWidth, expectedSidebar);
+      assert.equal(saved.ui.webChatFontSize, expectedFont);
+      assert.equal(saved.ui.webExpandThinking, true);
+      assert.equal(saved.codeMode.enabled, true);
+      assert.deepEqual(saved.future, { keep: true });
+    }
+  }
+  for (const ui of [
+    { webSidebarWidth: 219 },
+    { webSidebarWidth: 521 },
+    { webChatFontSize: 25 },
+    { webSidebarWidth: 250.5 },
+    { webSidebarWidth: 260, webChatWidthAuto: false },
+    { webChatFontSize: 24, webAuxiliaryWidthAuto: true },
+  ]) {
+    writeFileSync(SETUP_CONFIG_PATH, JSON.stringify({ ui }));
+    assert.equal(inspectSetupConfig().writable, false);
+  }
+});
+
 test("Web appearance fields accept canonical bounds and remain known on explicit saves", async () => {
   for (const configVersion of [undefined, 1]) {
     for (const ui of [
-      { webChatWidth: 820, webChatFontSize: 12, webExpandThinking: false },
+      { webChatWidth: 820, webChatFontSize: 10, webExpandThinking: false },
       { webChatWidth: 960, webChatFontSize: 16, webExpandThinking: true },
-      { webChatWidth: 2000, webChatFontSize: 24, webExpandThinking: true },
+      { webChatWidth: 2000, webChatFontSize: 22, webExpandThinking: true },
       { webFollowUpBehavior: "followUp" },
       { webFollowUpBehavior: "steer" },
-      { webSidebarWidth: 220, webAuxiliaryWidth: 360 },
+      { webSidebarWidth: 264, webAuxiliaryWidth: 300 },
       { webSidebarWidth: 340, webAuxiliaryWidth: 520 },
-      { webSidebarWidth: 520, webAuxiliaryWidth: 720 },
+      { webSidebarWidth: 420, webAuxiliaryWidth: 1200 },
       {
         webSidebarGrouping: "project",
         webChatsSort: "updated",
@@ -1299,9 +1499,9 @@ test("invalid Web appearance values are diagnosed and block both stored and cand
       { ...DEFAULT_WEB_APPEARANCE, unknown: true },
     ],
     webChatWidth: [819, 2001, 960.5, "960", null, true, {}, []],
-    webChatFontSize: [11, 25, 16.5, "16", null, false, {}, []],
-    webSidebarWidth: [219, 521, 320.5, "320", null, false],
-    webAuxiliaryWidth: [359, 721, 520.5, "520", null, false],
+    webChatFontSize: [9, 23, 16.5, "16", null, false, {}, []],
+    webSidebarWidth: [263, 421, 320.5, "320", null, false],
+    webAuxiliaryWidth: [299, 1201, 520.5, "520", null, false],
     webExpandThinking: [0, 1, "true", null, {}, []],
     webFollowUpBehavior: ["queue", "unknown", null, true, {}, []],
     webSidebarGrouping: ["connection", "unknown", false, null, {}, []],
@@ -1312,7 +1512,10 @@ test("invalid Web appearance values are diagnosed and block both stored and cand
     for (const value of values) {
       const ui = { [key]: value };
       for (const configVersion of [undefined, 1]) {
-        const raw = JSON.stringify({ configVersion, ui });
+        const raw = JSON.stringify({
+          configVersion,
+          ui: { webChatWidthAuto: true, ...ui },
+        });
         writeFileSync(SETUP_CONFIG_PATH, raw);
         const inspected = inspectSetupConfig();
         assert.equal(

@@ -128,7 +128,9 @@ test("previews a real screenshot through its authorized handle, fits it, and rep
     await page.screenshot({
       path: testInfo.outputPath("artifact-image-preview.png"),
     });
-    await page.getByRole("button", { name: /Close preview|关闭预览/u }).click();
+    await page
+      .getByRole("button", { name: "关闭 screenshot.png", exact: true })
+      .click();
     expect(
       await page.evaluate(async (url) => {
         try {
@@ -146,7 +148,9 @@ test("previews a real screenshot through its authorized handle, fits it, and rep
     expect(
       await page.evaluate(() => Reflect.get(window, "previewScriptExecuted")),
     ).toBeUndefined();
-    await page.getByRole("button", { name: /Close preview|关闭预览/u }).click();
+    await page
+      .getByRole("button", { name: "关闭 vector.svg", exact: true })
+      .click();
     await page.getByRole("button", { name: "Broken", exact: true }).click();
     await expect(
       page.locator(".artifact-panel").getByRole("alert"),

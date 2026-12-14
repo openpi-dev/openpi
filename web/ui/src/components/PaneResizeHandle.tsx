@@ -11,6 +11,8 @@ interface PaneResizeHandleProps {
   onCollapse?: () => void;
   onExpandPastMax?: () => void;
   onChange: (value: number) => void;
+  onReset?: () => void;
+  onCancelDrag?: () => void;
   onDraggingChange: (dragging: boolean) => void;
 }
 
@@ -28,6 +30,8 @@ export function PaneResizeHandle({
   onCollapse,
   onExpandPastMax,
   onChange,
+  onReset,
+  onCancelDrag,
   onDraggingChange,
 }: PaneResizeHandleProps) {
   const { t } = useTranslation();
@@ -47,6 +51,11 @@ export function PaneResizeHandle({
   };
 
   const update = (next: number) => onChange(clamp(next, min, max));
+  const reset = onReset ?? (() => update(defaultValue));
+  const cancel = (startValue: number) => {
+    if (onCancelDrag) onCancelDrag();
+    else update(startValue);
+  };
 
   return (
     <hr
@@ -63,7 +72,7 @@ export function PaneResizeHandle({
           event.preventDefault();
           event.stopPropagation();
           const current = drag.current;
-          if (current.started) update(current.startValue);
+          if (current.started) cancel(current.startValue);
           finishDrag(event.currentTarget, current.pointerId);
           return;
         }
@@ -82,15 +91,16 @@ export function PaneResizeHandle({
             next = max;
             break;
           case "Enter":
-            next = defaultValue;
-            break;
+            event.preventDefault();
+            reset();
+            return;
           default:
             return;
         }
         event.preventDefault();
         update(next);
       }}
-      onDoubleClick={() => update(defaultValue)}
+      onDoubleClick={reset}
       onPointerDown={(event) => {
         if (event.button !== 0 || drag.current) return;
         event.preventDefault();
@@ -132,7 +142,7 @@ export function PaneResizeHandle({
       onPointerUp={(event) => finishDrag(event.currentTarget, event.pointerId)}
       onPointerCancel={(event) => {
         if (drag.current?.pointerId !== event.pointerId) return;
-        if (drag.current.started) update(drag.current.startValue);
+        if (drag.current.started) cancel(drag.current.startValue);
         finishDrag(event.currentTarget, event.pointerId);
       }}
       onLostPointerCapture={() => {

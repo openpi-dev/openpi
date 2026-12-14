@@ -167,36 +167,51 @@ test("workspace files stay beside previews, support rich documents and remain us
       .getByRole("button", { name: /打开工具|Open tools/u, exact: true })
       .click();
     await page
-      .getByRole("menu", { name: /打开工具|Open tools/u })
-      .getByRole("menuitem", { name: /^(文件|Files)/u })
+      .getByRole("region", { name: /打开工具|Open tools/u })
+      .getByRole("button", { name: /^(工作区文件|Workspace files)/u })
       .click();
     await page.locator('[data-pane-resizer="right"]').press("End");
-    const tree = page.locator(".file-tree");
-    const open = async (name: string) => {
-      const toggle = page.getByRole("button", {
+    const active = page.locator(".workbar-tool-panel:not([hidden])");
+    const tree = active.locator(".file-tree");
+    const showTree = async () => {
+      const toggle = active.getByRole("button", {
         name: /显示文件树|Show file tree/u,
       });
       if (await toggle.isVisible()) await toggle.click();
-      await page
-        .getByRole("textbox", { name: /筛选文件|Filter files/u })
-        .fill(name);
+      await expect(tree).toBeVisible();
+    };
+    const open = async (name: string) => {
+      await showTree();
+      const filter = page.getByRole("textbox", {
+        name: /筛选文件|Filter files/u,
+      });
+      if (!(await filter.isVisible()))
+        await page
+          .getByRole("button", { name: /筛选文件|Filter files/u })
+          .click();
+      await filter.fill(name);
       await tree
         .locator("button[data-file-row]")
         .filter({ hasText: name })
         .click();
+      await expect(
+        page
+          .locator(".workbar-tab[data-active]")
+          .getByRole("button", { name: name.split("/").at(-1), exact: true }),
+      ).toBeVisible();
     };
     await open("README.md");
-    await expect(page.locator(".artifact-panel-embedded h1")).toHaveText(
+    await expect(active.locator(".artifact-panel-embedded h1")).toHaveText(
       "OpenPI 文件工作区",
     );
-    await expect(page.locator(".file-diagram > img")).toBeVisible();
+    await expect(active.locator(".file-diagram > img")).toBeVisible();
     expect(
       decodeURIComponent(
-        (await page.locator(".file-diagram > img").getAttribute("src")) ?? "",
+        (await active.locator(".file-diagram > img").getAttribute("src")) ?? "",
       ),
     ).toContain("文件树");
-    await expect(tree).toBeVisible();
-    const bounds = await page.locator(".files-workspace").evaluate((node) => {
+    await showTree();
+    const bounds = await active.locator(".files-workspace").evaluate((node) => {
       const preview = node
         .querySelector(".artifact-panel-body")!
         .getBoundingClientRect();
@@ -248,10 +263,10 @@ test("workspace files stay beside previews, support rich documents and remain us
       .getByRole("button", { name: /章节目录|Document outline/u })
       .click();
     await page.keyboard.press("Escape");
-    await expect(page.locator(".artifact-panel-embedded h1")).toHaveText(
+    await expect(active.locator(".artifact-panel-embedded h1")).toHaveText(
       "OpenPI 文件工作区",
     );
-    await page.locator(".artifact-panel-body").evaluate((node) => {
+    await active.locator(".artifact-panel-body").evaluate((node) => {
       node.scrollTop = 0;
     });
     await page
@@ -260,12 +275,12 @@ test("workspace files stay beside previews, support rich documents and remain us
     await expect(page.locator(".file-diagram-dialog")).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(page.locator(".workbar-panel")).toBeVisible();
-    await expect(page.locator(".artifact-panel-embedded h1")).toHaveText(
+    await expect(active.locator(".artifact-panel-embedded h1")).toHaveText(
       "OpenPI 文件工作区",
     );
     await open("preview.html");
     await expect(
-      page
+      active
         .frameLocator(".file-preview-frame")
         .getByRole("heading", { name: "HTML sandbox preview" }),
     ).toBeVisible();
@@ -288,7 +303,7 @@ test("workspace files stay beside previews, support rich documents and remain us
     );
     await page.getByRole("button", { name: /^(预览|Preview)$/u }).click();
     await expect(
-      page
+      active
         .frameLocator(".file-preview-frame")
         .getByRole("heading", { name: "Edited HTML preview" }),
     ).toBeVisible();
@@ -310,7 +325,7 @@ test("workspace files stay beside previews, support rich documents and remain us
       .poll(() => readFile(join(cwd, "preview.html"), "utf8"))
       .toBe(htmlDraft);
     await expect(
-      page
+      active
         .frameLocator(".file-preview-frame")
         .getByRole("heading", { name: "Edited HTML preview" }),
     ).toBeVisible();
@@ -318,10 +333,10 @@ test("workspace files stay beside previews, support rich documents and remain us
       path: testInfo.outputPath("files-html-preview.png"),
     });
     await open("data.csv");
-    await expect(page.locator(".file-table")).toContainText("OpenPI, files");
-    await expect(page.locator(".file-table")).toContainText("line 1\nline 2");
+    await expect(active.locator(".file-table")).toContainText("OpenPI, files");
+    await expect(active.locator(".file-table")).toContainText("line 1\nline 2");
     await open("index.ts");
-    await expect(page.locator(".file-code .hljs-keyword").first()).toHaveText(
+    await expect(active.locator(".file-code .hljs-keyword").first()).toHaveText(
       "export",
     );
     await page.getByRole("button", { name: /^(编辑|Edit)$/u }).click();
@@ -359,14 +374,14 @@ test("workspace files stay beside previews, support rich documents and remain us
       .locator(".artifact-header-actions")
       .getByRole("button", { name: /刷新文件|Refresh file/u })
       .click();
-    await expect(page.locator(".file-conflict")).toBeVisible();
+    await expect(active.locator(".file-conflict")).toBeVisible();
     await expect(editor).toHaveValue(
       'export const workspace = "Preserved draft";\n',
     );
     await page
       .getByText(/查看当前磁盘版本|Inspect current disk version/u)
       .click();
-    await expect(page.locator(".file-conflict pre")).toContainText(
+    await expect(active.locator(".file-conflict pre")).toContainText(
       "External change",
     );
     await page.getByRole("button", { name: /已核对|Reviewed/u }).click();
@@ -378,7 +393,7 @@ test("workspace files stay beside previews, support rich documents and remain us
       .poll(() => readFile(join(cwd, "src", "index.ts"), "utf8"))
       .toContain("External change plus draft");
     await open("document.pdf");
-    await expect(page.locator(".file-pdf canvas")).toBeVisible();
+    await expect(active.locator(".file-pdf canvas")).toBeVisible();
     await expect
       .poll(() =>
         page
@@ -395,17 +410,17 @@ test("workspace files stay beside previews, support rich documents and remain us
     await expect
       .poll(
         async () =>
-          (await page.locator(".file-pdf canvas").boundingBox())?.width ?? 0,
+          (await active.locator(".file-pdf canvas").boundingBox())?.width ?? 0,
       )
       .toBeGreaterThan(originalWidth);
     await page
       .getByRole("button", { name: /下一页|Next page/u, exact: true })
       .click();
-    await expect(page.locator(".file-pdf .file-preview-toolbar")).toContainText(
-      "2 / 2",
-    );
+    await expect(
+      active.locator(".file-pdf .file-preview-toolbar"),
+    ).toContainText("2 / 2");
     await open("images.md");
-    await expect(page.locator(".file-inline-image")).toHaveCount(6);
+    await expect(active.locator(".file-inline-image")).toHaveCount(6);
     await expect
       .poll(() =>
         page
@@ -418,18 +433,18 @@ test("workspace files stay beside previews, support rich documents and remain us
       )
       .toBe(true);
     await open("workbook.xlsx");
-    await expect(page.locator(".file-table")).toContainText("42");
+    await expect(active.locator(".file-table")).toContainText("42");
     await page.getByRole("button", { name: "Details", exact: true }).click();
-    await expect(page.locator(".file-table")).toContainText("Second sheet");
+    await expect(active.locator(".file-table")).toContainText("Second sheet");
     await open("document.docx");
     await expect(
-      page
+      active
         .frameLocator(".file-preview-frame")
         .getByText("OpenPI Word document"),
     ).toBeVisible();
     await open("slides.pptx");
     await expect(
-      page
+      active
         .frameLocator(".file-preview-frame")
         .getByText("OpenPI slide preview"),
     ).toBeVisible();
@@ -439,6 +454,7 @@ test("workspace files stay beside previews, support rich documents and remain us
       .click();
     await expect(page.locator(".file-code")).toContainText("End of file");
     await open("README.md");
+    await showTree();
     const accessibility = await new AxeBuilder({ page })
       .include(".files-workspace")
       .analyze();
@@ -456,32 +472,26 @@ test("workspace files stay beside previews, support rich documents and remain us
     for (const width of [720, 560, 456, 390, 320]) {
       await page.setViewportSize({ width, height: 844 });
       await open("README.md");
-      await expect(tree).toBeVisible();
-      await expect(page.locator(".file-markdown h1")).toBeVisible();
-      const layout = await page.locator(".files-workspace").evaluate((node) => {
-        const body = node.querySelector<HTMLElement>(".artifact-panel-body")!;
-        const preview = body.getBoundingClientRect();
-        const files = node
-          .querySelector(".file-explorer")!
-          .getBoundingClientRect();
-        const header = node
-          .querySelector(".artifact-panel > header")!
-          .getBoundingClientRect();
-        return {
-          separated: preview.right <= files.left + 1,
-          wrapped: body.scrollWidth <= body.clientWidth,
-          aligned:
-            Math.abs(preview.top - files.top) <= 1 &&
-            header.bottom <= preview.top + 1,
-          overflow: node.scrollWidth > node.clientWidth,
-        };
+      const hide = active.getByRole("button", {
+        name: /收起文件树|Hide file tree/u,
       });
-      expect(layout).toEqual({
-        separated: true,
-        wrapped: true,
-        aligned: true,
-        overflow: false,
-      });
+      if (await hide.isVisible()) await hide.click();
+      await expect(tree).toBeHidden();
+      await expect(active.locator(".file-markdown h1")).toBeVisible();
+      const layout = await active
+        .locator(".files-workspace")
+        .evaluate((node) => {
+          const body = node.querySelector<HTMLElement>(".artifact-panel-body")!;
+          return {
+            mode: node.getAttribute("data-navigator-mode"),
+            wrapped: body.scrollWidth <= body.clientWidth,
+            overflow: node.scrollWidth > node.clientWidth,
+          };
+        });
+      expect(layout).toEqual({ mode: "fill", wrapped: true, overflow: false });
+      await showTree();
+      await expect(active.locator(".file-explorer")).toBeInViewport();
+      await expect(active.locator(".artifact-panel-body")).toBeHidden();
       await page.screenshot({
         path: testInfo.outputPath(`files-${width}.png`),
       });

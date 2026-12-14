@@ -68,10 +68,15 @@ import {
   subagentTitle,
 } from "../subagents/recorded-subagents.ts";
 import { SubagentTaskRow } from "../subagents/SubagentTaskRow.tsx";
+import { AskQuestionCard } from "./AskQuestionCard.tsx";
 import { CompactionStatus } from "./CompactionStatus.tsx";
 import { type CodemodeChild, codemodeChildren } from "./codemode-tools.ts";
 import { FullMessageText } from "./FullMessageText.tsx";
-import { PlanCard, planPresentation } from "./PlanCard.tsx";
+import {
+  type OpenPlanPreview,
+  PlanCard,
+  planPresentation,
+} from "./PlanCard.tsx";
 import {
   type ReadingPosition,
   rememberSessionReading,
@@ -79,7 +84,11 @@ import {
   sessionReadingScope,
 } from "./session-reading-state.ts";
 import { ToolEvidence } from "./ToolEvidence.tsx";
-import { type OpenTurnReview, TurnChangesCard } from "./TurnChangesCard.tsx";
+import {
+  type OpenArtifactTab,
+  type OpenTurnReview,
+  TurnChangesCard,
+} from "./TurnChangesCard.tsx";
 import { RunningTurnElapsed, SettledTurnElapsed } from "./TurnElapsed.tsx";
 import { TurnNavigation, type TurnNavigationItem } from "./TurnNavigation.tsx";
 import {
@@ -138,6 +147,8 @@ interface TranscriptProps {
   resultExposureEnabled?: boolean;
   onInspectSubagent?: (id: string, kind?: "workflows") => void;
   onReviewTurn?: OpenTurnReview;
+  onOpenPlanPreview?: OpenPlanPreview;
+  onOpenArtifactTab?: OpenArtifactTab;
   onHistoryAnchorChange?: (anchor: WebHistoryAnchor | null) => void;
   onRefreshHistory?: () => Promise<boolean>;
   onNavigateToMessage?: (
@@ -540,21 +551,36 @@ function toolSummary(name: string, args: Record<string, unknown>) {
   );
 }
 
-function thinkingPreview(body: string) {
-  const line = body
-    .split("\n")
-    .map((value) => value.trim())
-    .find(Boolean);
-  if (!line) return "";
-  return compactSummary(
-    line
-      .replace(/^#{1,6}\s+/u, "")
-      .replace(/^>\s*/u, "")
-      .replace(/[*_~`]+/gu, "")
-      .replace(/\[([^\]]+)\]\([^)]*\)/gu, "$1")
-      .trim(),
-    600,
-  );
+function cleanThinkingParagraph(paragraph: string) {
+  const cleaned = paragraph
+    .split(/\r?\n/u)
+    .map((line) =>
+      line
+        .trim()
+        .replace(/^#{1,6}\s+/u, "")
+        .replace(/^>\s*/u, "")
+        .replace(/[*_~`]+/gu, "")
+        .replace(/\[([^\]]+)\]\([^)]*\)/gu, "$1")
+        .trim(),
+    )
+    .filter(Boolean)
+    .join(" ");
+  return compactSummary(cleaned, 600);
+}
+
+function thinkingPreview(body: string, active = false) {
+  const paragraphs = body
+    .split(/\r?\n\s*\r?\n/u)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (paragraphs.length === 0) return "";
+  const trailingBlank = /\r?\n\s*\r?\n\s*$/u.test(body);
+  // While streaming, prefer the most recently completed paragraph before an unfinished trailing one.
+  const candidate =
+    active && !trailingBlank && paragraphs.length > 1
+      ? paragraphs[paragraphs.length - 2]!
+      : paragraphs[paragraphs.length - 1]!;
+  return cleanThinkingParagraph(candidate);
 }
 
 function EvidenceDetails({
@@ -1027,7 +1053,7 @@ function ThinkingEvidence({
   const [fullText, setFullText] = useState<string>();
   useEffect(() => setExpanded(defaultOpen), [defaultOpen]);
   const settled = duration !== undefined ? formatElapsedMs(0, duration) : "";
-  const preview = thinkingPreview(body);
+  const preview = thinkingPreview(body, active);
   const name = [
     status === "unknown"
       ? t("toolState_unknown")
@@ -1047,14 +1073,19 @@ function ThinkingEvidence({
       onToggle={(event) => setExpanded(event.currentTarget.open)}
     >
       <summary
-        aria-label={[name, preview].filter(Boolean).join(" · ")}
-        title={preview}
+        aria-label={[name, !expanded ? preview : ""]
+          .filter(Boolean)
+          .join(" · ")}
+        title={!expanded ? preview || name : name}
       >
         <span className="tool-icon" aria-hidden="true">
           <Lightbulb />
         </span>
         <span className="details-title">
-          <span className="tool-summary">{preview || name}</span>
+          <span className="tool-action">{name}</span>
+          {!expanded && preview && (
+            <span className="tool-summary">{preview}</span>
+          )}
         </span>
         <ChevronRight className="tool-disclosure" aria-hidden="true" />
       </summary>
@@ -1071,7 +1102,7 @@ function ThinkingEvidence({
             />
           ) : (
             <>
-              <Markdown>{body}</Markdown>
+              <Markdown streaming={active}>{body}</Markdown>
               {truncated && (
                 <p className="evidence-warning">{t("thinkingPreviewOnly")}</p>
               )}
@@ -1757,10 +1788,8 @@ function TurnRun({
   const blocks: Array<{ foldable: boolean; rows: RenderRow[] }> = [];
   for (const row of rows) {
     if (row.content === null) continue;
-    const final = timing?.resultEntryId
-      ? row.responseEntryId === timing.resultEntryId && row.final !== false
-      : !active && row.final;
-    const foldable = row.kind !== "prompt" && !final;
+    // Fold only thinking + tool call process rows; never fold visible assistant text replies.
+    const foldable = row.kind === "process";
     const previous = blocks.at(-1);
     if (foldable && previous?.foldable) previous.rows.push(row);
     else blocks.push({ foldable, rows: [row] });
@@ -1847,6 +1876,7 @@ function ConversationTurn({
   session,
   timedTurn,
   onReviewTurn,
+  onOpenArtifactTab,
 }: {
   id: number;
   rows: RenderRow[];
@@ -1856,6 +1886,7 @@ function ConversationTurn({
   session?: WebSessionProjection;
   timedTurn?: ActiveTurn;
   onReviewTurn?: OpenTurnReview;
+  onOpenArtifactTab?: OpenArtifactTab;
 }) {
   const { t } = useTranslation();
   const lastOutcome = [...rows]
@@ -1980,7 +2011,9 @@ function ConversationTurn({
         <TurnChangesCard
           key={`${session.id}:${session.path}:${changes.promptEntryId}`}
           changes={changes}
+          sessionPath={session.path}
           onReview={onReviewTurn}
+          onOpenArtifactTab={onOpenArtifactTab}
         />
       )}
     </section>
@@ -2066,6 +2099,7 @@ function renderTurns(
   onReviewTurn?: OpenTurnReview,
   observed = true,
   executionRunning = running,
+  onOpenArtifactTab?: OpenArtifactTab,
 ) {
   const { turns, activeTurn } = groupConversationTurns(
     rows,
@@ -2101,6 +2135,7 @@ function renderTurns(
           : undefined
       }
       onReviewTurn={onReviewTurn}
+      onOpenArtifactTab={onOpenArtifactTab}
       key={`turn-group-${turn.rows[0]?.key}`}
     />
   ));
@@ -2580,6 +2615,10 @@ export function Transcript(props: TranscriptProps) {
     const attemptContents = new Map<string, RenderRow[]>();
     let retryRowKey: string | undefined;
     const results = new Map<string, DisplayEntry>();
+    const toolCallsById = new Map<
+      string,
+      Extract<WebMessagePart, { type: "toolCall" }>
+    >();
     const pairedToolIds = new Set<string>();
     // The native execution snapshot reconstructs pending top-level calls.
     // Only the exact active controller owns Host-observed nested result bodies;
@@ -2604,12 +2643,11 @@ export function Transcript(props: TranscriptProps) {
       if (message.role === "toolResult" && message.toolCallId)
         results.set(message.toolCallId, entry);
       message.parts?.forEach((part) => {
-        if (
-          part.type === "toolCall" &&
-          part.id &&
-          !["ask_user", "human_handoff"].includes(part.name)
-        )
-          pairedToolIds.add(part.id);
+        if (part.type === "toolCall" && part.id) {
+          toolCallsById.set(part.id, part);
+          if (!["ask_user", "human_handoff"].includes(part.name))
+            pairedToolIds.add(part.id);
+        }
       });
     });
     const turnItems: TurnNavigationItem[] = [];
@@ -2671,7 +2709,7 @@ export function Transcript(props: TranscriptProps) {
           {
             key: entry.key,
             turn,
-            kind: "custom",
+            kind: "process",
             content: <CompactionStatus compaction={{ state: "completed" }} />,
           },
         ];
@@ -2775,6 +2813,7 @@ export function Transcript(props: TranscriptProps) {
               <article
                 className="message-row user"
                 id={`turn-${turn}`}
+                data-latest={index === lastUserIndex ? "true" : undefined}
                 data-history-entry={entry.entryId ?? entry.key}
                 data-history-highlighted={
                   (highlightedEntry && entry.entryId === highlightedEntry) ||
@@ -3105,7 +3144,7 @@ export function Transcript(props: TranscriptProps) {
               turn,
               kind: "process",
               processType: "thinking",
-              processPreview: thinkingPreview(part.text),
+              processPreview: thinkingPreview(part.text, status === "running"),
               processStatus: status,
               content: (
                 <article
@@ -3255,6 +3294,7 @@ export function Transcript(props: TranscriptProps) {
                     sessionPath={selectedPath}
                     entryId={persistedResultEntry?.entryId}
                     onReference={active ? props.onReferencePlan : undefined}
+                    onOpenPlanPreview={props.onOpenPlanPreview}
                   />
                 ) : isEvidenceTool(part.name) &&
                   (!child?.outputMissing || result?.outputUnavailable) ? (
@@ -3266,6 +3306,7 @@ export function Transcript(props: TranscriptProps) {
                     observed={props.activityObserved}
                     cwd={selectedCwd}
                     defaultOpen={defaultOpen}
+                    onOpenArtifactTab={props.onOpenArtifactTab}
                   >
                     {rawEvidence}
                   </ToolEvidence>
@@ -3522,6 +3563,7 @@ export function Transcript(props: TranscriptProps) {
                       sessionPath={selectedPath}
                       entryId={entry.entryId}
                       onReference={active ? props.onReferencePlan : undefined}
+                      onOpenPlanPreview={props.onOpenPlanPreview}
                     />
                   </div>
                 </article>
@@ -3550,7 +3592,17 @@ export function Transcript(props: TranscriptProps) {
         const { Icon } = toolActivity(toolName);
         const icon = <Icon key={`${entry.key}-icon`} />;
         const content =
-          family === "subagent" && !message.forkSnapshotToolResult ? (
+          toolName === "ask_user" ? (
+            <AskQuestionCard
+              key={`${entry.key}-ask`}
+              call={
+                message.toolCallId
+                  ? toolCallsById.get(message.toolCallId)
+                  : undefined
+              }
+              result={message}
+            />
+          ) : family === "subagent" && !message.forkSnapshotToolResult ? (
             familyCard(
               {
                 type: "toolCall",
@@ -3719,6 +3771,8 @@ export function Transcript(props: TranscriptProps) {
     props.forkPending,
     props.onInspectSubagent,
     props.onReferencePlan,
+    props.onOpenPlanPreview,
+    props.onOpenArtifactTab,
     props.snapshot.runtime.capabilities.subagents,
     props.snapshot.runtime.capabilities.workflows?.items,
     props.snapshot.preferences.expandThinking,
@@ -4296,6 +4350,7 @@ export function Transcript(props: TranscriptProps) {
             props.activityObserved !== false,
             // Compaction hides activity animation, but does not finish a turn.
             running && (!historyPaused || Boolean(visibleTimedTurn)),
+            props.onOpenArtifactTab,
           )}
           {running &&
             props.activityObserved !== false &&

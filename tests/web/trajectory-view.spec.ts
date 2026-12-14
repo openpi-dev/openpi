@@ -116,41 +116,47 @@ function evidenceSnapshot() {
   return value;
 }
 
-it("retains the selected record while saved history grows and resets on Session remount", () => {
-  const rendered = render(view(60));
-  const first =
-    rendered.container.querySelector<HTMLButtonElement>(".trajectory-record");
-  expect(first).toBeTruthy();
-  fireEvent.click(first!);
-  expect(
-    rendered.container.querySelector(".trajectory-inspector")?.textContent,
-  ).toContain("Prompt 10");
-  rendered.rerender(view(100));
-  expect(
-    rendered.container.querySelectorAll(".trajectory-record"),
-  ).toHaveLength(50);
-  expect(
-    rendered.container.querySelector(".trajectory-inspector")?.textContent,
-  ).toContain("Prompt 10");
-  fireEvent.click(
-    screen.getByRole("button", { name: i18n.t("trajectoryLatestRecords") }),
+function selectRow(key: string) {
+  const row = document.querySelector<HTMLTableRowElement>(
+    `tr[data-record-key="${key}"]`,
   );
-  expect(
-    rendered.container.querySelector(".trajectory-inspector")?.textContent,
-  ).toContain("Prompt 99");
-  expect(
-    rendered.container.querySelectorAll(".trajectory-record"),
-  ).toHaveLength(50);
+  expect(row, key).toBeTruthy();
+  fireEvent.click(row!);
+  expect(row!.getAttribute("aria-selected")).toBe("true");
+}
+
+it("retains selection through virtualization and switches to a closed inspector on Session remount", () => {
+  const rendered = render(view(60));
+  const inspector = () =>
+    rendered.container.querySelector(".trajectory-inspector");
+  expect(inspector()).toBeNull();
+  selectRow("u10");
+  expect(inspector()?.textContent).toContain("Prompt 10");
+  rendered.rerender(view(400));
+  const table = rendered.container.querySelector("table")!;
+  expect(table.dataset.virtualized).toBe("true");
+  expect(table.dataset.totalRows).toBe("400");
+  expect(table.querySelectorAll("tr[data-record-key]").length).toBeLessThan(
+    100,
+  );
+  expect(inspector()?.textContent).toContain("Prompt 10");
+  const ledger = rendered.container.querySelector(".trajectory-ledger")!;
+  fireEvent.scroll(ledger, { target: { scrollTop: 399 * 30 } });
+  expect(table.querySelector('tr[data-record-key="u10"]')).toBeNull();
+  expect(inspector()?.textContent).toContain("Prompt 10");
+  selectRow("u399");
+  expect(inspector()?.textContent).toContain("Prompt 399");
   rendered.rerender(view(5, "different-session"));
-  expect(
-    rendered.container.querySelector(".trajectory-inspector")?.textContent,
-  ).toContain("Prompt 4");
+  expect(inspector()).toBeNull();
   expect(screen.queryByText("Prompt 10")).toBeNull();
+  selectRow("u4");
+  expect(inspector()?.textContent).toContain("Prompt 4");
 });
 
 it("inspects exact arguments and results in independent tabs and keeps the chosen tab on append", () => {
   const value = evidenceSnapshot();
   const rendered = render(evidenceView(value));
+  selectRow("a:call:1");
   const inspector = rendered.container.querySelector(".trajectory-inspector")!;
   expect(inspector.textContent).toContain("pwd");
   expect(inspector.textContent).toContain("unique-result-from-workspace");
@@ -176,13 +182,6 @@ it("inspects exact arguments and results in independent tabs and keeps the chose
       ],
     },
   };
-  const call = rendered.container.querySelector<HTMLButtonElement>(
-    ".trajectory-record.call",
-  )!;
-  fireEvent.click(call);
-  fireEvent.click(
-    screen.getByRole("tab", { name: i18n.t("trajectoryResultTab") }),
-  );
   rendered.rerender(evidenceView(appended));
   expect(
     screen
@@ -201,18 +200,25 @@ it("inspects exact arguments and results in independent tabs and keeps the chose
   );
 });
 
-it("folds consecutive metadata in place, localizes its title, and retains the native type for inspection", () => {
+it("folds consecutive metadata with its turn, localizes its title and retains the native type for inspection", () => {
   const rendered = render(evidenceView(evidenceSnapshot()));
-  const fold = rendered.container.querySelector<HTMLDetailsElement>(
-    ".trajectory-event-group details",
-  )!;
-  expect(fold.open).toBe(false);
-  expect(fold.textContent).toContain(i18n.t("trajectoryEvent_model_change"));
-  fireEvent.click(fold.querySelector("summary")!);
-  fireEvent.click(
-    screen.getByText(i18n.t("trajectoryEvent_model_change"), { exact: true }),
+  const model = () =>
+    rendered.container.querySelector('tr[data-record-key="change1"]');
+  expect(model()?.textContent).toContain(
+    i18n.t("trajectoryEvent_model_change"),
   );
-  expect(fold.open).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Collapse all turns" }));
+  expect(model()).toBeNull();
+  expect(
+    rendered.container.querySelector('tr[data-record-key="change2"]'),
+  ).toBeNull();
+  fireEvent.click(
+    rendered.container.querySelector("tr[data-collapsed-summary]")!,
+  );
+  expect(
+    rendered.container.querySelector('tr[data-record-key="change2"]'),
+  ).toBeTruthy();
+  selectRow("change1");
   expect(
     rendered.container.querySelector(".trajectory-inspector h2")?.textContent,
   ).toBe(i18n.t("trajectoryEvent_model_change"));
@@ -232,26 +238,37 @@ it("searches native results and reasoning as well as names, clears without losin
   });
   fireEvent.change(search, { target: { value: "unique-result" } });
   expect(
-    rendered.container.querySelectorAll(".trajectory-record"),
+    rendered.container.querySelectorAll("tr[data-record-key]"),
   ).toHaveLength(1);
+  selectRow("a:call:1");
   expect(screen.getByRole("tabpanel").textContent).toContain("pwd");
   fireEvent.change(search, { target: { value: "Inspect the existing" } });
   expect(
-    rendered.container.querySelectorAll(".trajectory-record"),
+    rendered.container.querySelectorAll("tr[data-record-key]"),
   ).toHaveLength(1);
+  expect(screen.getByRole("tabpanel").textContent).toContain("pwd");
+  selectRow("a");
   expect(
     rendered.container.querySelector(".trajectory-inspector")?.textContent,
   ).toContain("Inspect the existing files.");
   expect(
-    rendered.container.querySelector(".trajectory-group-heading")?.textContent,
-  ).toContain("Check the project");
+    rendered.container.querySelector(".trajectory-turn-label-full")
+      ?.textContent,
+  ).toContain("Turn 1");
   fireEvent.change(search, { target: { value: "not-in-the-session" } });
-  expect(screen.queryByRole("tabpanel")).toBeNull();
+  expect(screen.getByRole("tabpanel").textContent).toContain(
+    "Inspect the existing files.",
+  );
   expect(screen.getByText(i18n.t("trajectoryNoMatches"))).toBeTruthy();
   fireEvent.change(search, { target: { value: "" } });
   expect(
-    rendered.container.querySelectorAll(".trajectory-record"),
+    rendered.container.querySelectorAll("tr[data-record-key]"),
   ).toHaveLength(5);
+  expect(
+    rendered.container
+      .querySelector('tr[aria-selected="true"]')
+      ?.getAttribute("data-record-key"),
+  ).toBe("a");
 });
 
 it("keeps a missing receipt uncertain even while the Session is active", () => {
@@ -260,6 +277,7 @@ it("keeps a missing receipt uncertain even while the Session is active", () => {
     (entry) => entry.id !== "r",
   );
   render(evidenceView(value, true));
+  selectRow("a:call:1");
   expect(screen.getByRole("tabpanel").textContent).toContain(
     i18n.t("trajectoryMissingResult"),
   );
@@ -304,23 +322,19 @@ it("search preserves native prompt boundaries and also finds arguments outside t
     name: i18n.t("trajectorySearch"),
   });
   fireEvent.change(search, { target: { value: "pwd" } });
-  expect(rendered.container.querySelectorAll(".trajectory-group")).toHaveLength(
-    2,
-  );
-  const headings = rendered.container.querySelectorAll<HTMLButtonElement>(
-    ".trajectory-group-heading",
-  );
-  fireEvent.click(headings[0]!);
-  fireEvent.click(headings[1]!);
-  expect(headings[0]!.textContent).toContain("Check the project");
-  expect(headings[1]!.textContent).toContain("A separate question");
+  const headings = () =>
+    Array.from(
+      rendered.container.querySelectorAll(".trajectory-turn-label-full"),
+      (label) => label.textContent,
+    );
+  expect(headings()).toEqual(["Turn 1", "Turn 2"]);
+  selectRow("a:call:1");
   fireEvent.change(search, { target: { value: "unique-cwd-argument" } });
-  expect(rendered.container.querySelectorAll(".trajectory-group")).toHaveLength(
-    1,
-  );
+  expect(headings()).toEqual(["Turn 2"]);
   expect(
-    rendered.container.querySelector(".trajectory-group-heading")?.textContent,
-  ).toContain("A separate question");
+    rendered.container.querySelectorAll("tr[data-record-key]"),
+  ).toHaveLength(1);
+  selectRow("a2:call:0");
   expect(screen.getByRole("tabpanel").textContent).toContain(
     "unique-cwd-argument",
   );

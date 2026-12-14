@@ -2,10 +2,10 @@ import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
 } from "@astryxdesign/core/DropdownMenu";
-import { REASONING_LEVELS } from "../../../../../extensions/shared/reasoning-levels.ts";
 import { Check, ChevronRight, Plus, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { REASONING_LEVELS } from "../../../../../extensions/shared/reasoning-levels.ts";
 import type { WebModelSummary } from "../../../../protocol/types.ts";
 import type {
   WebModelConfiguration,
@@ -13,9 +13,9 @@ import type {
   WebProviderAuthSummary,
 } from "../../../../runtime/types.ts";
 import { WebApiError, WebClient } from "../../protocol/client.ts";
-import { ProviderModelPicker } from "./ProviderModelPicker.tsx";
-import { ProviderAccountLogin } from "./ProviderAccountLogin.tsx";
 import { formatModelCapacity, parseModelCapacity } from "./model-capacity.ts";
+import { ProviderAccountLogin } from "./ProviderAccountLogin.tsx";
+import { ProviderModelPicker } from "./ProviderModelPicker.tsx";
 import { SettingsSelect } from "./SettingsSelect.tsx";
 
 export function ProviderConfigurationCard({
@@ -334,289 +334,315 @@ export function ProviderConfigurationCard({
             })}
           </p>
         )}
-        {draft.models.map((model, index) => (
-          <div className="models-entry" key={model.rowKey}>
-            {currentModel?.provider === draft.provider &&
-              currentModel.id === model.id && (
-                <p className="models-current-label">{t("currentModel")}</p>
-              )}
-            <div className="models-entry-row">
-              <input
-                aria-label={t("providerModelId", { number: index + 1 })}
-                placeholder={t("modelConfig_id")}
-                value={model.id}
-                maxLength={256}
-                required
-                disabled={
-                  profileDisabled ||
-                  (currentModel?.provider === draft.provider &&
-                    currentModel.id === model.id)
-                }
-                onChange={(event) =>
-                  updateModel(index, { id: event.target.value })
-                }
-              />
-              <input
-                aria-label={t("providerModelName", { number: index + 1 })}
-                placeholder={t("modelConfig_name")}
-                value={model.name}
-                maxLength={256}
-                disabled={profileDisabled}
-                onChange={(event) =>
-                  updateModel(index, { name: event.target.value })
-                }
-              />
-              <button
-                type="button"
-                className="models-icon"
-                aria-label={t("providerModelDetails", {
-                  model: model.name || model.id || index + 1,
-                })}
-                aria-expanded={expanded.has(model.rowKey)}
-                title={t("providerModelOptions")}
-                onClick={() =>
-                  setExpanded((previous) => {
-                    const next = new Set(previous);
-                    if (!next.delete(model.rowKey)) next.add(model.rowKey);
-                    return next;
-                  })
-                }
-              >
-                <ChevronRight />
-              </button>
-              <button
-                type="button"
-                className="models-icon danger"
-                aria-label={t("providerRemoveModel", {
-                  model: model.name || model.id || index + 1,
-                })}
-                disabled={
-                  profileDisabled ||
-                  (currentModel?.provider === draft.provider &&
-                    currentModel.id === model.id)
-                }
-                title={
-                  currentModel?.provider === draft.provider &&
-                  currentModel.id === model.id
-                    ? t("providerCurrentRemoval")
-                    : t("providerRemoveModel", {
-                        model: model.name || model.id || index + 1,
-                      })
-                }
-                onClick={() => {
-                  update({
-                    models: draft.models.filter((_, at) => at !== index),
-                  });
-                  setExpanded(
-                    (previous) =>
-                      new Set(
-                        [...previous].filter((key) => key !== model.rowKey),
-                      ),
-                  );
-                  setCapacityText((previous) =>
-                    Object.fromEntries(
-                      Object.entries(previous).filter(
-                        ([key]) => key !== model.rowKey,
-                      ),
-                    ),
-                  );
-                }}
-              >
-                <Trash2 />
-              </button>
-            </div>
-            {expanded.has(model.rowKey) && (
-              <div className="models-entry-details">
-                {(["contextWindow", "maxTokens"] as const).map((key) => (
-                  <label key={key} className="models-field models-capacity">
-                    {t(`modelConfig_${key}`)}
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      autoComplete="off"
-                      spellCheck={false}
-                      aria-label={t("providerCapacityLabel", {
-                        field: t(`modelConfig_${key}`),
-                        number: index + 1,
-                      })}
-                      aria-invalid={
-                        model[key] !== undefined && !Number.isFinite(model[key])
-                      }
-                      placeholder={key === "contextWindow" ? "256K" : "32K"}
-                      value={
-                        capacityText[model.rowKey]?.[key] ??
-                        formatModelCapacity(model[key])
-                      }
-                      disabled={profileDisabled}
-                      onChange={(event) => {
-                        const text = event.target.value;
-                        setCapacityText((previous) => ({
-                          ...previous,
-                          [model.rowKey]: {
-                            ...previous[model.rowKey],
-                            [key]: text,
-                          },
-                        }));
-                        updateModel(index, {
-                          [key]: parseModelCapacity(text),
-                        });
-                      }}
-                    />
-                  </label>
-                ))}
-                <fieldset
-                  className="models-input-types"
-                  aria-label={t("providerCapacityLabel", {
-                    field: t("providerInputTypes"),
-                    number: index + 1,
+        {draft.models.map((model, index) => {
+          const trimmedId = model.id.trim();
+          const duplicateId =
+            trimmedId.length > 0 &&
+            draft.models.some(
+              (other) =>
+                other.rowKey !== model.rowKey && other.id.trim() === trimmedId,
+            );
+          const invalidCapacity = [model.contextWindow, model.maxTokens].some(
+            (value) => value !== undefined && !Number.isFinite(value),
+          );
+          const isCollapsedInvalid =
+            !expanded.has(model.rowKey) && (duplicateId || invalidCapacity);
+          return (
+            <div
+              className="models-entry"
+              key={model.rowKey}
+              data-invalid={duplicateId || invalidCapacity ? "true" : undefined}
+              data-collapsed-invalid={isCollapsedInvalid ? "true" : undefined}
+            >
+              {currentModel?.provider === draft.provider &&
+                currentModel.id === model.id && (
+                  <p className="models-current-label">{t("currentModel")}</p>
+                )}
+              <div className="models-entry-row">
+                <input
+                  aria-label={t("providerModelId", { number: index + 1 })}
+                  aria-invalid={duplicateId || undefined}
+                  placeholder={t("modelConfig_id")}
+                  value={model.id}
+                  maxLength={256}
+                  required
+                  disabled={
+                    profileDisabled ||
+                    (currentModel?.provider === draft.provider &&
+                      currentModel.id === model.id)
+                  }
+                  onChange={(event) =>
+                    updateModel(index, { id: event.target.value })
+                  }
+                />
+                <input
+                  aria-label={t("providerModelName", { number: index + 1 })}
+                  placeholder={t("modelConfig_name")}
+                  value={model.name}
+                  maxLength={256}
+                  disabled={profileDisabled}
+                  onChange={(event) =>
+                    updateModel(index, { name: event.target.value })
+                  }
+                />
+                <button
+                  type="button"
+                  className="models-icon"
+                  aria-label={t("providerModelDetails", {
+                    model: model.name || model.id || index + 1,
                   })}
+                  aria-expanded={expanded.has(model.rowKey)}
+                  title={t("providerModelOptions")}
+                  onClick={() =>
+                    setExpanded((previous) => {
+                      const next = new Set(previous);
+                      if (!next.delete(model.rowKey)) next.add(model.rowKey);
+                      return next;
+                    })
+                  }
                 >
-                  <legend>{t("providerInputTypes")}</legend>
-                  <div>
-                    {(["text", "image"] as const).map((kind) => {
-                      const selected = model.input ?? ["text"];
-                      return (
-                        <label className="models-checkbox" key={kind}>
-                          <input
-                            type="checkbox"
-                            checked={selected.includes(kind)}
-                            disabled={
-                              profileDisabled ||
-                              (selected.length === 1 && selected.includes(kind))
-                            }
-                            onChange={(event) =>
-                              updateModel(index, {
-                                input: (["text", "image"] as const).filter(
-                                  (value) =>
-                                    value === kind
-                                      ? event.target.checked
-                                      : selected.includes(value),
-                                ),
-                              })
-                            }
-                          />
-                          {t(
-                            kind === "text"
-                              ? "providerInputText"
-                              : "providerInputImage",
-                          )}
-                        </label>
-                      );
-                    })}
-                  </div>
-                </fieldset>
-                <p className="models-hint models-capability-hint">
-                  {t("providerImageHint")}
-                </p>
-                <label className="models-checkbox models-reasoning">
-                  <input
-                    type="checkbox"
-                    checked={model.reasoning}
-                    disabled={profileDisabled}
-                    onChange={(event) =>
-                      updateModel(index, { reasoning: event.target.checked })
-                    }
-                  />
-                  {t("modelConfig_reasoning")}
-                </label>
-                <p className="models-hint models-capability-hint">
-                  {t("providerReasoningHint")}
-                </p>
-                {model.reasoning && (
-                  <div className="models-thinking-levels">
-                    <div className="models-thinking-copy">
-                      <strong>{t("providerThinkingLevels")}</strong>
-                      <p className="models-hint">
-                        {t("providerThinkingLevelsHint")}
-                      </p>
-                    </div>
-                    <DropdownMenu
-                      button={{
-                        label:
-                          model.thinkingLevelMap == null
-                            ? t("providerThinkingAutomatic")
-                            : t("providerThinkingSelected", {
-                                count: thinkingSelections[index]!.length,
-                              }),
-                        "aria-label": t("providerCapacityLabel", {
-                          field: t("providerThinkingLevels"),
+                  <ChevronRight />
+                </button>
+                <button
+                  type="button"
+                  className="models-icon danger"
+                  aria-label={t("providerRemoveModel", {
+                    model: model.name || model.id || index + 1,
+                  })}
+                  disabled={
+                    profileDisabled ||
+                    (currentModel?.provider === draft.provider &&
+                      currentModel.id === model.id)
+                  }
+                  title={
+                    currentModel?.provider === draft.provider &&
+                    currentModel.id === model.id
+                      ? t("providerCurrentRemoval")
+                      : t("providerRemoveModel", {
+                          model: model.name || model.id || index + 1,
+                        })
+                  }
+                  onClick={() => {
+                    update({
+                      models: draft.models.filter((_, at) => at !== index),
+                    });
+                    setExpanded(
+                      (previous) =>
+                        new Set(
+                          [...previous].filter((key) => key !== model.rowKey),
+                        ),
+                    );
+                    setCapacityText((previous) =>
+                      Object.fromEntries(
+                        Object.entries(previous).filter(
+                          ([key]) => key !== model.rowKey,
+                        ),
+                      ),
+                    );
+                  }}
+                >
+                  <Trash2 />
+                </button>
+              </div>
+              {expanded.has(model.rowKey) && (
+                <div className="models-entry-details">
+                  {(["contextWindow", "maxTokens"] as const).map((key) => (
+                    <label key={key} className="models-field models-capacity">
+                      {t(`modelConfig_${key}`)}
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        autoComplete="off"
+                        spellCheck={false}
+                        aria-label={t("providerCapacityLabel", {
+                          field: t(`modelConfig_${key}`),
                           number: index + 1,
-                        }),
-                        variant: "secondary",
-                        size: "sm",
-                        className: "models-thinking-trigger",
-                        isDisabled: profileDisabled,
-                      }}
-                      className="configuration-level-menu"
-                      menuWidth="min(240px, calc(100vw - 32px))"
-                      alignment="end"
-                    >
-                      {REASONING_LEVELS.map((level) => {
-                        const selectedThinkingLevels =
-                          thinkingSelections[index]!;
-                        const checked = selectedThinkingLevels.includes(level);
+                        })}
+                        aria-invalid={
+                          model[key] !== undefined &&
+                          !Number.isFinite(model[key])
+                        }
+                        placeholder={key === "contextWindow" ? "256K" : "32K"}
+                        value={
+                          capacityText[model.rowKey]?.[key] ??
+                          formatModelCapacity(model[key])
+                        }
+                        disabled={profileDisabled}
+                        onChange={(event) => {
+                          const text = event.target.value;
+                          setCapacityText((previous) => ({
+                            ...previous,
+                            [model.rowKey]: {
+                              ...previous[model.rowKey],
+                              [key]: text,
+                            },
+                          }));
+                          updateModel(index, {
+                            [key]: parseModelCapacity(text),
+                          });
+                        }}
+                      />
+                    </label>
+                  ))}
+                  <fieldset
+                    className="models-input-types"
+                    aria-label={t("providerCapacityLabel", {
+                      field: t("providerInputTypes"),
+                      number: index + 1,
+                    })}
+                  >
+                    <legend>{t("providerInputTypes")}</legend>
+                    <div>
+                      {(["text", "image"] as const).map((kind) => {
+                        const selected = model.input ?? ["text"];
                         return (
-                          <DropdownMenuCheckboxItem
-                            key={level}
-                            label={level}
-                            value={checked}
-                            isDisabled={
-                              profileDisabled ||
-                              (checked && selectedThinkingLevels.length === 1)
-                            }
-                            endContent={
-                              <span className="configuration-check">
-                                {checked && <Check aria-hidden="true" />}
-                              </span>
-                            }
-                            onChange={(enabled: boolean) => {
-                              updateModel(index, {
-                                thinkingLevelMap: Object.fromEntries(
-                                  REASONING_LEVELS.map((native) => {
-                                    const included =
-                                      native === level
-                                        ? enabled
-                                        : selectedThinkingLevels.includes(
-                                            native,
-                                          );
-                                    const original = baseline.models.find(
-                                      (entry) => entry.rowKey === model.rowKey,
-                                    )?.thinkingLevelMap?.[native];
-                                    return [
-                                      native,
-                                      included
-                                        ? (model.thinkingLevelMap?.[native] ??
-                                          original ??
-                                          thinkingDefaults[index]?.[native] ??
-                                          (native === "off" ? "none" : native))
-                                        : null,
-                                    ];
-                                  }),
-                                ),
-                              });
-                            }}
-                          />
+                          <label className="models-checkbox" key={kind}>
+                            <input
+                              type="checkbox"
+                              checked={selected.includes(kind)}
+                              disabled={
+                                profileDisabled ||
+                                (selected.length === 1 &&
+                                  selected.includes(kind))
+                              }
+                              onChange={(event) =>
+                                updateModel(index, {
+                                  input: (["text", "image"] as const).filter(
+                                    (value) =>
+                                      value === kind
+                                        ? event.target.checked
+                                        : selected.includes(value),
+                                  ),
+                                })
+                              }
+                            />
+                            {t(
+                              kind === "text"
+                                ? "providerInputText"
+                                : "providerInputImage",
+                            )}
+                          </label>
                         );
                       })}
-                    </DropdownMenu>
-                    {model.thinkingLevelMap != null && (
-                      <button
-                        type="button"
-                        className="models-link models-thinking-reset"
-                        disabled={profileDisabled}
-                        onClick={() =>
-                          updateModel(index, { thinkingLevelMap: null })
-                        }
+                    </div>
+                  </fieldset>
+                  <p className="models-hint models-capability-hint">
+                    {t("providerImageHint")}
+                  </p>
+                  <label className="models-checkbox models-reasoning">
+                    <input
+                      type="checkbox"
+                      checked={model.reasoning}
+                      disabled={profileDisabled}
+                      onChange={(event) =>
+                        updateModel(index, { reasoning: event.target.checked })
+                      }
+                    />
+                    {t("modelConfig_reasoning")}
+                  </label>
+                  <p className="models-hint models-capability-hint">
+                    {t("providerReasoningHint")}
+                  </p>
+                  {model.reasoning && (
+                    <div className="models-thinking-levels">
+                      <div className="models-thinking-copy">
+                        <strong>{t("providerThinkingLevels")}</strong>
+                        <p className="models-hint">
+                          {t("providerThinkingLevelsHint")}
+                        </p>
+                      </div>
+                      <DropdownMenu
+                        button={{
+                          label:
+                            model.thinkingLevelMap == null
+                              ? t("providerThinkingAutomatic")
+                              : t("providerThinkingSelected", {
+                                  count: thinkingSelections[index]!.length,
+                                }),
+                          "aria-label": t("providerCapacityLabel", {
+                            field: t("providerThinkingLevels"),
+                            number: index + 1,
+                          }),
+                          variant: "secondary",
+                          size: "sm",
+                          className: "models-thinking-trigger",
+                          isDisabled: profileDisabled,
+                        }}
+                        className="configuration-level-menu"
+                        menuWidth="min(240px, calc(100vw - 32px))"
+                        alignment="end"
                       >
-                        {t("providerThinkingReset")}
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        ))}
+                        {REASONING_LEVELS.map((level) => {
+                          const selectedThinkingLevels =
+                            thinkingSelections[index]!;
+                          const checked =
+                            selectedThinkingLevels.includes(level);
+                          return (
+                            <DropdownMenuCheckboxItem
+                              key={level}
+                              label={level}
+                              value={checked}
+                              isDisabled={
+                                profileDisabled ||
+                                (checked && selectedThinkingLevels.length === 1)
+                              }
+                              endContent={
+                                <span className="configuration-check">
+                                  {checked && <Check aria-hidden="true" />}
+                                </span>
+                              }
+                              onChange={(enabled: boolean) => {
+                                updateModel(index, {
+                                  thinkingLevelMap: Object.fromEntries(
+                                    REASONING_LEVELS.map((native) => {
+                                      const included =
+                                        native === level
+                                          ? enabled
+                                          : selectedThinkingLevels.includes(
+                                              native,
+                                            );
+                                      const original = baseline.models.find(
+                                        (entry) =>
+                                          entry.rowKey === model.rowKey,
+                                      )?.thinkingLevelMap?.[native];
+                                      return [
+                                        native,
+                                        included
+                                          ? (model.thinkingLevelMap?.[native] ??
+                                            original ??
+                                            thinkingDefaults[index]?.[native] ??
+                                            (native === "off"
+                                              ? "none"
+                                              : native))
+                                          : null,
+                                      ];
+                                    }),
+                                  ),
+                                });
+                              }}
+                            />
+                          );
+                        })}
+                      </DropdownMenu>
+                      {model.thinkingLevelMap != null && (
+                        <button
+                          type="button"
+                          className="models-link models-thinking-reset"
+                          disabled={profileDisabled}
+                          onClick={() =>
+                            updateModel(index, { thinkingLevelMap: null })
+                          }
+                        >
+                          {t("providerThinkingReset")}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
       <button
         type="button"
@@ -644,6 +670,7 @@ export function ProviderConfigurationCard({
   return (
     <form
       className="models-editor"
+      data-footer-note={error ? "true" : undefined}
       onSubmit={(event) => {
         event.preventDefault();
         void save();
@@ -739,43 +766,47 @@ export function ProviderConfigurationCard({
           </div>
         </details>
       )}
-      {error && (
-        <p className="models-error" role="alert">
-          {t(
-            error === "conflict"
-              ? "modelConfigurationConflict"
-              : error === "key"
-                ? "providerProfileSavedKeyFailed"
-                : error === "current"
-                  ? "providerCurrentRemoval"
-                  : "providerConfigurationFailed",
+      {(error || !accountSaving) && (
+        <div className="models-editor-footer">
+          {error && (
+            <p className="models-error" role="alert">
+              {t(
+                error === "conflict"
+                  ? "modelConfigurationConflict"
+                  : error === "key"
+                    ? "providerProfileSavedKeyFailed"
+                    : error === "current"
+                      ? "providerCurrentRemoval"
+                      : "providerConfigurationFailed",
+              )}
+            </p>
           )}
-        </p>
-      )}
-      {error === "conflict" && (
-        <button type="button" className="models-button" onClick={onReload}>
-          {t("providerReload")}
-        </button>
-      )}
-      {!accountSaving && (
-        <div className="models-editor-actions">
-          <button
-            type="button"
-            className="models-button"
-            disabled={saving}
-            onClick={() => (profileSaved ? onReload() : onClose())}
-          >
-            {t("cancel")}
-          </button>
-          {(authMethod === "api_key" || changed) && (
-            <button
-              type="submit"
-              className="models-button primary"
-              disabled={disabled || !ready || error === "conflict"}
-              aria-busy={saving}
-            >
-              {t(saving ? "savingSettings" : "providerSave")}
+          {error === "conflict" && (
+            <button type="button" className="models-button" onClick={onReload}>
+              {t("providerReload")}
             </button>
+          )}
+          {!accountSaving && (
+            <div className="models-editor-actions">
+              <button
+                type="button"
+                className="models-button"
+                disabled={saving}
+                onClick={() => (profileSaved ? onReload() : onClose())}
+              >
+                {t("cancel")}
+              </button>
+              {(authMethod === "api_key" || changed) && (
+                <button
+                  type="submit"
+                  className="models-button primary"
+                  disabled={disabled || !ready || error === "conflict"}
+                  aria-busy={saving}
+                >
+                  {t(saving ? "savingSettings" : "providerSave")}
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}

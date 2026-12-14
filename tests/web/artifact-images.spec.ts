@@ -11,7 +11,10 @@ import {
 import { createElement } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ArtifactPreview } from "../../web/protocol/artifacts.ts";
-import { Markdown } from "../../web/ui/src/components/Markdown.tsx";
+import {
+  Markdown,
+  WorkbarLinkContext,
+} from "../../web/ui/src/components/Markdown.tsx";
 import { ArtifactProvider } from "../../web/ui/src/features/artifacts/Artifacts.tsx";
 import { FileContent } from "../../web/ui/src/features/files/FileContent.tsx";
 import { i18n } from "../../web/ui/src/i18n.ts";
@@ -40,7 +43,13 @@ it("large Markdown keeps its full source without a rich DOM and recovers for sma
   };
   const client = new WebClient();
   const view = render(createElement(FileContent, { preview, client }));
-  expect(view.container.querySelector("code")?.textContent).toBe(text);
+  const sourceLines = view.container.querySelectorAll("code .file-code-text");
+  expect(Array.from(sourceLines, (line) => line.textContent).join("\n")).toBe(
+    text,
+  );
+  expect(
+    view.container.querySelectorAll("code .file-code-ln[aria-hidden=true]"),
+  ).toHaveLength(sourceLines.length);
   expect(view.container.querySelector(".markdown")).toBeNull();
   expect(screen.getByRole("status").textContent).toBe(
     i18n.t("filesLargeMarkdownSource"),
@@ -56,6 +65,42 @@ it("large Markdown keeps its full source without a rich DOM and recovers for sma
   expect(screen.getByRole("heading", { name: "Small" })).toBeTruthy();
   expect(view.container.querySelector("strong")?.textContent).toBe("Readable");
   expect(screen.queryByRole("status")).toBeNull();
+});
+
+it("opens embedded Markdown links relative to the current document without re-encoding the link or retaining its handle", () => {
+  const openTab = vi.fn();
+  const text = "[Near](./notes%20v2.md) [Root](/root/file.md)";
+  const preview: ArtifactPreview = {
+    artifact: {
+      handle: "temporary",
+      sessionId: "s",
+      name: "index.md",
+      path: "/workspace/50% done/index.md",
+      revision: "a".repeat(64),
+      bytes: text.length,
+      preview: "text",
+    },
+    identity: "index",
+    text,
+    truncated: false,
+  };
+  render(
+    createElement(
+      WorkbarLinkContext.Provider,
+      { value: openTab },
+      createElement(FileContent, {
+        preview,
+        client: new WebClient(),
+        embedded: true,
+      }),
+    ),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Near" }));
+  fireEvent.click(screen.getByRole("button", { name: "Root" }));
+  expect(openTab.mock.calls).toEqual([
+    ["/workspace/50%25%20done/notes%20v2.md"],
+    ["/root/file.md"],
+  ]);
 });
 
 beforeEach(() => {

@@ -11,6 +11,7 @@ import type {
 } from "../../web/protocol/types.ts";
 import { projectWebModelSearch } from "../../web/runtime/model-discovery.ts";
 import type { WebRuntimeController } from "../../web/runtime/types.ts";
+import { expectPrompt } from "./composer-browser.ts";
 
 const usage = {
   input: 0,
@@ -144,7 +145,8 @@ test("refresh restores a persisted native reading anchor outside the latest page
 }, testInfo) => {
   const fixture = await historyFixture(120);
   const context = await browser.newContext({
-    viewport: { width: 1440, height: 900 },
+    // Reserve the turn rail gutter beside the automatically docked session panel.
+    viewport: { width: 1600, height: 900 },
     locale: "zh-CN",
   });
   const page = await context.newPage();
@@ -340,6 +342,9 @@ test("refresh restores a persisted native reading anchor outside the latest page
 test("prefetched native history loads on upward reading without moving the visible anchor", async ({
   browser,
 }, testInfo) => {
+  // This round trip renders 130 native tool calls twice, streams new output
+  // and refreshes the host. Keep the individual assertion deadlines unchanged.
+  test.setTimeout(90_000);
   const fixture = await historyFixture();
   const context = await browser.newContext({
     viewport: { width: 1440, height: 900 },
@@ -451,7 +456,9 @@ test("prefetched native history loads on upward reading without moving the visib
     ).toBeLessThanOrEqual(2);
 
     // Enter follow mode explicitly before checking that new output stays pinned.
-    await page.getByRole("button", { name: "跳至最新" }).click();
+    const jump = page.locator("button.jump-to-latest");
+    await expect(jump).toHaveAccessibleName("跳至最新");
+    await jump.click();
     await expect
       .poll(async () => {
         const measured = await measureReading();
@@ -493,7 +500,8 @@ test("prefetched native history loads on upward reading without moving the visib
         exact: true,
       }),
     ).toHaveCount(1);
-    await expect(page.getByRole("button", { name: "跳至最新" })).toBeVisible();
+    await expect(jump).toBeVisible();
+    await expect(jump).toHaveAccessibleName("跳至最新");
     await expect
       .poll(async () => {
         const measured = await measureReading();
@@ -564,15 +572,27 @@ test("prefetched native history loads on upward reading without moving the visib
     await page.screenshot({
       path: testInfo.outputPath("history-original-question-restored.png"),
     });
-    const input = page.getByRole("textbox", { name: "描述任务" });
-    await input.fill("New user request while reading old history");
-    await page.getByRole("button", { name: "发送", exact: true }).click();
-    await expect(input).toHaveValue("");
+    const composer = page.locator("form.composer");
+    const input = composer.getByRole("textbox", { name: "描述任务" });
+    const prompt = "New user request while reading old history";
+    await input.fill(prompt);
+    const [admission] = await Promise.all([
+      page.waitForResponse(
+        (response) =>
+          new URL(response.url()).pathname === "/api/prompt" &&
+          response.request().method() === "POST",
+      ),
+      composer.getByRole("button", { name: "发送", exact: true }).click(),
+    ]);
+    expect(admission.ok()).toBe(true);
+    expect(admission.request().postDataJSON()).toMatchObject({
+      sessionId: fixture.manager.getSessionId(),
+      content: prompt,
+    });
     await expect(
-      conversation.getByText("New user request while reading old history", {
-        exact: true,
-      }),
+      conversation.getByText(prompt, { exact: true }),
     ).toBeInViewport();
+    await expectPrompt(input, "");
   } finally {
     release();
     await context.close();
@@ -807,18 +827,29 @@ test("native turn rail indexes unloaded prompts, lazily previews, and reveals ex
     );
     expect(previewReads).toBe(1);
     expect(bodyReads).toBe(0);
-    expect(
-      (await page.locator(".turn-preview-layer").boundingBox())!.width,
-    ).toBeLessThanOrEqual(320);
+    await expect
+      .poll(
+        async () =>
+          (await page.locator(".turn-preview-layer").boundingBox())?.width,
+      )
+      .toBeCloseTo(300, 0);
     const previewBounds = (await page
       .locator(".turn-preview-layer")
       .boundingBox())!;
-    expect(previewBounds.x + previewBounds.width).toBeLessThanOrEqual(
-      (await oldTick.boundingBox())!.x,
+    const railBounds = (await rail.boundingBox())!;
+    expect(railBounds.width).toBe(28);
+    expect(previewBounds.height).toBeLessThanOrEqual(100);
+    expect(previewBounds.x).toBeGreaterThanOrEqual(
+      railBounds.x + railBounds.width,
     );
-    expect(previewBounds.x + previewBounds.width).toBeLessThanOrEqual(
-      (await rail.boundingBox())!.x,
-    );
+    await page.locator(".turn-preview-layer").evaluate(async (layer) => {
+      await Promise.allSettled(
+        layer.getAnimations().map((animation) => animation.finished),
+      );
+    });
+    await page.screenshot({
+      path: testInfo.outputPath("native-turn-preview.png"),
+    });
     expect((await rail.boundingBox())!.width).toBe(idleWidth);
     const initialCurrent = await rail
       .locator("[aria-current]")
@@ -949,12 +980,12 @@ test("native turn rail indexes unloaded prompts, lazily previews, and reveals ex
         };
       });
     const boxes = await geometry();
-    expect(boxes.rail.width).toBe(36);
-    expect(boxes.root.right - boxes.rail.right).toBeCloseTo(12, 0);
-    expect(boxes.rail.left).toBeGreaterThanOrEqual(boxes.content.right);
+    expect(boxes.rail.width).toBe(28);
+    expect(boxes.rail.left - boxes.root.left).toBeCloseTo(12, 0);
+    expect(boxes.rail.right).toBeLessThanOrEqual(boxes.content.left - 8);
     expect(boxes.rail.top).toBeGreaterThanOrEqual(boxes.root.top);
     expect(boxes.rail.bottom).toBeLessThanOrEqual(boxes.root.bottom);
-    expect(boxes.rail.height).toBeLessThanOrEqual(Math.min(900 * 0.7, 640));
+    expect(boxes.rail.height).toBe(420);
     if (boxes.jump)
       expect(boxes.rail.bottom).toBeLessThanOrEqual(boxes.jump.top - 12);
     await page.screenshot({
@@ -963,11 +994,11 @@ test("native turn rail indexes unloaded prompts, lazily previews, and reveals ex
     const chatWidth = (await conversation.boundingBox())!.width;
     await oldTick.hover();
     await expect(page.locator(".turn-preview")).toHaveCount(1);
-    await page.setViewportSize({ width: 1600 - chatWidth + 840, height: 900 });
+    await page.setViewportSize({ width: 1600 - chatWidth + 800, height: 900 });
     await expect(rail).toBeHidden();
     await expect(page.locator(".turn-preview")).toHaveCount(0);
     const hidden = await geometry();
-    expect(hidden.root.right - hidden.content.right).toBeLessThan(48);
+    expect(hidden.content.left - hidden.root.left).toBeLessThan(74);
     // A missing rail gutter does not hide the transcript. Establish the native
     // prompt at the reading edge after resize, then exercise real key events.
     await thirdPrompt.click();
@@ -997,12 +1028,17 @@ test("native turn rail indexes unloaded prompts, lazily previews, and reveals ex
     await expect(rail).toBeHidden();
     await page.setViewportSize({ width: 2000, height: 900 });
     await page.getByRole("button", { name: "打开工具", exact: true }).click();
-    await page.getByRole("menuitem", { name: /^文件/u }).click();
+    await page.getByRole("button", { name: /^工作区文件/u }).click();
     await expect(page.locator(".workbar-panel")).toBeVisible();
+    await expect(rail).toBeHidden();
+    const compact = await geometry();
+    expect(compact.content.left - compact.root.left).toBeLessThan(74);
+    await page.setViewportSize({ width: 2400, height: 900 });
     await expect(rail).toBeVisible();
     const workbar = await geometry();
-    expect(workbar.rail.left).toBeGreaterThanOrEqual(workbar.content.right);
-    expect(workbar.root.right - workbar.rail.right).toBeCloseTo(12, 0);
+    expect(workbar.content.left - workbar.root.left).toBeGreaterThanOrEqual(74);
+    expect(workbar.rail.right).toBeLessThanOrEqual(workbar.content.left - 8);
+    expect(workbar.rail.left - workbar.root.left).toBeCloseTo(12, 0);
   } finally {
     release();
     await context.close();

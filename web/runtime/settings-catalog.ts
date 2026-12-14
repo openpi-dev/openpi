@@ -99,6 +99,21 @@ function appendBounded(values: string[], value: string) {
   return true;
 }
 
+// A loaded workspace may contribute project and temporary entries. Filter
+// before grouping, counting and truncating, including unscoped diagnostics.
+export function projectGlobalSettingsResources(
+  loader: SettingsResourceLoader,
+  configured: ReturnType<typeof readConfiguredPackages>,
+) {
+  const userOnly = (item: { sourceInfo?: SettingsSourceInfo }) => item.sourceInfo?.scope === "user";
+  return projectWebSettingsResources({
+    getExtensions: () => ({ extensions: loader.getExtensions().extensions.filter(userOnly), errors: [] }),
+    getSkills: () => ({ skills: loader.getSkills().skills.filter(userOnly), diagnostics: [] }),
+    getPrompts: () => ({ prompts: loader.getPrompts().prompts.filter(userOnly) }),
+    getThemes: () => ({ themes: loader.getThemes().themes.filter(userOnly) }),
+  }, { packages: configured.packages.filter((item) => item.scope === "user"), errors: configured.errors });
+}
+
 export function projectWebSettingsResources(
   resourceLoader: SettingsResourceLoader,
   configured: ReturnType<typeof readConfiguredPackages> = { packages: [], errors: [] },
@@ -248,6 +263,8 @@ export function projectWebSetupConfig(
       webTheme: config.ui.webTheme,
       webAppearance: { ...config.ui.webAppearance },
       webChatWidth: config.ui.webChatWidth,
+      webChatWidthAuto: config.ui.webChatWidthAuto,
+      webAuxiliaryWidthAuto: config.ui.webAuxiliaryWidthAuto,
       webSidebarWidth: config.ui.webSidebarWidth,
       webAuxiliaryWidth: config.ui.webAuxiliaryWidth,
       webChatFontSize: config.ui.webChatFontSize,

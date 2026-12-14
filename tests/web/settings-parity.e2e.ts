@@ -8,7 +8,7 @@ import {
   MOCK_SESSION_PATH,
 } from "./thinking-e2e-support.ts";
 
-test("settings pages align with the Browser layout across desktop, window and mobile sizes", async ({
+test("settings tabs and plugin pages align within their surfaces at desktop, window and mobile sizes", async ({
   page,
 }, testInfo) => {
   test.setTimeout(120_000);
@@ -95,23 +95,17 @@ test("settings pages align with the Browser layout across desktop, window and mo
       },
     }),
   );
-  await page.goto("/?settings=browser");
-  await page.addStyleTag({
-    content:
-      "*, *::before, *::after { animation: none !important; transition: none !important; }",
-  });
   const dialog = page.getByRole("dialog", { name: "设置", exact: true });
+  const plugins = page.getByRole("region", { name: "插件", exact: true });
   const sections = [
     ["browser", "浏览器"],
-    ["general", "常规"],
-    ["appearance", "外观"],
-    ["archived-chats", "已归档聊天"],
     ["configuration", "配置"],
-    ["models", "模型"],
     ["subagents", "子代理"],
     ["web-search", "联网搜索"],
     ["skills", "技能"],
-    ["plugins", "插件"],
+    ["plugins", "Pi 插件"],
+    ["general", "通用设置"],
+    ["models", "模型"],
   ] as const;
   for (const [width, height] of [
     [1440, 1000],
@@ -119,76 +113,111 @@ test("settings pages align with the Browser layout across desktop, window and mo
     [390, 844],
   ]) {
     await page.setViewportSize({ width, height });
+    await page.goto("/?settings=plugins");
+    await page.addStyleTag({
+      content:
+        "*, *::before, *::after { animation: none !important; transition: none !important; }",
+    });
     let reference: { x: number; y: number; font: string } | undefined;
     for (const [section, label] of sections) {
-      if (width <= 700)
-        await dialog
-          .getByRole("combobox", { name: "设置导航", exact: true })
-          .selectOption(section);
-      else await dialog.getByRole("tab", { name: label, exact: true }).click();
-      const panel = dialog.getByRole("tabpanel", { name: label, exact: true });
-      await panel.evaluate((element) => {
-        element.scrollTop = 0;
-        const content = element.querySelector(".settings-content-page");
-        if (content) content.scrollTop = 0;
+      const modal = section === "general" || section === "models";
+      if (section === "general") {
+        reference = undefined;
+        await page.goto("/?settings=general");
+        await page.addStyleTag({
+          content:
+            "*, *::before, *::after { animation: none !important; transition: none !important; }",
+        });
+      }
+      if (modal)
+        await dialog.getByRole("tab", { name: label, exact: true }).click();
+      else
+        await plugins.locator('[data-plugin-view="' + section + '"]').click();
+      const panel = modal
+        ? dialog.getByRole("tabpanel", { name: label, exact: true })
+        : plugins;
+      const heading = panel.getByRole("heading", {
+        name: label,
+        exact: true,
+        level: modal ? 2 : 1,
       });
+      await expect(heading).toBeInViewport();
       if (section === "general") {
         const inset = await panel
           .getByRole("switch", { name: "下一步建议", exact: true })
           .evaluate((element) => {
-            const group = element.closest(".settings-chat-controls")!;
-            const row = Array.from(group.children).find((child) =>
-              child.contains(element),
-            )!;
-            const rowStyle = getComputedStyle(row);
+            const group = element.closest(".dsh-general-card")!;
+            const style = getComputedStyle(group);
             return Math.min(
-              parseFloat(rowStyle.paddingLeft),
-              parseFloat(rowStyle.paddingRight),
+              parseFloat(style.paddingLeft),
+              parseFloat(style.paddingRight),
             );
           });
         expect(
           inset,
-          `suggestion control inset at ${width}`,
+          "suggestion control inset at " + width,
         ).toBeGreaterThanOrEqual(16);
+        await expect(
+          panel.getByRole("group", { name: "模式", exact: true }),
+        ).toBeVisible();
       }
-      const heading = panel.getByRole("heading", {
-        name: label,
-        exact: true,
-        level: 1,
-      });
-      await expect(heading).toBeVisible();
       const box = await heading.boundingBox();
       expect(box).not.toBeNull();
       const font = await heading.evaluate(
-        (element) => getComputedStyle(element).fontSize,
+        (node) => getComputedStyle(node).fontSize,
       );
       if (!reference) reference = { x: box!.x, y: box!.y, font };
       expect
-        .soft(Math.abs(box!.x - reference.x), `${label} left at ${width}`)
+        .soft(Math.abs(box!.x - reference.x), label + " left at " + width)
         .toBeLessThanOrEqual(1);
       expect
-        .soft(Math.abs(box!.y - reference.y), `${label} top at ${width}`)
+        .soft(Math.abs(box!.y - reference.y), label + " top at " + width)
         .toBeLessThanOrEqual(1);
-      expect.soft(font, `${label} heading at ${width}`).toBe(reference.font);
+      expect.soft(font, label + " heading at " + width).toBe(reference.font);
       expect
         .soft(
           await panel.evaluate(
             (element) => element.scrollWidth <= element.clientWidth,
           ),
-          `${label} overflow at ${width}`,
+          label + " overflow at " + width,
         )
         .toBe(true);
       if (width === 1440)
         expect
           .soft(
             (await new AxeBuilder({ page }).analyze()).violations,
-            `${label} accessibility`,
+            label + " accessibility",
           )
           .toEqual([]);
       await page.screenshot({
-        path: testInfo.outputPath(`${section}-${width}.png`),
+        path: testInfo.outputPath(section + "-" + width + ".png"),
         fullPage: true,
       });
+      if (!modal)
+        await plugins
+          .getByRole("button", { name: "返回插件概览", exact: true })
+          .click();
+      if (section === "general") {
+        await panel.getByRole("button", { name: "管理", exact: true }).click();
+        const archive = panel.getByRole("searchbox", {
+          name: "搜索已归档聊天",
+          exact: true,
+        });
+        await expect(archive).toBeVisible();
+        await archive.scrollIntoViewIfNeeded();
+        await expect(archive).toBeInViewport();
+        await page.screenshot({
+          path: testInfo.outputPath("archived-chats-" + width + ".png"),
+          fullPage: true,
+        });
+        if (width === 1440)
+          expect
+            .soft(
+              (await new AxeBuilder({ page }).analyze()).violations,
+              "archived chats accessibility",
+            )
+            .toEqual([]);
+      }
     }
   }
 });
@@ -226,47 +255,47 @@ test("native web search follows the current Session model with an on/off prefere
   );
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/");
-  await page.getByRole("button", { name: "设置", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "设置", exact: true });
-  await dialog.getByRole("tab", { name: "联网搜索", exact: true }).click();
+  await page.getByRole("button", { name: "插件", exact: true }).click();
+  const plugins = page.getByRole("region", { name: "插件", exact: true });
+  await plugins.locator('[data-plugin-view="web-search"]').click();
   await expect(
-    dialog.getByText("fixture / current", { exact: true }),
+    plugins.getByText("fixture / current", { exact: true }),
   ).toBeVisible();
   await expect(
-    dialog.getByRole("button", { name: "启用联网搜索…", exact: true }),
+    plugins.getByRole("button", { name: "启用联网搜索…", exact: true }),
   ).toBeEnabled();
   await expect(
-    dialog.getByText("当前连接支持原生搜索。开启后，由模型决定何时联网。", {
+    plugins.getByText("当前连接支持原生搜索。开启后，由模型决定何时联网。", {
       exact: true,
     }),
   ).toBeVisible();
-  await expect(dialog.getByText("Exa", { exact: true })).toHaveCount(0);
-  await dialog.screenshot({
+  await expect(plugins.getByText("Exa", { exact: true })).toHaveCount(0);
+  await plugins.screenshot({
     path: testInfo.outputPath("native-search-desktop.png"),
   });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(
-    dialog.getByRole("combobox", { name: "设置导航", exact: true }),
+    plugins.getByRole("button", { name: "返回插件概览", exact: true }),
   ).toBeVisible();
   await expect(
-    dialog.getByRole("button", { name: "启用联网搜索…", exact: true }),
+    plugins.getByRole("button", { name: "启用联网搜索…", exact: true }),
   ).toBeEnabled();
   expect(
     await page.evaluate(
       () => document.documentElement.scrollWidth <= window.innerWidth,
     ),
   ).toBe(true);
-  await dialog.screenshot({
+  await plugins.screenshot({
     path: testInfo.outputPath("native-search-mobile.png"),
   });
   enabled = true;
   available = false;
-  await dialog.getByRole("button", { name: "刷新状态", exact: true }).click();
+  await plugins.getByRole("button", { name: "刷新状态", exact: true }).click();
   await expect(
-    dialog.getByRole("button", { name: "关闭联网搜索…", exact: true }),
+    plugins.getByRole("button", { name: "关闭联网搜索…", exact: true }),
   ).toBeVisible();
   await expect(
-    dialog.getByText(
+    plugins.getByText(
       "当前连接不支持或尚未确认支持原生搜索，不提供搜索工具，也不会切换到其他供应商。",
       { exact: true },
     ),
@@ -344,21 +373,21 @@ test("resource settings preserve drafts, distinguish disabled and loaded state, 
   });
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/");
-  await page.getByRole("button", { name: "设置", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "设置", exact: true });
-  await dialog.getByRole("tab", { name: "插件", exact: true }).click();
-  await expect(dialog.getByText("配置已禁用", { exact: true })).toBeVisible();
-  await expect(dialog.getByText("1.2.3", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "插件", exact: true }).click();
+  const plugins = page.getByRole("region", { name: "插件", exact: true });
+  await plugins.locator('[data-plugin-view="plugins"]').click();
+  await expect(plugins.getByText("配置已禁用", { exact: true })).toBeVisible();
+  await expect(plugins.getByText("1.2.3", { exact: true })).toBeVisible();
   await expect(
-    dialog.getByText(
+    plugins.getByText(
       "当前会话目录包含 1 项资源。配置变更需要明确重新加载后才会应用。",
       { exact: true },
     ),
   ).toBeVisible();
-  await dialog.screenshot({
+  await plugins.screenshot({
     path: testInfo.outputPath("resource-plugins-desktop.png"),
   });
-  await dialog
+  await plugins
     .getByRole("button", { name: "重新加载资源", exact: true })
     .click();
   const review = page.getByRole("alertdialog");
@@ -368,45 +397,54 @@ test("resource settings preserve drafts, distinguish disabled and loaded state, 
     .getByRole("button", { name: "重新加载资源", exact: true })
     .click();
   await expect(
-    dialog.getByText("Fixture Session is busy", { exact: true }),
+    plugins.getByText("Fixture Session is busy", { exact: true }),
   ).toBeVisible();
   expect(reloads).toEqual([
     { sessionId: MOCK_SESSION_ID, sessionPath: MOCK_SESSION_PATH },
   ]);
-  await dialog.getByRole("tab", { name: "技能", exact: true }).click();
-  await dialog.getByRole("button", { name: "添加技能", exact: true }).click();
-  await dialog
+  await plugins
+    .getByRole("button", { name: "返回插件概览", exact: true })
+    .click();
+  await plugins.locator('[data-plugin-view="skills"]').click();
+  await plugins.getByRole("button", { name: "添加技能", exact: true }).click();
+  await plugins
     .getByLabel("软件包、仓库或本地路径", { exact: true })
     .fill("git:fixture/review");
-  const scopeMenu = await dialog
+  const scopeMenu = await plugins
     .getByRole("button", { name: "范围", exact: true })
     .getAttribute("aria-controls");
-  await dialog.getByRole("button", { name: "范围", exact: true }).click();
+  await plugins.getByRole("button", { name: "范围", exact: true }).click();
   await page
     .locator(`#${scopeMenu}`)
     .getByRole("menuitemradio", { name: "项目", exact: true })
     .click();
-  await dialog.getByRole("tab", { name: "插件", exact: true }).click();
-  await dialog.getByRole("tab", { name: "技能", exact: true }).click();
+  await plugins
+    .getByRole("button", { name: "返回插件概览", exact: true })
+    .click();
+  await plugins.locator('[data-plugin-view="plugins"]').click();
+  await plugins
+    .getByRole("button", { name: "返回插件概览", exact: true })
+    .click();
+  await plugins.locator('[data-plugin-view="skills"]').click();
   await expect(
-    dialog.getByLabel("软件包、仓库或本地路径", { exact: true }),
+    plugins.getByLabel("软件包、仓库或本地路径", { exact: true }),
   ).toHaveValue("git:fixture/review");
   await expect(
-    dialog.getByRole("button", { name: "范围", exact: true }),
+    plugins.getByRole("button", { name: "范围", exact: true }),
   ).toHaveText("项目");
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(
-    dialog.getByRole("combobox", { name: "设置导航", exact: true }),
+    plugins.getByRole("button", { name: "返回插件概览", exact: true }),
   ).toBeVisible();
   await expect(
-    dialog.getByLabel("软件包、仓库或本地路径", { exact: true }),
+    plugins.getByLabel("软件包、仓库或本地路径", { exact: true }),
   ).toBeVisible();
   expect(
     await page.evaluate(
       () => document.documentElement.scrollWidth <= window.innerWidth,
     ),
   ).toBe(true);
-  await dialog.screenshot({
+  await plugins.screenshot({
     path: testInfo.outputPath("resource-skills-mobile.png"),
   });
 });
@@ -599,37 +637,36 @@ test("model provider cards preserve drafts, stage discovery and keep the existin
   await page.getByRole("button", { name: "设置", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "设置", exact: true });
   await expect(
-    dialog.getByRole("heading", { name: "常规", exact: true }),
+    dialog.getByRole("heading", { name: "通用设置", exact: true }),
   ).toBeVisible();
-  await dialog.getByRole("tab", { name: "外观", exact: true }).click();
-  await dialog.getByRole("button", { name: "高级", exact: true }).click();
+  await dialog.getByRole("button", { name: "高级外观", exact: true }).click();
   await expect(
     dialog.getByRole("button", { name: "恢复默认聊天宽度" }),
   ).toBeDisabled();
   await expect(
-    dialog.getByRole("button", { name: "恢复默认字体大小" }),
-  ).toBeDisabled();
+    dialog.getByRole("spinbutton", { name: "聊天字体大小", exact: true }),
+  ).toHaveAttribute(
+    "aria-valuenow",
+    String(DEFAULT_SETUP_CONFIG.ui.webChatFontSize),
+  );
   expect(
     await dialog
-      .locator(".appearance-advanced-content")
+      .locator(".dsh-appearance-advanced-panel")
       .evaluate((element) => element.clientWidth),
   ).toBeLessThanOrEqual(768);
-  const dark = dialog.getByRole("radio", { name: "深色", exact: true });
+  const dark = dialog.getByRole("button", { name: "深色", exact: true });
   await page.keyboard.press("Shift");
   await dark.focus();
-  await expect(dark.locator("+ .appearance-mode-preview")).toHaveCSS(
-    "outline-style",
-    "solid",
-  );
+  await expect(dark).toHaveCSS("outline-style", "solid");
   await page.screenshot({
     path: testInfo.outputPath("settings-general-desktop.png"),
   });
 
   await page.setViewportSize({ width: 390, height: 844 });
-  const picker = dialog.getByRole("combobox", { name: "设置导航" });
+  const picker = dialog.getByRole("tablist", { name: "设置导航" });
   await expect(picker).toBeVisible();
-  await expect(dialog.getByRole("tablist")).toBeHidden();
-  await picker.selectOption("models");
+  await expect(picker).toHaveAttribute("aria-orientation", "horizontal");
+  await picker.getByRole("tab", { name: "模型", exact: true }).click();
   await expect(
     dialog.getByRole("button", { name: "编辑 Mock", exact: true }),
   ).toBeVisible();
@@ -644,8 +681,8 @@ test("model provider cards preserve drafts, stage discovery and keep the existin
   });
   await expect(name).toHaveValue("Mock Reasoner");
   await name.fill("Unfinished reasoner");
-  await picker.selectOption("general");
-  await picker.selectOption("models");
+  await picker.getByRole("tab", { name: "通用设置", exact: true }).click();
+  await picker.getByRole("tab", { name: "模型", exact: true }).click();
   await expect(name).toHaveValue("Unfinished reasoner");
   expect(configurationReads).toBe(1);
   await page.screenshot({

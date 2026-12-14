@@ -5,7 +5,7 @@ import type { WebGitReviewFile } from "../../../../protocol/types.ts";
 
 import type { ReviewSourceIdentity } from "./review-reference.ts";
 
-const DIFF_LINE_CAP = 500;
+const DIFF_LINE_CAP = 5000;
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/u;
 
 export interface DiffLineReference {
@@ -48,7 +48,7 @@ export function parseDiffRows(diff: string) {
       pushRow({
         kind: "meta",
         marker: "",
-        code: hunk[5]?.trim() || line,
+        code: line,
       });
       continue;
     }
@@ -122,12 +122,24 @@ export function DiffCodePreview({
   source?: ReviewSourceIdentity;
   onReferenceLine?: (reference: DiffLineReference) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const isZh = i18n.language?.toLowerCase().startsWith("zh");
   const rows = useMemo(() => parseDiffRows(file.diff), [file.diff]);
   const visibleRows = rows.slice(0, DIFF_LINE_CAP);
+  const hasOldSide = useMemo(
+    () => rows.some((row) => row.kind === "removed" || row.kind === "context"),
+    [rows],
+  );
+  const hasNewSide = useMemo(
+    () => rows.some((row) => row.kind === "added" || row.kind === "context"),
+    [rows],
+  );
+  const singleSideOnly =
+    !file.binary && rows.length > 0 && (!hasOldSide || !hasNewSide);
   const figure = useRef<HTMLElement>(null);
   const [viewMode, setViewMode] = useState<"unified" | "split">("unified");
-  const split = viewMode === "split" && !file.binary;
+  const [wordWrap, setWordWrap] = useState(false);
+  const split = viewMode === "split" && !file.binary && !singleSideOnly;
   const [selection, setSelection] = useState<{
     file: WebGitReviewFile;
     id: number;
@@ -316,26 +328,38 @@ export function DiffCodePreview({
         ref={figure}
         className="review-file-diff"
         data-view={split ? "split" : "unified"}
+        data-wrap={wordWrap || undefined}
         aria-label={t("changeDiff")}
       >
         <figcaption className="review-diff-toolbar">
           <span>{t("changeDiff")}</span>
           {!file.binary && (
-            <fieldset aria-label={t("diffViewMode")}>
-              {(["unified", "split"] as const).map((mode) => (
-                <button
-                  type="button"
-                  key={mode}
-                  aria-pressed={viewMode === mode}
-                  onClick={() => {
-                    setSelection(null);
-                    setViewMode(mode);
-                  }}
-                >
-                  {t(mode === "unified" ? "diffUnified" : "diffSplit")}
-                </button>
-              ))}
-            </fieldset>
+            <div className="review-diff-toolbar-controls">
+              <button
+                type="button"
+                className="review-diff-wrap-toggle"
+                aria-pressed={wordWrap}
+                onClick={() => setWordWrap((value) => !value)}
+              >
+                {isZh ? "自动换行" : "Wrap"}
+              </button>
+              <fieldset aria-label={t("diffViewMode")}>
+                {(["unified", "split"] as const).map((mode) => (
+                  <button
+                    type="button"
+                    key={mode}
+                    aria-pressed={split ? mode === "split" : mode === "unified"}
+                    disabled={mode === "split" && singleSideOnly}
+                    onClick={() => {
+                      setSelection(null);
+                      setViewMode(mode);
+                    }}
+                  >
+                    {t(mode === "unified" ? "diffUnified" : "diffSplit")}
+                  </button>
+                ))}
+              </fieldset>
+            </div>
           )}
         </figcaption>
         {!split ? (

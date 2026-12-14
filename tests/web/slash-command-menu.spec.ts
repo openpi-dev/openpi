@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { enterPrompt, readPrompt } from "./composer-editor-fixture.ts";
 import {
   cleanup,
   fireEvent,
@@ -155,13 +156,11 @@ function renderComposer(
 }
 
 function enterCommand(value: string) {
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+  const input = screen.getByRole<HTMLElement>("textbox", {
     name: i18n.t("describeTask"),
   });
   fireEvent.focus(input);
-  fireEvent.change(input, {
-    target: { value, selectionStart: value.length },
-  });
+  enterPrompt(input, value, value.length);
   return input;
 }
 
@@ -258,11 +257,11 @@ describe("Web slash command discovery", () => {
     expect(discoverCommands).not.toHaveBeenCalled();
     fireEvent.keyDown(input, { key: "Enter", isComposing: true });
     fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
-    expect(input.value).toBe("/rev");
+    expect(readPrompt(input)).toBe("/rev");
     expect(sendPrompt).not.toHaveBeenCalled();
     fireEvent.keyDown(input, { key: "Enter" });
 
-    expect(input.value).toBe("/review ");
+    expect(readPrompt(input)).toBe("/review ");
     expect(sendPrompt).not.toHaveBeenCalled();
     expect(screen.queryByRole("listbox")).toBeNull();
   });
@@ -273,17 +272,17 @@ describe("Web slash command discovery", () => {
 
     fireEvent.keyDown(input, { key: "ArrowDown" });
     fireEvent.keyDown(input, { key: "Tab" });
-    expect(input.value).toBe("/release ");
+    expect(readPrompt(input)).toBe("/release ");
     expect(sendPrompt).not.toHaveBeenCalled();
 
-    fireEvent.change(input, { target: { value: "/", selectionStart: 1 } });
+    enterPrompt(input, "/", 1);
     fireEvent.keyDown(input, { key: "Escape" });
     expect(screen.queryByRole("listbox")).toBeNull();
 
     fireEvent.blur(input);
     fireEvent.focus(input);
     fireEvent.click(screen.getByRole("option", { name: /\/review/u }));
-    expect(input.value).toBe("/review ");
+    expect(readPrompt(input)).toBe("/review ");
     expect(sendPrompt).not.toHaveBeenCalled();
   });
 
@@ -332,7 +331,7 @@ describe("Web slash command discovery", () => {
     expect(option.textContent).toContain(i18n.t("commandUnsupported"));
     fireEvent.keyDown(input, { key: "Enter" });
 
-    expect(input.value).toBe("/extension");
+    expect(readPrompt(input)).toBe("/extension");
     expect(sendPrompt).not.toHaveBeenCalled();
   });
 
@@ -362,12 +361,12 @@ describe("Web slash command discovery", () => {
       });
       const input = enterCommand(`/${name}`);
       fireEvent.keyDown(input, { key: "Enter" });
-      expect(input.value).toBe(`/${name} `);
+      expect(readPrompt(input)).toBe(`/${name} `);
       expect(onCommandAction).not.toHaveBeenCalled();
       fireEvent.keyDown(input, { key: "Enter" });
       expect(onCommandAction).toHaveBeenCalledWith(action);
       expect(sendPrompt).not.toHaveBeenCalled();
-      expect(input.value).toBe("");
+      expect(readPrompt(input)).toBe("");
     },
   );
 
@@ -378,8 +377,8 @@ describe("Web slash command discovery", () => {
     expect(screen.getByRole("alert").textContent).toBe(
       i18n.t("commandPanelArguments"),
     );
-    expect(input.value).toBe("/workflows retain these arguments");
-    fireEvent.change(input, { target: { value: "/workflows " } });
+    expect(readPrompt(input)).toBe("/workflows retain these arguments");
+    enterPrompt(input, "/workflows ");
     const file = new File(
       [new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])],
       "image.png",
@@ -395,7 +394,7 @@ describe("Web slash command discovery", () => {
       i18n.t("commandPanelArguments"),
     );
     expect(screen.getByText("image.png")).toBeTruthy();
-    expect(input.value).toBe("/workflows ");
+    expect(readPrompt(input)).toBe("/workflows ");
     expect(onCommandAction).not.toHaveBeenCalled();
     expect(sendPrompt).not.toHaveBeenCalled();
   });
@@ -406,7 +405,7 @@ describe("Web slash command discovery", () => {
     const input = enterCommand("/workflows ");
     fireEvent.keyDown(input, { key: "Enter" });
     expect(action).toHaveBeenCalledWith("subagents");
-    expect(input.value).toBe("/workflows ");
+    expect(readPrompt(input)).toBe("/workflows ");
     expect(screen.getByRole("alert").textContent).toBe(
       i18n.t("commandPanelUnavailable"),
     );
@@ -421,9 +420,7 @@ describe("Web slash command discovery", () => {
       i18n.t("commandUnavailable_not_integrated"),
     );
     expect(sendPrompt).not.toHaveBeenCalled();
-    fireEvent.change(input, {
-      target: { value: "/openpi-setup inspect settings" },
-    });
+    enterPrompt(input, "/openpi-setup inspect settings");
     fireEvent.keyDown(input, { key: "Enter" });
     expect(sendPrompt).toHaveBeenCalledWith("/openpi-setup inspect settings");
   });

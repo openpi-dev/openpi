@@ -3,11 +3,12 @@ import { neutralTheme } from "@astryxdesign/theme-neutral/built";
 import { type PropsWithChildren, useEffect, useState } from "react";
 import { I18nextProvider } from "react-i18next";
 import { useStore } from "zustand";
-import { i18n } from "../i18n.ts";
 import {
   appearancePalette,
   defaultAppearance,
 } from "../features/settings/appearance.ts";
+import { restoreSavedExtraFonts } from "../features/settings/FontSettingsGroup.tsx";
+import { i18n } from "../i18n.ts";
 import { webStore } from "../store/web-store.ts";
 
 export function Providers({ children }: PropsWithChildren) {
@@ -18,8 +19,16 @@ export function Providers({ children }: PropsWithChildren) {
   const preference = preferences?.theme ?? "system";
   const appearance = preferences?.appearance ?? defaultAppearance;
   const palette = appearancePalette(preference, appearance);
-  const chatWidth = preferences?.chatWidth ?? 820;
+  const chatWidth =
+    (preferences?.chatWidthAuto ?? preferences?.chatWidth === 820)
+      ? undefined
+      : preferences?.chatWidth;
   const chatFontSize = preferences?.chatFontSize ?? 14;
+  // Code / Terminal font roles are browser-local presentation overrides;
+  // reapply them on boot so they survive a page reload.
+  useEffect(() => {
+    restoreSavedExtraFonts();
+  }, []);
   const [systemDark, setSystemDark] = useState(
     () => window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false,
   );
@@ -39,7 +48,10 @@ export function Providers({ children }: PropsWithChildren) {
     const root = document.documentElement;
     root.dataset.theme = resolvedTheme;
     root.dataset.palette = palette;
-    root.style.setProperty("--conversation-content-width", `${chatWidth}px`);
+    root.style.setProperty(
+      "--conversation-content-width",
+      chatWidth ? `${chatWidth}px` : "clamp(680px, 64cqi, 880px)",
+    );
     root.style.setProperty("--conversation-font-size", `${chatFontSize}px`);
     const colors: Record<string, string> = {};
     if (appearance.background) colors["--page"] = appearance.background;

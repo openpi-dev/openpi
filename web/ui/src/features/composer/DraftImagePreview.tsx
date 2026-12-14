@@ -146,10 +146,14 @@ export function DraftImagePreview({
         >
           {images.map((attachment) => (
             <div className="composer-attachment" key={attachment.id}>
-              <Tooltip content={t("previewAttachment")} placement="above">
+              <Tooltip
+                content={`${attachment.name} · ${t("previewAttachment")}`}
+                placement="above"
+              >
                 <button
                   type="button"
                   className="composer-attachment-preview"
+                  title={attachment.name}
                   aria-label={`${t("previewAttachment")} ${attachment.name}`}
                   onClick={(event) => {
                     // Dialog restores its opening focus unconditionally; keep
@@ -174,11 +178,10 @@ export function DraftImagePreview({
                       else thumbnails.current.delete(attachment.id);
                     }}
                     src={attachment.previewUrl}
-                    alt=""
+                    alt={attachment.name}
                   />
-                  <span title={attachment.name}>
+                  <span className="sr-only" title={attachment.name}>
                     {attachment.name}
-                    <small>{(attachment.size / 1024).toFixed(1)} KB</small>
                   </span>
                 </button>
               </Tooltip>

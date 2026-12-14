@@ -17,6 +17,7 @@ export function useSettingsCatalog(
     owner: string;
     catalog: WebSettingsCatalog | null;
     error: string | null;
+    pending: boolean;
   } | null>(null);
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
 
@@ -28,14 +29,20 @@ export function useSettingsCatalog(
       owner,
       catalog: current?.owner === owner ? current.catalog : null,
       error: null,
+      pending: true,
     }));
-    void client.settingsCatalog(sessionId, controller.signal).then(
+    const request = sessionId.trim()
+      ? client.settingsCatalog(sessionId, controller.signal)
+      : client.request<WebSettingsCatalog>("/api/settings/catalog/global", {
+          signal: controller.signal,
+        });
+    void request.then(
       (result) => {
         if (
           !controller.signal.aborted &&
           generation.current === requestGeneration
         )
-          setState({ owner, catalog: result, error: null });
+          setState({ owner, catalog: result, error: null, pending: false });
       },
       (reason) => {
         if (
@@ -46,6 +53,7 @@ export function useSettingsCatalog(
             owner,
             catalog: current?.owner === owner ? current.catalog : null,
             error: reason instanceof Error ? reason.message : String(reason),
+            pending: false,
           }));
         }
       },
@@ -53,9 +61,16 @@ export function useSettingsCatalog(
     return () => controller.abort();
   }, [client, revision, sessionId, owner, preferencesIdentity]);
 
+  const ownerState = state?.owner === owner ? state : null;
+  const catalog = ownerState?.catalog ?? null;
+  const error = ownerState?.error ?? null;
+  const pending = ownerState ? ownerState.pending : true;
+
   return {
-    catalog: state?.owner === owner ? state.catalog : null,
-    error: state?.owner === owner ? state.error : null,
+    catalog,
+    error,
+    loading: pending && catalog === null && error === null,
+    refreshing: pending && catalog !== null,
     refresh,
     updateSetup: (setup: WebSettingsCatalog["setup"]) => {
       if (currentOwner.current !== owner) return;
@@ -63,7 +78,11 @@ export function useSettingsCatalog(
       generation.current++;
       setState((current) =>
         current?.owner === owner && current.catalog
-          ? { ...current, catalog: { ...current.catalog, setup } }
+          ? {
+              ...current,
+              catalog: { ...current.catalog, setup },
+              pending: false,
+            }
           : current,
       );
     },

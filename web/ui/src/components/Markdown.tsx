@@ -1,6 +1,6 @@
 import { Tooltip } from "@astryxdesign/core/Tooltip";
 import type { Element, Root, RootContent } from "hast";
-import { Check, ChevronDown, Clipboard, WrapText } from "lucide-react";
+import { Check, ChevronDown, Clipboard, Globe, WrapText } from "lucide-react";
 import type { ComponentPropsWithoutRef } from "react";
 import {
   createContext,
@@ -24,10 +24,25 @@ import remarkGfm from "remark-gfm";
 import { isLocalArtifactLink } from "../../../protocol/artifacts.ts";
 import { ArtifactContext } from "../features/artifacts/context.ts";
 import { InlineFileImage } from "../features/files/InlineFileImage.tsx";
+import { FileLinkIcon } from "./FileIcon.tsx";
 import { copyText } from "../lib/clipboard.ts";
 import { highlightCode } from "../lib/highlight-code.ts";
+import "../features/transcript/conversation-reading.css";
 
 const StreamingContext = createContext(false);
+
+export type MarkdownOpenInWorkbar = (
+  reference: string,
+  parent?: string,
+) => void;
+
+export const WorkbarLinkContext = createContext<MarkdownOpenInWorkbar | null>(
+  null,
+);
+
+const MarkdownWorkbarOpenContext = createContext<MarkdownOpenInWorkbar | null>(
+  null,
+);
 
 const MermaidPreview = lazy(() =>
   import("../features/files/MermaidPreview.tsx").catch(() => ({
@@ -127,7 +142,10 @@ function CodeBlock({
   node: _node,
   ...props
 }: ComponentPropsWithoutRef<"pre"> & { node?: Element }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const isZh = (i18n.resolvedLanguage ?? i18n.language ?? "en")
+    .toLowerCase()
+    .startsWith("zh");
   const [wrapped, setWrapped] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const streaming = useContext(StreamingContext);
@@ -161,7 +179,12 @@ function CodeBlock({
       ? children.props.children
       : "";
   const lineCount = source.replace(/\n$/u, "").split("\n").length;
-  const collapsible = lineCount > 10;
+  const collapsible = !streaming && lineCount > 10;
+  const wrapLabel = wrapped
+    ? isZh
+      ? "取消自动换行"
+      : "Unwrap lines"
+    : t("wrapCode");
   const html =
     !streaming &&
     highlighted.source === source &&
@@ -194,10 +217,10 @@ function CodeBlock({
         {copyStatus === "failed" && (
           <span role="status">{t("copyCodeFailed")}</span>
         )}
-        <Tooltip content={t("wrapCode")} placement="above">
+        <Tooltip content={wrapLabel} placement="above">
           <button
             type="button"
-            aria-label={t("wrapCode")}
+            aria-label={wrapLabel}
             aria-pressed={wrapped}
             onClick={() => setWrapped((value) => !value)}
           >
@@ -212,8 +235,9 @@ function CodeBlock({
             type="button"
             aria-label={copied ? t("copiedCode") : t("copyCode")}
             data-copied={copied || undefined}
-            disabled={copyStatus === "copying"}
+            aria-disabled={copyStatus === "copying" || undefined}
             onClick={() => {
+              if (copyStatus === "copying" || copied) return;
               const generation = ++copyGeneration.current;
               window.clearTimeout(copyTimer.current);
               setCopyStatus("copying");
@@ -223,7 +247,7 @@ function CodeBlock({
                 if (success)
                   copyTimer.current = window.setTimeout(
                     () => setCopyStatus("idle"),
-                    1_200,
+                    1_000,
                   );
               });
             }}
@@ -342,16 +366,32 @@ function MarkdownLink({
   ...props
 }: ComponentPropsWithoutRef<"a"> & { node?: Element }) {
   const { t } = useTranslation();
+  const streaming = useContext(StreamingContext);
   const artifacts = useContext(ArtifactContext);
+  const propOpenInWorkbar = useContext(MarkdownWorkbarOpenContext);
+  const contextOpenInWorkbar = useContext(WorkbarLinkContext);
+  const openHandler = artifacts?.disabled
+    ? undefined
+    : (propOpenInWorkbar ??
+      (artifacts
+        ? (contextOpenInWorkbar ??
+          ((reference: string, parent?: string) =>
+            artifacts.open(reference, parent)))
+        : undefined));
   href = windowsLink(node) ?? href;
+  const child = node?.children.length === 1 ? node.children[0] : undefined;
+  const showIcon = !(child?.type === "element" && child.tagName === "img");
   if (isLocalArtifactLink(href ?? ""))
-    return artifacts && !artifacts.disabled ? (
+    return !streaming && openHandler ? (
       <button
         type="button"
         className="artifact-link"
-        title={`Open read-only file: ${href}`}
-        onClick={() => artifacts.open(href ?? "", artifacts.parent)}
+        title={t("artifactOpenFile", { path: href })}
+        onClick={() => openHandler(href ?? "", artifacts?.parent)}
       >
+        {showIcon && (
+          <FileLinkIcon path={href ?? ""} className="markdown-link-icon" />
+        )}
         {label}
         <small className="artifact-link-path" aria-hidden="true">
           {" "}
@@ -359,7 +399,13 @@ function MarkdownLink({
         </small>
       </button>
     ) : (
-      <span title={t("artifactReferenceUnavailable", { path: href })}>
+      <span
+        title={
+          streaming
+            ? (href ?? "")
+            : t("artifactReferenceUnavailable", { path: href })
+        }
+      >
         {label}
         <small className="artifact-link-path"> ({href})</small>
       </span>
@@ -367,6 +413,13 @@ function MarkdownLink({
   const safeHref = safeUrl(href ?? "");
   return safeHref ? (
     <a {...props} href={safeHref} target="_blank" rel="noreferrer">
+      {showIcon && !href?.startsWith("#") && (
+        <Globe
+          className="markdown-link-icon"
+          aria-hidden="true"
+          strokeWidth={1.6}
+        />
+      )}
       {label}
     </a>
   ) : (
@@ -402,9 +455,21 @@ function MarkdownImage({
   node?: Element;
 }) {
   const { t } = useTranslation();
+  const streaming = useContext(StreamingContext);
   const artifacts = useContext(ArtifactContext);
+  const propOpenInWorkbar = useContext(MarkdownWorkbarOpenContext);
+  const contextOpenInWorkbar = useContext(WorkbarLinkContext);
+  const openHandler = artifacts?.disabled
+    ? undefined
+    : (propOpenInWorkbar ??
+      (artifacts
+        ? (contextOpenInWorkbar ??
+          ((reference: string, parent?: string) =>
+            artifacts.open(reference, parent)))
+        : undefined));
   src = windowsLink(node) ?? src;
   if (
+    !streaming &&
     node?.data?.openpiInlineImage &&
     src &&
     artifacts?.parent &&
@@ -418,12 +483,12 @@ function MarkdownImage({
       />
     );
   if (isLocalArtifactLink(src ?? ""))
-    return artifacts && !artifacts.disabled ? (
+    return !streaming && openHandler ? (
       <button
         type="button"
         className="artifact-link"
         title={`Open read-only file: ${src}`}
-        onClick={() => artifacts.open(src ?? "", artifacts.parent)}
+        onClick={() => openHandler(src ?? "", artifacts?.parent)}
       >
         [image: {alt || "image"}]
         <small className="artifact-link-path" aria-hidden="true">
@@ -432,7 +497,13 @@ function MarkdownImage({
         </small>
       </button>
     ) : (
-      <span title={t("artifactReferenceUnavailable", { path: src })}>
+      <span
+        title={
+          streaming
+            ? (src ?? "")
+            : t("artifactReferenceUnavailable", { path: src })
+        }
+      >
         [image: {alt || "image"}]
         <small className="artifact-link-path"> ({src})</small>
       </span>
@@ -483,20 +554,24 @@ const MarkdownContent = memo(function MarkdownContent({
 });
 
 export const Markdown = memo(function Markdown({
-  children,
+  children = "",
   filePreview = false,
   streaming = false,
+  onOpenInWorkbar,
 }: {
-  children: string;
+  children?: string;
   filePreview?: boolean;
   streaming?: boolean;
+  onOpenInWorkbar?: MarkdownOpenInWorkbar;
 }) {
   const deferred = useDeferredValue(children);
   return (
     <StreamingContext.Provider value={streaming}>
-      <MarkdownContent filePreview={filePreview}>
-        {streaming ? deferred : children}
-      </MarkdownContent>
+      <MarkdownWorkbarOpenContext.Provider value={onOpenInWorkbar ?? null}>
+        <MarkdownContent filePreview={filePreview}>
+          {streaming ? deferred : children}
+        </MarkdownContent>
+      </MarkdownWorkbarOpenContext.Provider>
     </StreamingContext.Provider>
   );
 });

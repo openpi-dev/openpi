@@ -2,8 +2,8 @@ import { Dialog } from "@astryxdesign/core/Dialog";
 import { LoaderCircle, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { WebModelConfiguration } from "../../../../runtime/types.ts";
 import type { DiscoveredProviderModel } from "../../../../runtime/provider-model-discovery.ts";
+import type { WebModelConfiguration } from "../../../../runtime/types.ts";
 import { WebClient } from "../../protocol/client.ts";
 
 export function ProviderModelPicker({

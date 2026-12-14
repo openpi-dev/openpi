@@ -1,3 +1,4 @@
+import { expectPrompt } from "./composer-browser.ts";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -279,7 +280,7 @@ test("an observer keeps its editable draft, pending messages and native progress
     const original = fixture.web.getActiveTurn()!;
     const pendingText = "shared pending message";
     for (let index = 0; index < 2; index++) {
-      await expect(input).toHaveValue("");
+      await expectPrompt(input, "");
       await input.fill(pendingText);
       if (index === 0) {
         await expect(
@@ -289,7 +290,7 @@ test("an observer keeps its editable draft, pending messages and native progress
       } else {
         await input.press("Enter");
       }
-      await expect(input).toHaveValue("");
+      await expectPrompt(input, "");
     }
     const conversation = page.locator(".conversation");
     const queue = page.getByRole("region", { name: "2 条消息正在排队" });
@@ -535,7 +536,7 @@ test("an observer keeps its editable draft, pending messages and native progress
       content: "Continue observer A directly",
     });
     expect((await (await resumedPrompt).response())?.status()).toBe(202);
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     await expect(activate).toHaveCount(0);
     await expect(
       conversation.getByText("Continue observer A directly", { exact: true }),

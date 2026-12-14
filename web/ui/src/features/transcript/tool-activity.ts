@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import {
   BookOpen,
   Bot,
@@ -11,7 +12,6 @@ import {
   Workflow,
   Wrench,
 } from "lucide-react";
-import type { TFunction } from "i18next";
 
 /** Operator presentation only; tool names and receipts remain Pi-owned. */
 export function toolActivity(name: string) {

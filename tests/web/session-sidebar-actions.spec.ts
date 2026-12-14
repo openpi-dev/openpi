@@ -5,8 +5,8 @@ import {
   cleanup,
   fireEvent,
   render,
+  waitFor as rtlWaitFor,
   screen,
-  waitFor,
   within,
 } from "@testing-library/react";
 import { createElement } from "react";
@@ -45,6 +45,11 @@ beforeAll(() => {
     },
   });
 });
+const waitFor = <T>(
+  callback: () => T | Promise<T>,
+  options?: Parameters<typeof rtlWaitFor>[1],
+) => rtlWaitFor(callback, { interval: 2, ...options });
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
@@ -309,8 +314,8 @@ it.each([
   { name: "Control+K", key: "k", ctrlKey: true },
   { name: "Command+Shift+P", key: "P", metaKey: true, shiftKey: true },
 ])(
-  "leaves $name to the browser and opens search through its button",
-  ({ name: _name, ...keys }) => {
+  "handles $name outside composition and keeps sidebar search separate",
+  async ({ name: _name, ...keys }) => {
     const { actions } = mount();
     const select = vi.spyOn(actions, "selectSession").mockResolvedValue();
     const trigger = screen.getByRole("button", {
@@ -321,11 +326,24 @@ it.each([
     expect(
       screen.queryByRole("dialog", { name: i18n.t("transcriptSearch") }),
     ).toBeNull();
-    expect(fireEvent.keyDown(document, keys)).toBe(true);
-    expect(
-      screen.queryByRole("dialog", { name: i18n.t("transcriptSearch") }),
-    ).toBeNull();
-    fireEvent.click(trigger);
+    if (keys.key === "k") {
+      expect(fireEvent.keyDown(document, keys)).toBe(false);
+    } else {
+      expect(fireEvent.keyDown(document, keys)).toBe(true);
+      expect(
+        screen.queryByRole("dialog", { name: i18n.t("transcriptSearch") }),
+      ).toBeNull();
+      fireEvent.click(trigger);
+      expect(
+        screen.queryByRole("dialog", { name: i18n.t("transcriptSearch") }),
+      ).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "More" }));
+      fireEvent.click(
+        await screen.findByRole("menuitem", {
+          name: i18n.t("transcriptSearch"),
+        }),
+      );
+    }
     const dialog = screen.getByRole("dialog", {
       name: i18n.t("transcriptSearch"),
     });
@@ -336,7 +354,13 @@ it.each([
     expect(
       screen.queryByRole("dialog", { name: i18n.t("transcriptSearch") }),
     ).toBeNull();
-    expect(document.activeElement).toBe(trigger);
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        keys.key === "k"
+          ? trigger
+          : screen.getByRole("button", { name: "More" }),
+      ),
+    );
   },
 );
 

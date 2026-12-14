@@ -6,6 +6,7 @@ import type { WebSnapshot } from "../../../../protocol/types.ts";
 import { formatElapsedMs } from "../../lib/format.ts";
 import { recordedSubagents } from "../subagents/recorded-subagents.ts";
 import { subagentOverview } from "../subagents/subagent-overview.ts";
+import "../transcript/conversation-reading.css";
 
 type Status = "running" | "done" | "error" | "interrupted" | "warn" | "unknown";
 

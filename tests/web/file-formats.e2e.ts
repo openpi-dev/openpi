@@ -1,3 +1,4 @@
+import { expectPrompt, placePromptCaret } from "./composer-browser.ts";
 import { readFile } from "node:fs/promises";
 import { createReadTool } from "@earendil-works/pi-coding-agent";
 import { expect, test } from "@playwright/test";
@@ -105,7 +106,7 @@ test("bundled attachment workers extract PDF and Office, retain originals and se
     }
     expect(canonical).toContain(caption);
     await expect(page.locator(".composer-file-attachment")).toHaveCount(0);
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     const userMessage = page.locator(".message-row.user").last();
     await expect(userMessage.locator(".user-file-reference")).toHaveCount(
       references.length,
@@ -431,14 +432,13 @@ test("synthetic DataTransfer paste and drop stage ordinary files through real bu
     const input = page.getByRole("textbox", { name: "描述任务" });
     await expect(input).toBeEnabled();
     await input.fill("before after");
+    await placePromptCaret(input, 7);
     const preventsNativeText = await input.evaluate((element) => {
       const transfer = new DataTransfer();
       transfer.items.add(
         new File(["粘贴文件正文"], "pasted.txt", { type: "text/plain" }),
       );
       transfer.setData("text/plain", "clipboard caption");
-      if (element instanceof HTMLTextAreaElement)
-        element.setSelectionRange(7, 7);
       const event = new ClipboardEvent("paste", {
         bubbles: true,
         cancelable: true,
@@ -448,9 +448,9 @@ test("synthetic DataTransfer paste and drop stage ordinary files through real bu
       return event.defaultPrevented;
     });
     await expect(page.locator(".composer-file-attachment")).toHaveCount(1);
-    expect(preventsNativeText).toBe(false);
-    // Synthetic events do not execute Chromium's native insertion/undo action.
-    await expect(input).toHaveValue("before after");
+    // The rich editor inserts the caption itself, suppressing duplicate native text.
+    expect(preventsNativeText).toBe(true);
+    await expectPrompt(input, "before clipboard captionafter");
     await input.evaluate((element) => {
       const transfer = new DataTransfer();
       transfer.items.add(
@@ -469,7 +469,9 @@ test("synthetic DataTransfer paste and drop stage ordinary files through real bu
     expect(await readFile(receipt.files[0]!.path, "utf8")).toBe("粘贴文件正文");
     expect(await readFile(receipt.files[1]!.path, "utf8")).toBe("拖入文件正文");
     await expect.poll(() => fixture.prompts.length).toBe(1);
-    expect(fixture.prompts[0]!.content).toContain("before after");
+    expect(fixture.prompts[0]!.content).toContain(
+      "before clipboard captionafter",
+    );
     expect(fixture.errors).toEqual([]);
   } finally {
     await fixture.close();
@@ -507,7 +509,7 @@ test("upload failure preserves the editable draft and file for a real retry", as
     await expect(page.locator(".composer-attachment-error")).toContainText(
       "格式验收上传暂时不可用",
     );
-    await expect(input).toHaveValue("上传失败后仍应保留");
+    await expectPrompt(input, "上传失败后仍应保留");
     await expect(page.locator(".composer-file-attachment")).toHaveCount(1);
     expect(fixture.prompts).toHaveLength(0);
     await page.screenshot({
@@ -517,7 +519,7 @@ test("upload failure preserves the editable draft and file for a real retry", as
     await expect.poll(() => fixture.prompts.length).toBe(1);
     expect(fixture.prompts[0]!.content).toContain("上传失败后仍应保留");
     await expect(page.locator(".composer-file-attachment")).toHaveCount(0);
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
   } finally {
     await fixture.close();
   }
@@ -557,7 +559,7 @@ test("a same-id wrong-path receipt never submits files to a different native Ses
       page.getByRole("button", { name: "发送", exact: true }),
     ).toBeEnabled();
     expect(fixture.prompts).toHaveLength(0);
-    await expect(input).toHaveValue("同 ID 也必须核对原生路径");
+    await expectPrompt(input, "同 ID 也必须核对原生路径");
     await expect(page.locator(".composer-file-attachment")).toHaveCount(1);
   } finally {
     await fixture.close();
@@ -601,7 +603,7 @@ test("an upload returning after a Session switch cannot submit or clear either S
       .first()
       .click();
     await expect(input).toBeEnabled();
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     await input.fill("另一个会话自己的草稿");
     const uploaded = page.waitForResponse(
       (response) => new URL(response.url()).pathname === "/api/prompt-files",
@@ -612,7 +614,7 @@ test("an upload returning after a Session switch cannot submit or clear either S
       page.getByRole("button", { name: "发送", exact: true }),
     ).toBeEnabled();
     expect(fixture.prompts).toHaveLength(0);
-    await expect(input).toHaveValue("另一个会话自己的草稿");
+    await expectPrompt(input, "另一个会话自己的草稿");
     await expect(page.locator(".composer-file-attachment")).toHaveCount(0);
     await page
       .locator(".session-row")
@@ -621,7 +623,7 @@ test("an upload returning after a Session switch cannot submit or clear either S
       .first()
       .click();
     await expect(input).toBeEnabled();
-    await expect(input).toHaveValue("原会话草稿");
+    await expectPrompt(input, "原会话草稿");
     await expect(page.locator(".composer-file-attachment")).toHaveCount(1);
     expect(fixture.prompts).toHaveLength(0);
   } finally {

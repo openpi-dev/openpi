@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs, {
+  chmod,
   mkdir,
   mkdtemp,
   realpath,
@@ -600,4 +601,62 @@ test("rejects empty, oversized, and unbounded requests", async () => {
     }),
     /positive integers/u,
   );
+});
+
+test("an unreadable earlier file never steals byte budget from later sessions in the same batch", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "openpi-transcript-budget-"));
+  const s0 = join(root, "s0.jsonl");
+  const s1 = join(root, "s1.jsonl");
+  try {
+    const pad0 = "a".repeat(520);
+    const pad1 = "b".repeat(500);
+    await writeFile(
+      s0,
+      `${line(header("s0", root))}${line(message("u0", null, "user", pad0, 1))}`,
+    );
+    await writeFile(
+      s1,
+      `${line(header("s1", root))}${line(message("u1", null, "user", `${pad1} TARGET_NEEDLE`, 2))}`,
+    );
+    const useChmod = process.platform !== "win32" && process.getuid?.() !== 0;
+    if (useChmod) {
+      await chmod(s0, 0o000);
+    } else {
+      const canonicalS0 = await realpath(s0);
+      const originalOpen = fs.open;
+      t.mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
+        if (args[0] === canonicalS0) {
+          const error = Object.assign(new Error("permission denied"), {
+            code: "EACCES",
+          });
+          throw error;
+        }
+        return originalOpen(...args);
+      });
+      syncBuiltinESMExports();
+    }
+
+    const result = await searchWebTranscripts({
+      query: "TARGET_NEEDLE",
+      sessions: [
+        session("s0", s0, root, { modified: "2026-01-02T00:00:00.000Z" }),
+        session("s1", s1, root, { modified: "2026-01-01T00:00:00.000Z" }),
+      ],
+      allowedSessionRoots: [root],
+      allowedWorkspaces: [root],
+      limits: { maxTotalBytes: 900, maxFileBytes: 900 },
+    });
+
+    assert.equal(result.matches.length, 1);
+    assert.equal(result.matches[0]?.sessionId, "s1");
+    assert.equal(result.scannedFiles, 1);
+    assert.equal(result.skippedFiles, 1);
+    assert.equal(result.malformedLines, 0);
+    assert.deepEqual(result.partialReasons, ["unavailable-session"]);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await chmod(s0, 0o600).catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
 });

@@ -5,8 +5,8 @@ import {
   cleanup,
   fireEvent,
   render,
+  waitFor as rtlWaitFor,
   screen,
-  waitFor,
   within,
 } from "@testing-library/react";
 import { createElement } from "react";
@@ -24,13 +24,18 @@ import type {
   WebSessionSummary,
   WebSnapshot,
 } from "../../web/protocol/types.ts";
+import { ArchiveNotifications } from "../../web/ui/src/features/sessions/ArchiveNotifications.tsx";
 import { SessionSidebar } from "../../web/ui/src/features/sessions/SessionSidebar.tsx";
+import { buildWorkspaceTree } from "../../web/ui/src/features/sessions/workspace-tree.ts";
 import { i18n } from "../../web/ui/src/i18n.ts";
 import { WebApiError, WebClient } from "../../web/ui/src/protocol/client.ts";
 import { createWebStore } from "../../web/ui/src/store/web-store.ts";
 
+const waitFor = <T>(callback: () => T | Promise<T>) =>
+  rtlWaitFor(callback, { interval: 2 });
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -148,6 +153,117 @@ function mount(
   };
 }
 
+async function showCollections() {
+  fireEvent.click(screen.getByRole("button", { name: "More" }));
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: "Pinned and recent" }),
+  );
+}
+it("nests workspaces under their closest registered parent only, using host path boundaries", () => {
+  const paths = [
+    "/repo/a",
+    "/repo/b",
+    "/repo/a/deep/child",
+    "/repo/another",
+    "/repo/a/deep/child/leaf",
+    "C:\\Foo",
+    "C:/Foo/bar",
+    "/repo/a\\local",
+  ];
+  const tree = buildWorkspaceTree(paths.map((path) => ({ path, name: path })));
+  expect(tree.map((node) => node.path)).toEqual([
+    paths[0],
+    paths[1],
+    paths[3],
+    paths[5],
+    paths[7],
+  ]);
+  expect(tree[0]!.children.map((node) => node.path)).toEqual([paths[2]]);
+  expect(tree[0]!.children[0]!.children[0]!.path).toBe(paths[4]);
+  expect(tree[3]!.children[0]!.path).toBe(paths[6]);
+});
+
+it("reveals a later archive page and removes the restored row on notice undo, keeping the reader's page range", async () => {
+  const path = "/old.jsonl";
+  const archived = session(path, "/other/shared", "Older task", true);
+  const other = session("/other.jsonl", "/other/shared", "Keep visible", true);
+  const first = Array.from({ length: 25 }, (_, index) =>
+    session("/archive-" + index, "/other/shared", "Archived " + index, true),
+  );
+  let restored = false;
+  const list = vi
+    .spyOn(WebClient.prototype, "listArchivedSessions")
+    .mockImplementation(async ({ cursor } = {}) => ({
+      sessions: cursor ? (restored ? [other] : [archived, other]) : first,
+      ...(!cursor ? { nextCursor: "next" } : {}),
+      truncation: {
+        truncated: false,
+        matchesOmitted: 0,
+        recordsUnscanned: 0,
+        maxPageSize: 50,
+        maxScanned: 5000,
+      },
+    }));
+  const client = new WebClient();
+  vi.spyOn(client, "snapshot").mockResolvedValue(
+    snapshot([{ ...archived, archived: false }]),
+  );
+  vi.spyOn(client, "unarchiveSession").mockImplementation(async () => {
+    restored = true;
+    return { path, archived: false };
+  });
+  const store = createWebStore(client);
+  const notice = {
+    key: "undo",
+    path,
+    sessionId: archived.id,
+    title: "Older task",
+  };
+  store.setState({ snapshot: snapshot([]), archiveNotices: [notice] });
+  const { actions } = store.getState();
+  const view = mount(snapshot([]), {
+    actions,
+    archiveRevision: store.getState().archiveRevision,
+  });
+  const stop = store.subscribe((state) =>
+    view.rerender({
+      snapshot: state.snapshot,
+      archiveRevision: state.archiveRevision,
+    }),
+  );
+  render(
+    createElement(
+      I18nextProvider,
+      { i18n },
+      createElement(ArchiveNotifications, { notices: [notice], actions }),
+    ),
+  );
+  try {
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent("openpi:reveal-archived", { detail: notice }),
+      );
+    });
+    const rowName = "Older task · " + path;
+    expect(screen.getByRole("button", { name: rowName })).toBeTruthy();
+    expect(list.mock.calls[1]?.[0]?.cursor).toBe("next");
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: i18n.t("archiveNoticeUndo") + " · Older task",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        list.mock.calls.filter(([query]) => query?.cursor === "next"),
+      ).toHaveLength(2),
+    );
+    await screen.findByRole("button", { name: "Keep visible · " + other.path });
+    expect(screen.queryByRole("button", { name: rowName })).toBeNull();
+  } finally {
+    stop();
+  }
+});
+
 function catalog(projectCount: number, firstProjectChats: number) {
   const workspaces = Array.from({ length: projectCount }, (_, index) => ({
     path: `/project-${index + 1}`,
@@ -217,11 +333,13 @@ it("offers an empty pin drop area during a project drag and suppresses the trail
     name: i18n.t("pinnedConversations"),
   });
   expect(within(pinned).getByText(i18n.t("sidebarDropPin"))).toBeTruthy();
+  vi.useFakeTimers();
   dragPointer(pinned, "dragover");
   dragPointer(pinned, "drop");
   // Longer than the old 250ms suppression window. A trailing click still must
   // not toggle the workspace after a slow post-drop render.
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  vi.useRealTimers();
   await waitFor(() =>
     expect(pin).toHaveBeenCalledWith(
       { kind: "workspace", path: "/project-1" },
@@ -280,7 +398,7 @@ it("moves a pinned project to the ordinary project tail in one atomic order acti
   expect(pin).not.toHaveBeenCalled();
 });
 
-it("shows project conversations in Recent by default while excluding individually pinned and pinned-project duplicates", () => {
+it("shows project conversations in Recent by default while excluding individually pinned and pinned-project duplicates", async () => {
   const project = session("/normal/chat.jsonl", "/normal", "Project chat");
   const pinned = {
     ...session("/normal/pin.jsonl", "/normal", "Pinned chat"),
@@ -302,6 +420,7 @@ it("shows project conversations in Recent by default while excluding individuall
     { path: "/pinned", name: "Pinned project", current: false, pinOrder: 1 },
   ];
   const view = mount(data);
+  await showCollections();
   const recent = screen.getByRole("region", { name: i18n.t("sidebarRecent") });
   expect(
     screen.getAllByRole("button", { name: `Project chat · ${project.path}` }),
@@ -336,8 +455,9 @@ it("shows project conversations in Recent by default while excluding individuall
   expect(within(recent).getByText("Loose chat")).toBeTruthy();
 });
 
-it("initially shows five projects, five chats per project and ten Recent chats, then reveals each list independently", () => {
+it("initially shows five projects, five chats per project and ten Recent chats, then reveals each list independently", async () => {
   mount(catalog(7, 7));
+  await showCollections();
   expect(screen.getAllByRole("region", { name: /^Project \d+$/ })).toHaveLength(
     5,
   );
@@ -384,8 +504,9 @@ it("initially shows five projects, five chats per project and ten Recent chats, 
   ).toBeNull();
 });
 
-it("shows a single overflow item without requiring Show more for projects, project chats or Recent", () => {
+it("shows a single overflow item without requiring Show more for projects, project chats or Recent", async () => {
   mount(catalog(6, 6));
+  await showCollections();
   expect(screen.getAllByRole("region", { name: /^Project \d+$/ })).toHaveLength(
     6,
   );
@@ -405,7 +526,7 @@ it("shows a single overflow item without requiring Show more for projects, proje
   ).toBeNull();
 });
 
-it("keeps the exact current conversation and its project visible beyond each list limit without expanding other rows", () => {
+it("keeps the exact current conversation and its project visible beyond each list limit without expanding other rows", async () => {
   const data = catalog(8, 8);
   const selected = data.sessions.at(-1)!;
   data.selectedSession = {
@@ -423,6 +544,7 @@ it("keeps the exact current conversation and its project visible beyond each lis
     },
   };
   const view = mount(data, { selectedPath: selected.path });
+  await showCollections();
   expect(screen.getAllByRole("region", { name: /^Project \d+$/ })).toHaveLength(
     6,
   );
@@ -669,8 +791,32 @@ it("retains a newly read Priority row until cleared and merges Priority into dat
   ).toBeTruthy();
 });
 
+it("updates the visible session age at the minute boundary without a new snapshot", () => {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  try {
+    const modified = new Date(Date.now() - 2_000).toISOString();
+    const entry = {
+      ...session("/a", "/repos/long-example", "Active"),
+      modified,
+    };
+    const view = mount(snapshot([entry]));
+    const time = document.querySelector(".session-time");
+    expect(time?.textContent).toBe(i18n.t("timeNow"));
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(time?.textContent).toBe(i18n.t("timeMinutes", { n: 1 }));
+    expect(time?.getAttribute("datetime")).toBe(modified);
+    view.unmount();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("keeps Priority order after reading and appends existing arrivals but prepends new conversations", () => {
+  // Session creation is compared with the moment the Activity view opened.
   const at = Date.now();
+  vi.spyOn(Date, "now").mockReturnValue(at);
   const entries: WebSessionSummary[] = [
     {
       ...session("/active", "/repos/long-example", "Active"),
@@ -998,6 +1144,7 @@ it("groups pins once, sorts, collapses, and submits identity-bound manual moves"
     .spyOn(WebClient.prototype, "savePreferences")
     .mockRejectedValueOnce(new Error("offline"));
   const view = mount(data, { actions });
+  await showCollections();
   const section = screen.getByRole("region", { name: "Pinned" });
   expect(
     within(section)
@@ -1552,9 +1699,12 @@ it("searches the current loaded list without changing collapse", () => {
   expect(screen.getByText(/12 more sessions.*loaded list only/)).toBeTruthy();
   expect(
     screen
-      .getByRole("button", { name: /Shared.*long-example/ })
-      .getAttribute("aria-expanded"),
-  ).toBe("true");
+      .getByRole("option", { name: /First/u })
+      .getAttribute("aria-selected"),
+  ).toBe("false");
+  expect(
+    screen.queryByRole("button", { name: /Shared.*long-example/ }),
+  ).toBeNull();
   rerender({ query: "" });
   expect(
     screen.queryByText("First", { selector: ".session-title" }),
@@ -1579,17 +1729,40 @@ it("does not claim zero unloaded records during a complete-list search", () => {
   expect(screen.queryByText(/0 more sessions/iu)).toBeNull();
 });
 
-it("scopes an empty search result to loaded history when sessions are omitted", () => {
+it("scopes an empty search result to loaded history when sessions are omitted", async () => {
+  const remote = vi
+    .spyOn(WebClient.prototype, "searchTranscripts")
+    .mockResolvedValue({
+      matches: [],
+      partial: false,
+      scannedFiles: 1,
+      scannedBytes: 80,
+      skippedFiles: 0,
+      malformedLines: 0,
+      partialReasons: [],
+      limits: {
+        maxFiles: 10,
+        maxFileBytes: 1024,
+        maxTotalBytes: 4096,
+        maxLineBytes: 256,
+        maxResults: 15,
+        maxSnippetBytes: 100,
+        maxDurationMs: 1000,
+      },
+    });
   const data = snapshot([
     session("/repos/long-example/one.jsonl", "/repos/long-example", "First"),
   ]);
   data.truncation.sessionsOmitted = 12;
+  vi.useFakeTimers();
   mount(data, { query: "missing", searchOpen: true });
-
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  vi.useRealTimers();
   expect(
     screen.getByText("No matching conversations in the loaded history"),
   ).toBeTruthy();
   expect(screen.queryByText("No matching conversations")).toBeNull();
+  expect(remote).toHaveBeenCalledOnce();
 });
 
 it("distinguishes identical names by path and marks only a snapshot-confirmed selection", async () => {

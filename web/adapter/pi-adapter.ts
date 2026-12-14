@@ -52,6 +52,7 @@ import {
   type WebSessionSummary,
   type WebSidebarPinTarget,
   type WebSnapshotTruncation,
+  type WebTranscriptArchiveFilter,
   type WebWorkspaceSummary,
 } from "../protocol/types.ts";
 import type {
@@ -127,8 +128,69 @@ type WorkspaceStateSnapshot = {
 
 const TERMINAL_DISCOVERY_MAX_BYTES = 256 * 1024;
 const TERMINAL_DISCOVERY_MAX_FILES = WEB_MAX_SESSIONS;
+const TERMINAL_DISCOVERY_CONCURRENCY = 8;
+const TERMINAL_SESSION_CACHE_MAX = 512;
 const HISTORY_PAGE_TURNS = 20;
 const ITEM_PAGE_TEXT_CHARS = 32_000;
+
+type TerminalFileIdentity = {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+};
+
+type CachedTerminalSessionInfo = {
+  identity: TerminalFileIdentity;
+  info: ReadOnlyTerminalSessionInfo;
+};
+
+const terminalSessionInfoCache = new Map<string, CachedTerminalSessionInfo>();
+
+function sameTerminalIdentity(
+  left: TerminalFileIdentity,
+  right: TerminalFileIdentity,
+) {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
+}
+
+function getCachedTerminalInfo(
+  canonicalPath: string,
+  identity: TerminalFileIdentity,
+): ReadOnlyTerminalSessionInfo | undefined {
+  const cached = terminalSessionInfoCache.get(canonicalPath);
+  if (!cached || !sameTerminalIdentity(cached.identity, identity)) {
+    return undefined;
+  }
+  terminalSessionInfoCache.delete(canonicalPath);
+  terminalSessionInfoCache.set(canonicalPath, cached);
+  return cached.info;
+}
+
+function setCachedTerminalInfo(
+  canonicalPath: string,
+  identity: TerminalFileIdentity,
+  info: ReadOnlyTerminalSessionInfo,
+) {
+  terminalSessionInfoCache.delete(canonicalPath);
+  terminalSessionInfoCache.set(canonicalPath, { identity, info });
+  while (terminalSessionInfoCache.size > TERMINAL_SESSION_CACHE_MAX) {
+    const oldest = terminalSessionInfoCache.keys().next().value;
+    if (oldest === undefined) break;
+    terminalSessionInfoCache.delete(oldest);
+  }
+}
+
+function sessionIdentityKey(path: string, id: string) {
+  return `${path.length}:${path}:${id}`;
+}
 
 function promptPreviewText(content: unknown) {
   const segments = visibleTextSegments(content);
@@ -259,33 +321,60 @@ function terminalTextContent(message: Record<string, unknown>) {
 
 async function readTerminalSessionInfo(
   filePath: string,
-  modified: Date,
+  modified?: Date,
   signal?: AbortSignal,
+  useCache = true,
 ): Promise<ReadOnlyTerminalSessionInfo | undefined> {
   signal?.throwIfAborted();
+  const canonicalPath = resolve(filePath);
   let fileStat;
   try {
-    fileStat = await lstat(filePath);
-    if (!fileStat.isFile() || fileStat.isSymbolicLink()) return undefined;
+    fileStat = await lstat(filePath, { bigint: true });
+    if (!fileStat.isFile() || fileStat.isSymbolicLink()) {
+      terminalSessionInfoCache.delete(canonicalPath);
+      return undefined;
+    }
   } catch {
+    terminalSessionInfoCache.delete(canonicalPath);
     return undefined;
+  }
+
+  const identity: TerminalFileIdentity = {
+    dev: fileStat.dev,
+    ino: fileStat.ino,
+    size: fileStat.size,
+    mtimeNs: fileStat.mtimeNs,
+    ctimeNs: fileStat.ctimeNs,
+  };
+  const resolvedModified = modified ?? fileStat.mtime;
+  if (useCache) {
+    const cached = getCachedTerminalInfo(canonicalPath, identity);
+    if (cached) {
+      return {
+        ...cached,
+        path: filePath,
+        modified: resolvedModified,
+      };
+    }
   }
 
   let handle;
   try {
     handle = await open(filePath, "r");
   } catch {
+    terminalSessionInfoCache.delete(canonicalPath);
     return undefined;
   }
   try {
     signal?.throwIfAborted();
-    const length = Math.min(fileStat.size, TERMINAL_DISCOVERY_MAX_BYTES);
+    const fileSize = Number(fileStat.size);
+    const length = Math.min(fileSize, TERMINAL_DISCOVERY_MAX_BYTES);
     const bytes = Buffer.allocUnsafe(length);
     const { bytesRead } = await handle.read(bytes, 0, length, 0);
     signal?.throwIfAborted();
     const text = bytes.toString("utf8", 0, bytesRead);
     const lines = text.split(/\r?\n/u);
-    if (bytesRead < fileStat.size) lines.pop();
+    if (bytesRead < fileSize) lines.pop();
 
     let header: Record<string, unknown> | undefined;
     let name: string | undefined;
@@ -332,18 +421,23 @@ async function readTerminalSessionInfo(
     const created =
       typeof header.timestamp === "string" && !Number.isNaN(Date.parse(header.timestamp))
         ? new Date(header.timestamp)
-        : modified;
-    return {
+        : resolvedModified;
+    const info: ReadOnlyTerminalSessionInfo = {
       id: header.id as string,
       path: filePath,
       cwd: resolve(header.cwd),
       ...(name ? { name } : {}),
-      modified,
+      modified: resolvedModified,
       created,
       messageCount,
       firstMessage: firstMessage || "(no messages)",
-      metadataPartial: bytesRead < fileStat.size,
+      metadataPartial: bytesRead < fileSize,
     };
+    const afterStat = await handle.stat({ bigint: true }).catch(() => undefined);
+    if (afterStat && sameTerminalIdentity(identity, afterStat)) {
+      setCachedTerminalInfo(canonicalPath, identity, info);
+    }
+    return info;
   } finally {
     await handle.close();
   }
@@ -355,6 +449,7 @@ async function listTerminalSessionInfo(workspace: string, signal?: AbortSignal) 
   const sessions: ReadOnlyTerminalSessionInfo[] = [];
   let partial = false;
   let scanned = 0;
+  const candidatePaths: string[] = [];
   try {
     // Bound directory traversal and file work, not only the returned projection.
     const entries = await opendir(directory);
@@ -365,22 +460,36 @@ async function listTerminalSessionInfo(workspace: string, signal?: AbortSignal) 
         break;
       }
       if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
-      const path = join(directory, entry.name);
-      try {
-        const fileStat = await stat(path);
-        const session = await readTerminalSessionInfo(path, fileStat.mtime, signal);
-        if (!session) { partial = true; continue; }
-        if (session.cwd !== workspace) continue;
-        partial ||= session.metadataPartial;
-        sessions.push(session);
-      } catch (error) {
-        signal?.throwIfAborted();
-        partial = true;
-      }
+      candidatePaths.push(join(directory, entry.name));
     }
   } catch (error) {
     signal?.throwIfAborted();
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") partial = true;
+  }
+  let cursor = 0;
+  const workerCount = Math.min(TERMINAL_DISCOVERY_CONCURRENCY, candidatePaths.length);
+  if (workerCount > 0) {
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < candidatePaths.length) {
+          signal?.throwIfAborted();
+          const path = candidatePaths[cursor++]!;
+          try {
+            const session = await readTerminalSessionInfo(path, undefined, signal);
+            if (!session) {
+              partial = true;
+              continue;
+            }
+            if (session.cwd !== workspace) continue;
+            partial ||= session.metadataPartial;
+            sessions.push(session);
+          } catch {
+            signal?.throwIfAborted();
+            partial = true;
+          }
+        }
+      }),
+    );
   }
   sessions.sort((left, right) => right.modified.getTime() - left.modified.getTime());
   return { sessions, partial };
@@ -474,6 +583,18 @@ export class PiWebAdapter {
   private writeSequence = 0;
   private readonly sessionCatalog = new SessionCatalog();
   private readonly sessionLoader = new SessionLoader();
+  private readonly sessionSourcesCache = new WeakMap<
+    SessionManager,
+    {
+      sessionId: string;
+      path: string;
+      leafId: string | null;
+      length: number;
+      firstEntry: ReturnType<SessionManager["getBranch"]>[number] | undefined;
+      lastEntry: ReturnType<SessionManager["getBranch"]>[number] | undefined;
+      result: ReturnType<typeof collectSessionSources>;
+    }
+  >();
 
   constructor(runtime: WebRuntimeController) {
     this.runtime = runtime;
@@ -1075,25 +1196,29 @@ export class PiWebAdapter {
     if (!session.path.startsWith("current:")) {
       try {
         const manager = this.runtime.getSessionManagerForRead?.(session.id, session.path) ?? (this.isCurrentSession(session) ? this.runtime.sessionManager : undefined);
-        const branch = manager
-          ? (matchesSessionIdentity(manager, { expectedSessionId: session.id, expectedSessionPath: session.path }) ? manager.getBranch() : undefined)
-          : this.sessionCatalog.branch(session.path, session.id);
-        const entries = manager ? (branch ? manager.getEntries() : undefined) : this.sessionCatalog.entries(session.path, session.id);
-        if (branch && entries) {
-          // An existing exact read position can still distinguish older unread
-          // results. Without it, history discovery is not a live publication.
-          native = readSessionTurnEvidence(branch, session.id, Boolean(acknowledged));
-          if (acknowledged) {
-            const readEntry = entries.find((entry) => {
-              const timing = entry.type === "custom" && entry.customType === WEB_TURN_TIMING_ENTRY ? readTurnTiming(entry.data) : undefined;
-              return timing?.sessionId === session.id && sameReadTurn(timing, acknowledged);
-            });
-            if (readEntry) {
-              const acknowledgedBranch = manager
-                ? manager.getBranch(readEntry.id)
-                : this.sessionCatalog.branch(session.path, session.id, readEntry.id);
-              if (acknowledgedBranch) acknowledgedResults = readSessionTurnEvidence(acknowledgedBranch, session.id, true).results;
+        if (manager) {
+          const branch = matchesSessionIdentity(manager, { expectedSessionId: session.id, expectedSessionPath: session.path }) ? manager.getBranch() : undefined;
+          const entries = branch ? manager.getEntries() : undefined;
+          if (branch && entries) {
+            // An existing exact read position can still distinguish older unread
+            // results. Without it, history discovery is not a live publication.
+            native = readSessionTurnEvidence(branch, session.id, Boolean(acknowledged));
+            if (acknowledged) {
+              const readEntry = entries.find((entry) => {
+                const timing = entry.type === "custom" && entry.customType === WEB_TURN_TIMING_ENTRY ? readTurnTiming(entry.data) : undefined;
+                return timing?.sessionId === session.id && sameReadTurn(timing, acknowledged);
+              });
+              if (readEntry) {
+                const acknowledgedBranch = manager.getBranch(readEntry.id);
+                if (acknowledgedBranch) acknowledgedResults = readSessionTurnEvidence(acknowledgedBranch, session.id, true).results;
+              }
             }
+          }
+        } else {
+          const cachedEvidence = this.sessionCatalog.turnEvidence(session.path, session.id, acknowledged);
+          if (cachedEvidence) {
+            native = cachedEvidence.native;
+            acknowledgedResults = cachedEvidence.acknowledgedResults;
           }
         }
       } catch {
@@ -1106,15 +1231,29 @@ export class PiWebAdapter {
     return { exact, lastTurn, results: native.results, acknowledgedResults };
   }
 
-  private sidebarState(session: SessionIdentity) {
+  private sidebarState(
+    session: SessionIdentity,
+    lookups?: {
+      orderByKey: Map<string, number>;
+      readingByKey: Map<string, SessionReadState>;
+    },
+  ) {
     const fork = this.sessionFork(session);
-    const order = this.sessionOrder.findIndex((item) => item.path === session.path && item.id === session.id);
-    const reading = this.sessionReadStates.find((item) => item.path === session.path && item.id === session.id);
+    const key = lookups ? sessionIdentityKey(session.path, session.id) : "";
+    const order = lookups
+      ? (lookups.orderByKey.get(key) ?? -1)
+      : this.sessionOrder.findIndex((item) => item.path === session.path && item.id === session.id);
+    const reading = lookups
+      ? lookups.readingByKey.get(key)
+      : this.sessionReadStates.find((item) => item.path === session.path && item.id === session.id);
     const { exact, lastTurn, results, acknowledgedResults } = this.sessionTurnEvidence(session, reading?.lastReadTurn);
     // Pi keeps the acknowledged branch, so a rewind does not resurrect its read
     // ancestors. Native order, not wall-clock time, determines the unread position.
-    const acknowledgedKeys = new Set(acknowledgedResults.map((turn) => JSON.stringify([turn.commandId, turn.finishedAt])));
-    const firstResult = results.find((turn) => !acknowledgedKeys.has(JSON.stringify([turn.commandId, turn.finishedAt])));
+    let firstResult: (typeof results)[number] | undefined;
+    if (results.length > 0) {
+      const acknowledgedKeys = new Set(acknowledgedResults.map((turn) => `${turn.commandId.length}:${turn.commandId}:${turn.finishedAt}`));
+      firstResult = results.find((turn) => !acknowledgedKeys.has(`${turn.commandId.length}:${turn.commandId}:${turn.finishedAt}`));
+    }
     const firstUnread = reading?.read === false ? { type: "sessionStart" as const } : firstResult ? { type: "turn" as const, ...firstResult } : undefined;
     const readRevision = sessionReadRevision(session, reading, results.at(-1));
     return {
@@ -1142,22 +1281,40 @@ export class PiWebAdapter {
     // Filter and order Pi's catalog before bounding the visible page. Archived
     // history has its own cursor; only an exact current/selected archive stays.
     const currentId = this.runtime.sessionManager.getSessionId();
-    const pinned = new Set(
-      allSessions
-        .filter(
-          (session) =>
-            this.isCurrentSession(session) ||
-            (pinnedPath !== undefined && session.path === pinnedPath),
-        )
-        .map((session) => session.path),
-    );
-    for (const pin of this.sidebarPins) {
-      if (pin.kind === "session" && allSessions.some((session) => session.path === pin.path && session.id === pin.id) && !this.archivedSessions.has(resolve(pin.path))) pinned.add(pin.path);
+    const pinned = new Set<string>();
+    const allSessionKeys = new Set<string>();
+    const resolvedPaths = new Map<string, string>();
+    let hasCurrentInAll = false;
+    for (const session of allSessions) {
+      allSessionKeys.add(sessionIdentityKey(session.path, session.id));
+      const resolvedPath = resolve(session.path);
+      resolvedPaths.set(session.path, resolvedPath);
+      const isCurrent = this.isCurrentSession(session);
+      if (isCurrent) hasCurrentInAll = true;
+      if (isCurrent || (pinnedPath !== undefined && session.path === pinnedPath)) {
+        pinned.add(session.path);
+      }
     }
-    const sorted = allSessions.filter((session) => !this.archivedSessions.has(resolve(session.path)) || pinned.has(session.path));
+    const pinOrderBySession = new Map<string, number>();
+    for (let pinIndex = 0; pinIndex < this.sidebarPins.length; pinIndex++) {
+      const pin = this.sidebarPins[pinIndex]!;
+      if (pin.kind === "session") {
+        const key = sessionIdentityKey(pin.path, pin.id);
+        if (!pinOrderBySession.has(key)) pinOrderBySession.set(key, pinIndex);
+        if (allSessionKeys.has(key) && !this.archivedSessions.has(resolve(pin.path))) {
+          pinned.add(pin.path);
+        }
+      }
+    }
+    const sorted = allSessions.filter((session) => !this.archivedSessions.has(resolvedPaths.get(session.path)!) || pinned.has(session.path));
+    const orderByKey = new Map<string, number>();
+    for (let index = 0; index < this.sessionOrder.length; index++) {
+      const entry = this.sessionOrder[index]!;
+      const key = sessionIdentityKey(entry.path, entry.id);
+      if (!orderByKey.has(key)) orderByKey.set(key, index);
+    }
     if (chatsSort === "manual") {
-      const positions = new Map(this.sessionOrder.map((entry, index) => [JSON.stringify([entry.path, entry.id]), index]));
-      const position = (session: SessionIdentity) => positions.get(JSON.stringify([session.path, session.id])) ?? Number.MAX_SAFE_INTEGER;
+      const position = (session: SessionIdentity) => orderByKey.get(sessionIdentityKey(session.path, session.id)) ?? Number.MAX_SAFE_INTEGER;
       sorted.sort((left, right) => position(left) - position(right) || right.modified.getTime() - left.modified.getTime() || left.path.localeCompare(right.path));
     }
     const retainedPaths = new Set(pinned);
@@ -1167,27 +1324,30 @@ export class PiWebAdapter {
     }
     const projected = sorted
       .filter((session) => retainedPaths.has(session.path))
-      .map((session) => ({
-        id: session.id,
-        path: session.path,
-        cwd: resolve(session.cwd),
-        source: "web-session" as const,
-        origin: "web" as const,
-        controller: this.isCurrentSession(session) ? ("web" as const) : ("none" as const),
-        readOnly: false as const,
-        ...(session.name
-          ? { name: boundedText(session.name, WEB_MAX_SESSION_PREVIEW) }
-          : {}),
-        modified: session.modified.toISOString(),
-        created: session.created.toISOString(),
-        messageCount: session.messageCount,
-        firstMessage: boundedText(
-          session.firstMessage,
-          WEB_MAX_SESSION_PREVIEW,
-        ),
-        ...(this.archivedSessions.has(resolve(session.path)) ? { archived: true } : {}),
-        ...(this.ungroupedSessions.has(resolve(session.path)) ? { ungrouped: true } : {}),
-      }));
+      .map((session) => {
+        const resolvedPath = resolvedPaths.get(session.path) ?? resolve(session.path);
+        return {
+          id: session.id,
+          path: session.path,
+          cwd: resolve(session.cwd),
+          source: "web-session" as const,
+          origin: "web" as const,
+          controller: this.isCurrentSession(session) ? ("web" as const) : ("none" as const),
+          readOnly: false as const,
+          ...(session.name
+            ? { name: boundedText(session.name, WEB_MAX_SESSION_PREVIEW) }
+            : {}),
+          modified: session.modified.toISOString(),
+          created: session.created.toISOString(),
+          messageCount: session.messageCount,
+          firstMessage: boundedText(
+            session.firstMessage,
+            WEB_MAX_SESSION_PREVIEW,
+          ),
+          ...(this.archivedSessions.has(resolvedPath) ? { archived: true } : {}),
+          ...(this.ungroupedSessions.has(resolvedPath) ? { ungrouped: true } : {}),
+        };
+      });
     if (
       this.runtime.workspaceSelected === true &&
       !projected.some((session) => this.isCurrentSession(session))
@@ -1208,6 +1368,7 @@ export class PiWebAdapter {
       const now = new Date().toISOString();
       const currentPath =
         this.runtime.sessionManager.getSessionFile() ?? `current:${currentId}`;
+      const resolvedCurrentPath = resolve(currentPath);
       projected.unshift({
         id: currentId,
         path: currentPath,
@@ -1228,10 +1389,10 @@ export class PiWebAdapter {
         created: now,
         messageCount,
         firstMessage: boundedText(firstUser, WEB_MAX_SESSION_PREVIEW),
-        ...(this.archivedSessions.has(resolve(currentPath))
+        ...(this.archivedSessions.has(resolvedCurrentPath)
           ? { archived: true }
           : {}),
-        ...(this.ungroupedSessions.has(resolve(currentPath))
+        ...(this.ungroupedSessions.has(resolvedCurrentPath)
           ? { ungrouped: true }
           : {}),
       });
@@ -1246,20 +1407,26 @@ export class PiWebAdapter {
         projected.splice(removeAt, 1);
       }
     }
+    const readingByKey = new Map<string, SessionReadState>();
+    for (const item of this.sessionReadStates) {
+      const key = sessionIdentityKey(item.path, item.id);
+      if (!readingByKey.has(key)) readingByKey.set(key, item);
+    }
+    const lookups = { orderByKey, readingByKey };
     return {
       workspacePaths: await this.workspacePaths(allSessions, undefined, true),
       sessions: projected.map((record) => {
-        const pinOrder = this.sidebarPins.findIndex((pin) => pin.kind === "session" && pin.path === record.path && pin.id === record.id);
+        const pinOrder = pinOrderBySession.get(sessionIdentityKey(record.path, record.id)) ?? -1;
         return {
           ...record,
           ...(pinOrder >= 0 ? { pinOrder } : {}),
-          ...this.sidebarState(record),
+          ...this.sidebarState(record, lookups),
         };
       }),
       omitted: Math.max(
         0,
         sorted.length +
-          (allSessions.some((session) => this.isCurrentSession(session)) ||
+          (hasCurrentInAll ||
           this.runtime.workspaceSelected !== true
             ? 0
             : 1) -
@@ -1272,7 +1439,14 @@ export class PiWebAdapter {
     return (await this.listSessionProjection(pinnedPath)).sessions;
   }
 
-  async searchTranscripts(query: string, options: { includeArchived?: boolean; signal?: AbortSignal } = {}) {
+  async searchTranscripts(
+    query: string,
+    options: {
+      archiveFilter?: WebTranscriptArchiveFilter;
+      includeArchived?: boolean;
+      signal?: AbortSignal;
+    } = {},
+  ) {
     await this.ensureWorkspaceStateLoaded();
     await this.ensureArchivesLoaded();
     options.signal?.throwIfAborted();
@@ -1286,15 +1460,21 @@ export class PiWebAdapter {
     });
     const catalog = catalogPage.sessions;
     options.signal?.throwIfAborted();
-    const sessions = catalog.filter((session) =>
-      (options.includeArchived || !this.archivedSessions.has(resolve(session.path))) &&
-      (!this.hiddenWorkspaces.has(resolve(session.cwd)) || this.ungroupedSessions.has(session.path)),
-    ).map((session) => ({
+    const archiveFilter: WebTranscriptArchiveFilter =
+      options.archiveFilter ??
+      (options.includeArchived ? "all" : "exclude");
+    const sessions = catalog.filter((session) => {
+      const archived = this.archivedSessions.has(resolve(session.path));
+      if (archiveFilter === "only" && !archived) return false;
+      if (archiveFilter === "exclude" && archived) return false;
+      return !this.hiddenWorkspaces.has(resolve(session.cwd)) || this.ungroupedSessions.has(session.path);
+    }).map((session) => ({
       id: session.id,
       path: session.path,
       cwd: resolve(session.cwd),
       modified: session.modified.toISOString(),
       source: "web" as const,
+      archived: this.archivedSessions.has(resolve(session.path)),
       ...(session.name ? { name: session.name } : {}),
     }));
     const elapsed = Date.now() - startedAt;
@@ -1309,6 +1489,7 @@ export class PiWebAdapter {
       sessions: searchable,
       allowedSessionRoots: [this.runtime.sessionDirectory],
       allowedWorkspaces: [...new Set(searchable.map((session) => session.cwd))],
+      archiveFilter,
       signal: options.signal,
       ...(budgetRemains ? { limits: { maxDurationMs: remainingMs, maxTotalBytes: remainingBytes } } : {}),
     });
@@ -1383,6 +1564,7 @@ export class PiWebAdapter {
           canonical,
           (await stat(canonical)).mtime,
           options.signal,
+          false,
         );
       } catch {
         options.signal?.throwIfAborted();
@@ -1440,14 +1622,24 @@ export class PiWebAdapter {
         retainedWorkspacePaths.push(workspacePath);
       }
     }
+    const workspacePinOrder = new Map<string, number>();
+    for (let index = 0; index < this.sidebarPins.length; index++) {
+      const pin = this.sidebarPins[index]!;
+      if (pin.kind === "workspace" && !workspacePinOrder.has(pin.path)) {
+        workspacePinOrder.set(pin.path, index);
+      }
+    }
     const workspaces: WebWorkspaceSummary[] = retainedWorkspacePaths
-      .map((path) => ({
-        path,
-        ...(this.sidebarPins.some((pin) => pin.kind === "workspace" && pin.path === path) ? { pinOrder: this.sidebarPins.findIndex((pin) => pin.kind === "workspace" && pin.path === path) } : {}),
-        name: (this.workspaceNames.get(path) ?? basename(path)) || path,
-        current:
-          this.runtime.workspaceSelected === true && path === currentCwd,
-      }));
+      .map((path) => {
+        const pinOrder = workspacePinOrder.get(path);
+        return {
+          path,
+          ...(pinOrder !== undefined ? { pinOrder } : {}),
+          name: (this.workspaceNames.get(path) ?? basename(path)) || path,
+          current:
+            this.runtime.workspaceSelected === true && path === currentCwd,
+        };
+      });
     const path =
       selectedPath ??
       sessions.find(
@@ -1514,8 +1706,8 @@ export class PiWebAdapter {
         bytes: 0,
       } satisfies WebSnapshotTruncation,
     };
-    this.fitSnapshot(snapshot);
-    snapshot.truncation.bytes = jsonByteLength(snapshot);
+    const fittedBytes = this.fitSnapshot(snapshot);
+    snapshot.truncation.bytes = fittedBytes ?? jsonByteLength(snapshot);
     return snapshot;
   }
 
@@ -1529,7 +1721,7 @@ export class PiWebAdapter {
   }) {
     const targetBytes = WEB_MAX_SNAPSHOT_BYTES - 1_024;
     let bytes = jsonByteLength(snapshot);
-    if (bytes <= targetBytes) return;
+    if (bytes <= targetBytes) return bytes;
 
     const selected = snapshot.selectedSession;
     if (selected && selected.entries.length > 0) {
@@ -1689,14 +1881,13 @@ export class PiWebAdapter {
     try {
       const manager = this.runtime.getSessionManagerForRead?.(session.id, session.path) ??
         (this.isCurrentSession(session) ? this.runtime.sessionManager : undefined);
-      const branch = manager && matchesSessionIdentity(manager, { expectedSessionId: session.id, expectedSessionPath: session.path })
-        ? manager.getBranch()
-        : this.sessionCatalog.branch(session.path, session.id);
-      const cwd = manager && matchesSessionIdentity(manager, { expectedSessionId: session.id, expectedSessionPath: session.path })
-        ? manager.getCwd()
-        : this.sessionCatalog.cwd(session.path, session.id);
-      if (!branch || cwd === undefined) return undefined;
-      return readSessionFork(branch, session.id, cwd);
+      if (manager) {
+        if (!matchesSessionIdentity(manager, { expectedSessionId: session.id, expectedSessionPath: session.path })) {
+          return undefined;
+        }
+        return readSessionFork(manager.getBranch(), session.id, manager.getCwd());
+      }
+      return this.sessionCatalog.fork(session.path, session.id);
     } catch {
       return undefined;
     }
@@ -1973,7 +2164,34 @@ export class PiWebAdapter {
     if (!manager) return undefined;
     const current = manager.getLeafId() ?? "empty";
     if (revision !== undefined && revision !== current) return { changed: true as const };
-    const result = collectSessionSources(manager.getBranch());
+    const branch = manager.getBranch();
+    const leafId = manager.getLeafId();
+    const firstEntry = branch[0];
+    const lastEntry = branch.at(-1);
+    const cached = this.sessionSourcesCache.get(manager);
+    let result: ReturnType<typeof collectSessionSources>;
+    if (
+      cached &&
+      cached.sessionId === sessionId &&
+      cached.path === path &&
+      cached.leafId === leafId &&
+      cached.length === branch.length &&
+      cached.firstEntry === firstEntry &&
+      cached.lastEntry === lastEntry
+    ) {
+      result = cached.result;
+    } else {
+      result = collectSessionSources(branch);
+      this.sessionSourcesCache.set(manager, {
+        sessionId,
+        path,
+        leafId,
+        length: branch.length,
+        firstEntry,
+        lastEntry,
+        result,
+      });
+    }
     return { sessionId, path, revision: current, total: result.sources.length, sources: result.sources.slice(offset, offset + 50),
       ...(offset + 50 < result.sources.length ? { nextOffset: offset + 50 } : {}), truncated: result.truncated };
   }

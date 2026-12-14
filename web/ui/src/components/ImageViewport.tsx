@@ -7,6 +7,7 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import "../features/transcript/conversation-reading.css";
 
 const fitted = { scale: 1, x: 0, y: 0 };
 

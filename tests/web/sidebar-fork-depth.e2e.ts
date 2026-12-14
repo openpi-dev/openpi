@@ -478,7 +478,7 @@ async function assertProjectSelection(page: Page, title: string) {
   );
   await expect(group.locator(".workspace-folder")).toHaveCSS(
     "color",
-    "rgb(66, 99, 235)",
+    "rgb(65, 118, 230)",
   );
   await expect(group.locator(".session.active")).toContainText(title);
   await expect(

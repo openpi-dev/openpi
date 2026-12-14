@@ -93,6 +93,7 @@ import { discoverProviderModels, type ProviderModelDiscovery } from "./provider-
 import { matchesSessionIdentity } from "./session-identity.ts";
 import {
   projectWebSettingsResources,
+  projectGlobalSettingsResources,
 } from "./settings-catalog.ts";
 import { applySetupConfiguration } from "../../extensions/shared/setup-apply.ts";
 import { loadSetupConfig } from "../../extensions/shared/setup-config.ts";
@@ -854,6 +855,13 @@ export class PiWebRuntime implements WebRuntimeController {
     this.assertWorkspaceSelected();
     return projectWebSettingsResources(this.runtime.services.resourceLoader,
       readConfiguredPackages(this.cwd, this.runtime.services.agentDir, this.runtime.session.settingsManager.isProjectTrusted()));
+  }
+
+  // User discovery stays independent of the selected workspace and its trust.
+  listGlobalSettingsResources() {
+    this.assertActive();
+    return projectGlobalSettingsResources(this.runtime.services.resourceLoader,
+      readConfiguredPackages(this.cwd, this.runtime.services.agentDir, false));
   }
 
   getWebSearchSupport() {
@@ -1745,13 +1753,17 @@ export class PiWebRuntime implements WebRuntimeController {
                 },
               );
             }
-            resolveRequest({
+            const reportQueue = () => resolveRequest({
               pendingFollowUps: session.getFollowUpMessages().length,
               ...(options?.streamingBehavior || (session.getSteeringMessages?.().length ?? 0) > 0 ? {
                 pendingSteering: session.getSteeringMessages?.().length ?? 0,
                 delivery,
               } : {}),
             });
+            // Pi can enqueue a follow-up from an input hook in the next
+            // microtask. Keep admission independent of turn settlement.
+            if (disposition === "handled") queueMicrotask(reportQueue);
+            else reportQueue();
           };
         if (options?.retryEntryId) {
           // Pi owns custom-message preparation, provider retry, compaction and
