@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { JsonValue } from "@earendil-works/pi-ai";
-import type {
-  ProjectedSessionEntry,
-  SessionEntry,
+import {
+  buildSessionProjection,
+  type ProjectedSessionEntry,
+  type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import {
   FOLDED_OUTPUT_MARKER,
@@ -61,17 +62,21 @@ function toolResultEntry(
   entryId: string,
   toolCallId: string,
   toolName: string,
-  text: string,
+  text: string | string[],
   extraImage = false,
   isError = false,
   details?: JsonValue,
 ): ProjectedSessionEntry {
+  const blocks = (typeof text === "string" ? [text] : text).map((text) => ({
+    type: "text" as const,
+    text,
+  }));
   const content = extraImage
     ? [
-        { type: "text" as const, text },
+        ...blocks,
         { type: "image" as const, data: "AAAA", mimeType: "image/png" },
       ]
-    : [{ type: "text" as const, text }];
+    : blocks;
   const message = {
     role: "toolResult" as const,
     toolCallId,
@@ -703,4 +708,290 @@ test("duplicate plain-text subagentCompletion reports fold cleanly even when per
     plan.edits.map((edit) => edit.targetId),
     ["cm-sub7"],
   );
+});
+
+const scriptHeader = "Script completed\nWall time 0.4 seconds\nOutput:\n";
+
+test("codemode reuses intact direct payloads while retaining Pi's header and nested diagnostics", () => {
+  const body = "\n" + noisyLog(450, "tail") + "\n";
+  const notices = [
+    "[edit diagnostic: check a.ts]",
+    "[verification: no tests ran]",
+  ];
+  for (const tool of ["read", "bash", "grep", "find", "ls"]) {
+    const plan = planTurnEndContextFolding({
+      contextEntries: [
+        assistantToolCallEntry("call", "a", tool, {
+          path: "a.ts",
+          command: "cat a.ts",
+        }),
+        toolResultEntry("anchor", "a", tool, body),
+        assistantToolCallEntry("other", "x", "ls", {}),
+        assistantToolCallEntry("run", "b", "codemode", {}),
+        toolResultEntry("new", "b", "codemode", [scriptHeader, body]),
+      ],
+      currentTurnToolResultIds: new Set(["new"]),
+      turn0NestedNoticesByRoot: new Map([["b", notices]]),
+      contextWindow: 64000,
+      contextTokens: 59000,
+      compactionEnabled: true,
+      reserveTokens: 4096,
+    });
+    assert.deepEqual(
+      plan.edits.map((edit) => edit.targetId),
+      ["new"],
+      tool,
+    );
+    const blocks = plan.edits[0]!.replacement!.content as Array<{
+      text: string;
+    }>;
+    const text = blocks.map((b) => b.text).join("\n");
+    assert.equal(blocks[0]?.text, scriptHeader);
+    assert.match(text, /byte-identical.*entry anchor above/);
+    assert.ok(text.endsWith(notices.join("\n")));
+    assert.equal(
+      plan.savedChars,
+      scriptHeader.length + 1 + body.length - text.length,
+    );
+  }
+});
+
+test("a same-turn intact Pi body anchors later direct results without consuming body whitespace", () => {
+  const body = "\n" + "payload ".repeat(200);
+  const plan = planTurnEndContextFolding({
+    contextEntries: [
+      toolResultEntry("script", "a", "codemode", [scriptHeader, body]),
+      toolResultEntry("different", "b", "read", body.slice(1)),
+      toolResultEntry("read", "c", "read", body),
+      toolResultEntry("shell", "d", "bash", body),
+    ],
+    currentTurnToolResultIds: new Set(["script", "different", "read", "shell"]),
+  });
+  assert.deepEqual(
+    plan.edits.map((e) => e.targetId),
+    ["read", "shell"],
+  );
+  for (const edit of plan.edits)
+    assert.match(
+      JSON.stringify(edit.replacement),
+      /byte-identical.*entry script above/,
+    );
+});
+
+test("codemode counts retained notices against the minimum net savings", () => {
+  const body = "x".repeat(1024);
+  const notice = "diagnostic ".repeat(60);
+  const plan = planTurnEndContextFolding({
+    contextEntries: [
+      toolResultEntry("old", "a", "read", body),
+      toolResultEntry("new", "b", "codemode", [scriptHeader, body]),
+    ],
+    currentTurnToolResultIds: new Set(["old", "new"]),
+    turn0NestedNoticesByRoot: new Map([["b", [notice]]]),
+  });
+  assert.deepEqual(
+    plan.edits[0]?.replacement?.content,
+    [scriptHeader, body, notice].map((text) => ({ type: "text", text })),
+  );
+});
+
+test("codemode rejects altered, incomplete, stale or unsuccessful matches", () => {
+  const body = "payload ".repeat(200);
+  const anchor = toolResultEntry("old", "a", "read", body);
+  const script = toolResultEntry("new", "b", "codemode", [scriptHeader, body]);
+  const call = assistantToolCallEntry("call", "a", "read", { path: "a.ts" });
+  const short = "s".repeat(1023);
+  for (const entries of [
+    [
+      anchor,
+      toolResultEntry("new", "b", "codemode", [scriptHeader, body], true),
+    ],
+    [
+      anchor,
+      toolResultEntry(
+        "new",
+        "b",
+        "codemode",
+        [scriptHeader, body],
+        false,
+        true,
+      ),
+    ],
+    [
+      anchor,
+      toolResultEntry("new", "b", "codemode", [scriptHeader, "\n" + body]),
+    ],
+    [
+      anchor,
+      toolResultEntry("new", "b", "codemode", scriptHeader + "\n" + body),
+    ],
+    [anchor, toolResultEntry("new", "b", "codemode", body)],
+    [
+      toolResultEntry("old", "a", "read", short),
+      toolResultEntry("new", "b", "codemode", [scriptHeader, short]),
+    ],
+    [toolResultEntry("old", "a", "read", body, false, true), script],
+    [
+      {
+        ...anchor,
+        sourceEntry: toolResultEntry("old", "a", "read", "original")
+          .sourceEntry,
+      },
+      script,
+    ],
+    [anchor, toolResultEntry("mutation", "m", "edit", "updated"), script],
+    [
+      anchor,
+      toolResultEntry("nested", "m", "codemode", "done", false, false, {
+        calls: [{ name: "write", status: "ok" }],
+      }),
+      script,
+    ],
+    ...[FOLDED_OUTPUT_MARKER, PROJECTED_OUTPUT_MARKER, "[redacted]"].map(
+      (marker) => [
+        toolResultEntry("old", "a", "read", marker + body),
+        toolResultEntry("new", "b", "codemode", [scriptHeader, marker + body]),
+      ],
+    ),
+  ]) {
+    const plan = planTurnEndContextFolding({
+      contextEntries: [call, ...entries],
+      currentTurnToolResultIds: new Set(["new", "mutation", "nested"]),
+    });
+    assert.deepEqual(plan.edits, []);
+  }
+});
+
+test("later pressure, supersession and staleness preserve visible dedup anchors", () => {
+  const body = noisyLog(900, "anchor");
+  for (const mode of ["pressure", "superseded", "stale"]) {
+    // Only shell and codemode results age into the stale pool.
+    const tool = mode === "stale" ? "bash" : "read";
+    const args = { path: "a.ts", command: "cat a.ts" };
+    const history = [
+      assistantToolCallEntry("first", "a", tool, args),
+      toolResultEntry("anchor", "a", tool, body),
+      assistantToolCallEntry("second", "b", "codemode", {}),
+      toolResultEntry("duplicate", "b", "codemode", [scriptHeader, body]),
+    ];
+    const second = planTurnEndContextFolding({
+      contextEntries: history,
+      currentTurnToolResultIds: new Set(["duplicate"]),
+      turn0NestedNoticesByRoot: new Map([
+        ["b", ["[verification: no tests ran]"]],
+      ]),
+    });
+    assert.match(JSON.stringify(second.edits[0]), /entry anchor above/);
+    const nextTool = mode === "superseded" ? "read" : "ls";
+    const next = [
+      assistantToolCallEntry("third", "c", nextTool, args),
+      toolResultEntry("recent", "c", nextTool, "changed"),
+    ];
+    if (mode === "stale")
+      next.unshift(assistantToolCallEntry("extra", "x", "ls", {}));
+    const entries = [
+      ...history.map((e) => e.sourceEntry),
+      ...second.edits,
+      ...(second.provenanceDrafts ?? []),
+      ...next.map((e) => e.sourceEntry),
+    ];
+    const ids = entries.map((entry, i) =>
+      "id" in entry ? entry.id : String(i),
+    );
+    const branch = entries.map((entry, i) => ({
+      ...entry,
+      id: ids[i]!,
+      parentId: ids[i - 1] ?? null,
+      timestamp: "",
+    }));
+    const projection = buildSessionProjection(branch, "recent");
+    const options = {
+      currentTurnToolResultIds: new Set(["recent"]),
+      ...(mode === "pressure"
+        ? { contextWindow: 64000, contextTokens: 59000, reserveTokens: 4096 }
+        : {}),
+    };
+    assert.ok(
+      planTurnEndContextFolding({
+        ...options,
+        contextEntries: [...history.slice(0, 3), ...next],
+      }).edits.some((e) => e.targetId === "anchor"),
+      mode,
+    );
+    assert.deepEqual(
+      planTurnEndContextFolding({
+        ...options,
+        contextEntries: projection.entries,
+      }).edits,
+      [],
+      mode,
+    );
+  }
+});
+
+test("shell writes, agent applies and incomplete nested logs invalidate earlier payloads", () => {
+  const body = "unchanged slice ".repeat(100);
+  const bash = {
+    name: "bash",
+    arguments: { command: "printf x >> a.ts" },
+    status: "ok",
+  };
+  const agent = { name: "agent", arguments: { op: "apply" }, status: "ok" };
+  for (const mutation of [
+    ...[
+      bash,
+      agent,
+      { name: "bash", arguments: { command: "node update.mjs" } },
+    ].map((call) => [
+      assistantToolCallEntry("call", "m", call.name, call.arguments),
+      toolResultEntry("mutation", "m", call.name, "done"),
+    ]),
+    ...[
+      { calls: [bash], complete: true },
+      { calls: [agent], complete: true },
+      { calls: [], complete: false },
+    ].map((details) => [
+      toolResultEntry(
+        "mutation",
+        "m",
+        "codemode",
+        "done",
+        false,
+        false,
+        details,
+      ),
+    ]),
+  ]) {
+    const plan = planTurnEndContextFolding({
+      contextEntries: [
+        assistantToolCallEntry("first", "a", "read", { path: "a.ts" }),
+        toolResultEntry("anchor", "a", "read", body),
+        ...mutation,
+        toolResultEntry("new", "b", "codemode", [scriptHeader, body]),
+      ],
+      currentTurnToolResultIds: new Set(["new"]),
+    });
+    assert.deepEqual(plan.edits, []);
+  }
+});
+
+test("printed fold markers preserve raw codemode blocks and both nested notices", () => {
+  const notices = ["[edit attribution] a.ts", "[verification: no tests ran]"];
+  for (const marker of ["[deduped ", FOLDED_OUTPUT_MARKER]) {
+    const body = "source contains " + marker;
+    const plan = planTurnEndContextFolding({
+      contextEntries: [
+        toolResultEntry("new", "b", "codemode", [scriptHeader, body]),
+      ],
+      currentTurnToolResultIds: new Set(["new"]),
+      turn0NestedNoticesByRoot: new Map([["b", notices]]),
+    });
+    assert.deepEqual(
+      plan.edits[0]?.replacement?.content,
+      [scriptHeader, body, notices.join("\n")].map((text) => ({
+        type: "text",
+        text,
+      })),
+    );
+  }
 });

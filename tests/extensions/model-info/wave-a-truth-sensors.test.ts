@@ -522,12 +522,13 @@ test("KV-cache economics: <50% occupancy freezes historical prefix while Turn-0 
         `[step-${i}] unique_token_${(i * 97) % 997}_${"z".repeat(i % 29)}`,
     ).join("\n"); // ~14 KiB non-repetitive
 
+    // Use a read-only command so the intervening shell preserves read anchors.
     const entries: ProjectedSessionEntry[] = [
-      assistantCall("a1", "tc1", "bash", { command: "node check.mjs" }),
+      assistantCall("a1", "tc1", "bash", { command: "cat build.log" }),
       toolRes("e-hist-bash", "tc1", "bash", bigBash),
       assistantCall("a2", "tc2", "read", { path: "src/core.ts" }),
       toolRes("e-first-read", "tc2", "read", bigSource),
-      assistantCall("a3", "tc3", "bash", { command: "node check.mjs" }),
+      assistantCall("a3", "tc3", "bash", { command: "cat build.log" }),
       toolRes("e-curr-bash", "tc3", "bash", "ok"),
       assistantCall("a4", "tc4", "read", { path: "src/core.ts" }),
       toolRes("e-dup-read", "tc4", "read", bigSource),

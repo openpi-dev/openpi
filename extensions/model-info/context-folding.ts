@@ -136,6 +136,7 @@ interface ToolCallSignature {
   readonly key: string | null;
   readonly dedupKey: string | null;
   readonly rawCommand?: string;
+  readonly mayMutate?: boolean;
 }
 
 const LOG_CAPTURE_WRAPPER_RE =
@@ -229,12 +230,21 @@ function extractToolCallSignature(
     return { toolName, key: null, dedupKey: null };
   }
   const record = args as Record<string, unknown>;
+  if (toolName === "agent") {
+    return {
+      toolName,
+      key: null,
+      dedupKey: null,
+      mayMutate: isParentApply(record),
+    };
+  }
   if (toolName === "bash" || toolName === "powershell") {
     const key = normalizeCommandKey(record.command, toolName);
     return {
       toolName,
       key,
       dedupKey: key,
+      mayMutate: shellMayMutate(record.command),
       ...(typeof record.command === "string"
         ? { rawCommand: record.command }
         : {}),
@@ -271,15 +281,94 @@ function extractToolCallSignature(
 const CODEMODE_HEADER_RE =
   /^Script completed\nWall time \d+(?:\.\d+)? seconds\nOutput:\n/u;
 
-function splitCodemodeHeader(
-  text: string,
-): { readonly header: string; readonly body: string } | null {
-  const m = CODEMODE_HEADER_RE.exec(text);
-  if (!m) return null;
-  return {
-    header: m[0],
-    body: text.slice(m[0].length),
-  };
+function splitCodemodeHeader(text: string, content: unknown) {
+  const header = CODEMODE_HEADER_RE.exec(text)?.[0];
+  if (!header) return null;
+  // Pi emits one header block ending in LF and one joined text output block.
+  // A single inline block has no join separator, even if the body starts with LF.
+  if (Array.isArray(content) && content.length > 1) {
+    if (content.length !== 2 || content[0]?.text !== header) return null;
+    return { header, separate: true, body: text.slice(header.length + 1) };
+  }
+  return { header, separate: false, body: text.slice(header.length) };
+}
+
+function isParentApply(args: unknown) {
+  if (!args || typeof args !== "object") return false;
+  const record = args as Record<string, unknown>;
+  return (
+    record.op === "apply" &&
+    record.dry_run !== true &&
+    record.dryRun !== true &&
+    (record.target === undefined || record.target === "parent") &&
+    record.applied !== false
+  );
+}
+
+// Only simple inspection commands can safely carry anchors across a shell call.
+// Redirects, substitutions, compound commands and unknown programs are barriers.
+function shellMayMutate(command: unknown) {
+  return (
+    typeof command !== "string" ||
+    !/^(?:cat|head|tail|ls|pwd|wc|grep|echo|printf)(?:[ \t]+[\w./:@%+=,-]+)*$/u.test(
+      command.trim(),
+    )
+  );
+}
+
+function hasNestedMutation(details: unknown) {
+  if (!details || typeof details !== "object") return false;
+  if ("complete" in details && details.complete === false) return true;
+  return (
+    "calls" in details &&
+    Array.isArray(details.calls) &&
+    details.calls.some((call) => {
+      if (call?.name === "bash" || call?.name === "powershell")
+        return shellMayMutate(call.arguments?.command);
+      if (call?.status !== "ok" && call?.status !== "unfinished") return false;
+      return (
+        call.name === "edit" ||
+        call.name === "write" ||
+        (call.name === "agent" && isParentApply(call.arguments))
+      );
+    })
+  );
+}
+
+function visibleDedupAnchor(
+  projected: ProjectedSessionEntry,
+  digests?: ReadonlySet<string>,
+) {
+  const source = projected.sourceEntry;
+  const msg = projected.messages[0];
+  if (
+    source.type !== "message" ||
+    source.message.role !== "toolResult" ||
+    projected.messages.length !== 1 ||
+    msg?.role !== "toolResult" ||
+    msg.content === source.message.content
+  )
+    return;
+  const text = extractPureText(msg.content);
+  if (
+    !text?.includes(DEDUPED_OUTPUT_MARKER) ||
+    text === extractPureText(source.message.content)
+  )
+    return;
+  // The marker precedes any appended notices and may follow a two-block Pi header.
+  const marker = text
+    .replace(CODEMODE_HEADER_RE, "")
+    .replace(/^\n/u, "")
+    .split("\n", 1)[0]!;
+  const match =
+    /^\[deduped (?:\w+ output · byte-identical \([\d.]+ KiB\) to earlier visible|read slice \([\d.]+ KiB\) · identical to earlier visible read in) session entry (\S+) above; raw output in session entry (\S+)\]$/u.exec(
+      marker,
+    );
+  if (match?.[2] !== source.id) return;
+  if (
+    isVerifiedOpenPiFoldReplacement(source.id, digests ? text : marker, digests)
+  )
+    return match[1];
 }
 
 function extractPureText(content: unknown): string | null {
@@ -552,10 +641,27 @@ export function planTurnEndContextFolding(options: {
   const entryAssistantTurnIndex = new Array<number>(contextEntries.length).fill(
     0,
   );
+  const provenanceByTarget = new Map<string, Set<string>>();
   const entryTokens = new Array<number>(contextEntries.length).fill(0);
 
   for (let i = 0; i < contextEntries.length; i++) {
     const projected = contextEntries[i]!;
+    const source = projected.sourceEntry;
+    if (
+      source.type === "custom" &&
+      source.customType === OPENPI_FOLD_PROVENANCE_ENTRY_TYPE
+    ) {
+      const data = source.data as Partial<OpenPiFoldProvenanceData> | undefined;
+      if (
+        typeof data?.targetId === "string" &&
+        typeof data.sha256 === "string"
+      ) {
+        const digests =
+          provenanceByTarget.get(data.targetId) ?? new Set<string>();
+        digests.add(data.sha256);
+        provenanceByTarget.set(data.targetId, digests);
+      }
+    }
     entryTokens[i] = estimateProjectedEntryTokens(projected.messages);
     for (const msg of projected.messages) {
       if (msg.role === "assistant") {
@@ -587,127 +693,34 @@ export function planTurnEndContextFolding(options: {
             }
           }
         }
-      } else if (msg.role === "toolResult" && projected.messages.length === 1) {
-        entryCallSignatures[i] = activeTurnCalls.get(msg.toolCallId) ?? null;
       }
+    }
+    // An omitted result can still have changed the workspace.
+    if (source.type === "message" && source.message.role === "toolResult") {
+      entryCallSignatures[i] =
+        activeTurnCalls.get(source.message.toolCallId) ?? null;
     }
     entryAssistantTurnIndex[i] = totalAssistantTurns;
   }
 
   // 2. Separate current-turn genuinely passing keys from current-turn failing shell keys.
   // Zero-test / collection-only / all-skipped verification runs must NEVER mark earlier errors as resolved!
+  const pinnedHistoricalIds = new Set<string>();
   const currentSuccessKeys = new Set<string>();
   const currentErrorShellKeys = new Set<string>();
-  const visibleHistoricalIntactByKeyAndHash = new Map<
-    string,
-    { readonly index: number; readonly entryId: string }
-  >();
-  // Cross-tool content-addressed dedup index (catches `./a.py` vs `a.py`, `read` vs `cat`, and same-turn duplicates).
-  const visibleIntactByHash = new Map<
-    string,
-    { readonly index: number; readonly entryId: string }
-  >();
-  // Cross-turn content-addressed dedup index for intact codemode output payloads (stripped of variable wall-time header).
-  const visibleIntactCodemodeByBodyHash = new Map<
-    string,
-    { readonly index: number; readonly entryId: string }
-  >();
-  // Track intact visible reads per normalized path so a subsequent read slice completely contained in an earlier
-  // unmodified visible read can be losslessly deduplicated without breaking KV-cache or risking recovery loops.
-  const visibleIntactReadsByNormPath = new Map<
-    string,
-    { readonly index: number; readonly entryId: string; readonly text: string }
-  >();
-  const extractNormReadPath = (dedupKey: string | null): string | null => {
-    if (!dedupKey || !dedupKey.startsWith("read:")) return null;
-    const atIdx = dedupKey.lastIndexOf("@");
-    return atIdx > 5 ? dedupKey.slice(5, atIdx) : null;
-  };
   for (let i = 0; i < contextEntries.length; i++) {
     const projected = contextEntries[i]!;
     const entryId = projected.sourceEntry.id;
+    const anchorId = visibleDedupAnchor(
+      projected,
+      provenanceByTarget.get(entryId),
+    );
+    if (anchorId) pinnedHistoricalIds.add(anchorId);
     if (projected.messages.length !== 1) continue;
     const msg = projected.messages[0]!;
     if (msg.role !== "toolResult") continue;
     const sig = entryCallSignatures[i];
-    // Any mutation on a path invalidates earlier visible read anchors for slice containment.
-    if ((msg.toolName === "edit" || msg.toolName === "write") && !msg.isError) {
-      visibleIntactReadsByNormPath.clear();
-    }
-    if (!currentTurnToolResultIds.has(entryId)) {
-      if (
-        !alreadyEditedTargetIds?.has(entryId) &&
-        !msg.isError &&
-        msg.toolName === "codemode"
-      ) {
-        const histText = extractPureText(
-          (msg as unknown as { content?: unknown }).content,
-        );
-        const origText = extractSourceEntryPureText(projected.sourceEntry);
-        if (
-          histText &&
-          origText === histText &&
-          !histText.includes(FOLDED_OUTPUT_MARKER) &&
-          !histText.includes(PROJECTED_OUTPUT_MARKER) &&
-          !histText.includes(DEDUPED_OUTPUT_MARKER) &&
-          !/\[redacted\b/iu.test(histText)
-        ) {
-          const split = splitCodemodeHeader(histText);
-          const payload = split ? split.body : histText;
-          if (payload.length >= MIN_TURN0_DEDUP_CHARS) {
-            const bodyDigest = sha256Text(payload);
-            if (!visibleIntactCodemodeByBodyHash.has(bodyDigest)) {
-              visibleIntactCodemodeByBodyHash.set(bodyDigest, {
-                index: i,
-                entryId,
-              });
-            }
-          }
-        }
-        continue;
-      }
-      if (!sig?.key && !sig?.dedupKey) continue;
-      if (!alreadyEditedTargetIds?.has(entryId) && sig.dedupKey) {
-        const histText = extractPureText(
-          (msg as unknown as { content?: unknown }).content,
-        );
-        const origText = extractSourceEntryPureText(projected.sourceEntry);
-        if (
-          histText &&
-          histText.length >= MIN_TURN0_DEDUP_CHARS &&
-          origText === histText &&
-          !histText.includes(FOLDED_OUTPUT_MARKER) &&
-          !histText.includes(PROJECTED_OUTPUT_MARKER) &&
-          !histText.includes(DEDUPED_OUTPUT_MARKER) &&
-          !/\[redacted\b/iu.test(histText)
-        ) {
-          const digest = sha256Text(histText);
-          const dedupHashKey = `${sig.dedupKey}::${digest}`;
-          if (!visibleHistoricalIntactByKeyAndHash.has(dedupHashKey)) {
-            visibleHistoricalIntactByKeyAndHash.set(dedupHashKey, {
-              index: i,
-              entryId,
-            });
-          }
-          if (!visibleIntactByHash.has(digest)) {
-            visibleIntactByHash.set(digest, { index: i, entryId });
-          }
-          const normReadPath = extractNormReadPath(sig.dedupKey);
-          if (normReadPath && histText.length >= MIN_TURN0_DEDUP_CHARS) {
-            const prev = visibleIntactReadsByNormPath.get(normReadPath);
-            if (!prev || histText.length >= prev.text.length) {
-              visibleIntactReadsByNormPath.set(normReadPath, {
-                index: i,
-                entryId,
-                text: histText,
-              });
-            }
-          }
-        }
-      }
-      continue;
-    }
-
+    if (!currentTurnToolResultIds.has(entryId)) continue;
     if (!sig?.key) continue;
 
     if (!msg.isError) {
@@ -797,12 +810,31 @@ export function planTurnEndContextFolding(options: {
     };
   }
 
-  const pinnedHistoricalIndices = new Set<number>();
+  // Index intact results in transcript order so mutations also invalidate same-turn anchors.
+  type Anchor = { index: number; entryId: string; text: string };
+  const visibleIntactByHash = new Map<string, Anchor>();
+  const visibleHistoricalIntactByKeyAndHash = new Map<string, Anchor>();
+  const visibleIntactReadsByNormPath = new Map<string, Anchor>();
   const turn0Candidates: Candidate[] = [];
   const candidates: Candidate[] = [];
   for (let i = 0; i < contextEntries.length; i++) {
     const projected = contextEntries[i]!;
     const entryId = projected.sourceEntry.id;
+    const source = projected.sourceEntry;
+    const original = source.type === "message" ? source.message : undefined;
+    if (
+      original?.role === "toolResult" &&
+      (entryCallSignatures[i]?.mayMutate ||
+        (original.toolName === "agent" && isParentApply(original.details)) ||
+        (!original.isError &&
+          (original.toolName === "edit" || original.toolName === "write")) ||
+        (original.toolName === "codemode" &&
+          hasNestedMutation(original.details)))
+    ) {
+      visibleIntactByHash.clear();
+      visibleHistoricalIntactByKeyAndHash.clear();
+      visibleIntactReadsByNormPath.clear();
+    }
     if (alreadyEditedTargetIds?.has(entryId)) continue;
     if (projected.messages.length !== 1) continue;
     const msg = projected.messages[0]!;
@@ -860,61 +892,132 @@ export function planTurnEndContextFolding(options: {
       }
       continue;
     }
-    if (
-      !rawText ||
+    const current = currentTurnToolResultIds.has(entryId);
+    const rawScript =
+      current &&
+      original?.role === "toolResult" &&
+      original.toolName === "codemode" &&
+      msg.role === "toolResult";
+    if (rawText === null || (!rawText && !rawScript)) continue;
+    const hasMarker =
       rawText.includes(FOLDED_OUTPUT_MARKER) ||
-      rawText.includes(DEDUPED_OUTPUT_MARKER)
-    ) {
+      rawText.includes(DEDUPED_OUTPUT_MARKER);
+    // Printed markers exclude deduplication, but genuine script output still needs its notices.
+    if (
+      hasMarker &&
+      (!rawScript || extractPureText(original.content) !== rawText)
+    )
       continue;
-    }
 
-    // 3.0 Turn-0 High-SNR Projection, Exact Rerun Deduplication & Failure Sensors for current-turn tool outputs (zero KV-cache invalidation cost).
-    if (currentTurnToolResultIds.has(entryId)) {
-      if (msg.role === "toolResult") {
-        const sig = entryCallSignatures[i];
-        const toolName = msg.toolName ?? sig?.toolName;
-
-        // 3.0a Universal Turn-0 byte-identical deduplication against an intact visible earlier entry!
-        const shellObsForDedup =
-          toolName === "bash" ||
+    const sig = entryCallSignatures[i];
+    const toolName =
+      msg.role === "toolResult" ? (msg.toolName ?? sig?.toolName) : undefined;
+    let pendingAnchor:
+      | (Anchor & { digest: string; normReadPath: string | null })
+      | undefined;
+    if (
+      msg.role === "toolResult" &&
+      !msg.isError &&
+      !hasMarker &&
+      original?.role === "toolResult" &&
+      !original.isError &&
+      original.toolCallId === msg.toolCallId &&
+      original.toolName === toolName &&
+      (current || sig?.dedupKey || toolName === "codemode") &&
+      rawText.length >= MIN_TURN0_DEDUP_CHARS &&
+      !rawText.includes(PROJECTED_OUTPUT_MARKER) &&
+      !rawText.includes("[Output truncated:") &&
+      !rawText.includes("Warning: truncated output (original token count:") &&
+      !(
+        original.details &&
+        typeof original.details === "object" &&
+        (("truncation" in original.details && original.details.truncation) ||
+          ("fullOutputPath" in original.details &&
+            original.details.fullOutputPath))
+      ) &&
+      !/\[redacted\b/iu.test(rawText) &&
+      extractPureText(original.content) === rawText
+    ) {
+      const shellObs =
+        current &&
+        (toolName === "bash" ||
           toolName === "powershell" ||
-          toolName === "codemode"
-            ? turn0ShellObservations?.get(msg.toolCallId)
-            : undefined;
-        const hasPendingNestedNotices =
-          toolName === "codemode" &&
-          (turn0NestedNoticesByRoot?.get(msg.toolCallId)?.length ?? 0) > 0;
-        const canTurn0Dedup =
-          toolName === "read" ||
+          toolName === "codemode")
+          ? turn0ShellObservations?.get(msg.toolCallId)
+          : undefined;
+      const split =
+        toolName === "codemode"
+          ? splitCodemodeHeader(rawText, msg.content)
+          : null;
+      const payload = split?.body ?? rawText;
+      if (
+        (toolName === "read" ||
           toolName === "grep" ||
           toolName === "find" ||
           toolName === "ls" ||
-          ((toolName === "bash" ||
-            toolName === "powershell" ||
-            toolName === "codemode") &&
-            !hasPendingNestedNotices &&
-            !shellObsForDedup?.verificationNotice &&
-            !shellObsForDedup?.rescuedHeadBlock);
-        const codemodeSplit =
-          toolName === "codemode" ? splitCodemodeHeader(rawText) : null;
-        const codemodePayload = codemodeSplit ? codemodeSplit.body : rawText;
-        let pendingAnchorDigest: string | null = null;
-        let pendingCodemodeBodyDigest: string | null = null;
-        let pendingNormReadPath: string | null = null;
-        if (
-          !msg.isError &&
-          canTurn0Dedup &&
-          (toolName === "codemode"
-            ? codemodePayload.length >= MIN_TURN0_DEDUP_CHARS
-            : rawText.length >= MIN_TURN0_DEDUP_CHARS)
-        ) {
-          if (toolName === "codemode") {
-            const bodyDigest = sha256Text(codemodePayload);
-            const exactCodemodeAnchor =
-              visibleIntactCodemodeByBodyHash.get(bodyDigest);
-            if (exactCodemodeAnchor && exactCodemodeAnchor.index < i) {
-              pinnedHistoricalIndices.add(exactCodemodeAnchor.index);
-              const dedupedText = `${codemodeSplit ? codemodeSplit.header : ""}${DEDUPED_OUTPUT_MARKER}codemode output · byte-identical (${formatKiB(codemodePayload.length)}) to earlier visible session entry ${exactCodemodeAnchor.entryId} above; raw output in session entry ${entryId}]`;
+          toolName === "bash" ||
+          toolName === "powershell" ||
+          (split &&
+            splitCodemodeHeader(rawText, original.content)?.body ===
+              payload)) &&
+        !shellObs?.verificationNotice &&
+        !shellObs?.rescuedHeadBlock &&
+        payload.length >= MIN_TURN0_DEDUP_CHARS
+      ) {
+        const digest = sha256Text(payload);
+        const key = sig?.dedupKey ? `${sig.dedupKey}::${digest}` : null;
+        const readKey = toolName === "read" ? sig?.dedupKey : null;
+        const normReadPath = readKey?.startsWith("read:")
+          ? readKey.slice(5, readKey.lastIndexOf("@"))
+          : null;
+        if (current) {
+          const exactAnchor =
+            (key ? visibleHistoricalIntactByKeyAndHash.get(key) : undefined) ??
+            visibleIntactByHash.get(digest);
+          if (exactAnchor?.text === payload) {
+            const notices = split
+              ? turn0NestedNoticesByRoot
+                  ?.get(msg.toolCallId)
+                  ?.filter((n) => n.trim())
+                  .join("\n")
+              : undefined;
+            const marker = `${DEDUPED_OUTPUT_MARKER}${toolName} output · byte-identical (${formatKiB(payload.length)}) to earlier visible session entry ${exactAnchor.entryId} above; raw output in session entry ${entryId}]`;
+            const blocks = split?.separate
+              ? [split.header, marker]
+              : [(split?.header ?? "") + marker];
+            if (notices) blocks.push(notices);
+            const dedupedText = blocks.join("\n");
+            const savedChars = rawText.length - dedupedText.length;
+            if (savedChars >= 512) {
+              pinnedHistoricalIds.add(exactAnchor.entryId);
+              turn0Candidates.push({
+                index: i,
+                entryId,
+                foldedContent: {
+                  content: blocks.map((text) => ({
+                    type: "text" as const,
+                    text,
+                  })),
+                },
+                replacementText: dedupedText,
+                savedChars,
+                savedTokens: Math.trunc(savedChars / CHARS_PER_ESTIMATED_TOKEN),
+                superseded: true,
+              });
+              continue;
+            }
+          }
+          // Containment remains limited to native reads of the same unmodified path.
+          if (normReadPath) {
+            const readAnchor = visibleIntactReadsByNormPath.get(normReadPath);
+            if (
+              readAnchor &&
+              readAnchor.index < i &&
+              readAnchor.text.length > rawText.length &&
+              readAnchor.text.includes(rawText)
+            ) {
+              pinnedHistoricalIds.add(readAnchor.entryId);
+              const dedupedText = `${DEDUPED_OUTPUT_MARKER}read slice (${formatKiB(rawText.length)}) · identical to earlier visible read in session entry ${readAnchor.entryId} above; raw output in session entry ${entryId}]`;
               const savedChars = rawText.length - dedupedText.length;
               if (savedChars >= 512) {
                 turn0Candidates.push({
@@ -933,78 +1036,24 @@ export function planTurnEndContextFolding(options: {
                 continue;
               }
             }
-            pendingCodemodeBodyDigest = bodyDigest;
-          } else {
-            const digest = sha256Text(rawText);
-            const exactAnchor =
-              (sig?.dedupKey
-                ? visibleHistoricalIntactByKeyAndHash.get(
-                    `${sig.dedupKey}::${digest}`,
-                  )
-                : undefined) ?? visibleIntactByHash.get(digest);
-            if (exactAnchor && exactAnchor.index < i) {
-              pinnedHistoricalIndices.add(exactAnchor.index);
-              const dedupedText = `${DEDUPED_OUTPUT_MARKER}${toolName} output · byte-identical (${formatKiB(rawText.length)}) to earlier visible session entry ${exactAnchor.entryId} above; raw output in session entry ${entryId}]`;
-              const savedChars = rawText.length - dedupedText.length;
-              if (savedChars >= 512) {
-                turn0Candidates.push({
-                  index: i,
-                  entryId,
-                  foldedContent: {
-                    content: [{ type: "text" as const, text: dedupedText }],
-                  },
-                  replacementText: dedupedText,
-                  savedChars,
-                  savedTokens: Math.trunc(
-                    savedChars / CHARS_PER_ESTIMATED_TOKEN,
-                  ),
-                  superseded: true,
-                });
-                continue;
-              }
-            }
-
-            // Contained read-slice deduplication: if a windowed `read(path, offset, limit)` is an exact
-            // contiguous substring of an earlier intact visible read of the same unmodified file, dedup it.
-            const normReadPath =
-              toolName === "read" && sig?.dedupKey
-                ? extractNormReadPath(sig.dedupKey)
-                : null;
-            if (normReadPath) {
-              const readAnchor = visibleIntactReadsByNormPath.get(normReadPath);
-              if (
-                readAnchor &&
-                readAnchor.index < i &&
-                readAnchor.text.length > rawText.length &&
-                readAnchor.text.includes(rawText)
-              ) {
-                pinnedHistoricalIndices.add(readAnchor.index);
-                const dedupedText = `${DEDUPED_OUTPUT_MARKER}read slice (${formatKiB(rawText.length)}) · identical to earlier visible read in session entry ${readAnchor.entryId} above; raw output in session entry ${entryId}]`;
-                const savedChars = rawText.length - dedupedText.length;
-                if (savedChars >= 512) {
-                  turn0Candidates.push({
-                    index: i,
-                    entryId,
-                    foldedContent: {
-                      content: [{ type: "text" as const, text: dedupedText }],
-                    },
-                    replacementText: dedupedText,
-                    savedChars,
-                    savedTokens: Math.trunc(
-                      savedChars / CHARS_PER_ESTIMATED_TOKEN,
-                    ),
-                    superseded: true,
-                  });
-                  continue;
-                }
-              }
-            }
-            pendingAnchorDigest = digest;
-            pendingNormReadPath = normReadPath;
           }
         }
+        pendingAnchor = {
+          index: i,
+          entryId,
+          text: payload,
+          digest,
+          normReadPath,
+        };
+        if (!current && key && !visibleHistoricalIntactByKeyAndHash.has(key)) {
+          visibleHistoricalIntactByKeyAndHash.set(key, pendingAnchor);
+        }
+      }
+    }
 
-        let currentEntryRewritten = false;
+    let currentEntryRewritten = false;
+    if (current) {
+      if (msg.role === "toolResult") {
         if (toolName === "codemode") {
           // Identity projection for codemode output by default: the script already selected
           // what to return. Preserve all original content blocks and append at most one bounded
@@ -1176,39 +1225,20 @@ export function planTurnEndContextFolding(options: {
             }
           }
         }
-
-        // Register this current-turn entry as a visible intact anchor ONLY AFTER confirming
-        // it was NOT rewritten/clipped/projected by Turn-0 projection above!
-        if (!currentEntryRewritten) {
-          if (
-            pendingCodemodeBodyDigest &&
-            !visibleIntactCodemodeByBodyHash.has(pendingCodemodeBodyDigest)
-          ) {
-            visibleIntactCodemodeByBodyHash.set(pendingCodemodeBodyDigest, {
-              index: i,
-              entryId,
-            });
-          }
-          if (
-            pendingAnchorDigest &&
-            !visibleIntactByHash.has(pendingAnchorDigest)
-          ) {
-            visibleIntactByHash.set(pendingAnchorDigest, { index: i, entryId });
-          }
-          if (pendingNormReadPath) {
-            const prev = visibleIntactReadsByNormPath.get(pendingNormReadPath);
-            if (!prev || rawText.length >= prev.text.length) {
-              visibleIntactReadsByNormPath.set(pendingNormReadPath, {
-                index: i,
-                entryId,
-                text: rawText,
-              });
-            }
-          }
-        }
       }
-      continue;
     }
+    // A projected, clipped or notice-augmented result cannot anchor a later match.
+    if (!currentEntryRewritten && pendingAnchor) {
+      const { digest, normReadPath } = pendingAnchor;
+      if (!visibleIntactByHash.has(digest))
+        visibleIntactByHash.set(digest, pendingAnchor);
+      if (normReadPath) {
+        const prev = visibleIntactReadsByNormPath.get(normReadPath);
+        if (!prev || rawText.length >= prev.text.length)
+          visibleIntactReadsByNormPath.set(normReadPath, pendingAnchor);
+      }
+    }
+    if (current) continue;
 
     // Never historically fold an already Turn-0 projected output in Stage 4a/4b (preserves its rescued anomaly lines!).
     if (rawText.includes(PROJECTED_OUTPUT_MARKER)) {
@@ -1254,8 +1284,6 @@ export function planTurnEndContextFolding(options: {
 
     if (msg.role !== "toolResult") continue;
 
-    const sig = entryCallSignatures[i];
-    const toolName = msg.toolName ?? sig?.toolName ?? "tool";
     if (
       toolName !== "bash" &&
       toolName !== "powershell" &&
@@ -1360,7 +1388,7 @@ export function planTurnEndContextFolding(options: {
 
   const eligibleHistoricalCandidates = freezeHistoricalPrefix
     ? []
-    : candidates.filter((c) => !pinnedHistoricalIndices.has(c.index));
+    : candidates.filter((c) => !pinnedHistoricalIds.has(c.entryId));
 
   // Helper: cached suffix tokens after `earliestIdx` excluding folded candidate indices and current-turn uncached results.
   const cachedSuffixTokensFrom = (
@@ -1498,7 +1526,7 @@ export function planTurnEndContextFolding(options: {
       for (let i = 0; i < contextEntries.length; i++) {
         if (
           selectedHistoricalIndices.has(i) ||
-          pinnedHistoricalIndices.has(i)
+          pinnedHistoricalIds.has(contextEntries[i]!.sourceEntry.id)
         ) {
           continue;
         }
