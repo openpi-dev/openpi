@@ -321,8 +321,27 @@ export function rescueTruncatedShellHead(options: {
   return `${RESCUED_HEAD_MARKER} 1-${omittedEndLine} before 50.0KB tail truncation${moreHint}${pathHint}:]\n${rendered.join("\n")}`;
 }
 
-const KV_OR_JSON_PAIR_RE =
-  /\b([A-Za-z_][A-Za-z0-9_.-]{0,31})=([^\s,;\]]+)|"([A-Za-z_][A-Za-z0-9_.-]{0,31})"\s*:\s*("[^"\n]{0,48}"|-?\d+(?:\.\d+)?|true|false|null)\b/gu;
+const METRIC_NAME =
+  /(?:[a-z0-9]{1,16}[_-]|rel(?:ative)?|abs(?:olute)?|max|min|mean|avg|val|train|test)?(?:p50|p90|p95|p99(?:\.9)?|throughput|rps|qps|ops\/s|req\/s|accuracy|pass@1|f1|rmse|mse|mae|loss|err(?:or)?|residual|l1|l2|linf|latency)(?:[_-]?(?:ms|us|ns|s|sec|err(?:or)?|norm))?/iu;
+const METRIC_NUMBER = /[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?!\w|[.:]\d)/u;
+const METRIC_KEY_RE = new RegExp(`^${METRIC_NAME.source}$`, "iu");
+const SCIENTIFIC_METRIC_LINE_RE = new RegExp(
+  String.raw`\b(?!error\s*:)${METRIC_NAME.source}"?\s*[:=]\s*(${METRIC_NUMBER.source})`,
+  "giu",
+);
+
+export function findScientificMetric(line: string) {
+  for (const match of line.matchAll(SCIENTIFIC_METRIC_LINE_RE)) {
+    if (Number.isFinite(Number(match[1]))) return match;
+  }
+  return undefined;
+}
+
+// A log prefix such as "INFO:" must leave the following key=value intact.
+const KV_OR_JSON_PAIR_RE = new RegExp(
+  String.raw`\b(?!error\s*:)([A-Za-z_][A-Za-z0-9_.@/-]{0,31})\s*(?:=|:(?!\s*[A-Za-z_][A-Za-z0-9_.@/-]{0,31}\s*[:=]))\s*([^\s,;\]]+)|"([A-Za-z_][A-Za-z0-9_.@/-]{0,31})"\s*:\s*("[^"\n]{0,48}"|${METRIC_NUMBER.source}|true|false|null)\b`,
+  "giu",
+);
 
 /**
  * Selects up to 2 interior lines in `[interiorStart, interiorEnd)` that expose a
@@ -418,7 +437,7 @@ function selectRunAnomalyIndices(
       }
 
       const num = Number(val);
-      if (val.length > 0 && Number.isFinite(num) && val.length <= 20) {
+      if (val.length > 0 && Number.isFinite(num)) {
         if (st.prevNumeric !== null && num < st.prevNumeric) {
           st.monotonicIncreasing = false;
         }
@@ -449,7 +468,7 @@ function selectRunAnomalyIndices(
   const maxRareCount = Math.max(2, Math.floor(runLength * 0.02));
   const candidates: Array<{ idx: number; score: number }> = [];
 
-  for (const st of keyStats.values()) {
+  for (const [key, st] of keyStats) {
     if (st.total < minPresence) continue;
 
     // 1. Low-cardinality rare categorical/discrete state (`2..6` distinct values)
@@ -466,6 +485,14 @@ function selectRunAnomalyIndices(
           });
         }
       }
+    }
+
+    // Keep extrema at any scale, without pinning a diagnostic halo around every measurement.
+    if (METRIC_KEY_RE.test(key)) {
+      if (st.minInteriorVal < st.minEdgeVal)
+        candidates.push({ idx: st.minInteriorIdx, score: 900 });
+      if (st.maxInteriorVal > st.maxEdgeVal)
+        candidates.push({ idx: st.maxInteriorIdx, score: 900 });
     }
 
     // 2. Non-monotonic numerical spike outlier (`>= 5x` median) or sudden drop-to-zero

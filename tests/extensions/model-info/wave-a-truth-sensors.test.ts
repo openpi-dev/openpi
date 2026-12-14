@@ -110,7 +110,7 @@ test("zero-test, all-skipped, and collection-only exit-0 runs never pollute veri
   );
 
   // Node v22 `--test-name-pattern=legacy_smoke` empty subtest TAP plan (`1..0` + outer `# pass 1` file wrapper) -> zero-tests!
-  const nodeFilteredEmpty = analyzeVerificationExecution({
+  const nodeFilteredEmpty = {
     command:
       "node --test --test-name-pattern=legacy_smoke test/telemetry.test.mjs",
     scopeKey: "bash:node --test",
@@ -126,8 +126,20 @@ test("zero-test, all-skipped, and collection-only exit-0 runs never pollute veri
       "# pass 1",
       "# fail 0",
     ].join("\n"),
-  });
-  assert.equal(nodeFilteredEmpty.outcome, "zero-tests");
+  };
+  assert.equal(
+    analyzeVerificationExecution(nodeFilteredEmpty).outcome,
+    "zero-tests",
+  );
+  const command = "node --test | tail -n 30";
+  assert.equal(
+    analyzeVerificationExecution({
+      ...nodeFilteredEmpty,
+      command,
+      exitCodeReliable: classifyVerificationCommand(command).exitCodeReliable,
+    }).outcome,
+    "zero-tests",
+  );
 
   // Cargo multi-target: 14 unit tests pass + 0 doctests -> genuinely passed!
   const cargoOk = analyzeVerificationExecution({
@@ -893,4 +905,115 @@ test("Wave Q: truthful verification evidence, piped checks, unittest summaries, 
     }),
     null,
   );
+});
+
+test("Go empty packages, discovery and compile-only commands do not imply executed tests", () => {
+  const outcome = (
+    command: string,
+    rawOutput: string,
+    exitCodeReliable = true,
+  ) =>
+    analyzeVerificationExecution({
+      command,
+      scopeKey: command,
+      rawOutput,
+      exitCodeReliable,
+      exitCode: 0,
+      isError: false,
+    }).outcome;
+  const empty = "ok pkg 0.001s [no tests to run]";
+  assert.equal(outcome("go test -run Nope ./...", empty), "zero-tests");
+  assert.equal(outcome("go test ./...", empty + "\nok other 0.012s"), "passed");
+  assert.equal(
+    outcome("go test -list .", "TestOne\nok pkg 0.001s"),
+    "collection-only",
+  );
+  for (const flag of [
+    "-c",
+    "--c",
+    "-c=true",
+    "-c=1",
+    "-test.c",
+    "--test.c=T",
+    "--list .",
+    "-test.list .",
+    "--test.list=.",
+  ]) {
+    assert.equal(
+      outcome(`go test ./... ${flag}`, "ok pkg 0.001s"),
+      "collection-only",
+      flag,
+    );
+  }
+  for (const flag of ["-c=false", "-c=0"]) {
+    assert.equal(outcome(`go test ${flag}`, "ok pkg 0.001s"), "passed");
+  }
+  for (const reliable of [true, false]) {
+    assert.equal(
+      outcome(
+        "go test ./...",
+        empty + "\nok 9fans.net/go/real 0.002s",
+        reliable,
+      ),
+      "passed",
+    );
+  }
+  assert.equal(outcome("pytest -c pytest.ini", "2 passed in 0.1s"), "passed");
+});
+
+test("piped TAP needs terminal evidence of real execution", () => {
+  const outcome = (rawOutput: string, exitCodeReliable = false) =>
+    analyzeVerificationExecution({
+      command: exitCodeReliable ? "node --test" : "node --test | head",
+      scopeKey: "tap",
+      isError: false,
+      exitCode: 0,
+      rawOutput,
+      exitCodeReliable,
+    }).outcome;
+  const summary = "# tests 1\n# pass 1\n# fail 0";
+  const real = "ok 1 - works";
+  for (const partial of [
+    real,
+    "ok 1",
+    "ok 1 0.002s",
+    summary,
+    real + "\n# tests 1\n# pass 1",
+    "ok 1 - test/foo.js\n1..1\n" + summary,
+  ]) {
+    assert.equal(outcome(partial), "unknown", partial);
+  }
+  assert.equal(outcome("1..0\nok 1 - test/foo.js\n" + summary), "zero-tests");
+  assert.equal(outcome(real, true), "passed");
+  assert.equal(outcome(real + "\n1..1"), "passed");
+  for (const evidence of [real, "1..1"])
+    assert.equal(outcome(evidence + "\n" + summary), "passed");
+});
+
+test("scientific sweeps retain both interior extrema within a compact projection", () => {
+  for (const style of ["plain", "json", "prefixed"]) {
+    const rawText = Array.from({ length: 600 }, (_, i) => {
+      const value =
+        i === 228
+          ? "0.000181595"
+          : i === 417
+            ? "0.1066"
+            : (0.01 + i / 100000).toFixed(6);
+      if (style === "prefixed") return `INFO: residual=${value} iteration=${i}`;
+      return style === "json"
+        ? `{"iteration":${i},"residual":-${i + 1}e-${i === 228 ? 12 : i === 417 ? 2 : 6}}`
+        : `iteration=${i} relMSE=${value}`;
+    }).join("\n");
+    const projected = projectTurn0ShellOutput({
+      rawText,
+      toolName: "bash",
+      entryId: "sweep",
+      observation: { isError: false, exitCode: 0 },
+    });
+    assert.ok(
+      projected && projected.projectedText.length < rawText.length / 10,
+    );
+    for (const idx of [228, 417])
+      assert.ok(projected.projectedText.includes(rawText.split("\n")[idx]!));
+  }
 });

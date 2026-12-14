@@ -196,23 +196,20 @@ export default function modelInfo(pi: ExtensionAPI) {
   const sessionMutatedAbsPaths = new Set<string>();
   const emittedGitIgnoredPaths = new Set<string>();
   let emittedShellManifestFacts = false;
-  const pendingPreEditSnapshots = new Map<
+  const pendingEditPaths = new Map<
     string,
-    {
-      rawPath: string;
-      absPath: string;
-      preSyntax: SyntaxCheckResult["kind"];
-      isNewFile?: boolean;
-      preLineCount: number | null;
-    } & PreEditModuleContractSample
+    { rawPath: string; absPath: string }
   >();
-  const turnPreEditSampledByPath = new Map<
+  // Reuse the first successful mutation's baseline. Overlapping calls have no
+  // trustworthy ordering, so null disables attribution for the rest of the turn.
+  type EditBaseline = {
+    preSyntax: SyntaxCheckResult["kind"];
+    isNewFile?: boolean;
+    preLineCount: number | null;
+  } & PreEditModuleContractSample;
+  const turnEditBaselines = new Map<
     string,
-    {
-      preSyntax: SyntaxCheckResult["kind"];
-      isNewFile?: boolean;
-      preLineCount: number | null;
-    } & PreEditModuleContractSample
+    { baseline: EditBaseline; pending: boolean } | null
   >();
   const turnEditCountByPath = new Map<string, number>();
   const turn0LatestMutationByPath = new Map<
@@ -306,8 +303,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     sessionMutatedAbsPaths.clear();
     emittedGitIgnoredPaths.clear();
     emittedShellManifestFacts = false;
-    pendingPreEditSnapshots.clear();
-    turnPreEditSampledByPath.clear();
+    pendingEditPaths.clear();
+    turnEditBaselines.clear();
     turnEditCountByPath.clear();
     turn0LatestMutationByPath.clear();
     pendingBranchLessons = undefined;
@@ -420,8 +417,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0NestedVerificationsByRoot.clear();
     turn0NestedShellEnvByRoot.clear();
     turn0NestedShellEnvProbeCountByRoot.clear();
-    pendingPreEditSnapshots.clear();
-    turnPreEditSampledByPath.clear();
+    pendingEditPaths.clear();
+    turnEditBaselines.clear();
     turnEditCountByPath.clear();
     turn0LatestMutationByPath.clear();
     if (
@@ -567,8 +564,14 @@ export default function modelInfo(pi: ExtensionAPI) {
     ) {
       const rawPath = (event.input as { path: string }).path;
       const absPath = path.resolve(ctx.cwd, rawPath.replace(/^@+/u, ""));
-      let sampled = turnPreEditSampledByPath.get(absPath);
-      if (!sampled) {
+      const state = turnEditBaselines.get(absPath);
+      if (state?.pending) {
+        turnEditBaselines.set(absPath, null);
+        turn0LatestMutationByPath.delete(absPath);
+      } else if (state) {
+        state.pending = true;
+      } else if (state === undefined) {
+        let sampled: EditBaseline;
         try {
           if (isPathWithinWorkspace(absPath, ctx.cwd)) {
             const st = fs.statSync(absPath);
@@ -602,12 +605,11 @@ export default function modelInfo(pi: ExtensionAPI) {
         } catch {
           sampled = { preSyntax: "unsupported", preLineCount: null };
         }
-        turnPreEditSampledByPath.set(absPath, sampled);
+        turnEditBaselines.set(absPath, { baseline: sampled, pending: true });
       }
-      pendingPreEditSnapshots.set(event.toolCallId, {
+      pendingEditPaths.set(event.toolCallId, {
         rawPath,
         absPath,
-        ...sampled,
       });
     }
     return undefined;
@@ -620,8 +622,17 @@ export default function modelInfo(pi: ExtensionAPI) {
     const isNested = event.parentToolCallId !== undefined;
     const shellCmd = pendingShellCommands.get(event.toolCallId);
     pendingShellCommands.delete(event.toolCallId);
-    const preEditSnap = pendingPreEditSnapshots.get(event.toolCallId);
-    pendingPreEditSnapshots.delete(event.toolCallId);
+    const editPath = pendingEditPaths.get(event.toolCallId);
+    pendingEditPaths.delete(event.toolCallId);
+    if (editPath) {
+      const state = turnEditBaselines.get(editPath.absPath);
+      if (state) {
+        state.pending = false;
+        if (event.isError && !turn0LatestMutationByPath.has(editPath.absPath)) {
+          turnEditBaselines.delete(editPath.absPath);
+        }
+      }
+    }
 
     if (anc?.underAgent) return undefined;
 
@@ -660,7 +671,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     } else if (
       (event.toolName === "edit" || event.toolName === "write") &&
       !event.isError &&
-      preEditSnap
+      editPath
     ) {
       const patchText = (event.details as { patch?: unknown } | undefined)
         ?.patch;
@@ -676,7 +687,7 @@ export default function modelInfo(pi: ExtensionAPI) {
               cumulativeLineDelta: 0,
               hadWindowedRead: false,
             }
-          : (fileDriftByAbsPath.get(preEditSnap.absPath) ?? {
+          : (fileDriftByAbsPath.get(editPath.absPath) ?? {
               editsSinceFullRead: 0,
               cumulativeLineDelta: 0,
               hadWindowedRead: false,
@@ -694,40 +705,33 @@ export default function modelInfo(pi: ExtensionAPI) {
                 prevDrift.cumulativeLineDelta + callLineDelta,
               hadWindowedRead: prevDrift.hadWindowedRead,
             };
-      fileDriftByAbsPath.set(preEditSnap.absPath, nextDrift);
-      sessionMutatedAbsPaths.add(preEditSnap.absPath);
+      fileDriftByAbsPath.set(editPath.absPath, nextDrift);
+      sessionMutatedAbsPaths.add(editPath.absPath);
       const nextTurnCount =
-        (turnEditCountByPath.get(preEditSnap.absPath) ?? 0) + 1;
-      turnEditCountByPath.set(preEditSnap.absPath, nextTurnCount);
-      turn0LatestMutationByPath.set(preEditSnap.absPath, {
-        toolCallId: event.toolCallId,
-        ownerToolCallId: rootToolCallId,
-        fromNested: isNested,
-        toolName: event.toolName,
-        rawPath: preEditSnap.rawPath,
-        absPath: preEditSnap.absPath,
-        preSyntax: preEditSnap.preSyntax,
-        ...(preEditSnap.isNewFile ? { isNewFile: true } : {}),
-        preLineCount: preEditSnap.preLineCount,
-        ...(preEditSnap.preExports
-          ? {
-              preExports: preEditSnap.preExports,
-              preCompleteStaticExports: preEditSnap.preCompleteStaticExports,
-              preUnresolvedSpecifiers: preEditSnap.preUnresolvedSpecifiers,
-              preMissingImportedSymbols: preEditSnap.preMissingImportedSymbols,
-            }
-          : {}),
-        turnEditCountOnFile: nextTurnCount,
-        runEditCountSinceFullRead: nextDrift.editsSinceFullRead,
-        cumulativeLineDeltaSinceRead: nextDrift.cumulativeLineDelta,
-        hadWindowedRead: nextDrift.hadWindowedRead,
-        lastCallLineDelta: callLineDelta,
-        hunks,
-      });
+        (turnEditCountByPath.get(editPath.absPath) ?? 0) + 1;
+      turnEditCountByPath.set(editPath.absPath, nextTurnCount);
+      const baseline = turnEditBaselines.get(editPath.absPath)?.baseline;
+      if (baseline) {
+        turn0LatestMutationByPath.set(editPath.absPath, {
+          toolCallId: event.toolCallId,
+          ownerToolCallId: rootToolCallId,
+          fromNested: isNested,
+          toolName: event.toolName,
+          rawPath: editPath.rawPath,
+          absPath: editPath.absPath,
+          ...baseline,
+          turnEditCountOnFile: nextTurnCount,
+          runEditCountSinceFullRead: nextDrift.editsSinceFullRead,
+          cumulativeLineDeltaSinceRead: nextDrift.cumulativeLineDelta,
+          hadWindowedRead: nextDrift.hadWindowedRead,
+          lastCallLineDelta: callLineDelta,
+          hunks,
+        });
+      }
       // A later successful edit/write on the same path recovers any earlier failed nested edit
       // (e.g. try { tools.edit } catch { tools.edit fallback }) across roots in this turn.
       for (const nestedFailed of turn0NestedFailedEditsByRoot.values()) {
-        nestedFailed.delete(preEditSnap.absPath);
+        nestedFailed.delete(editPath.absPath);
       }
     } else if (event.toolName === "agent" && !event.isError && ctx?.cwd) {
       const details = event.details as
@@ -1258,7 +1262,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       turn0NestedShellEnvByRoot.clear();
       turn0NestedShellEnvProbeCountByRoot.clear();
       turnCallAncestry.clear();
-      turnPreEditSampledByPath.clear();
+      turnEditBaselines.clear();
       turnEditCountByPath.clear();
       turn0LatestMutationByPath.clear();
 
@@ -1611,8 +1615,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     sessionMutatedAbsPaths.clear();
     emittedGitIgnoredPaths.clear();
     emittedShellManifestFacts = false;
-    pendingPreEditSnapshots.clear();
-    turnPreEditSampledByPath.clear();
+    pendingEditPaths.clear();
+    turnEditBaselines.clear();
     turnEditCountByPath.clear();
     turn0LatestMutationByPath.clear();
     pendingBranchLessons = undefined;

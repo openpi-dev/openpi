@@ -527,6 +527,17 @@ test("wave R: stale-scope reminder stays silent when the same kind, a wildcard c
     "a collection-only run must not clear the test scope",
   );
 
+  const goList = runStaleScopeScript([
+    { bash: "go test ./...", exitCode: 0, output: "ok pkg 0.01s" },
+    { edit: "pkg/main.go" },
+    { bash: "tsc --noEmit", exitCode: 0 },
+    { bash: "go test -list .", exitCode: 0, output: "TestOne\nok pkg 0.01s" },
+  ]);
+  assert.match(
+    goList.checkBeforeSettle() ?? "",
+    /`go test .*passed earlier.*main\.go/,
+  );
+
   const pathArgsNotMisclassified = runStaleScopeScript([
     { bash: "pytest tests/lint/", exitCode: 0, output: "2 passed in 0.05s" },
     { edit: "app/models.py" },

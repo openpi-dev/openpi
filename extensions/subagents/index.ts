@@ -44,14 +44,9 @@ import {
   truncateHead,
 } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text } from "@earendil-works/pi-tui";
-import {
-  analyzeVerificationExecution,
-  type VerificationOutcome,
-} from "../model-info/verification-evidence.ts";
-import {
-  extractToolOutputText,
-  isVerificationCommand,
-} from "../model-info/verification-guard.ts";
+import { findScientificMetric } from "../model-info/output-projection.ts";
+import type { VerificationOutcome } from "../model-info/verification-evidence.ts";
+import { extractToolOutputText } from "../model-info/verification-guard.ts";
 import { restorePlanModeState } from "../plan-mode/persisted-state.ts";
 import {
   createStatusWriter,
@@ -165,6 +160,7 @@ import {
 } from "./src/manager.ts";
 import {
   computeBaselineReceipt,
+  evaluateTrialOutcome,
   extractTrialMetricLines,
   formatBaselinePair,
   formatTrialComparison,
@@ -172,7 +168,6 @@ import {
   resolveVerifiedTrialForApply,
   restoreTrialRecordsFromBranch,
   TRIAL_EVIDENCE_ENTRY_TYPE,
-  TRIAL_METRIC_LINE_RE,
   summarizeTrialSideEffects,
   type TrialVerificationRecord,
   trialCreditBlocker,
@@ -2035,29 +2030,6 @@ export default function (
           };
         };
 
-        const evaluateTrialOutcome = (
-          command: string,
-          run: Awaited<ReturnType<typeof runTrialCommand>>,
-        ) => {
-          const verifiedEvidence = isVerificationCommand(command)
-            ? analyzeVerificationExecution({
-                command,
-                scopeKey: `trial:${command}`,
-                isError: run.cmdIsError,
-                exitCode: run.exitCode,
-                rawOutput: run.cmdOutputText,
-              })
-            : undefined;
-          const verificationStatus: VerificationOutcome = verifiedEvidence
-            ? verifiedEvidence.outcome
-            : run.exitCode === 0 && !run.cmdIsError
-              ? "passed"
-              : run.exitCode !== undefined || run.cmdIsError
-                ? "failed"
-                : "unknown";
-          return { verifiedEvidence, verificationStatus };
-        };
-
         const projectTrialOutput = (cmdOutputText: string) => {
           const trimmedOut = cmdOutputText.trim();
           let projectedTrialOut = trimmedOut;
@@ -2081,10 +2053,7 @@ export default function (
                 li++
               ) {
                 const line = allLines[li]!;
-                if (
-                  !failNeedleRe.test(line) &&
-                  !TRIAL_METRIC_LINE_RE.test(line)
-                ) {
+                if (!failNeedleRe.test(line) && !findScientificMetric(line)) {
                   continue;
                 }
                 const hStart = Math.max(headCount, li - 1);
@@ -2331,10 +2300,8 @@ export default function (
           command: trimmedCmd,
         });
         const { exitCode, durationMs, sideEffects, cleanupWarning } = run;
-        const { verifiedEvidence, verificationStatus } = evaluateTrialOutcome(
-          trimmedCmd,
-          run,
-        );
+        const { verifiedEvidence, verificationStatus, pipelineVerified } =
+          evaluateTrialOutcome(trimmedCmd, run);
         const metrics = extractTrialMetricLines(run.cmdOutputText);
         const trialRecord: TrialVerificationRecord = {
           receipt: prep.receipt,
@@ -2342,6 +2309,7 @@ export default function (
           generation: resolved.generation,
           command: trimmedCmd,
           status: verificationStatus,
+          ...(pipelineVerified ? { pipelineVerified: true } : {}),
           ...(exitCode !== undefined ? { exitCode } : {}),
           durationMs,
           ...(verifiedEvidence?.counts

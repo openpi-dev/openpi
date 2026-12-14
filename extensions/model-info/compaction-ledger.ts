@@ -10,10 +10,27 @@ import {
   type VerificationOutcome,
 } from "./verification-evidence.ts";
 import {
+  classifyVerificationCommand,
   extractShellExitCode,
   isCodeOrConfigPath,
   isVerificationCommand,
 } from "./verification-guard.ts";
+
+function shellVerification(toolName: string, command: unknown) {
+  if (
+    (toolName !== "bash" && toolName !== "powershell") ||
+    typeof command !== "string"
+  )
+    return;
+  const { isVerification, exitCodeReliable } =
+    classifyVerificationCommand(command);
+  if (isVerification)
+    return {
+      command,
+      exitCodeReliable,
+      scopeKey: `${toolName}:${command.trim()}`,
+    };
+}
 
 export const COMPACTION_LEDGER_ENTRY_TYPE = "openpi-compaction-ledger";
 export const BRANCH_LESSONS_ENTRY_TYPE = "openpi-branch-lessons";
@@ -318,6 +335,7 @@ export function buildCompactionLedger(options: {
         const call = toolCalls.get(msg.toolCallId);
         const toolName = msg.toolName ?? call?.name ?? "tool";
         const args = call?.args ?? {};
+        const verification = shellVerification(toolName, args.command);
         const callTurn = call?.assistantTurn ?? assistantTurn;
         const isSuppressed =
           omittedEntryIds.has(entry.id) || externallyRedactedIds.has(entry.id);
@@ -396,10 +414,7 @@ export function buildCompactionLedger(options: {
               }
             }
           }
-        } else if (
-          (toolName === "bash" || toolName === "powershell") &&
-          isVerificationCommand(args.command)
-        ) {
+        } else if (verification) {
           const rawOutput = isSuppressed
             ? undefined
             : extractTextFromContent(
@@ -412,8 +427,7 @@ export function buildCompactionLedger(options: {
             },
           );
           const evidence = analyzeVerificationExecution({
-            command: args.command,
-            scopeKey: `${toolName}:${args.command.trim()}`,
+            ...verification,
             isError: Boolean(msg.isError),
             exitCode,
             rawOutput,
@@ -421,7 +435,7 @@ export function buildCompactionLedger(options: {
           lastVerification = {
             command: isSuppressed
               ? "verification command"
-              : singleLine(sanitizeEchoedCommand(args.command), 56),
+              : singleLine(sanitizeEchoedCommand(verification.command), 56),
             outcome: evidence.outcome,
             step: stepCounter,
             turn: callTurn,
@@ -958,6 +972,7 @@ export function buildBranchLessons(options: {
     const call = toolCalls.get(msg.toolCallId);
     const toolName = msg.toolName ?? call?.name ?? "tool";
     const args = call?.args ?? {};
+    const verification = shellVerification(toolName, args.command);
     const isSuppressed =
       omittedEntryIds.has(entry.id) || externallyRedactedIds.has(entry.id);
 
@@ -1021,10 +1036,7 @@ export function buildBranchLessons(options: {
       continue;
     }
 
-    if (
-      (toolName === "bash" || toolName === "powershell") &&
-      isVerificationCommand(args.command)
-    ) {
+    if (verification) {
       const rawText = isSuppressed
         ? undefined
         : extractTextFromContent(msg.content) || undefined;
@@ -1032,15 +1044,14 @@ export function buildBranchLessons(options: {
         msg as unknown as { details?: unknown; structuredContent?: unknown },
       );
       const evidence = analyzeVerificationExecution({
-        command: args.command,
-        scopeKey: `${toolName}:${args.command.trim()}`,
+        ...verification,
         isError: Boolean(msg.isError),
         exitCode,
         rawOutput: rawText,
       });
       const cmdLabel = isSuppressed
         ? "verification command"
-        : singleLine(sanitizeEchoedCommand(args.command), 48);
+        : singleLine(sanitizeEchoedCommand(verification.command), 48);
       if (evidence.outcome === "passed") {
         lastVerifySummary = `\`${cmdLabel}\` -> PASS`;
       } else {

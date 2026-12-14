@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
-import type { VerificationOutcome } from "../../model-info/verification-evidence.ts";
-import { isVerificationCommand } from "../../model-info/verification-guard.ts";
+import { findScientificMetric } from "../../model-info/output-projection.ts";
+import {
+  analyzeVerificationExecution,
+  classifyVerificationKind,
+  hasNonExecutingVerificationFlag,
+  type VerificationOutcome,
+} from "../../model-info/verification-evidence.ts";
+import { classifyVerificationCommand } from "../../model-info/verification-guard.ts";
 
 export const TRIAL_EVIDENCE_ENTRY_TYPE = "openpi-trial-evidence";
 export const MAX_TRIAL_RECORDS = 128;
@@ -13,10 +19,6 @@ const MAX_TRIAL_METRIC_LINES = 4;
 const MAX_TRIAL_METRIC_LINE_CHARS = 160;
 const TREE_SHA_RE = /^[0-9a-f]{40,64}$/u;
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/gu;
-
-/** A `name[:=]number` line whose name is a common quantitative metric. */
-export const TRIAL_METRIC_LINE_RE =
-  /\b(?:[a-z]+[_-])?(?:p50|p90|p95|p99(?:\.9)?|throughput|rps|qps|ops\/s|req\/s|accuracy|pass@1|f1|rmse|mse|mae|loss|latency)(?:[_-]?(?:ms|us|ns|s|sec))?\b\s*[:=]\s*-?\d/iu;
 
 const VALID_VERIFICATION_OUTCOMES = new Set<string>([
   "passed",
@@ -34,6 +36,8 @@ export interface TrialVerificationRecord {
   readonly generation: number;
   readonly command: string;
   readonly status: VerificationOutcome;
+  /** Older pipeline passes could be inferred from partial TAP or wrapper counts. */
+  readonly pipelineVerified?: true;
   readonly exitCode?: number;
   readonly durationMs: number;
   readonly counts?: {
@@ -113,7 +117,10 @@ export function restoreTrialRecordsFromBranch(
       subagentId: d.subagentId,
       generation: d.generation,
       command: d.command,
-      status: d.status as VerificationOutcome,
+      status: d.status,
+      ...(d.pipelineVerified === true
+        ? { pipelineVerified: true as const }
+        : {}),
       ...(typeof d.exitCode === "number" && Number.isFinite(d.exitCode)
         ? { exitCode: d.exitCode }
         : {}),
@@ -173,10 +180,15 @@ export function extractTrialMetricLines(
   const picked: string[] = [];
   const lines = output.replace(ANSI_ESCAPE_RE, "").split(/\r?\n/u);
   for (let i = lines.length - 1; i >= 0 && picked.length < limit; i--) {
-    const line = lines[i]!.trim().slice(0, MAX_TRIAL_METRIC_LINE_CHARS);
-    if (!line || !TRIAL_METRIC_LINE_RE.test(line) || picked.includes(line)) {
-      continue;
-    }
+    const raw = lines[i]!.trim();
+    const metric = findScientificMetric(raw);
+    if (!metric) continue;
+    const start =
+      metric.index + metric[0].length > MAX_TRIAL_METRIC_LINE_CHARS
+        ? metric.index
+        : 0;
+    const line = raw.slice(start, start + MAX_TRIAL_METRIC_LINE_CHARS);
+    if (picked.includes(line)) continue;
     picked.push(line);
   }
   return picked.reverse();
@@ -242,6 +254,38 @@ export function formatTrialComparison(
   return `\n[trial compare · \`${command}\`]\n${rows.join("\n")}`;
 }
 
+export function evaluateTrialOutcome(
+  command: string,
+  run: {
+    cmdIsError: boolean;
+    exitCode: number | undefined;
+    cmdOutputText: string;
+  },
+) {
+  const { isVerification, exitCodeReliable } =
+    classifyVerificationCommand(command);
+  const verifiedEvidence = isVerification
+    ? analyzeVerificationExecution({
+        command,
+        exitCodeReliable,
+        scopeKey: `trial:${command}`,
+        isError: run.cmdIsError,
+        exitCode: run.exitCode,
+        rawOutput: run.cmdOutputText,
+      })
+    : undefined;
+  const verificationStatus: VerificationOutcome = verifiedEvidence
+    ? verifiedEvidence.outcome
+    : run.exitCode === 0 && !run.cmdIsError
+      ? "passed"
+      : run.exitCode !== undefined || run.cmdIsError
+        ? "failed"
+        : "unknown";
+  const pipelineVerified =
+    !exitCodeReliable && verifiedEvidence?.outcome === "passed";
+  return { verifiedEvidence, verificationStatus, pipelineVerified };
+}
+
 export function resolveVerifiedTrialForApply(
   records: ReadonlyMap<string, TrialVerificationRecord>,
   opts: {
@@ -261,7 +305,27 @@ export function resolveVerifiedTrialForApply(
   if (!rec) return undefined;
   if (rec.receipt.startsWith(BASELINE_RECEIPT_PREFIX)) return undefined;
   if (rec.status !== "passed") return undefined;
-  if (!isVerificationCommand(rec.command)) return undefined;
+  const { isVerification, exitCodeReliable } = classifyVerificationCommand(
+    rec.command,
+  );
+  if (
+    !isVerification ||
+    hasNonExecutingVerificationFlag(
+      rec.command,
+      classifyVerificationKind(rec.command),
+    )
+  )
+    return undefined;
+  // Older receipts could record a pass based solely on the pipeline's last stage.
+  if (
+    !exitCodeReliable &&
+    (!rec.pipelineVerified ||
+      !rec.counts ||
+      !Number.isSafeInteger(rec.counts.passed) ||
+      rec.counts.passed <= 0 ||
+      rec.counts.failed !== 0)
+  )
+    return undefined;
   if (trialCreditBlocker(rec)) return undefined;
   return rec;
 }

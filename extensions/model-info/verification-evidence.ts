@@ -44,8 +44,7 @@ const DURATION_SUFFIX_RE = /\s*\(\s*\d+(?:\.\d+)?\s*(?:ms|s|m|sec)\s*\)\s*$/iu;
 
 const NODE_EMPTY_TAP_PLAN_RE = /^\s*1\.\.0\s*(?:#.*)?$/imu;
 
-const TEST_FILE_ONLY_CASE_RE =
-  /\.(?:test|spec)\.(?:m?js|cjs|m?ts|cts|jsx|tsx)$/iu;
+const TEST_FILE_ONLY_CASE_RE = /\.(?:m?js|cjs|m?ts|cts|jsx|tsx)$/iu;
 
 function hasOnlyFileWrapperPasses(passingCases: readonly string[]): boolean {
   return (
@@ -96,7 +95,12 @@ export function hasNonExecutingVerificationFlag(
   if (kind !== "test" && kind !== "check") {
     return /(?:^|\s)(?:--version|-V|--help|-h)(?=\s|$)/u.test(command);
   }
-  return COLLECTION_ONLY_FLAG_RE.test(command);
+  return (
+    COLLECTION_ONLY_FLAG_RE.test(command) ||
+    /(?:^|\s)go\s+test\s+(?:[^\s;&|]+\s+)*?-{1,2}(?:test\.)?(?:list(?==|[\s;&|]|$)|c(?:=(?:1|t|T|true|True|TRUE))?(?=[\s;&|]|$))/u.test(
+      command,
+    )
+  );
 }
 
 function normalizeCaseName(raw: string): string {
@@ -112,6 +116,7 @@ function parseTestCountsAndCases(cleanText: string): {
   failingCases: string[];
   passingCases: string[];
   sawZeroBanner: boolean;
+  ambiguousTap: boolean;
 } {
   const lines = cleanText.split("\n");
   let sawCounts = false;
@@ -137,6 +142,7 @@ function parseTestCountsAndCases(cleanText: string): {
   let mochaFail = 0;
   let mochaPending = 0;
 
+  let tapPlan: number | undefined;
   let tapPassCount = 0;
   let tapFailCount = 0;
   let tapSkipCount = 0;
@@ -318,30 +324,30 @@ function parseTestCountsAndCases(cleanText: string): {
 
     // 8. Go package summary lines (`ok  \texample.com/pkg\t0.012s`, `ok  \tpkg\t(cached)`, `FAIL\tpkg\t0.04s`)
     // Exclude bare TAP numeric indices (`ok 1 - ...`) so TAP skipped/failing runs never mimic Go packages.
-    if (
-      /^ok\s+[^\d\s]\S*(?:\t|\s{2,}|\s+)(?:\d+(?:\.\d+)?s|\(cached\))/u.test(
-        line,
-      )
-    ) {
-      goOkPackages += 1;
+    if (/^ok\s+(?!\d+\s)\S+\s+(?:\d+(?:\.\d+)?s|\(cached\))/u.test(line)) {
+      if (/\[no tests to run\]$/u.test(line)) goNoTestPackages += 1;
+      else goOkPackages += 1;
       continue;
     }
     if (
-      /^FAIL\s+[^\d\s]\S*(?:\t|\s{2,}|\s+)(?:\d+(?:\.\d+)?s|\[[^\]]+\])/u.test(
-        line,
-      ) &&
+      /^FAIL\s+(?!\d+\s)\S+\s+(?:\d+(?:\.\d+)?s|\[[^\]]+\])/u.test(line) &&
       !line.includes(".test.") &&
       !line.includes(".spec.")
     ) {
       goFailPackages += 1;
       continue;
     }
-    if (/^\?\s+[^\d\s]\S*\s+\[no test files\]/u.test(line)) {
+    if (/^\?\s+(?!\d+\s)\S+\s+\[no test files\]/u.test(line)) {
       goNoTestPackages += 1;
       continue;
     }
 
     // 9. Individual case extraction (TAP, Node/Vitest/Jest/Bun/Pytest/Cargo/Go)
+    const plan = /^1\.\.(\d+)(?:\s+#.*)?$/u.exec(line);
+    if (plan) {
+      tapPlan = Number(plan[1]);
+      continue;
+    }
     const tapFail = /^not ok\s+\d+\s*(?:-\s*)?(.*)$/u.exec(line);
     if (tapFail) {
       const desc = tapFail[1] ?? "";
@@ -430,11 +436,9 @@ function parseTestCountsAndCases(cleanText: string): {
     }
   }
 
-  if (
-    nodePass !== undefined ||
-    nodeFail !== undefined ||
-    nodeTests !== undefined
-  ) {
+  const hasNodeSummary =
+    nodePass !== undefined || nodeFail !== undefined || nodeTests !== undefined;
+  if (hasNodeSummary) {
     sawCounts = true;
     totalPassed += nodePass ?? 0;
     totalFailed += nodeFail ?? 0;
@@ -484,7 +488,23 @@ function parseTestCountsAndCases(cleanText: string): {
       (nodeFail ?? 0) === 0 &&
       nodeSkip === 0);
 
+  // A pipeline can retain only early cases or only the outer file-wrapper totals.
+  // Plain TAP without Node totals must account for every case in its plan.
+  const passingCases = [...passingSet];
+  const hasExecution =
+    !hasOnlyFileWrapperPasses(passingCases) ||
+    (passingCases.length === 0 && (tapPlan ?? 0) > 0);
+  const completeTap = hasNodeSummary
+    ? nodePass !== undefined &&
+      nodeFail === 0 &&
+      nodeTests === nodePass + nodeSkip
+    : tapPlan === tapPassCount + tapSkipCount;
+  const ambiguousTap =
+    (hasNodeSummary || tapPassCount > 0) &&
+    (!completeTap || !hasExecution || tapFailCount > 0);
+
   return {
+    ambiguousTap,
     ...(sawCounts
       ? {
           counts: {
@@ -495,7 +515,7 @@ function parseTestCountsAndCases(cleanText: string): {
         }
       : {}),
     failingCases: [...failingSet],
-    passingCases: [...passingSet],
+    passingCases,
     sawZeroBanner,
   };
 }
@@ -583,7 +603,12 @@ export function analyzeVerificationExecution(options: {
   const parsed =
     cleanText !== undefined
       ? parseTestCountsAndCases(cleanText)
-      : { failingCases: [], passingCases: [], sawZeroBanner: false };
+      : {
+          failingCases: [],
+          passingCases: [],
+          sawZeroBanner: false,
+          ambiguousTap: false,
+        };
 
   const collectionExitAllowed =
     !isError && (exitCode === undefined || exitCode === 0 || exitCode === 5);
@@ -642,6 +667,32 @@ export function analyzeVerificationExecution(options: {
     };
   }
 
+  // Node v22 `node --test --test-name-pattern=NONEXISTENT file.test.mjs` prints
+  // `TAP version 13\n1..0` for the empty inner subtest plan while wrapping the file
+  // itself as `ok 1 - .../file.test.mjs` (`# tests 1 / # pass 1`)!
+  if (
+    cleanText !== undefined &&
+    (kind === "test" || kind === "check") &&
+    !parsed.counts?.failed &&
+    parsed.failingCases.length === 0 &&
+    NODE_EMPTY_TAP_PLAN_RE.test(cleanText) &&
+    hasOnlyFileWrapperPasses(parsed.passingCases)
+  ) {
+    return {
+      command,
+      scopeKey,
+      kind,
+      exitCode,
+      isError,
+      outcome: "zero-tests",
+      ...(parsed.counts ? { counts: parsed.counts } : {}),
+      failingCases: [],
+      passingCases: [],
+      anomalyNotice:
+        "[verification] exit 0 · 0 tests executed (test-name filter matched 0 subtests; modified files remain unverified).",
+    };
+  }
+
   // Piped verification commands (e.g. `pytest ... 2>&1 | tail -n 40`) have an unreliable
   // shell exit code (exit 0 comes from `tail`, not `pytest`). Judge strictly from parsed
   // summary counts; never declare "passed" when counts are missing!
@@ -692,6 +743,18 @@ export function analyzeVerificationExecution(options: {
           passingCases: [],
           anomalyNotice:
             "[verification] 0 tests executed (filter/target matched no cases); modified files remain unverified.",
+        };
+      }
+      if (parsed.ambiguousTap) {
+        return {
+          command,
+          scopeKey,
+          kind,
+          exitCode,
+          isError,
+          outcome: "unknown",
+          failingCases: parsed.failingCases,
+          passingCases: parsed.passingCases,
         };
       }
       return {
@@ -756,27 +819,6 @@ export function analyzeVerificationExecution(options: {
     }
 
     if (kind === "test" || kind === "check") {
-      // Node v22 `node --test --test-name-pattern=NONEXISTENT file.test.mjs` prints
-      // `TAP version 13\n1..0` for the empty inner subtest plan while wrapping the file
-      // itself as `ok 1 - .../file.test.mjs` (`# tests 1 / # pass 1`)!
-      if (
-        NODE_EMPTY_TAP_PLAN_RE.test(cleanText) &&
-        hasOnlyFileWrapperPasses(parsed.passingCases)
-      ) {
-        return {
-          command,
-          scopeKey,
-          kind,
-          exitCode,
-          isError,
-          outcome: "zero-tests",
-          ...(parsed.counts ? { counts: parsed.counts } : {}),
-          failingCases: [],
-          passingCases: [],
-          anomalyNotice:
-            "[verification] exit 0 · 0 tests executed (test-name filter matched 0 subtests; modified files remain unverified).",
-        };
-      }
       if (parsed.counts) {
         if (parsed.counts.failed > 0) {
           const fingerprint = buildFailureFingerprint(

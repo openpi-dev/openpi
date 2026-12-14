@@ -2752,3 +2752,70 @@ test("Wave Q: nested codemode env diagnostics, symmetric full-read drift clear, 
     await fs.rm(tmpRepo, { recursive: true, force: true });
   }
 });
+
+test("a successful tail without pytest counts cannot record a pass in either memory", () => {
+  const branch = [
+    assistantCallEntry("a", null, "tc", "bash", {
+      command: "pytest | tail -n 1",
+    }),
+    toolResultEntry("r", "a", "tc", "bash", "done", false, { exitCode: 0 }),
+  ];
+  assert.match(buildCompactionLedger({ branch }).xml, /-> UNCERTAIN/);
+  assert.match(
+    buildBranchLessons({ abandonedEntries: branch }).xml,
+    /-> UNKNOWN/,
+  );
+});
+
+test("nested edits compare the final file to the first ordered baseline only", async () => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "turn-edits-"));
+  try {
+    const file = path.join(cwd, "value.ts");
+    const valid = "export const value = 1;";
+    const invalid = "export const value = ;";
+    const run = async (final: string, overlap = false) => {
+      await fs.writeFile(file, valid);
+      const { emit } = createHarness(cwd, new Map(), { current: "leaf" });
+      emit("turn_start", {});
+      emit("tool_call", { toolName: "codemode", toolCallId: "cm", input: {} });
+      const edit = (id: string) => ({
+        toolName: "edit",
+        toolCallId: id,
+        parentToolCallId: "cm",
+        input: { path: "value.ts" },
+      });
+      const finish = (id: string) =>
+        emit("tool_result", { ...edit(id), isError: false, content: [] });
+      emit("tool_call", edit("a"));
+      await fs.writeFile(file, invalid);
+      if (!overlap) finish("a");
+      emit("tool_call", edit("b"));
+      await fs.writeFile(file, final);
+      finish("b");
+      if (overlap) finish("a");
+      const result = toolResultEntry(
+        "r",
+        null,
+        "cm",
+        "codemode",
+        "done",
+        false,
+      );
+      return JSON.stringify(
+        emit("turn_end", {
+          outcome: "completed",
+          turnIndex: 1,
+          toolResults: [{ role: "toolResult", toolCallId: "cm" }],
+          toolResultEntryIds: ["r"],
+          entries: [],
+          context: { contextEntries: [toProjected(result)] },
+        }) ?? {},
+      );
+    };
+    assert.ok((await run(invalid + "\n")).includes(POST_EDIT_SYNTAX_MARKER));
+    assert.ok(!(await run(valid)).includes(POST_EDIT_SYNTAX_MARKER));
+    assert.ok(!(await run(invalid, true)).includes(POST_EDIT_SYNTAX_MARKER));
+  } finally {
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+});

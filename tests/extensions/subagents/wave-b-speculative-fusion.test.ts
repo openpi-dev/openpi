@@ -822,6 +822,7 @@ test("wave E: Racy-Git same-second dirty snapshot immunity, sequential sibling C
 
 test("wave J2: trial evidence restores across session branches, compares multi-candidate trials, and gates CAS apply fail-closed", async () => {
   const {
+    evaluateTrialOutcome,
     formatTrialComparison,
     resolveVerifiedTrialForApply,
     restoreTrialRecordsFromBranch,
@@ -946,6 +947,66 @@ test("wave J2: trial evidence restores across session branches, compares multi-c
     })?.receipt,
     "r-b-pass",
   );
+  const pipeline = "node --test | tail -n 30";
+  const replay = (command: string, extra: object = {}) => {
+    const restored = new Map();
+    restoreTrialRecordsFromBranch(
+      [
+        {
+          type: "custom",
+          customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+          data: { ...records.get("r-b-pass"), command, ...extra },
+        },
+      ],
+      restored,
+    );
+    return resolveVerifiedTrialForApply(restored, {
+      dryRun: false,
+      expect: "r-b-pass",
+    });
+  };
+  for (const legacy of [
+    "go test -c",
+    "go test -list .",
+    "pytest --collect-only",
+    pipeline,
+  ])
+    assert.equal(replay(legacy), undefined, legacy);
+  assert.ok(replay("pytest", { counts: undefined }));
+  const fresh = evaluateTrialOutcome(pipeline, {
+    cmdIsError: false,
+    exitCode: 0,
+    cmdOutputText: "ok 1 - works\n1..1\n# tests 1\n# pass 1\n# fail 0",
+  });
+  assert.ok(
+    replay(pipeline, {
+      pipelineVerified: fresh.pipelineVerified,
+      status: fresh.verificationStatus,
+      counts: fresh.verifiedEvidence?.counts,
+    }),
+  );
+  const command = "pytest | tail -n 1";
+  const { verificationStatus } = evaluateTrialOutcome(command, {
+    cmdOutputText: "done",
+    cmdIsError: false,
+    exitCode: 0,
+  });
+  assert.equal(verificationStatus, "unknown");
+  for (const status of [verificationStatus, "passed"]) {
+    const trial = {
+      ...records.get("r-b-pass"),
+      command,
+      status,
+      counts: undefined,
+    };
+    assert.equal(
+      resolveVerifiedTrialForApply(new Map([[trial.receipt, trial]]), {
+        dryRun: false,
+        expect: trial.receipt,
+      }),
+      undefined,
+    );
+  }
   assert.equal(
     resolveVerifiedTrialForApply(records, {
       dryRun: true,
@@ -1046,6 +1107,24 @@ test("wave R: baseline trial evidence extracts metrics verbatim, round-trips tre
     TRIAL_EVIDENCE_ENTRY_TYPE,
   } = await import("../../../extensions/subagents/src/trial-evidence.ts");
 
+  assert.deepEqual(
+    extractTrialMetricLines(
+      "val_loss=0.12\np99_ms=42\nError: 404 Not Found\nerror: 12:34:56\nloss=1.2.3\nresidual=1e99999",
+    ),
+    ["val_loss=0.12", "p99_ms=42"],
+  );
+  const scientific = [
+    "max_err=0.1066",
+    "residual=1e-5",
+    "l2_err=+2E-4",
+    "relMSE=0.000181595",
+  ];
+  assert.deepEqual(
+    extractTrialMetricLines(
+      scientific.map((m) => "context ".repeat(30) + m).join("\n"),
+    ),
+    scientific,
+  );
   assert.deepEqual(
     extractTrialMetricLines(
       "warmup\n\u001b[32mp99_ms=9.1\u001b[0m\nglossary: 3\nMSE: 0.034\nfloss=2\nerror count 3\n",
