@@ -1,11 +1,37 @@
-.context-compaction {
-  margin: 8px auto;
+:root body .conversation .context-compaction {
+  margin: 4px 0;
   width: 100%;
-  color: var(--muted);
-  font-size: var(--conversation-font-size);
-  line-height: 1.6;
+  color: var(--subtle);
+  font-size: max(12px, calc(var(--conversation-font-size) - 1px));
+  line-height: 24px;
 }
-.context-compaction-heading { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding:5px 0; }
-.context-compaction-label { display: inline-flex; align-items: center; gap: 9px; min-width:0; }
-.context-compaction-label > svg { width:18px; height:18px; flex:none; stroke-width:1.65; }
-.conversation .context-compaction p { margin: 6px 0 0 27px; color: var(--muted); }
+
+:root body .conversation .context-compaction-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-height: 24px;
+  padding: 0;
+}
+
+:root body .conversation .context-compaction-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+:root body .conversation .context-compaction-label > svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  stroke-width: 1.75;
+}
+
+:root body .conversation .context-compaction p {
+  margin: 2px 0 0 22px;
+  color: var(--subtle);
+  font-size: 12px;
+  line-height: 18px;
+}

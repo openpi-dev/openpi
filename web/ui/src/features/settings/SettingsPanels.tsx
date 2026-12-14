@@ -1,22 +1,22 @@
-import { RuntimeInfoPanel } from "./RuntimeInfoPanel.tsx";
-import { SettingsSelect } from "./SettingsSelect.tsx";
 import { AlertDialog } from "@astryxdesign/core/AlertDialog";
 import { Button } from "@astryxdesign/core/Button";
-import { Slider } from "@astryxdesign/core/Slider";
 import { Switch } from "@astryxdesign/core/Switch";
 import {
+  Archive,
   Check,
   ChevronDown,
+  ChevronRight,
   Clipboard,
-  Code2,
   CornerDownRight,
   Cpu,
   ExternalLink,
   FileText,
   FolderCog,
   Gauge,
+  Keyboard,
   KeyRound,
   ListPlus,
+  type LucideIcon,
   PanelBottom,
   Plug,
   Plus,
@@ -25,9 +25,8 @@ import {
   Sparkles,
   Terminal,
   Wrench,
-  type LucideIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useLayoutEffect, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { WebCapabilitySnapshot } from "../../../../../extensions/shared/web-observer-registry.ts";
 import type {
@@ -36,8 +35,16 @@ import type {
   WebSettingsPluginSummary,
   WebSettingsPreferencesPatch,
   WebSettingsSkillSummary,
+  WebThemePreference,
+  WebWorkspaceSummary,
 } from "../../../../protocol/types.ts";
 import { copyText } from "../../lib/clipboard.ts";
+import { AppearanceSettingsPanel } from "./AppearanceSettingsPanel.tsx";
+import { ArchivedChatsSettingsPanel } from "./ArchivedChatsSettingsPanel.tsx";
+import { FontSettingsGroup } from "./FontSettingsGroup.tsx";
+import { RuntimeInfoPanel } from "./RuntimeInfoPanel.tsx";
+import { SettingsSelect } from "./SettingsSelect.tsx";
+import { useSettingsCopy } from "./settings-copy.ts";
 
 const roles = ["explorer", "implementer", "reviewer", "advisor"] as const;
 
@@ -59,10 +66,15 @@ function SettingsLoadState({
       </div>
     );
   }
-  if (!error) return null;
+  const unreadable =
+    catalog?.setupWritable === false ||
+    Boolean(catalog?.resources.diagnostics.settingsErrors);
+  if (!error && !unreadable) return null;
   return (
     <div className="settings-load-state error" role="alert">
-      <strong>{t("settingsCatalogFailed")}</strong>
+      <strong>
+        {t(unreadable ? "configurationReadFailure" : "settingsCatalogFailed")}
+      </strong>
       <span>{error}</span>
       <button type="button" onClick={onRefresh}>
         {t("retryAdmissionCheck")}
@@ -72,6 +84,7 @@ function SettingsLoadState({
 }
 
 function SettingsToggleRow({
+  id,
   icon: Icon,
   title,
   description,
@@ -80,6 +93,7 @@ function SettingsToggleRow({
   loading,
   onChange,
 }: {
+  id: string;
   icon: LucideIcon;
   title: string;
   description?: string;
@@ -89,7 +103,7 @@ function SettingsToggleRow({
   onChange: (checked: boolean) => void;
 }) {
   return (
-    <div className="settings-inline-control settings-toggle-row">
+    <div id={id} className="settings-inline-control settings-toggle-row">
       <Icon aria-hidden="true" />
       <span className="settings-inline-copy">
         <strong>{title}</strong>
@@ -173,11 +187,15 @@ function SetupRequestForm({
 }
 
 export function GeneralSettingsPanel({
+  reveal,
   catalog,
   error,
   currentModel,
   thinkingLevel,
   cwd,
+  theme = "system",
+  workspaces = [],
+  onRestoreSession,
   setupPending,
   setupBlocked = false,
   preferencePending,
@@ -193,6 +211,10 @@ export function GeneralSettingsPanel({
   currentModel?: WebModelSummary;
   thinkingLevel: string;
   cwd: string;
+  theme?: WebThemePreference;
+  workspaces?: WebWorkspaceSummary[];
+  onRestoreSession?: (path: string) => Promise<boolean>;
+  reveal?: { group: string };
   setupPending: boolean;
   setupBlocked?: boolean;
   preferencePending: boolean;
@@ -204,7 +226,13 @@ export function GeneralSettingsPanel({
   onRefresh: () => void;
 }) {
   const { t } = useTranslation();
+  const copy = useSettingsCopy();
   const setup = catalog?.setup;
+  const unreadable =
+    catalog?.setupWritable === false ||
+    Boolean(catalog?.resources.diagnostics.settingsErrors);
+  const appearanceDisabled =
+    preferencePending || !setup || Boolean(error) || unreadable;
   const configuredConcurrency = setup?.workflows.concurrency ?? 0;
   const configuredCalls = setup?.workflows.maxAgentCalls ?? 0;
   const [concurrency, setConcurrency] = useState(configuredConcurrency);
@@ -215,21 +243,30 @@ export function GeneralSettingsPanel({
     [configuredConcurrency],
   );
   useEffect(() => setMaxCalls(configuredCalls), [configuredCalls]);
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [runtimeOpen, setRuntimeOpen] = useState(false);
+  const loading = !catalog && !error;
+  useLayoutEffect(() => {
+    if (reveal?.group === "runtime") setRuntimeOpen(true);
+    if (reveal?.group === "data") setArchiveOpen(true);
+  }, [reveal]);
+  useEffect(() => {
+    if (!reveal || loading) return;
+    // Resolve the row after the matching disclosure has mounted its controls.
+    const frame = requestAnimationFrame(() => {
+      const row = document.getElementById(`dsh-general-group-${reveal.group}`);
+      row?.scrollIntoView?.({ block: "start" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [reveal, loading]);
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /mac/iu.test(navigator.platform || navigator.userAgent);
+  const modKey = isMac ? "⌘" : "Ctrl+";
 
   return (
-    <section className="settings-content-page settings-general-panel">
-      <div className="settings-page-heading">
-        <div>
-          <h1>{t("generalSettings")}</h1>
-        </div>
-        <SetupAction
-          isPending={setupPending}
-          isBlocked={setupBlocked}
-          onConfigure={onConfigure}
-          request={t("setupRequestReviewAll")}
-          label={t("configureOpenPi")}
-        />
-      </div>
+    <section className="dsh-general-section settings-general-panel">
+      <h2 className="dsh-settings-page-title">{copy.generalNav}</h2>
 
       {setupBusy && (
         <p className="settings-pending-hint" role="status">
@@ -242,17 +279,193 @@ export function GeneralSettingsPanel({
         error={error}
         onRefresh={onRefresh}
       />
+
+      <section
+        className="dsh-general-group"
+        aria-labelledby="dsh-general-group-preferences"
+      >
+        <h3
+          id="dsh-general-group-preferences"
+          className="dsh-general-group-title"
+        >
+          {copy.preferencesGroup}
+        </h3>
+        <div className="dsh-general-card">
+          <AppearanceSettingsPanel
+            revealAdvanced={
+              reveal?.group.startsWith("advanced-") ? reveal : undefined
+            }
+            catalog={catalog}
+            theme={theme}
+            pending={preferencePending}
+            error={error}
+            onRefresh={onRefresh}
+            onUpdatePreferences={onUpdatePreferences}
+            embedded
+          />
+          <FontSettingsGroup
+            revealFonts={
+              reveal?.group.startsWith("fonts-") ? reveal : undefined
+            }
+            catalog={catalog}
+            disabled={appearanceDisabled}
+            onUpdatePreferences={onUpdatePreferences}
+          />
+        </div>
+      </section>
+
       {setup && (
-        <>
-          <section className="settings-section-block">
-            <div className="settings-follow-up-control">
-              <div>
-                <h2>{t("followUpBehavior")}</h2>
-                <p>{t("followUpBehaviorDetail")}</p>
+        <section
+          className="dsh-general-group"
+          aria-labelledby="dsh-general-group-chat"
+        >
+          <h3 id="dsh-general-group-chat" className="dsh-general-group-title">
+            {copy.chatExperienceGroup}
+          </h3>
+          <div className="dsh-general-card">
+            <div className="dsh-general-row">
+              <div className="dsh-general-row-copy">
+                <strong>{t("expandThinkingByDefault")}</strong>
+              </div>
+              <Switch
+                label={t("expandThinkingByDefault")}
+                isLabelHidden
+                value={setup.ui.webExpandThinking}
+                size="sm"
+                isDisabled={appearanceDisabled}
+                onChange={(expandThinking: boolean) =>
+                  void onUpdatePreferences({ expandThinking })
+                }
+              />
+            </div>
+
+            <SettingsToggleRow
+              id="dsh-general-group-suggestions"
+              icon={Sparkles}
+              title={t("nextActionSuggestions")}
+              description={
+                setup.suggestions.model
+                  ? `${t("nextActionSuggestionsDetail")} · ${setup.suggestions.model.provider}/${setup.suggestions.model.model}`
+                  : t("nextActionSuggestionsDetail")
+              }
+              value={setup.suggestions.enabled}
+              disabled={setupPending || setupBlocked}
+              loading={setupPending}
+              onChange={(checked: boolean) =>
+                void onConfigure(
+                  t(
+                    checked
+                      ? "setupRequestEnableSuggestions"
+                      : "setupRequestDisableSuggestions",
+                  ),
+                )
+              }
+            />
+
+            {(
+              [
+                ["subagentResultDisplay", "subagentResults", Cpu],
+                ["bashToolDisplay", "bashOperations", Terminal],
+                ["fileMutationDisplay", "fileMutations", FileText],
+              ] as const
+            ).map(([key, label, Icon]) => (
+              <label
+                key={key}
+                id={`dsh-general-group-${label}`}
+                className="settings-inline-control"
+                htmlFor={`settings-${key}`}
+              >
+                <Icon aria-hidden="true" />
+                <span className="settings-inline-copy">
+                  <strong>{t(label)}</strong>
+                </span>
+                <SettingsSelect
+                  id={`settings-${key}`}
+                  className="settings-select-control"
+                  label={t(label)}
+                  value={setup.ui[key]}
+                  disabled={appearanceDisabled}
+                  onChange={(value) => {
+                    if (value === "full" || value === "compact")
+                      void onUpdatePreferences({ [key]: value });
+                  }}
+                  options={[
+                    {
+                      value: "compact",
+                      label: t("detailDisplay_compact"),
+                    },
+                    { value: "full", label: t("detailDisplay_full") },
+                  ]}
+                />
+              </label>
+            ))}
+
+            <SettingsToggleRow
+              id="dsh-general-group-footer"
+              icon={PanelBottom}
+              title={t("terminalFooter")}
+              value={setup.ui.customFooter}
+              disabled={appearanceDisabled}
+              loading={preferencePending}
+              onChange={(checked: boolean) =>
+                void onUpdatePreferences({ customFooter: checked })
+              }
+            />
+
+            <label
+              className="settings-inline-control"
+              id="dsh-general-group-footerStyle"
+              htmlFor="settings-footer-style"
+            >
+              <span className="settings-inline-copy">
+                <strong>{t("terminalFooterStyle")}</strong>
+                <small>{t("terminalFooterHint")}</small>
+              </span>
+              <SettingsSelect
+                id="settings-footer-style"
+                className="settings-select-control"
+                label={t("terminalFooterStyle")}
+                value={setup.ui.footerStyle}
+                disabled={appearanceDisabled || !setup.ui.customFooter}
+                onChange={(value) => {
+                  if (
+                    value === "plain" ||
+                    value === "powerline" ||
+                    value === "powerline-mono"
+                  )
+                    void onUpdatePreferences({ footerStyle: value });
+                }}
+                options={[
+                  { value: "plain", label: "Plain" },
+                  { value: "powerline", label: "Powerline" },
+                  { value: "powerline-mono", label: "Powerline Mono" },
+                ]}
+              />
+            </label>
+          </div>
+        </section>
+      )}
+
+      <section
+        className="dsh-general-group"
+        aria-labelledby="dsh-general-group-interaction"
+      >
+        <h3
+          id="dsh-general-group-interaction"
+          className="dsh-general-group-title"
+        >
+          {copy.interactionAndShortcutsGroup}
+        </h3>
+        <div className="dsh-general-card">
+          {setup && (
+            <div className="dsh-general-row dsh-general-row-follow-up">
+              <div className="dsh-general-row-copy">
+                <strong>{t("followUpBehavior")}</strong>
+                <small>{t("followUpBehaviorDetail")}</small>
               </div>
               <fieldset
                 className="settings-follow-up-choices"
-                disabled={preferencePending}
+                disabled={appearanceDisabled}
               >
                 <legend className="sr-only">{t("followUpBehavior")}</legend>
                 {(["followUp", "steer"] as const).map((mode) => (
@@ -298,15 +511,88 @@ export function GeneralSettingsPanel({
                 ))}
               </fieldset>
             </div>
-          </section>
-          <section className="settings-section-block">
-            <h2>{t("agentBehavior")}</h2>
+          )}
+
+          <div
+            id="dsh-general-group-shortcuts"
+            className="dsh-general-row dsh-general-row-shortcuts"
+          >
+            <Keyboard className="dsh-row-icon" aria-hidden="true" />
+            <div className="dsh-general-row-copy">
+              <strong>{copy.shortcutsSummaryTitle}</strong>
+              <small>{copy.shortcutsSummaryDesc}</small>
+            </div>
+            <div className="dsh-shortcuts-list">
+              <span className="dsh-shortcut-chip">
+                <span>{copy.shortcutSendLabel}</span>
+                <kbd>Enter</kbd>
+              </span>
+              <span className="dsh-shortcut-chip">
+                <span>{copy.shortcutNewlineLabel}</span>
+                <kbd>Shift+Enter</kbd>
+              </span>
+              <span className="dsh-shortcut-chip">
+                <span>{copy.shortcutNewSessionLabel}</span>
+                <kbd>{`${modKey}N`}</kbd>
+              </span>
+              <span className="dsh-shortcut-chip">
+                <span>{copy.shortcutSearchLabel}</span>
+                <kbd>{`${modKey}K`}</kbd>
+              </span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section
+        className="dsh-general-group"
+        aria-labelledby="dsh-general-group-data"
+      >
+        <h3 id="dsh-general-group-data" className="dsh-general-group-title">
+          {copy.dataManagementGroup}
+        </h3>
+        <div className="dsh-general-card">
+          <div className="dsh-general-row">
+            <Archive className="dsh-row-icon" aria-hidden="true" />
+            <div className="dsh-general-row-copy">
+              <strong>{t("settingsArchivedChats")}</strong>
+              <small>{copy.archivedChatsDescription}</small>
+            </div>
+            <Button
+              label={archiveOpen ? copy.collapse : copy.manageArchived}
+              variant="secondary"
+              size="sm"
+              aria-expanded={archiveOpen}
+              onClick={() => setArchiveOpen((value) => !value)}
+            />
+          </div>
+          {archiveOpen && (
+            <div className="dsh-general-inline-panel">
+              <ArchivedChatsSettingsPanel
+                workspaces={workspaces}
+                onRestore={onRestoreSession ?? (async () => false)}
+                embedded
+              />
+            </div>
+          )}
+        </div>
+      </section>
+
+      <section
+        className="dsh-general-group"
+        aria-labelledby="dsh-general-group-updates"
+      >
+        <h3 id="dsh-general-group-updates" className="dsh-general-group-title">
+          {copy.versionAndSetupGroup}
+        </h3>
+        <div className="dsh-general-card">
+          {setup && (
             <div className="settings-chat-controls">
               <form
                 className="settings-limits-control"
                 onSubmit={(event) => {
                   event.preventDefault();
-                  if (!setupPending && !setupBlocked)
+                  if (!setupPending && !setupBlocked && !unreadable)
                     void onConfigure(
                       t("setupRequestLimits", { concurrency, calls: maxCalls }),
                     );
@@ -328,7 +614,7 @@ export function GeneralSettingsPanel({
                     type="number"
                     min={1}
                     value={concurrency}
-                    disabled={setupPending || setupBlocked}
+                    disabled={setupPending || setupBlocked || unreadable}
                     onChange={(event) =>
                       setConcurrency(Number(event.target.value))
                     }
@@ -341,7 +627,7 @@ export function GeneralSettingsPanel({
                     type="number"
                     min={1}
                     value={maxCalls}
-                    disabled={setupPending || setupBlocked}
+                    disabled={setupPending || setupBlocked || unreadable}
                     onChange={(event) =>
                       setMaxCalls(Number(event.target.value))
                     }
@@ -353,6 +639,7 @@ export function GeneralSettingsPanel({
                   disabled={
                     setupPending ||
                     setupBlocked ||
+                    unreadable ||
                     (concurrency === setup.workflows.concurrency &&
                       maxCalls === setup.workflows.maxAgentCalls)
                   }
@@ -360,156 +647,61 @@ export function GeneralSettingsPanel({
                   {t("configureViaSetup")}
                 </button>
               </form>
-              <SettingsToggleRow
-                icon={Sparkles}
-                title={t("nextActionSuggestions")}
-                description={t("nextActionSuggestionsDetail")}
-                value={setup.suggestions.enabled}
-                disabled={setupPending || setupBlocked}
-                loading={setupPending}
-                onChange={(checked: boolean) =>
-                  void onConfigure(
-                    t(
-                      checked
-                        ? "setupRequestEnableSuggestions"
-                        : "setupRequestDisableSuggestions",
-                    ),
-                  )
-                }
+            </div>
+          )}
+          <div
+            id="dsh-general-group-setup"
+            className="dsh-general-row dsh-general-row-setup"
+          >
+            <div className="dsh-general-row-copy">
+              <strong>OpenPI Setup</strong>
+              <small title={cwd}>
+                {currentModel?.label ?? t("noModels")} · {thinkingLevel} · {cwd}
+              </small>
+            </div>
+            <div className="dsh-general-row-actions">
+              <SetupAction
+                isPending={setupPending}
+                isBlocked={setupBlocked}
+                onConfigure={onConfigure}
+                request={t("setupRequestReviewAll")}
+                label={t("configureOpenPi")}
               />
-              {setup.suggestions.model && (
-                <small>{`${setup.suggestions.model.provider}/${setup.suggestions.model.model} · ${setup.suggestions.model.reasoning}`}</small>
+              <Button
+                label={t("openRuntimeDetails")}
+                variant="secondary"
+                size="sm"
+                icon={<FolderCog aria-hidden="true" />}
+                onClick={onOpenRuntimeStatus}
+              />
+            </div>
+          </div>
+
+          <div id="dsh-general-group-runtime" className="dsh-general-row">
+            <div className="dsh-general-row-copy">
+              <strong>{copy.versionAndRuntimeInfo}</strong>
+              <small>{copy.versionAndRuntimeHint}</small>
+            </div>
+            <button
+              type="button"
+              className="dsh-disclosure-pill"
+              aria-expanded={runtimeOpen}
+              onClick={() => setRuntimeOpen((value) => !value)}
+            >
+              <span>{runtimeOpen ? copy.collapse : copy.expand}</span>
+              {runtimeOpen ? (
+                <ChevronDown aria-hidden="true" />
+              ) : (
+                <ChevronRight aria-hidden="true" />
               )}
-              <div className="settings-inline-control">
-                <Code2 aria-hidden="true" />
-                <span className="settings-inline-copy">
-                  <strong>
-                    {t("postEditCommand")}
-                    <span className="settings-inline-status">
-                      {t(setup.postEditConfigured ? "configured" : "disabled")}
-                    </span>
-                  </strong>
-                  <small>{t("postEditCommandDetail")}</small>
-                </span>
-                <SetupAction
-                  isPending={setupPending}
-                  isBlocked={setupBlocked}
-                  onConfigure={onConfigure}
-                  request={t("setupRequestPostEdit")}
-                  label={t("configurePostEdit")}
-                />
-              </div>
-              <small>{t("agentSettingsSetupHint")}</small>
+            </button>
+          </div>
+          {runtimeOpen && (
+            <div className="dsh-general-inline-panel">
+              <RuntimeInfoPanel embedded />
             </div>
-          </section>
-
-          <section className="settings-section-block">
-            <h2>{t("resultDisplay")}</h2>
-            <div className="settings-chat-controls">
-              {(
-                [
-                  ["subagentResultDisplay", "subagentResults", Cpu],
-                  ["bashToolDisplay", "bashOperations", Terminal],
-                  ["fileMutationDisplay", "fileMutations", FileText],
-                ] as const
-              ).map(([key, label, Icon]) => (
-                <label
-                  key={key}
-                  className="settings-inline-control"
-                  htmlFor={`settings-${key}`}
-                >
-                  <Icon aria-hidden="true" />
-                  <span className="settings-inline-copy">
-                    <strong>{t(label)}</strong>
-                  </span>
-                  <SettingsSelect
-                    id={`settings-${key}`}
-                    className="settings-select-control"
-                    label={t(label)}
-                    value={setup.ui[key]}
-                    disabled={preferencePending}
-                    onChange={(value) => {
-                      if (value === "full" || value === "compact")
-                        void onUpdatePreferences({ [key]: value });
-                    }}
-                    options={[
-                      {
-                        value: "compact",
-                        label: t("detailDisplay_compact"),
-                      },
-                      { value: "full", label: t("detailDisplay_full") },
-                    ]}
-                  />
-                </label>
-              ))}
-              <SettingsToggleRow
-                icon={PanelBottom}
-                title={t("terminalFooter")}
-                value={setup.ui.customFooter}
-                disabled={preferencePending}
-                loading={preferencePending}
-                onChange={(checked: boolean) =>
-                  void onUpdatePreferences({ customFooter: checked })
-                }
-              />
-              <label
-                className="settings-inline-control"
-                htmlFor="settings-footer-style"
-              >
-                <span>{t("terminalFooterStyle")}</span>
-                <SettingsSelect
-                  id="settings-footer-style"
-                  className="settings-select-control"
-                  label={t("terminalFooterStyle")}
-                  value={setup.ui.footerStyle}
-                  disabled={preferencePending || !setup.ui.customFooter}
-                  onChange={(value) => {
-                    if (
-                      value === "plain" ||
-                      value === "powerline" ||
-                      value === "powerline-mono"
-                    )
-                      void onUpdatePreferences({ footerStyle: value });
-                  }}
-                  options={[
-                    { value: "plain", label: "Plain" },
-                    { value: "powerline", label: "Powerline" },
-                    { value: "powerline-mono", label: "Powerline Mono" },
-                  ]}
-                />
-              </label>
-              <small>{t("terminalFooterHint")}</small>
-            </div>
-          </section>
-        </>
-      )}
-
-      <RuntimeInfoPanel />
-
-      <section className="settings-section-block">
-        <h2>{t("sessionSettings")}</h2>
-        <dl className="settings-summary-list">
-          <div>
-            <dt>{t("selectedModel")}</dt>
-            <dd>{currentModel?.label ?? t("noModels")}</dd>
-          </div>
-          <div>
-            <dt>{t("thinkingLevel")}</dt>
-            <dd>{thinkingLevel}</dd>
-          </div>
-          <div>
-            <dt>{t("currentWorkspace")}</dt>
-            <dd title={cwd}>{cwd}</dd>
-          </div>
-        </dl>
-        <Button
-          label={t("openRuntimeDetails")}
-          variant="secondary"
-          size="sm"
-          icon={<FolderCog aria-hidden="true" />}
-          className="settings-runtime-action"
-          onClick={onOpenRuntimeStatus}
-        />
+          )}
+        </div>
       </section>
     </section>
   );
@@ -574,20 +766,29 @@ function ResourceToolbar({
   );
 }
 
+export function useInstallDraft() {
+  const [draft, setDraft] = useState<{ source: string; scope: string }>();
+  const cancel = () => setDraft(undefined);
+  const open = () =>
+    setDraft((current) => current ?? { source: "", scope: "user" });
+  return { draft, setDraft, cancel, open };
+}
+type Installation = ReturnType<typeof useInstallDraft>;
+
 function ResourceInstallForm({
+  installation,
   kind,
   pending,
   onConfigure,
-  onCancel,
 }: {
+  installation: Installation;
   kind: "skills" | "plugins";
   pending: boolean;
   onConfigure: (request: string) => Promise<boolean>;
-  onCancel: () => void;
 }) {
   const { t } = useTranslation();
-  const [source, setSource] = useState("");
-  const [scope, setScope] = useState("user");
+  if (!installation.draft) return null;
+  const { source, scope } = installation.draft;
   return (
     <section className="settings-resource-install">
       <header className="settings-detail-heading">
@@ -621,7 +822,7 @@ function ResourceInstallForm({
             placeholder={t("resourcePackageSourcePlaceholder")}
             disabled={pending}
             onChange={(event) => {
-              setSource(event.target.value);
+              installation.setDraft({ source: event.target.value, scope });
             }}
           />
         </label>
@@ -632,7 +833,7 @@ function ResourceInstallForm({
             label={t("scope")}
             value={scope}
             disabled={pending}
-            onChange={setScope}
+            onChange={(scope) => installation.setDraft({ source, scope })}
             options={[
               { value: "user", label: t("resourceScope_user") },
               { value: "project", label: t("resourceScope_project") },
@@ -651,7 +852,7 @@ function ResourceInstallForm({
             label={t("cancel")}
             variant="ghost"
             size="sm"
-            onClick={onCancel}
+            onClick={installation.cancel}
           />
         </div>
         <small>{t("resourceInstallReview")}</small>
@@ -784,8 +985,11 @@ function ResourceDiagnostics({
 }
 
 export function SkillsSettingsPanel({
+  installation,
   catalog,
   error,
+  loading,
+  refreshing = false,
   onRefresh,
   setupPending,
   onConfigure,
@@ -793,16 +997,20 @@ export function SkillsSettingsPanel({
 }: {
   catalog: WebSettingsCatalog | null;
   error: string | null;
+  loading?: boolean;
+  refreshing?: boolean;
   onRefresh: () => void;
   setupPending: boolean;
   onConfigure: (request: string) => Promise<boolean>;
   onReload?: () => Promise<void>;
+  installation: Installation;
 }) {
   const { t } = useTranslation();
+  const isLoading = loading ?? (!catalog && !error);
   const skills = catalog?.resources.skills ?? [];
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState("all");
-  const [adding, setAdding] = useState(false);
+  const adding = !!installation.draft;
   const filtered = useMemo(
     () =>
       skills.filter(
@@ -861,7 +1069,7 @@ export function SkillsSettingsPanel({
           scope={scope}
           onQuery={setQuery}
           onScope={setScope}
-          onAdd={() => setAdding(true)}
+          onAdd={installation.open}
         />
         <div className="settings-resource-list">
           {skillGroups.map((group) => (
@@ -878,7 +1086,7 @@ export function SkillsSettingsPanel({
                   onClick={() => {
                     setSelectedId(skill.id);
                     setCopyStatus(null);
-                    setAdding(false);
+                    installation.cancel();
                   }}
                 >
                   <Sparkles aria-hidden="true" />
@@ -896,7 +1104,7 @@ export function SkillsSettingsPanel({
               ))}
             </section>
           ))}
-          {!catalog && !error && (
+          {isLoading && (
             <SettingsLoadState
               catalog={catalog}
               error={error}
@@ -910,13 +1118,21 @@ export function SkillsSettingsPanel({
           )}
         </div>
         <div className="settings-sidebar-footer">
-          <span>{t("skillCount", { count: skills.length })}</span>
+          <span>
+            {isLoading
+              ? t("settingsCatalogLoading")
+              : t("skillCount", { count: skills.length })}
+          </span>
           <button
             type="button"
             aria-label={t("refreshStatus")}
+            disabled={isLoading || refreshing}
             onClick={onRefresh}
           >
-            <RefreshCw aria-hidden="true" />
+            <RefreshCw
+              className={refreshing ? "settings-spin" : undefined}
+              aria-hidden="true"
+            />
           </button>
         </div>
       </aside>
@@ -927,9 +1143,15 @@ export function SkillsSettingsPanel({
             kind="skills"
             pending={setupPending}
             onConfigure={onConfigure}
-            onCancel={() => setAdding(false)}
+            installation={installation}
           />
         ) : error ? (
+          <SettingsLoadState
+            catalog={catalog}
+            error={error}
+            onRefresh={onRefresh}
+          />
+        ) : isLoading ? (
           <SettingsLoadState
             catalog={catalog}
             error={error}
@@ -1055,7 +1277,7 @@ export function SkillsSettingsPanel({
               variant="secondary"
               size="sm"
               icon={<Plus aria-hidden="true" />}
-              onClick={() => setAdding(true)}
+              onClick={installation.open}
             />
           </div>
         )}
@@ -1315,17 +1537,49 @@ function pluginCount(plugin: WebSettingsPluginSummary) {
   );
 }
 
-function pluginState(plugin: WebSettingsPluginSummary) {
+export function pluginState(plugin: WebSettingsPluginSummary, global = false) {
   if (plugin.enabled === false) return "disabled";
   if (plugin.configured && !plugin.installed) return "missing";
   if (plugin.diagnostics?.length) return "error";
+  if (global) return plugin.installed ? "installedGlobal" : "discovered";
   if (pluginCount(plugin)) return "loaded";
   return plugin.installed ? "installed" : "notLoaded";
 }
 
+function resourceOriginLabel(
+  origin: string,
+  t: (key: string) => string,
+  zh: boolean,
+) {
+  if (origin === "top-level" || origin === "topLevel") {
+    return t("resourceOrigin_topLevel");
+  }
+  if (origin === "package") {
+    return t("resourceOrigin_package");
+  }
+  const camelOrigin = origin.replace(/-([a-z])/g, (_, ch: string) =>
+    ch.toUpperCase(),
+  );
+  const key = `resourceOrigin_${camelOrigin}`;
+  const translated = t(key);
+  if (translated !== key) return translated;
+  return origin.replace(/-/g, " ") || (zh ? "未知来源" : "Unknown origin");
+}
+
 export function PluginsSettingsPanel({
+  installation,
   catalog,
+  global = false,
   error,
+  loading,
+  refreshing = false,
+  selectedPackageId,
+  query: controlledQuery,
+  scope: controlledScope,
+  onQueryChange,
+  onScopeChange,
+  onOpenPackage,
+  onBack,
   onRefresh,
   setupPending,
   onConfigure,
@@ -1333,16 +1587,34 @@ export function PluginsSettingsPanel({
 }: {
   catalog: WebSettingsCatalog | null;
   error: string | null;
+  loading?: boolean;
+  refreshing?: boolean;
+  global?: boolean;
+  selectedPackageId?: string;
+  query?: string;
+  scope?: string;
+  onQueryChange?: (query: string) => void;
+  onScopeChange?: (scope: string) => void;
+  onOpenPackage?: (packageId: string) => void;
+  onBack?: () => void;
   onRefresh: () => void;
   setupPending: boolean;
   onConfigure: (request: string) => Promise<boolean>;
   onReload?: () => Promise<void>;
+  installation: Installation;
 }) {
   const { t } = useTranslation();
+  const copy = useSettingsCopy();
+  const isLoading = loading ?? (!catalog && !error);
   const plugins = catalog?.resources.plugins ?? [];
-  const [query, setQuery] = useState("");
-  const [scope, setScope] = useState("all");
-  const [adding, setAdding] = useState(false);
+  const standaloneMode = selectedPackageId !== undefined;
+  const [internalQuery, setInternalQuery] = useState("");
+  const [internalScope, setInternalScope] = useState("all");
+  const query = controlledQuery ?? internalQuery;
+  const scope = controlledScope ?? internalScope;
+  const setQuery = onQueryChange ?? setInternalQuery;
+  const setScope = onScopeChange ?? setInternalScope;
+  const adding = !!installation.draft;
   const filtered = useMemo(
     () =>
       plugins.filter(
@@ -1354,9 +1626,10 @@ export function PluginsSettingsPanel({
       ),
     [plugins, query, scope],
   );
-  const [selectedId, setSelectedId] = useState("");
-  const selected =
-    filtered.find((plugin) => plugin.id === selectedId) ?? filtered[0];
+  const [selectedId, setSelectedId] = useState(selectedPackageId ?? "");
+  const selected = standaloneMode
+    ? plugins.find((plugin) => plugin.id === selectedPackageId)
+    : (filtered.find((plugin) => plugin.id === selectedId) ?? filtered[0]);
   const manageable = filtered.filter(
     (plugin) => plugin.configured && plugin.canManage !== false,
   );
@@ -1377,88 +1650,111 @@ export function PluginsSettingsPanel({
   const bulkTooLarge = new TextEncoder().encode(bulkPackages).length > 12_000;
 
   useEffect(() => {
+    if (selectedPackageId !== undefined) {
+      setSelectedId(selectedPackageId);
+      return;
+    }
     if (plugins.length && !plugins.some((plugin) => plugin.id === selectedId)) {
       setSelectedId(plugins[0]!.id);
     }
-  }, [plugins, selectedId]);
+  }, [plugins, selectedId, selectedPackageId]);
 
   return (
-    <section className="settings-content-page settings-managed-panel">
+    <section
+      className={`settings-content-page settings-managed-panel${standaloneMode ? " is-standalone-package" : ""}`}
+    >
       <header className="settings-page-heading">
         <div>
           <h1>{t("pluginsSettings")}</h1>
           <p>{t("pluginsEmptyIntro")}</p>
         </div>
       </header>
-      <aside className="settings-resource-sidebar">
-        <ResourceToolbar
-          kind="plugins"
-          query={query}
-          scope={scope}
-          onQuery={setQuery}
-          onScope={setScope}
-          onAdd={() => setAdding(true)}
-        />
-        <div className="settings-resource-list">
-          {filtered.map((plugin) => (
+      {!standaloneMode && (
+        <aside className="settings-resource-sidebar">
+          <ResourceToolbar
+            kind="plugins"
+            query={query}
+            scope={scope}
+            onQuery={setQuery}
+            onScope={setScope}
+            onAdd={installation.open}
+          />
+          <div className="settings-resource-list">
+            {filtered.map((plugin) => (
+              <button
+                key={plugin.id}
+                type="button"
+                className="settings-resource-item"
+                data-package-id={plugin.id}
+                aria-current={plugin.id === selected?.id ? "page" : undefined}
+                onClick={() => {
+                  if (onOpenPackage) {
+                    onOpenPackage(plugin.id);
+                    return;
+                  }
+                  setSelectedId(plugin.id);
+                  installation.cancel();
+                }}
+              >
+                <Plug aria-hidden="true" />
+                <span>
+                  <strong>{sourceLabel(plugin)}</strong>
+                  <small>
+                    {t(`resourceScope_${plugin.scope}`)} ·{" "}
+                    {t(`pluginState_${pluginState(plugin, global)}`)}
+                  </small>
+                </span>
+              </button>
+            ))}
+            {isLoading && (
+              <SettingsLoadState
+                catalog={catalog}
+                error={error}
+                onRefresh={onRefresh}
+              />
+            )}
+            {catalog && !filtered.length && (
+              <p className="settings-resource-empty">
+                {t(plugins.length ? "noMatchingResources" : "noPluginsFound")}
+              </p>
+            )}
+          </div>
+          <div className="settings-sidebar-footer">
+            <span>
+              {isLoading
+                ? t("settingsCatalogLoading")
+                : t("pluginCount", { count: plugins.length })}
+            </span>
             <button
-              key={plugin.id}
               type="button"
-              className="settings-resource-item"
-              aria-current={plugin.id === selected?.id ? "page" : undefined}
-              onClick={() => {
-                setSelectedId(plugin.id);
-                setAdding(false);
-              }}
+              aria-label={t("refreshStatus")}
+              disabled={isLoading || refreshing}
+              onClick={onRefresh}
             >
-              <Plug aria-hidden="true" />
-              <span>
-                <strong>{sourceLabel(plugin)}</strong>
-                <small>
-                  {t(`resourceScope_${plugin.scope}`)} ·{" "}
-                  {t(`pluginState_${pluginState(plugin)}`)}
-                </small>
-              </span>
+              <RefreshCw
+                className={refreshing ? "settings-spin" : undefined}
+                aria-hidden="true"
+              />
             </button>
-          ))}
-          {!catalog && !error && (
-            <SettingsLoadState
-              catalog={catalog}
-              error={error}
-              onRefresh={onRefresh}
-            />
-          )}
-          {catalog && !filtered.length && (
-            <p className="settings-resource-empty">
-              {t(plugins.length ? "noMatchingResources" : "noPluginsFound")}
-            </p>
-          )}
-        </div>
-        <div className="settings-sidebar-footer">
-          <span>
-            {catalog
-              ? t("pluginCount", { count: plugins.length })
-              : t("settingsCatalogLoading")}
-          </span>
-          <button
-            type="button"
-            aria-label={t("refreshStatus")}
-            onClick={onRefresh}
-          >
-            <RefreshCw aria-hidden="true" />
-          </button>
-        </div>
-      </aside>
+          </div>
+        </aside>
+      )}
       <div className="settings-resource-detail">
         <ResourceDiagnostics catalog={catalog} />
-        {adding ? (
+        {adding && !standaloneMode ? (
           <ResourceInstallForm
             kind="plugins"
             pending={setupPending}
             onConfigure={onConfigure}
-            onCancel={() => setAdding(false)}
+            installation={installation}
           />
         ) : error ? (
+          <SettingsLoadState
+            catalog={catalog}
+            error={error}
+            onRefresh={onRefresh}
+          />
+        ) : isLoading ? (
           <SettingsLoadState
             catalog={catalog}
             error={error}
@@ -1472,9 +1768,9 @@ export function PluginsSettingsPanel({
                 <code>{selected.source}</code>
               </div>
               <span
-                className={`settings-status-badge ${pluginState(selected) === "loaded" ? "healthy" : ""}`}
+                className={`settings-status-badge ${["loaded", "installedGlobal", "discovered"].includes(pluginState(selected, global)) ? "healthy" : ""}`}
               >
-                {t(`pluginState_${pluginState(selected)}`)}
+                {t(`pluginState_${pluginState(selected, global)}`)}
               </span>
             </header>
             <dl className="settings-detail-metadata settings-detail-metadata-wide">
@@ -1484,7 +1780,7 @@ export function PluginsSettingsPanel({
               </div>
               <div>
                 <dt>{t("resourceOrigin")}</dt>
-                <dd>{t(`resourceOrigin_${selected.origin}`)}</dd>
+                <dd>{resourceOriginLabel(selected.origin, t, copy.zh)}</dd>
               </div>
               <div>
                 <dt>{t("installedVersion")}</dt>
@@ -1498,14 +1794,7 @@ export function PluginsSettingsPanel({
               </div>
               <div>
                 <dt>{t("resources")}</dt>
-                <dd>
-                  {t("pluginResourceSummary", {
-                    extensions: selected.extensions.length,
-                    skills: selected.skills.length,
-                    prompts: selected.prompts.length,
-                    themes: selected.themes.length,
-                  })}
-                </dd>
+                <dd>{copy.pluginResourceSummary(selected)}</dd>
               </div>
               <div>
                 <dt>{t("baseDirectory")}</dt>
@@ -1597,6 +1886,30 @@ export function PluginsSettingsPanel({
               )}
             </section>
           </>
+        ) : standaloneMode ? (
+          <div className="settings-empty-detail" role="status">
+            <Plug aria-hidden="true" />
+            <h2>{copy.pluginUnavailableTitle}</h2>
+            <p className="settings-resource-caption">
+              {copy.pluginUnavailableDescription}
+            </p>
+            <div className="settings-resource-actions">
+              {onBack && (
+                <Button
+                  label={copy.pluginBackToOverview}
+                  variant="secondary"
+                  size="sm"
+                  onClick={onBack}
+                />
+              )}
+              <Button
+                label={t("refreshStatus")}
+                variant="secondary"
+                size="sm"
+                onClick={onRefresh}
+              />
+            </div>
+          </div>
         ) : (
           <div className="settings-empty-detail">
             <Plug aria-hidden="true" />
@@ -1608,11 +1921,11 @@ export function PluginsSettingsPanel({
               variant="secondary"
               size="sm"
               icon={<Plus aria-hidden="true" />}
-              onClick={() => setAdding(true)}
+              onClick={installation.open}
             />
           </div>
         )}
-        {!adding && (
+        {!adding && !standaloneMode && (
           <ResourceFooter
             catalog={catalog}
             pending={setupPending}

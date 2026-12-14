@@ -1,20 +1,22 @@
 import { DropdownMenu } from "@astryxdesign/core/DropdownMenu";
 import { Tooltip } from "@astryxdesign/core/Tooltip";
 import {
+  ArrowUp,
+  Bot,
   Check,
-  Clock3,
   ChevronDown,
+  CircleX,
+  Clock3,
   CornerDownRight,
+  Cpu,
   FileText,
   Folder,
+  FolderOpen,
   ImagePlus,
-  Plus,
-  ArrowUp,
   ListChecks,
   LoaderCircle,
   Minimize2,
-  Maximize2,
-  Cpu,
+  Plus,
   Square,
   Target,
   X,
@@ -24,14 +26,22 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
-  useLayoutEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
 import { useTranslation } from "react-i18next";
+import {
+  WEB_PROMPT_FILE_MAX_COUNT,
+  WEB_PROMPT_FILE_MAX_TOTAL_BYTES,
+} from "../../../../protocol/prompt-files.ts";
+import {
+  formatSourceReference,
+  sourceReferenceTokens,
+} from "../../../../protocol/session-sources.ts";
 import {
   WEB_PROMPT_IMAGE_MAX_COUNT,
   WEB_PROMPT_IMAGE_MAX_TOTAL_BYTES,
@@ -47,6 +57,7 @@ import {
   workspaceName,
 } from "../../lib/format.ts";
 import { isControlledSession } from "../../lib/session-control.ts";
+import { WebClient } from "../../protocol/client.ts";
 import type {
   PlanImplementationApproval,
   PromptAdmissionResolution,
@@ -54,23 +65,33 @@ import type {
   WebStoreState,
 } from "../../store/web-store.ts";
 import { ActivityBar } from "../activity/ActivityBar.tsx";
-import type { ComposerDraft } from "./composer-drafts.ts";
-import { DraftImagePreview } from "./DraftImagePreview.tsx";
-import { DraftFilePreview } from "./DraftFilePreview.tsx";
-import { stagePromptFile, type StagedPromptFile } from "./file-attachments.ts";
+import type { DiffLineReference } from "../review/DiffCodePreview.tsx";
 import {
-  WEB_PROMPT_FILE_MAX_COUNT,
-  WEB_PROMPT_FILE_MAX_TOTAL_BYTES,
-} from "../../../../protocol/prompt-files.ts";
+  type PlanTextReference,
+  REVIEW_REFERENCE_TEXT_LIMIT,
+} from "../review/review-reference.ts";
+import { ComposerActionMenu } from "./ComposerActionMenu.tsx";
+import {
+  type ClaimedCommand,
+  ComposerEditor,
+  type ComposerEditorHandle,
+} from "./ComposerEditor.tsx";
+import type { ComposerDraft } from "./composer-drafts.ts";
+import { DraftFilePreview } from "./DraftFilePreview.tsx";
+import { DraftImagePreview } from "./DraftImagePreview.tsx";
 import { FileReferenceDialog } from "./FileReferenceDialog.tsx";
+import { type StagedPromptFile, stagePromptFile } from "./file-attachments.ts";
 import {
   type StagedPromptImage,
-  stagePromptImage,
   sniffPromptImageMime,
+  stagePromptImage,
 } from "./image-attachments.ts";
-import { WebClient } from "../../protocol/client.ts";
-import { formatSourceReference } from "../../../../protocol/session-sources.ts";
-import { ComposerActionMenu } from "./ComposerActionMenu.tsx";
+import {
+  type MentionItem,
+  MentionMenu,
+  mentionListId,
+  mentionOptionId,
+} from "./MentionMenu.tsx";
 import { ModelPicker } from "./ModelPicker.tsx";
 import {
   historyKeyApplies,
@@ -85,12 +106,6 @@ import {
   slashCommandListId,
   slashCommandOptionId,
 } from "./SlashCommandMenu.tsx";
-
-import type { DiffLineReference } from "../review/DiffCodePreview.tsx";
-import {
-  REVIEW_REFERENCE_TEXT_LIMIT,
-  type PlanTextReference,
-} from "../review/review-reference.ts";
 
 interface ComposerProps {
   addSourcesRequest?: {
@@ -107,6 +122,8 @@ interface ComposerProps {
   modelSearch?: WebStoreState["modelSearch"];
   thinkingPendingLevel: WebStoreState["thinkingPendingLevel"];
   onInspect?: () => void;
+  onWorkspaceFiles?: () => void;
+  onPreviewFile?: (reference: string) => void;
   onOpenProviders?: () => void;
   onCommandAction?: (
     action: NonNullable<WebCommandSummary["action"]>,
@@ -132,6 +149,24 @@ interface ComposerProps {
   pendingSteeringReceipt?: number | null;
   commandDiscovery?: WebStoreState["commandDiscovery"];
   accessory?: ReactNode;
+  footerDock?: ReactNode;
+}
+
+function mentionSearch(query: string) {
+  const slash = query.lastIndexOf("/");
+  const root = { directory: ".", term: query };
+  if (slash < 1) return root;
+  try {
+    const directory = decodeURIComponent(query.slice(0, slash));
+    if (
+      directory.includes("\\") ||
+      directory.split("/").some((part) => !part || part === "..")
+    )
+      return root;
+    return { directory, term: query.slice(slash + 1) };
+  } catch {
+    return root;
+  }
 }
 
 function workspaceDraftOwner(workspacePath: string | null) {
@@ -186,7 +221,10 @@ function matchesDraftSubmission(
 }
 
 export function Composer(props: ComposerProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const isZh = (i18n.resolvedLanguage ?? i18n.language ?? "en")
+    .toLowerCase()
+    .startsWith("zh");
   const selected = props.snapshot?.selectedSession;
   const selectedPath =
     props.selectedPath === undefined
@@ -242,6 +280,22 @@ export function Composer(props: ComposerProps) {
   const [composerFocused, setComposerFocused] = useState(false);
   const [menuDismissed, setMenuDismissed] = useState(false);
   const [activeCommand, setActiveCommand] = useState(0);
+  const [mentionDismissed, setMentionDismissed] = useState(false);
+  const [activeMention, setActiveMention] = useState(0);
+  const mentionRequestSeq = useRef(0);
+  const [mentionResult, setMentionResult] = useState<{
+    sessionPath: string;
+    query: string;
+    seq: number;
+    status: "idle" | "loading" | "ready" | "error";
+    files: Array<{ name: string; path: string; isDirectory: boolean }>;
+  }>({
+    sessionPath: "",
+    query: "",
+    seq: 0,
+    status: "idle",
+    files: [],
+  });
   const [fileReferenceOpen, setFileReferenceOpen] = useState(false);
   const [actionMenu, setActionMenu] = useState<"main" | "files" | null>(null);
   const [sessionActionOwner, setSessionActionOwner] = useState<string | null>(
@@ -264,6 +318,11 @@ export function Composer(props: ComposerProps) {
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [commandError, setCommandError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
+  const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
+  const workspacePickerDismissedAt = useRef(0);
+  useEffect(() => {
+    if (!props.landing) setWorkspacePickerOpen(false);
+  }, [props.landing]);
   const [expandedQueuedMessage, setExpandedQueuedMessage] = useState<
     string | null
   >(null);
@@ -278,40 +337,23 @@ export function Composer(props: ComposerProps) {
     setExpandedStatus(
       statusPanel === panel ? null : { owner: renderedOwnerKey, panel },
     );
-  const [expandedEditorOwner, setExpandedEditorOwner] = useState<string | null>(
-    null,
-  );
-  const editorExpanded = expandedEditorOwner === renderedOwnerKey;
   const editorId = useId();
   const queueId = useId();
-  const editorScroll = useRef<{
-    owner: string;
-    compact?: number;
-    expanded?: number;
-  } | null>(null);
-  const editorSelection = useRef<{
-    start: number;
-    end: number;
-    direction: "forward" | "backward" | "none";
-    scrollTop: number;
-  } | null>(null);
   const [deliveryOverride, setDeliveryOverride] = useState<{
     ownerKey: string;
     expectedTurnCommandId: string;
     mode: "followUp" | "steer";
   } | null>(null);
-  const textarea = useRef<HTMLTextAreaElement>(null);
+  const editorRef = useRef<ComposerEditorHandle>(null);
   const attachmentShelf = useRef<HTMLDivElement>(null);
+  const attachmentCountRef = useRef<{ owner: string; count: number } | null>(
+    null,
+  );
   const attachmentLayout = useRef<{
     owner: string;
     height: number;
     positions: Map<Element, { left: number; top: number }>;
     animations: Animation[];
-  } | null>(null);
-  const textareaSize = useRef<{
-    owner: string;
-    height: number;
-    animation?: Animation;
   } | null>(null);
   const planImplementationApproval = useRef<PlanImplementationApproval | null>(
     null,
@@ -405,63 +447,32 @@ export function Composer(props: ComposerProps) {
     return () => window.removeEventListener("beforeunload", warn);
   }, [draftMemory]);
   useLayoutEffect(() => {
-    // Programmatic clears and recovered drafts need the same sizing as typing.
-    void prompt;
-    const element = textarea.current;
-    if (!element) return;
-    const previous = textareaSize.current;
-    const from = element.getBoundingClientRect().height;
-    // A running WAAPI height still affects scrollHeight. Release it before
-    // measuring the new content, especially a clear during draft hydration.
-    previous?.animation?.cancel();
-    element.style.height = "auto";
-    element.style.height = editorExpanded
-      ? "min(420px, 50dvh)"
-      : `${Math.min(element.scrollHeight, 220)}px`;
-    const height = element.getBoundingClientRect().height;
-    element.style.overflowY =
-      editorExpanded || element.scrollHeight > 220 ? "auto" : "hidden";
-    const selection = editorSelection.current;
-    if (selection) {
-      element.focus({ preventScroll: true });
-      element.setSelectionRange(
-        selection.start,
-        selection.end,
-        selection.direction,
-      );
-      element.scrollTop = selection.scrollTop;
-      editorSelection.current = null;
-    }
-    textareaSize.current = { owner: renderedOwnerKey, height };
-    if (
-      previous?.owner === renderedOwnerKey &&
-      from > 0 &&
-      Math.abs(from - height) > 1 &&
-      element.animate &&
-      !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
-    ) {
-      textareaSize.current.animation = element.animate(
-        [{ height: `${from}px` }, { height: `${height}px` }],
-        { duration: 180, easing: "cubic-bezier(.16, 1, .3, 1)" },
-      );
-    }
-  }, [prompt, renderedOwnerKey, editorExpanded]);
-  useLayoutEffect(() => {
     void prompt;
     void renderedOwnerKey;
-    const element = textarea.current;
-    if (!element) return;
     if (restoreCaret.current) {
       restoreCaret.current = false;
-      element.setSelectionRange(cursor, cursor);
+      editorRef.current?.setSelection(cursor, cursor);
     }
   }, [prompt, cursor, renderedOwnerKey]);
-  useEffect(() => () => textareaSize.current?.animation?.cancel(), []);
   useLayoutEffect(() => {
     void images;
     void files;
     const shelf = attachmentShelf.current;
     if (!shelf) return;
+    const totalAttachments = images.length + files.length;
+    const prevAttachmentOwner = attachmentCountRef.current?.owner;
+    const prevAttachmentCount = attachmentCountRef.current?.count;
+    attachmentCountRef.current = {
+      owner: renderedOwnerKey,
+      count: totalAttachments,
+    };
+    if (
+      prevAttachmentOwner === renderedOwnerKey &&
+      prevAttachmentCount !== undefined &&
+      totalAttachments > prevAttachmentCount
+    ) {
+      shelf.scrollLeft = shelf.scrollWidth - shelf.clientWidth;
+    }
     const previous = attachmentLayout.current;
     const fromHeight = shelf.getBoundingClientRect().height;
     // Sample in-flight offsets before cancelling, so another removal continues
@@ -540,8 +551,8 @@ export function Composer(props: ComposerProps) {
     if (fileReferenceOpen || !restoreFileReferenceFocus.current) return;
     restoreFileReferenceFocus.current = false;
     const timer = window.setTimeout(() => {
-      textarea.current?.focus();
-      textarea.current?.setSelectionRange(cursor, cursor);
+      editorRef.current?.setSelection(cursor, cursor);
+      editorRef.current?.focus();
     }, 0);
     return () => window.clearTimeout(timer);
   }, [cursor, fileReferenceOpen]);
@@ -585,9 +596,11 @@ export function Composer(props: ComposerProps) {
         nextDraft.images.length === 0 &&
         !nextDraft.files?.length
       ) {
-        const { prompt, images, files, caret } = currentDraft.current;
+        const { prompt, images, files, caret, commandName } =
+          currentDraft.current;
         const copied = draftMemory.edit(nextOwner.key, nextDraft, {
           prompt,
+          commandName,
           images,
           files,
           caret,
@@ -628,7 +641,10 @@ export function Composer(props: ComposerProps) {
   const updateDraft = useCallback(
     (
       patch: Partial<
-        Pick<ComposerDraft, "prompt" | "images" | "files" | "caret">
+        Pick<
+          ComposerDraft,
+          "prompt" | "commandName" | "images" | "files" | "caret"
+        >
       >,
       ownerKey = renderedOwnerKey,
     ) => {
@@ -702,7 +718,7 @@ export function Composer(props: ComposerProps) {
   /** Arrow-key prompt recall; true when the key was consumed. */
   const recallPrompt = (
     key: "ArrowUp" | "ArrowDown",
-    input: HTMLTextAreaElement,
+    selection: { start: number; end: number },
   ) => {
     if (!canCompose || !props.selectedWorkspace || !selected) return false;
     if (history.current.owner !== renderedOwnerKey) {
@@ -713,33 +729,30 @@ export function Composer(props: ComposerProps) {
     // Any edit ends browsing; the next Up starts again from the newest prompt.
     const browsing = isBrowsing(history.current.state, prompt);
     const state = browsing ? history.current.state : idlePromptHistory();
-    if (
-      !historyKeyApplies(
-        key,
-        prompt,
-        { start: input.selectionStart, end: input.selectionEnd },
-        browsing,
-      )
-    )
-      return false;
+    if (!historyKeyApplies(key, prompt, selection, browsing)) return false;
     // Only history keys wait for a long prompt; caret movement never does.
     if (historyLoad.current) return true;
     const next = stepPromptHistory(state, key, historyItems.length);
     if (next === undefined) return browsing;
-    const draft = state.draft ?? { prompt, caret: input.selectionStart };
+    const draft = state.draft ?? {
+      prompt,
+      caret: selection.start,
+      commandName: currentDraft.current.commandName,
+    };
     const owner = renderedOwnerKey;
-    const place = (text: string, caret: number) => {
-      if (!updateDraft({ prompt: text, caret }, owner)) return false;
+    const place = (text: string, caret: number, commandName?: string) => {
+      if (!updateDraft({ prompt: text, caret, commandName }, owner))
+        return false;
       // A recalled "/command" must not reopen the command menu over history.
       setMenuDismissed(true);
       queueMicrotask(() => {
         if (draftOwner.current.key !== owner) return;
-        textarea.current?.setSelectionRange(caret, caret);
+        editorRef.current?.setSelection(caret, caret);
       });
       return true;
     };
     if (next === -1) {
-      if (place(draft.prompt, draft.caret))
+      if (place(draft.prompt, draft.caret, draft.commandName))
         history.current.state = idlePromptHistory();
       return true;
     }
@@ -832,7 +845,40 @@ export function Composer(props: ComposerProps) {
     commandsOmitted: 0,
     error: null,
   };
-  const slashStage = /^\/[^\s/]*$/u.test(prompt) && cursor > 0;
+  const isClaimableCommandName = (name: string) =>
+    commandDiscovery.status === "ready" &&
+    commandDiscovery.sessionId === selected?.id &&
+    commandDiscovery.commands.some(
+      (item) => item.name === name && item.availability === "available",
+    );
+  const leadingCommandMatch = /^\/([^\s/]+)\s/u.exec(prompt);
+  const candidateName = draft.commandName ?? leadingCommandMatch?.[1];
+  const leadingCommandName =
+    candidateName && isClaimableCommandName(candidateName)
+      ? candidateName
+      : undefined;
+  const leadingCommandMeta = leadingCommandName
+    ? commandDiscovery.commands.find((item) => item.name === leadingCommandName)
+    : undefined;
+  const claimedCommand: ClaimedCommand | null = leadingCommandName
+    ? {
+        name: leadingCommandName,
+        raw: `/${leadingCommandName}`,
+        ghostHint:
+          leadingCommandMeta?.argumentHint ||
+          (leadingCommandName === "plan"
+            ? isZh
+              ? "描述要规划的任务…"
+              : "Describe what to plan…"
+            : leadingCommandMeta?.action
+              ? isZh
+                ? "按 Enter 打开面板"
+                : "Press Enter to open panel"
+              : leadingCommandMeta?.description || undefined),
+      }
+    : null;
+  const slashStage =
+    !claimedCommand && /^\/[^\s/]*$/u.test(prompt) && cursor > 0;
   const commandMenuOpen =
     composerFocused &&
     slashStage &&
@@ -850,6 +896,213 @@ export function Composer(props: ComposerProps) {
     !props.workspaceDraft &&
     commandDiscovery.status === "ready" &&
     filteredCommands.length > 0;
+  const sessionPaths = useMemo(
+    () =>
+      new Set(
+        (props.snapshot?.sessions ?? [])
+          .map((item) => item.path)
+          .filter(Boolean),
+      ),
+    [props.snapshot?.sessions],
+  );
+
+  const mentionMatch = useMemo(() => {
+    if (
+      !composerFocused ||
+      commandMenuOpen ||
+      mentionDismissed ||
+      !canCompose ||
+      props.sessionSwitching ||
+      !props.selectedWorkspace
+    ) {
+      return null;
+    }
+    const bodyStart = claimedCommand ? claimedCommand.raw.length : 0;
+    if (cursor <= bodyStart) return null;
+    const beforeCaret = prompt.slice(bodyStart, cursor);
+    const bodyTokens = sourceReferenceTokens(prompt.slice(bodyStart));
+    if (
+      bodyTokens.some(
+        (token) =>
+          cursor > bodyStart + token.start && cursor < bodyStart + token.end,
+      )
+    ) {
+      return null;
+    }
+    const match = /(?:^|[\s\n])@([^\s@\n]*)$/u.exec(beforeCaret);
+    if (!match) return null;
+    const query = match[1] ?? "";
+    const start = bodyStart + beforeCaret.length - query.length - 1;
+    return { query, start, end: cursor };
+  }, [
+    composerFocused,
+    commandMenuOpen,
+    mentionDismissed,
+    canCompose,
+    props.sessionSwitching,
+    props.selectedWorkspace,
+    claimedCommand,
+    cursor,
+    prompt,
+  ]);
+  const mentionMenuOpen = mentionMatch !== null;
+  const mentionQuery = mentionMatch?.query ?? "";
+  const { directory: mentionDirectory, term: mentionTerm } =
+    mentionSearch(mentionQuery);
+  const mentionSessionId = active ? selected?.id : undefined;
+  const mentionSessionPath = active ? selected?.path : undefined;
+
+  useEffect(() => {
+    const seq = ++mentionRequestSeq.current;
+    if (!mentionMenuOpen || !mentionSessionId || !mentionSessionPath) {
+      setMentionResult({
+        sessionPath: "",
+        query: "",
+        seq,
+        status: "idle",
+        files: [],
+      });
+      return;
+    }
+    const controller = new AbortController();
+    setMentionResult((prev) => ({
+      sessionPath: mentionSessionPath,
+      query: mentionQuery,
+      seq,
+      status: "loading",
+      files:
+        prev.sessionPath === mentionSessionPath && prev.status !== "error"
+          ? prev.files
+          : [],
+    }));
+    const timer = window.setTimeout(() => {
+      void client
+        .workspaceFiles(
+          mentionSessionId,
+          mentionSessionPath,
+          mentionDirectory,
+          mentionTerm,
+          controller.signal,
+        )
+        .then((listing) => {
+          // Suggestions consume one page. The file tree owns its own cursors.
+          if (listing.nextCursor)
+            void client
+              .releaseFileListing(listing.nextCursor)
+              .catch(() => undefined);
+          if (controller.signal.aborted || mentionRequestSeq.current !== seq)
+            return;
+          setMentionResult({
+            sessionPath: mentionSessionPath,
+            query: mentionQuery,
+            seq,
+            status: "ready",
+            files: listing.entries
+              .filter(
+                (entry) => entry.kind === "file" || entry.kind === "directory",
+              )
+              .slice(0, 12)
+              .map((entry) => ({
+                name: entry.name,
+                path: entry.path,
+                isDirectory: entry.kind === "directory",
+              })),
+          });
+        })
+        .catch(() => {
+          if (controller.signal.aborted || mentionRequestSeq.current !== seq)
+            return;
+          setMentionResult({
+            sessionPath: mentionSessionPath,
+            query: mentionQuery,
+            seq,
+            status: "error",
+            files: [],
+          });
+        });
+    }, 100);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [
+    client,
+    mentionMenuOpen,
+    mentionQuery,
+    mentionDirectory,
+    mentionTerm,
+    mentionSessionId,
+    mentionSessionPath,
+  ]);
+
+  const mentionMatchesCurrent =
+    mentionMenuOpen &&
+    Boolean(mentionSessionPath) &&
+    mentionResult.sessionPath === mentionSessionPath &&
+    mentionResult.query === mentionQuery &&
+    mentionResult.seq === mentionRequestSeq.current;
+  const mentionLoading =
+    mentionMenuOpen &&
+    (!mentionMatchesCurrent || mentionResult.status === "loading");
+  const mentionError =
+    mentionMatchesCurrent && mentionResult.status === "error";
+  const mentionFiles =
+    mentionSessionPath &&
+    mentionResult.sessionPath === mentionSessionPath &&
+    mentionResult.status !== "error"
+      ? mentionResult.files
+      : [];
+
+  const mentionItems = useMemo<MentionItem[]>(() => {
+    if (!mentionMenuOpen) return [];
+    const normalized = mentionQuery.trim().toLowerCase();
+    const items: MentionItem[] = mentionFiles.map((file) => ({
+      kind: "file",
+      key: `file:${file.path}`,
+      name: file.name,
+      path: file.path,
+      isDirectory: file.isDirectory,
+    }));
+    if (mentionDirectory !== ".") return items;
+    const sessions = (props.snapshot?.sessions ?? [])
+      .filter((item) => {
+        if (!normalized) return true;
+        const haystack = [item.name, item.firstMessage, item.id, item.cwd]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        return haystack.includes(normalized);
+      })
+      .slice(0, 6);
+    for (const item of sessions) {
+      const label = sessionTitle(
+        item,
+        `${t("untitledSession")} · ${item.id.slice(-6)}`,
+      );
+      items.push({
+        kind: "session",
+        key: `session:${item.id}:${item.path}`,
+        id: item.id,
+        path: item.path,
+        name: compactSummary(label, 48),
+        subtitle: item.cwd ? workspaceName(item.cwd) : undefined,
+      });
+    }
+    return items;
+  }, [
+    mentionMenuOpen,
+    mentionQuery,
+    mentionDirectory,
+    mentionFiles,
+    props.snapshot?.sessions,
+    t,
+  ]);
+
+  useEffect(() => {
+    void mentionQuery;
+    void mentionFiles;
+    setActiveMention(0);
+  }, [mentionQuery, mentionFiles]);
   const contextEntryAvailable =
     canCompose &&
     Boolean(props.selectedWorkspace) &&
@@ -897,8 +1150,8 @@ export function Composer(props: ComposerProps) {
       setMenuDismissed(true);
       queueMicrotask(() => {
         if (draftOwner.current.key !== renderedOwnerKey) return;
-        textarea.current?.focus();
-        textarea.current?.setSelectionRange(value.length, value.length);
+        editorRef.current?.setSelection(value.length, value.length);
+        editorRef.current?.focus();
       });
       return;
     }
@@ -1047,7 +1300,7 @@ export function Composer(props: ComposerProps) {
     const opened = commandMenuOpen && !commandMenuWasOpen.current;
     commandMenuWasOpen.current = commandMenuOpen;
     if (
-      !commandMenuOpen ||
+      (!commandMenuOpen && !candidateName) ||
       props.workspaceDraft ||
       !commandSessionId ||
       (commandDiscovery.status !== "idle" &&
@@ -1058,6 +1311,7 @@ export function Composer(props: ComposerProps) {
     void props.actions.discoverCommands();
   }, [
     commandDiscovery.status,
+    candidateName,
     commandMenuOpen,
     props.actions,
     props.workspaceDraft,
@@ -1250,6 +1504,17 @@ export function Composer(props: ComposerProps) {
       retainHeldDraft(receipt, owner, captured);
   };
 
+  const normalizeClaimedPrompt = (rawPrompt: string) => {
+    if (!claimedCommand) return rawPrompt;
+    const token = `/${claimedCommand.name}`;
+    if (!rawPrompt.startsWith(token)) return rawPrompt;
+    const rest = rawPrompt.slice(token.length);
+    if (rest.length > 0 && !/^\s/u.test(rest)) {
+      return `${token} ${rest}`;
+    }
+    return rawPrompt;
+  };
+
   const sendDraft = async (
     sendPrompt: WebStoreActions["sendPrompt"],
     explicitImages = false,
@@ -1268,18 +1533,35 @@ export function Composer(props: ComposerProps) {
     }
     if (renderedOwnerKey !== draftOwner.current.key) return;
     const captured = currentDraft.current;
+    // Never send a restored command as a different, fused slash name while
+    // the active Pi catalog is unavailable or no longer offers that command.
+    if (
+      captured.commandName &&
+      !claimedCommand &&
+      !/^\s/u.test(captured.prompt.slice(captured.commandName.length + 1))
+    ) {
+      setCommandError(
+        commandDiscovery.status === "loading"
+          ? t("commandsLoading")
+          : `/${captured.commandName}: ${t("commandUnavailable_not_integrated")}`,
+      );
+      if (commandDiscovery.status === "error")
+        void props.actions.discoverCommands();
+      return;
+    }
+    const normalizedPrompt = normalizeClaimedPrompt(captured.prompt);
     const releaseDraft = draftMemory.reserve(captured);
     const submission = {
       draft: captured,
       owner: draftOwner.current,
       pending: true,
-      content: captured.prompt,
+      content: normalizedPrompt,
     };
     submissions.current.set(submission.owner.key, submission);
     let submitted = false;
     let sendingFiles = false;
     try {
-      let content = captured.prompt;
+      let content = normalizedPrompt;
       let expectedTarget: Awaited<
         ReturnType<WebStoreActions["prepareSession"]>
       > = null;
@@ -1426,7 +1708,10 @@ export function Composer(props: ComposerProps) {
       setCommandError(t("steerStaleTurn"));
       return;
     }
-    const commandName = /^\/([^\s/]+)/u.exec(prompt.trim())?.[1];
+    const normalizedPrompt = normalizeClaimedPrompt(prompt);
+    const commandName =
+      claimedCommand?.name ??
+      /^\/([^\s/]+)/u.exec(normalizedPrompt.trim())?.[1];
     const command = commandDiscovery.commands.find(
       (item) => item.name === commandName,
     );
@@ -1438,7 +1723,7 @@ export function Composer(props: ComposerProps) {
     }
     if (command?.action) {
       if (
-        prompt.trim() !== `/${command.name}` ||
+        normalizedPrompt.trim() !== `/${command.name}` ||
         images.length > 0 ||
         files.length > 0
       ) {
@@ -1482,14 +1767,59 @@ export function Composer(props: ComposerProps) {
   const completeCommand = (command: (typeof filteredCommands)[number]) => {
     if (command.availability !== "available") return;
     const value = `/${command.name} `;
-    if (!updateDraft({ prompt: value, caret: value.length })) return;
+    if (
+      !updateDraft({
+        prompt: value,
+        caret: value.length,
+        commandName: command.name,
+      })
+    )
+      return;
     setCommandError(null);
     setMenuDismissed(true);
     queueMicrotask(() => {
       if (draftOwner.current.key !== renderedOwnerKey) return;
-      textarea.current?.focus();
-      textarea.current?.setSelectionRange(value.length, value.length);
+      editorRef.current?.setSelection(value.length, value.length);
+      editorRef.current?.focus();
     });
+  };
+
+  const completeMention = (
+    item: MentionItem,
+    action: "reference" | "browse" = "reference",
+  ) => {
+    if (!mentionMatch) return;
+    if (item.kind === "file" && mentionLoading) return;
+    const current = currentDraft.current;
+    const browse =
+      action === "browse" && item.kind === "file" && item.isDirectory;
+    const formatted = browse
+      ? `@${item.path.replace(/[\s%@]/gu, encodeURIComponent)}/`
+      : item.kind === "file"
+        ? formatSourceReference(item.path, item.name)
+        : item.path
+          ? formatSourceReference(item.path, item.name)
+          : `[${item.name.replace(/[\\[\]]/gu, "\\$&")}](<session:${encodeURIComponent(item.id)}>)`;
+    const before = current.prompt.slice(0, mentionMatch.start);
+    const after = current.prompt.slice(mentionMatch.end);
+    const trailing = browse || /^\s/u.test(after) ? "" : " ";
+    const nextPrompt = `${before}${formatted}${trailing}${after}`;
+    const nextCaret = before.length + formatted.length + (trailing ? 1 : 0);
+    if (!updateDraft({ prompt: nextPrompt, caret: nextCaret })) return;
+    setMentionDismissed(!browse);
+    queueMicrotask(() => {
+      if (draftOwner.current.key !== renderedOwnerKey) return;
+      editorRef.current?.setSelection(nextCaret, nextCaret);
+      editorRef.current?.focus();
+    });
+  };
+
+  const moveMention = (offset: number) => {
+    if (!mentionItems.length) return;
+    setActiveMention(
+      (current) =>
+        (current + offset + mentionItems.length) % mentionItems.length,
+    );
   };
 
   const moveCommand = (offset: number) => {
@@ -1529,19 +1859,16 @@ export function Composer(props: ComposerProps) {
 
   const openFileReference = () => {
     const current = currentDraft.current;
-    const input = textarea.current;
+    const sel = editorRef.current?.getSelection();
     const start = Math.min(
-      Math.max(input?.selectionStart ?? current.caret, 0),
+      Math.max(sel?.start ?? current.caret, 0),
       current.prompt.length,
     );
     fileReferenceTarget.current = {
       ownerKey: renderedOwnerKey,
       revision: current.revision,
       start,
-      end: Math.min(
-        Math.max(input?.selectionEnd ?? start, start),
-        current.prompt.length,
-      ),
+      end: Math.min(Math.max(sel?.end ?? start, start), current.prompt.length),
     };
     setFileReferenceOpen(true);
   };
@@ -1572,16 +1899,37 @@ export function Composer(props: ComposerProps) {
     (props.selectedWorkspace
       ? workspaceName(props.selectedWorkspace)
       : t("selectWorkspace"));
-  const sessionSummary = props.snapshot?.sessions.find(
-    (session) => session.path === sessionPath,
+  const sessionSummary = viewedSession
+    ? props.snapshot?.sessions.find(
+        (session) =>
+          session.path === sessionPath && session.id === selected?.id,
+      )
+    : undefined;
+  const workspaceTarget =
+    selected && viewedSession
+      ? `${workspaceLabel} / ${sessionTitle(sessionSummary ?? {}, selected.id)}`
+      : workspaceLabel;
+  const workspaceBadge = (
+    <>
+      <FolderOpen aria-hidden="true" />
+      <span>{workspaceLabel}</span>
+    </>
   );
-  const targetLabel = active
-    ? sessionTitle(sessionSummary ?? {}, selected?.id ?? t("untitledSession"))
-    : draftSession
-      ? t("newSession")
-      : selected
-        ? sessionTitle(sessionSummary ?? {}, selected.id)
-        : t("newSession");
+  const workspaceHint = `${t("openWorkspaceFiles")} · ${props.selectedWorkspace ?? workspaceLabel}`;
+  const controlled = active;
+  const planMode = controlled ? props.snapshot?.runtime?.plan : undefined;
+  const planActive = Boolean(planMode && planMode !== "inactive");
+  const effectivePlanActive = props.planSelectionPending
+    ? !planActive
+    : planActive;
+  const planDisabled =
+    !controlled ||
+    running ||
+    props.sessionSwitching ||
+    Boolean(props.planSelectionPending) ||
+    props.promptAdmissionPending ||
+    Boolean(props.promptAdmissionRecovery) ||
+    props.snapshot?.runtime?.status !== "idle";
   const placeholder = props.sessionSwitching
     ? props.workspaceDraft
       ? t("promptTask")
@@ -1850,6 +2198,17 @@ export function Composer(props: ComposerProps) {
           },
         ];
 
+  const workspaceTrigger = !props.selectedWorkspace && !props.sessionSwitching;
+  const requestWorkspace = () => {
+    if (!workspaceTrigger) return;
+    if (props.landing) {
+      if (Date.now() - workspacePickerDismissedAt.current < 80) return;
+      setWorkspacePickerOpen(true);
+    } else {
+      void props.actions.chooseWorkspace();
+    }
+  };
+
   return (
     <div className="composer-dock">
       {active &&
@@ -1887,6 +2246,7 @@ export function Composer(props: ComposerProps) {
                       !updateDraft(
                         {
                           prompt: prepared.prompt,
+                          commandName: undefined,
                           images: [],
                           caret: prepared.prompt.length,
                         },
@@ -1900,7 +2260,11 @@ export function Composer(props: ComposerProps) {
                       planRevision: prepared.planRevision,
                     };
                     setAttachmentError(null);
-                    textarea.current?.focus();
+                    editorRef.current?.setSelection(
+                      prepared.prompt.length,
+                      prepared.prompt.length,
+                    );
+                    editorRef.current?.focus();
                   });
               }}
             >
@@ -2041,173 +2405,304 @@ export function Composer(props: ComposerProps) {
             }
           />
         )}
-        {(showingQueue || showingSteering) && (
-          <section
-            className="composer-queue"
-            data-state={execution?.promptQueueBlocked ? "blocked" : "waiting"}
-            aria-label={
+        {(showingQueue || showingSteering) &&
+          (() => {
+            const totalQueueItems =
+              (showingQueue ? queuedRows.length : 0) +
+              (showingSteering ? steeringMessages.length : 0);
+            const singleQueueItem =
+              totalQueueItems === 1 &&
+              !execution?.promptQueueBlocked &&
+              !compacting;
+            const queueAriaLabel =
+              showingQueue && showingSteering
+                ? `${t("pendingFollowUpsHint", { count: observedQueue })} · ${t("pendingSteeringHint", { count: steeringCount })}`
+                : showingQueue
+                  ? t("pendingFollowUpsHint", { count: observedQueue })
+                  : t("pendingSteeringHint", { count: steeringCount });
+            const queueCountLabel = [
               showingQueue
-                ? t("pendingFollowUpsHint", { count: observedQueue })
-                : t("steeringMessagesTitle")
-            }
-            aria-busy={sessionActionPending}
-          >
-            <div className="composer-queue-status" role="status">
-              <Clock3 aria-hidden="true" />
-              <button
-                type="button"
-                className="composer-queue-toggle"
-                aria-expanded={queueExpanded}
-                aria-controls={queueId}
-                aria-label={
-                  showingQueue
-                    ? t("pendingFollowUpsHint", { count: observedQueue })
-                    : t("pendingSteeringHint", { count: steeringCount })
+                ? t("composerQueuedCount", { count: observedQueue })
+                : "",
+              showingSteering
+                ? t("composerSteeringCount", { count: steeringCount })
+                : "",
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            return (
+              <section
+                className="composer-queue"
+                data-state={
+                  execution?.promptQueueBlocked ? "blocked" : "waiting"
                 }
-                onClick={() => toggleStatus("queue")}
+                aria-label={queueAriaLabel}
+                aria-busy={sessionActionPending}
               >
-                {[
-                  showingQueue
-                    ? t("composerQueuedCount", { count: observedQueue })
-                    : "",
-                  showingSteering
-                    ? t("composerSteeringCount", { count: steeringCount })
-                    : "",
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-                <ChevronDown aria-hidden="true" />
-              </button>
-              {active && (
-                <span>
-                  {execution?.promptQueueBlocked && (
+                <div className="composer-queue-status" role="status">
+                  <Clock3 aria-hidden="true" />
+                  {singleQueueItem ? (
+                    <span className="composer-queue-toggle">
+                      {queueCountLabel}
+                    </span>
+                  ) : (
                     <button
                       type="button"
-                      disabled={sessionActionPending || compacting}
-                      onClick={() => void sessionAction("retry")}
+                      className="composer-queue-toggle"
+                      aria-expanded={queueExpanded}
+                      aria-controls={queueId}
+                      aria-label={queueAriaLabel}
+                      onClick={() => toggleStatus("queue")}
                     >
-                      {t("retryPrompt")}
+                      {queueCountLabel}
+                      <ChevronDown aria-hidden="true" />
                     </button>
                   )}
-                  <button
-                    type="button"
-                    disabled={sessionActionPending}
-                    onClick={() => void sessionAction("clear")}
-                  >
-                    {t("clearPromptQueue")}
-                  </button>
-                </span>
-              )}
-            </div>
-            <div
-              id={queueId}
-              className="composer-queue-details composer-status-details"
-              hidden={!queueExpanded}
-            >
-              {(execution?.promptQueueBlocked || compacting) && (
-                <p className="composer-queue-help">
-                  {t(
-                    execution?.promptQueueBlocked
-                      ? "compactionQueueBlocked"
-                      : "compactionQueueWaiting",
-                  )}
-                </p>
-              )}
-              {showingQueue && (
-                <ul>
-                  {queuedRows.map(({ message, key }) => {
-                    const rowKey = `${selected?.id}\0${selected?.path}\0${key}`;
-                    const expanded = expandedQueuedMessage === rowKey;
-                    const text = message || t("queuedImage");
-                    const action = t(
-                      expanded
-                        ? "queuedMessageCollapse"
-                        : "queuedMessageExpand",
-                    );
-                    return (
-                      <li key={key}>
+                  {active && (
+                    <span>
+                      {execution?.promptQueueBlocked && (
                         <button
                           type="button"
-                          className={`composer-queue-row ${expanded ? "expanded" : ""}`}
-                          aria-expanded={expanded}
-                          aria-label={`${action}: ${expanded ? text : compactSummary(text, 80)}`}
-                          title={action}
-                          onClick={() =>
-                            setExpandedQueuedMessage(expanded ? null : rowKey)
-                          }
+                          disabled={sessionActionPending || compacting}
+                          onClick={() => void sessionAction("retry")}
                         >
-                          <CornerDownRight aria-hidden="true" />
-                          <span>{text}</span>
+                          {t("retryPrompt")}
                         </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-              {observedQueue !== undefined &&
-                observedQueue > queuedMessages.length && (
-                  <small>
-                    {t("queuedMore", {
-                      count: observedQueue - queuedMessages.length,
-                    })}
-                  </small>
-                )}
-              {showingSteering && (
-                <>
-                  <p className="composer-queue-help">
-                    {t("pendingSteeringHint", { count: steeringCount })}
-                  </p>
-                  <ul>
-                    {steeringMessages.map((message, index) => {
-                      const rowKey = `${selected?.id}\0${selected?.path}\0steer:${index}:${message}`;
-                      const expanded = expandedQueuedMessage === rowKey;
-                      const text = message || t("queuedImage");
-                      const action = t(
-                        expanded
-                          ? "queuedMessageCollapse"
-                          : "queuedMessageExpand",
-                      );
-                      return (
-                        <li key={rowKey}>
-                          <button
-                            type="button"
-                            className={`composer-queue-row ${expanded ? "expanded" : ""}`}
-                            aria-expanded={expanded}
-                            aria-label={`${action}: ${expanded ? text : compactSummary(text, 80)}`}
-                            title={action}
-                            onClick={() =>
-                              setExpandedQueuedMessage(expanded ? null : rowKey)
-                            }
-                          >
-                            <CornerDownRight aria-hidden="true" />
-                            <span>{text}</span>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                  {(steeringCount ?? 0) > steeringMessages.length && (
-                    <small>
-                      {t("queuedMore", {
-                        count: (steeringCount ?? 0) - steeringMessages.length,
-                      })}
-                    </small>
+                      )}
+                      <button
+                        type="button"
+                        disabled={sessionActionPending}
+                        onClick={() => void sessionAction("clear")}
+                      >
+                        {t("clearPromptQueue")}
+                      </button>
+                    </span>
                   )}
-                </>
-              )}
-            </div>
-            {execution?.promptQueueBlocked && !queueExpanded && (
-              <p className="composer-queue-blocked" role="status">
-                {t("compactionQueueBlocked")}
-              </p>
-            )}
-          </section>
-        )}
+                </div>
+                <div
+                  id={queueId}
+                  className="composer-queue-details composer-status-details"
+                  hidden={!singleQueueItem && !queueExpanded}
+                >
+                  {(execution?.promptQueueBlocked || compacting) && (
+                    <p className="composer-queue-help">
+                      {t(
+                        execution?.promptQueueBlocked
+                          ? "compactionQueueBlocked"
+                          : "compactionQueueWaiting",
+                      )}
+                    </p>
+                  )}
+                  {showingQueue && (
+                    <ul>
+                      {queuedRows.map(({ message, key }) => {
+                        const rowKey = `${selected?.id}\0${selected?.path}\0${key}`;
+                        const expanded = expandedQueuedMessage === rowKey;
+                        const text = message || t("queuedImage");
+                        const action = t(
+                          expanded
+                            ? "queuedMessageCollapse"
+                            : "queuedMessageExpand",
+                        );
+                        return (
+                          <li key={key}>
+                            <button
+                              type="button"
+                              className={`composer-queue-row ${expanded ? "expanded" : ""}`}
+                              aria-expanded={expanded}
+                              aria-label={`${action}: ${expanded ? text : compactSummary(text, 80)}`}
+                              title={action}
+                              onClick={() =>
+                                setExpandedQueuedMessage(
+                                  expanded ? null : rowKey,
+                                )
+                              }
+                            >
+                              <CornerDownRight aria-hidden="true" />
+                              <span>{text}</span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                  {observedQueue !== undefined &&
+                    observedQueue > queuedMessages.length && (
+                      <small>
+                        {t("queuedMore", {
+                          count: observedQueue - queuedMessages.length,
+                        })}
+                      </small>
+                    )}
+                  {showingSteering && (
+                    <>
+                      <p className="composer-queue-help">
+                        {t("pendingSteeringHint", { count: steeringCount })}
+                      </p>
+                      <ul>
+                        {steeringMessages.map((message, index) => {
+                          const rowKey = `${selected?.id}\0${selected?.path}\0steer:${index}:${message}`;
+                          const expanded = expandedQueuedMessage === rowKey;
+                          const text = message || t("queuedImage");
+                          const action = t(
+                            expanded
+                              ? "queuedMessageCollapse"
+                              : "queuedMessageExpand",
+                          );
+                          return (
+                            <li key={rowKey}>
+                              <button
+                                type="button"
+                                className={`composer-queue-row ${expanded ? "expanded" : ""}`}
+                                aria-expanded={expanded}
+                                aria-label={`${action}: ${expanded ? text : compactSummary(text, 80)}`}
+                                title={action}
+                                onClick={() =>
+                                  setExpandedQueuedMessage(
+                                    expanded ? null : rowKey,
+                                  )
+                                }
+                              >
+                                <CornerDownRight aria-hidden="true" />
+                                <span>{text}</span>
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                      {(steeringCount ?? 0) > steeringMessages.length && (
+                        <small>
+                          {t("queuedMore", {
+                            count:
+                              (steeringCount ?? 0) - steeringMessages.length,
+                          })}
+                        </small>
+                      )}
+                    </>
+                  )}
+                </div>
+                {execution?.promptQueueBlocked && !queueExpanded && (
+                  <p className="composer-queue-blocked" role="status">
+                    {t("compactionQueueBlocked")}
+                  </p>
+                )}
+              </section>
+            );
+          })()}
       </div>
+      {props.landing && (
+        <div className="dsh-hero-workspace-bar">
+          <DropdownMenu
+            className="workspace-picker-menu"
+            isMenuOpen={workspacePickerOpen}
+            onOpenChange={(nextOpen: boolean) => {
+              if (!nextOpen) workspacePickerDismissedAt.current = Date.now();
+              setWorkspacePickerOpen(nextOpen);
+            }}
+            hasChevron={false}
+            button={{
+              label: workspaceLabel,
+              icon: props.selectedWorkspace ? (
+                <FolderOpen size={16} aria-hidden="true" />
+              ) : (
+                <Folder size={16} aria-hidden="true" />
+              ),
+              endContent: (
+                <ChevronDown
+                  size={12}
+                  className="workspace-picker-chevron"
+                  aria-hidden="true"
+                />
+              ),
+              size: "sm",
+              variant: "ghost",
+              className: "workspace-picker",
+            }}
+            items={workspaceItems}
+            menuWidth={240}
+            placement="below"
+            alignment="start"
+          />
+          {controlled && planMode && (
+            <DropdownMenu
+              button={{
+                label: effectivePlanActive
+                  ? t("composerPlan")
+                  : t("standardMode"),
+                icon: effectivePlanActive ? (
+                  <ListChecks aria-hidden="true" />
+                ) : (
+                  <Bot aria-hidden="true" />
+                ),
+                endContent: (
+                  <ChevronDown
+                    size={14}
+                    className="workspace-picker-chevron"
+                    aria-hidden="true"
+                  />
+                ),
+                className: "workspace-picker hero-mode-picker",
+                size: "sm",
+                variant: "ghost",
+                isDisabled: planDisabled,
+              }}
+              items={[false, true].map((enabled) => ({
+                id: enabled ? "plan" : "standard",
+                label: t(enabled ? "composerPlan" : "standardMode"),
+                icon: enabled ? <ListChecks /> : <Bot />,
+                endContent:
+                  enabled === planActive ? <Check size={16} /> : undefined,
+                onClick: () => {
+                  if (!planDisabled && enabled !== planActive)
+                    void props.actions.selectPlanMode(enabled);
+                },
+              }))}
+              placement="below"
+              alignment="start"
+              menuWidth={184}
+              hasChevron
+            />
+          )}
+        </div>
+      )}
       <form
-        data-editor-expanded={editorExpanded || undefined}
-        className={`composer composer-m02 ${props.selectedWorkspace ? "" : "dormant"} ${dragActive ? "is-dragging" : ""}`}
+        className={`composer composer-m02 ${props.selectedWorkspace ? "" : "dormant card-workspace-trigger"} ${dragActive ? "is-dragging" : ""}`}
         onSubmit={(event) => void send(event)}
+        onPointerDown={
+          workspaceTrigger
+            ? (event) => {
+                event.stopPropagation();
+              }
+            : undefined
+        }
+        onClick={
+          workspaceTrigger
+            ? (event) => {
+                if (
+                  event.target instanceof Element &&
+                  (!event.currentTarget.contains(event.target) ||
+                    event.target.closest(
+                      ".composer-action-menu, .slash-command-menu, .model-selector",
+                    ))
+                )
+                  return;
+                requestWorkspace();
+              }
+            : undefined
+        }
+        onKeyDown={
+          workspaceTrigger
+            ? (event) => {
+                if (
+                  event.target === event.currentTarget &&
+                  (event.key === "Enter" || event.key === " ")
+                ) {
+                  event.preventDefault();
+                  requestWorkspace();
+                }
+              }
+            : undefined
+        }
         onDragEnter={(event) => {
           if (!event.dataTransfer.types.includes("Files")) return;
           event.preventDefault();
@@ -2242,20 +2737,6 @@ export function Composer(props: ComposerProps) {
           items={actionItems}
           onClose={closeActionMenu}
         />
-        {!props.selectedWorkspace && (
-          <div className="composer-dormant-cta" aria-hidden="true">
-            <Folder />
-            <span>{placeholder}</span>
-          </div>
-        )}
-        {!props.selectedWorkspace && !props.landing && (
-          <button
-            className="dormant-overlay"
-            type="button"
-            aria-label={t("selectWorkspace")}
-            onClick={() => void props.actions.chooseWorkspace()}
-          />
-        )}
         <input
           ref={imagePicker}
           className="sr-only"
@@ -2351,72 +2832,136 @@ export function Composer(props: ComposerProps) {
           </div>
         )}
         <div className="composer-editor">
-          <textarea
+          <ComposerEditor
+            ref={editorRef}
             id={editorId}
-            ref={textarea}
-            value={prompt}
-            rows={1}
+            ownerKey={renderedOwnerKey}
+            prompt={prompt}
+            caret={cursor}
             disabled={disabled}
             readOnly={!props.selectedWorkspace}
-            aria-label={t("describeTask")}
-            aria-invalid={promptTooLong || undefined}
-            aria-describedby={
+            placeholder={placeholder}
+            ariaLabel={
+              workspaceTrigger ? t("selectWorkspace") : t("describeTask")
+            }
+            ariaInvalid={promptTooLong || undefined}
+            ariaDescribedBy={
               promptTooLong ? "composer-prompt-length-error" : undefined
             }
-            aria-autocomplete="list"
-            aria-controls={commandListVisible ? slashCommandListId : undefined}
-            aria-activedescendant={
+            ariaControls={
+              commandListVisible
+                ? slashCommandListId
+                : mentionMenuOpen && mentionItems.length > 0
+                  ? mentionListId
+                  : undefined
+            }
+            ariaActiveDescendant={
               commandListVisible && filteredCommands[activeCommand]
                 ? slashCommandOptionId(activeCommand)
+                : mentionMenuOpen && mentionItems[activeMention]
+                  ? mentionOptionId(activeMention)
+                  : undefined
+            }
+            claimedCommand={claimedCommand}
+            sessionPaths={sessionPaths}
+            filePreview={
+              viewedSession && !props.sessionSwitching && props.onPreviewFile
+                ? {
+                    label: t("previewFileAttachment"),
+                    open: props.onPreviewFile,
+                  }
                 : undefined
             }
-            placeholder={placeholder}
-            onChange={(event) => {
+            removeChipLabel={isZh ? "移除" : "Remove"}
+            onDraftChange={(nextPrompt, nextCaret, meta) => {
+              const previous =
+                meta?.commandClaim === undefined
+                  ? leadingCommandName
+                  : meta.commandClaim;
+              const candidate =
+                previous && nextPrompt.startsWith(`/${previous}`)
+                  ? previous
+                  : /^\/([^\s/]+)\s/u.exec(nextPrompt)?.[1];
               if (
                 !updateDraft({
-                  prompt: event.target.value,
-                  caret: event.target.selectionStart,
+                  prompt: nextPrompt,
+                  caret: nextCaret,
+                  commandName:
+                    candidate && isClaimableCommandName(candidate)
+                      ? candidate
+                      : undefined,
                 })
               )
-                return;
+                return false;
               setCommandError(null);
               setMenuDismissed(false);
+              setMentionDismissed(false);
+              return true;
             }}
-            onClick={(event) =>
-              updateDraft({ caret: event.currentTarget.selectionStart })
-            }
-            onSelect={(event) =>
-              updateDraft({ caret: event.currentTarget.selectionStart })
-            }
+            onCaretChange={(nextCaret) => {
+              updateDraft({ caret: nextCaret });
+            }}
             onFocus={() => {
               setComposerFocused(true);
               setMenuDismissed(false);
+              setMentionDismissed(false);
             }}
             onBlur={() => setComposerFocused(false)}
-            onPaste={(event) => {
+            onPasteFiles={(pastedFiles) => {
               if (!contextEntryAvailable) return;
-              const files = Array.from(event.clipboardData.files);
-              if (files.length === 0) {
-                // Some clipboards expose the image only through their items.
-                for (const item of Array.from(
-                  event.clipboardData.items ?? [],
-                )) {
-                  const file = item.kind === "file" ? item.getAsFile() : null;
-                  if (file) files.push(file);
+              void stageFiles(pastedFiles);
+            }}
+            onKeyDown={(event, selection) => {
+              if (
+                workspaceTrigger &&
+                (event.key === "Enter" || event.key === " ")
+              ) {
+                event.preventDefault();
+                requestWorkspace();
+                return;
+              }
+              if (
+                !claimedCommand &&
+                (event.key === " " || event.key === "Tab") &&
+                !event.shiftKey &&
+                !event.ctrlKey &&
+                !event.altKey &&
+                !event.metaKey
+              ) {
+                const before = prompt.slice(0, selection.start);
+                const slashMatch = /^\/([^\s/]+)$/u.exec(before);
+                if (slashMatch) {
+                  const candidate = slashMatch[1]!;
+                  if (
+                    event.key === "Tab" &&
+                    commandMenuOpen &&
+                    filteredCommands[activeCommand]?.availability ===
+                      "available"
+                  ) {
+                    event.preventDefault();
+                    completeCommand(filteredCommands[activeCommand]);
+                    return;
+                  }
+                  if (isClaimableCommandName(candidate)) {
+                    event.preventDefault();
+                    const nextPrompt =
+                      before + " " + prompt.slice(selection.end);
+                    const nextCaret = before.length + 1;
+                    if (
+                      updateDraft({
+                        prompt: nextPrompt,
+                        caret: nextCaret,
+                        commandName: candidate,
+                      })
+                    ) {
+                      setCommandError(null);
+                      setMenuDismissed(true);
+                      editorRef.current?.setSelection(nextCaret, nextCaret);
+                    }
+                    return;
+                  }
                 }
               }
-              if (files.length === 0) return;
-              // Let native text insertion retain its caret and undo transaction.
-              if (!event.clipboardData.getData("text/plain"))
-                event.preventDefault();
-              void stageFiles(files);
-            }}
-            onKeyDown={(event) => {
-              if (
-                event.nativeEvent.isComposing ||
-                event.nativeEvent.keyCode === 229
-              )
-                return;
               if (commandMenuOpen) {
                 if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                   event.preventDefault();
@@ -2455,13 +3000,53 @@ export function Composer(props: ComposerProps) {
                   }
                 }
               }
+              if (mentionMenuOpen) {
+                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                  event.preventDefault();
+                  moveMention(event.key === "ArrowDown" ? 1 : -1);
+                  return;
+                }
+                if (
+                  event.key === "Escape" ||
+                  (event.key === "Tab" &&
+                    event.shiftKey &&
+                    !event.ctrlKey &&
+                    !event.altKey &&
+                    !event.metaKey)
+                ) {
+                  event.preventDefault();
+                  setMentionDismissed(true);
+                  return;
+                }
+                if (
+                  (event.key === "Tab" ||
+                    (event.key === "Enter" && !event.shiftKey)) &&
+                  !event.ctrlKey &&
+                  !event.altKey &&
+                  !event.metaKey
+                ) {
+                  if (mentionLoading) {
+                    event.preventDefault();
+                    return;
+                  }
+                  const item = mentionItems[activeMention];
+                  if (item) {
+                    event.preventDefault();
+                    completeMention(
+                      item,
+                      event.key === "Tab" ? "browse" : "reference",
+                    );
+                    return;
+                  }
+                }
+              }
               if (
                 (event.key === "ArrowUp" || event.key === "ArrowDown") &&
                 !event.shiftKey &&
                 !event.ctrlKey &&
                 !event.altKey &&
                 !event.metaKey &&
-                recallPrompt(event.key, event.currentTarget)
+                recallPrompt(event.key, selection)
               ) {
                 event.preventDefault();
                 return;
@@ -2472,50 +3057,17 @@ export function Composer(props: ComposerProps) {
               }
             }}
           />
-          {props.selectedWorkspace && (
-            <Tooltip
-              content={t(editorExpanded ? "collapseInput" : "expandInput")}
-              placement="above"
-            >
-              <button
-                type="button"
-                className="composer-expand-button icon-button"
-                aria-label={t(editorExpanded ? "collapseInput" : "expandInput")}
-                aria-expanded={editorExpanded}
-                aria-controls={editorId}
-                disabled={disabled}
-                onPointerDown={(event) => event.preventDefault()}
-                onClick={() => {
-                  const input = textarea.current;
-                  if (input) {
-                    if (editorScroll.current?.owner !== renderedOwnerKey)
-                      editorScroll.current = { owner: renderedOwnerKey };
-                    const positions = editorScroll.current;
-                    positions[editorExpanded ? "expanded" : "compact"] =
-                      input.scrollTop;
-                    editorSelection.current = {
-                      start: input.selectionStart,
-                      end: input.selectionEnd,
-                      direction: input.selectionDirection,
-                      scrollTop:
-                        positions[editorExpanded ? "compact" : "expanded"] ??
-                        input.scrollTop,
-                    };
-                  }
-                  setExpandedEditorOwner(
-                    editorExpanded ? null : renderedOwnerKey,
-                  );
-                }}
-              >
-                {editorExpanded ? (
-                  <Minimize2 aria-hidden="true" />
-                ) : (
-                  <Maximize2 aria-hidden="true" />
-                )}
-              </button>
-            </Tooltip>
-          )}
         </div>
+        <MentionMenu
+          open={mentionMenuOpen}
+          activeIndex={activeMention}
+          items={mentionItems}
+          loading={mentionLoading}
+          error={mentionError}
+          preferBelow={props.landing}
+          onSelect={setActiveMention}
+          onComplete={completeMention}
+        />
         <SlashCommandMenu
           key={`commands:${renderedOwnerKey}`}
           open={commandMenuOpen}
@@ -2529,8 +3081,11 @@ export function Composer(props: ComposerProps) {
         />
         <div className="composer-toolbar">
           <div className="composer-toolbar-context">
-            {contextEntryAvailable && (
-              <Tooltip content={t("addContext")} placement="above">
+            {(contextEntryAvailable || workspaceTrigger) && (
+              <Tooltip
+                content={t(workspaceTrigger ? "selectWorkspace" : "addContext")}
+                placement="above"
+              >
                 <button
                   ref={contextTrigger}
                   type="button"
@@ -2542,6 +3097,7 @@ export function Composer(props: ComposerProps) {
                     actionMenu ? "composer-action-menu" : undefined
                   }
                   onClick={() => {
+                    if (workspaceTrigger) return;
                     setMenuDismissed(true);
                     setActionMenu(actionMenu ? null : "main");
                   }}
@@ -2550,107 +3106,63 @@ export function Composer(props: ComposerProps) {
                 </button>
               </Tooltip>
             )}
-            {props.landing ? (
-              <DropdownMenu
-                className="workspace-picker-menu"
-                button={{
-                  label: props.selectedWorkspace
-                    ? workspaceName(props.selectedWorkspace)
-                    : t("selectWorkspace"),
-                  icon: <Folder />,
-                  size: "sm",
-                  variant: "ghost",
-                  className: "workspace-picker",
-                }}
-                items={workspaceItems}
-                menuWidth={240}
-                placement="above"
-                alignment="start"
-                hasChevron
-              />
-            ) : (
-              <span
-                className="composer-workspace-label"
-                title={`${workspaceLabel} / ${targetLabel}`}
-              >
-                <Folder aria-hidden="true" />
-                <span>{workspaceLabel}</span>
-              </span>
-            )}
-            {active &&
-              props.snapshot?.runtime.plan &&
-              props.snapshot.runtime.plan !== "inactive" && (
-                <span className="composer-plan-chip">
-                  {t(`planMode_${props.snapshot.runtime.plan}`)}
+            {!props.landing &&
+              viewedSession &&
+              !effectivePlanActive &&
+              (props.onWorkspaceFiles ? (
+                <Tooltip content={workspaceHint} placement="above">
+                  <button
+                    type="button"
+                    className="composer-workspace-label"
+                    aria-label={`${t("openWorkspaceFiles")} · ${workspaceLabel}`}
+                    aria-description={workspaceTarget}
+                    onClick={props.onWorkspaceFiles}
+                    disabled={props.sessionSwitching}
+                  >
+                    {workspaceBadge}
+                  </button>
+                </Tooltip>
+              ) : (
+                <span
+                  className="composer-workspace-label"
+                  title={workspaceTarget}
+                >
+                  {workspaceBadge}
                 </span>
-              )}
+              ))}
+            {effectivePlanActive && (
+              <Tooltip
+                content={
+                  planActive && planMode
+                    ? t(`planMode_${planMode}`)
+                    : t("planModeExit")
+                }
+                placement="above"
+              >
+                <button
+                  type="button"
+                  className="dsh-plan-pill is-active"
+                  aria-label={t("planModeExit")}
+                  aria-description={
+                    planActive && planMode
+                      ? t(`planMode_${planMode}`)
+                      : undefined
+                  }
+                  title={t("planModeExit")}
+                  aria-pressed={true}
+                  disabled={planDisabled}
+                  onClick={() => void props.actions.selectPlanMode(false)}
+                >
+                  <span className="dsh-plan-glyph" aria-hidden="true">
+                    <ListChecks className="dsh-plan-rest-glyph" size={14} />
+                    <CircleX className="dsh-plan-hover-glyph" size={14} />
+                  </span>
+                  <span>{t("composerPlan")}</span>
+                </button>
+              </Tooltip>
+            )}
           </div>
           <div className="composer-toolbar-controls">
-            {canSteer && (
-              <DropdownMenu
-                button={{
-                  className: "composer-delivery-trigger",
-                  label: t(
-                    selectedSteering ? "steerCurrentTurn" : "sendNextTurn",
-                  ),
-                  children: (
-                    <span className="composer-delivery-label">
-                      {t(
-                        selectedSteering ? "steerCurrentTurn" : "sendNextTurn",
-                      )}
-                    </span>
-                  ),
-                  "aria-label": t(
-                    selectedSteering ? "steerCurrentTurn" : "sendNextTurn",
-                  ),
-                  tooltip: t(
-                    selectedSteering ? "steerCurrentTurn" : "sendNextTurn",
-                  ),
-                  icon: selectedSteering ? (
-                    <Target aria-hidden="true" />
-                  ) : (
-                    <CornerDownRight aria-hidden="true" />
-                  ),
-                  variant: "ghost",
-                  size: "sm",
-                  isDisabled:
-                    props.promptAdmissionPending ||
-                    Boolean(props.promptAdmissionRecovery),
-                }}
-                items={[
-                  {
-                    id: "followUp",
-                    label: t("sendNextTurn"),
-                    onClick: () => {
-                      if (!activeTurn) return;
-                      setDeliveryOverride({
-                        ownerKey: renderedOwnerKey,
-                        expectedTurnCommandId: activeTurn.commandId,
-                        mode: "followUp",
-                      });
-                      setCommandError(null);
-                    },
-                  },
-                  {
-                    id: "steer",
-                    label: t("steerCurrentTurn"),
-                    isDisabled: !canSteer,
-                    onClick: () => {
-                      if (!canSteer || !activeTurn) return;
-                      setDeliveryOverride({
-                        ownerKey: renderedOwnerKey,
-                        expectedTurnCommandId: activeTurn.commandId,
-                        mode: "steer",
-                      });
-                      setCommandError(null);
-                    },
-                  },
-                ]}
-                placement="above"
-                alignment="end"
-                hasChevron
-              />
-            )}
             <div
               className="model-picker-wrap"
               hidden={Boolean(selected && !active && !props.workspaceDraft)}
@@ -2679,55 +3191,144 @@ export function Composer(props: ComposerProps) {
                 actions={props.actions}
               />
             </div>
-            {canStop && (
-              <Tooltip content={t("stopTurn")} placement="above">
-                <button
-                  className="send-button stop-button"
-                  type="button"
-                  aria-label={t("stopTurn")}
-                  disabled={
-                    props.turnCancellationPending || props.sessionSwitching
-                  }
-                  onClick={() => void props.actions.cancelActiveTurn()}
-                >
-                  <Square aria-hidden="true" />
-                </button>
-              </Tooltip>
-            )}
-            {(!canStop ||
-              Boolean(prompt.trim() || images.length || files.length)) && (
-              <Tooltip
-                content={t(compacting ? "compactionDraftHelp" : "send")}
-                placement="above"
+            {(canCompose || workspaceTrigger || canStop) && (
+              <div
+                className="composer-send-group"
+                data-has-draft={
+                  Boolean(prompt.trim() || images.length || files.length) ||
+                  undefined
+                }
               >
-                <button
-                  className="send-button"
-                  type="submit"
-                  aria-label={t("send")}
-                  disabled={
-                    attachmentBusy ||
-                    props.sessionSwitching ||
-                    props.modelSelectionPending ||
-                    props.thinkingPendingLevel !== null ||
-                    !canCompose ||
-                    !props.selectedWorkspace ||
-                    props.promptAdmissionPending ||
-                    promptTooLong ||
-                    props.planSelectionPending ||
-                    Boolean(props.promptAdmissionRecovery) ||
-                    Boolean(props.promptAdmissionResolution) ||
-                    (!prompt.trim() &&
-                      images.length === 0 &&
-                      files.length === 0)
-                  }
-                >
-                  {props.sessionSwitching && props.workspaceDraft ? (
-                    <LoaderCircle className="send-spinner" />
-                  ) : (
-                    <ArrowUp />
-                  )}
-                </button>
-              </Tooltip>
+                {canSteer && (
+                  <DropdownMenu
+                    button={{
+                      className: "composer-delivery-trigger",
+                      label: t(
+                        selectedSteering ? "steerCurrentTurn" : "sendNextTurn",
+                      ),
+                      children: (
+                        <span className="composer-delivery-label">
+                          {t(
+                            selectedSteering
+                              ? "steerCurrentTurn"
+                              : "sendNextTurn",
+                          )}
+                        </span>
+                      ),
+                      "aria-label": t(
+                        selectedSteering ? "steerCurrentTurn" : "sendNextTurn",
+                      ),
+                      tooltip: t(
+                        selectedSteering ? "steerCurrentTurn" : "sendNextTurn",
+                      ),
+                      icon: selectedSteering ? (
+                        <Target aria-hidden="true" />
+                      ) : (
+                        <CornerDownRight aria-hidden="true" />
+                      ),
+                      variant: "ghost",
+                      size: "sm",
+                      isDisabled:
+                        props.promptAdmissionPending ||
+                        Boolean(props.promptAdmissionRecovery),
+                    }}
+                    items={[
+                      {
+                        id: "followUp",
+                        label: t("sendNextTurn"),
+                        onClick: () => {
+                          if (!activeTurn) return;
+                          setDeliveryOverride({
+                            ownerKey: renderedOwnerKey,
+                            expectedTurnCommandId: activeTurn.commandId,
+                            mode: "followUp",
+                          });
+                          setCommandError(null);
+                        },
+                      },
+                      {
+                        id: "steer",
+                        label: t("steerCurrentTurn"),
+                        isDisabled: !canSteer,
+                        onClick: () => {
+                          if (!canSteer || !activeTurn) return;
+                          setDeliveryOverride({
+                            ownerKey: renderedOwnerKey,
+                            expectedTurnCommandId: activeTurn.commandId,
+                            mode: "steer",
+                          });
+                          setCommandError(null);
+                        },
+                      },
+                    ]}
+                    placement="above"
+                    alignment="end"
+                    hasChevron
+                  />
+                )}
+                {canStop && (
+                  <Tooltip content={t("stopTurn")} placement="above">
+                    <button
+                      className="send-button stop-button"
+                      type="button"
+                      aria-label={t("stopTurn")}
+                      disabled={
+                        props.turnCancellationPending || props.sessionSwitching
+                      }
+                      onClick={() => void props.actions.cancelActiveTurn()}
+                    >
+                      <Square aria-hidden="true" />
+                    </button>
+                  </Tooltip>
+                )}
+                {(!canStop ||
+                  Boolean(prompt.trim() || images.length || files.length)) &&
+                  (() => {
+                    const sendButtonLabel = t("send");
+                    return (
+                      <Tooltip
+                        content={
+                          compacting
+                            ? t("compactionDraftHelp")
+                            : selectedSteering
+                              ? t("steerCurrentTurn")
+                              : canSteer
+                                ? t("sendNextTurn")
+                                : sendButtonLabel
+                        }
+                        placement="above"
+                      >
+                        <button
+                          className="send-button"
+                          type="submit"
+                          aria-label={sendButtonLabel}
+                          disabled={
+                            attachmentBusy ||
+                            props.sessionSwitching ||
+                            props.modelSelectionPending ||
+                            props.thinkingPendingLevel !== null ||
+                            !canCompose ||
+                            !props.selectedWorkspace ||
+                            props.promptAdmissionPending ||
+                            promptTooLong ||
+                            props.planSelectionPending ||
+                            Boolean(props.promptAdmissionRecovery) ||
+                            Boolean(props.promptAdmissionResolution) ||
+                            (!prompt.trim() &&
+                              images.length === 0 &&
+                              files.length === 0)
+                          }
+                        >
+                          {props.sessionSwitching && props.workspaceDraft ? (
+                            <LoaderCircle className="send-spinner" />
+                          ) : (
+                            <ArrowUp />
+                          )}
+                        </button>
+                      </Tooltip>
+                    );
+                  })()}
+              </div>
             )}
           </div>
         </div>
@@ -2739,6 +3340,9 @@ export function Composer(props: ComposerProps) {
           {canCompose ? hint : null}
         </div>
       </form>
+      {props.footerDock ? (
+        <div className="dsh-composer-footer-dock">{props.footerDock}</div>
+      ) : null}
       <FileReferenceDialog
         open={fileReferenceOpen}
         sessionId={active ? selected?.id : undefined}

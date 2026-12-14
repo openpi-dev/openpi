@@ -65,7 +65,7 @@ const node = (sessionPath = "/session/a", active = true) =>
     active,
   });
 
-it("replaces the choose-file empty state with a localized read error and recovers on retry", async () => {
+it("shows a localized read error instead of an empty listing and recovers on retry", async () => {
   vi.mocked(WebClient.prototype.workspaceFiles).mockRejectedValueOnce(
     new WebApiError(
       "Internal workspace identity detail",
@@ -77,9 +77,7 @@ it("replaces the choose-file empty state with a localized read error and recover
   expect((await screen.findByRole("alert")).textContent).toContain(
     i18n.t("filesReadDenied"),
   );
-  expect(
-    screen.queryByRole("heading", { name: i18n.t("filesChoose") }),
-  ).toBeNull();
+  expect(screen.queryByText(i18n.t("filesEmpty"))).toBeNull();
   expect(
     screen.getByText("Internal workspace identity detail").closest("details")
       ?.open,
@@ -88,7 +86,11 @@ it("replaces the choose-file empty state with a localized read error and recover
     screen.getByRole("button", { name: i18n.t("filesRetryRead") }),
   );
   await screen.findByRole("button", { name: "report.md" });
-  await screen.findByRole("heading", { name: i18n.t("filesChoose") });
+  expect(
+    screen
+      .getByRole("region", { name: i18n.t("filesExplorer") })
+      .getAttribute("aria-busy"),
+  ).toBe("false");
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
@@ -149,6 +151,7 @@ it("appends directory pages and aborts stale search reads while preserving loade
         finish = resolve;
       }),
   );
+  fireEvent.click(screen.getByRole("button", { name: i18n.t("filesSearch") }));
   fireEvent.change(
     screen.getByRole("textbox", { name: i18n.t("filesSearch") }),
     { target: { value: "old" } },
@@ -174,6 +177,7 @@ it("retains loaded search pages across hiding and restores a readable root after
   const list = vi.mocked(WebClient.prototype.workspaceFiles);
   const view = render(node());
   await screen.findByRole("button", { name: "report.md" });
+  fireEvent.click(screen.getByRole("button", { name: i18n.t("filesSearch") }));
   const search = screen.getByRole("textbox", { name: i18n.t("filesSearch") });
   const first = {
     path: ".",

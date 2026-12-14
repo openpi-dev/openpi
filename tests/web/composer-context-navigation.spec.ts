@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 
 import {
+  enterPrompt,
+  promptEnd,
+  promptStart,
+  readPrompt,
+  selectPrompt,
+} from "./composer-editor-fixture.ts";
+import {
   act,
   cleanup,
   fireEvent,
@@ -124,7 +131,7 @@ function setup(overrides: Partial<Props> = {}) {
   const view = render(node());
   return {
     sendPrompt,
-    input: screen.getByRole<HTMLTextAreaElement>("textbox", {
+    input: screen.getByRole<HTMLElement>("textbox", {
       name: i18n.t("describeTask"),
     }),
     update(patch: Partial<Props>) {
@@ -134,10 +141,7 @@ function setup(overrides: Partial<Props> = {}) {
   };
 }
 
-async function openFileReference(
-  input: HTMLTextAreaElement,
-  value = "README.md",
-) {
+async function openFileReference(input: HTMLElement, value = "README.md") {
   fireEvent.blur(input);
   fireEvent.click(screen.getByRole("button", { name: i18n.t("addContext") }));
   fireEvent.click(
@@ -160,9 +164,67 @@ async function openFileReference(
   return reference;
 }
 
+it("browses a folder with Tab, frees the unused page and preserves text around the inserted file", async () => {
+  const directory = "src @50%";
+  const list = vi
+    .spyOn(WebClient.prototype, "workspaceFiles")
+    .mockResolvedValueOnce({
+      path: ".",
+      entries: [{ name: directory, path: directory, kind: "directory" }],
+      truncated: true,
+      nextCursor: "remaining",
+    })
+    .mockResolvedValue({
+      path: directory,
+      entries: [
+        { name: "main.ts", path: directory + "/main.ts", kind: "file" },
+      ],
+      truncated: false,
+    });
+  const release = vi
+    .spyOn(WebClient.prototype, "releaseFileListing")
+    .mockResolvedValue({});
+  const { input, sendPrompt } = setup();
+  enterPrompt(input, "Inspect @src here", 12);
+  await screen.findByRole("option", { name: /src @50%/u });
+  expect(release).toHaveBeenCalledWith("remaining");
+  expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(false);
+  await screen.findByRole("option", { name: /main\.ts/u });
+  expect(list).toHaveBeenLastCalledWith(
+    "A",
+    "/workspace/a.jsonl",
+    directory,
+    "",
+    expect.any(AbortSignal),
+  );
+  expect(readPrompt(input)).toBe("Inspect @src%20%4050%25/ here");
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() =>
+    expect(readPrompt(input)).toBe(
+      "Inspect [main.ts](<src%20@50%25/main.ts>) here",
+    ),
+  );
+  expect(sendPrompt).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(input);
+});
+
+it("keeps Enter on a directory as a reference to that directory", async () => {
+  vi.spyOn(WebClient.prototype, "workspaceFiles").mockResolvedValue({
+    path: ".",
+    entries: [{ name: "docs", path: "docs", kind: "directory" }],
+    truncated: false,
+  });
+  const { input, sendPrompt } = setup();
+  enterPrompt(input, "@doc");
+  await screen.findByRole("option", { name: /docs/u });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() => expect(readPrompt(input)).toBe("[docs](<docs>) "));
+  expect(sendPrompt).not.toHaveBeenCalled();
+});
+
 it("opens source picking without replacing the draft and rejects another session path", () => {
   const { input, update, sendPrompt } = setup();
-  fireEvent.change(input, { target: { value: "keep this draft" } });
+  enterPrompt(input, "keep this draft");
   update({
     addSourcesRequest: {
       sessionId: "A",
@@ -186,7 +248,7 @@ it("opens source picking without replacing the draft and rejects another session
   expect(
     screen.getByRole("menuitem", { name: /Reference workspace file/u }),
   ).toBeTruthy();
-  expect(input.value).toBe("keep this draft");
+  expect(readPrompt(input)).toBe("keep this draft");
   expect(sendPrompt).not.toHaveBeenCalled();
 });
 
@@ -199,9 +261,9 @@ function insertReference() {
 it("completes an available command only with an unmodified Tab", () => {
   const { input, sendPrompt } = setup();
   fireEvent.focus(input);
-  fireEvent.change(input, { target: { value: "/rev" } });
+  enterPrompt(input, "/rev");
   expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(false);
-  expect(input.value).toBe("/review ");
+  expect(readPrompt(input)).toBe("/review ");
   expect(sendPrompt).not.toHaveBeenCalled();
 });
 
@@ -210,11 +272,11 @@ it.each(["shiftKey", "ctrlKey", "altKey", "metaKey"])(
   (modifier) => {
     const { input, sendPrompt } = setup();
     fireEvent.focus(input);
-    fireEvent.change(input, { target: { value: "/rev" } });
+    enterPrompt(input, "/rev");
     expect(fireEvent.keyDown(input, { key: "Tab", [modifier]: true })).toBe(
       true,
     );
-    expect(input.value).toBe("/rev");
+    expect(readPrompt(input)).toBe("/rev");
     expect(sendPrompt).not.toHaveBeenCalled();
   },
 );
@@ -233,40 +295,76 @@ it("does not trap Tab when every discovered command is unavailable", () => {
     },
   });
   fireEvent.focus(input);
-  fireEvent.change(input, { target: { value: "/rev" } });
+  enterPrompt(input, "/rev");
   expect(screen.getByRole("option").getAttribute("aria-disabled")).toBe("true");
   expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(true);
-  expect(input.value).toBe("/rev");
+  expect(readPrompt(input)).toBe("/rev");
   expect(sendPrompt).not.toHaveBeenCalled();
 });
 
 it("replaces the selected text instead of inserting before it", async () => {
   const { input } = setup({ workspaceDraft: true });
-  fireEvent.change(input, {
-    target: { value: "Inspect old-file then continue" },
-  });
-  input.setSelectionRange(8, 16);
+  enterPrompt(input, "Inspect old-file then continue");
+  selectPrompt(input, 8, 16);
   fireEvent.select(input);
   await openFileReference(input);
   insertReference();
   await waitFor(() =>
-    expect(input.value).toBe("Inspect [README.md](<README.md>) then continue"),
+    expect(readPrompt(input)).toBe(
+      "Inspect [README.md](<README.md>) then continue",
+    ),
   );
   await waitFor(() => expect(document.activeElement).toBe(input));
-  expect(input.selectionStart).toBe("Inspect [README.md](<README.md>)".length);
-  expect(input.selectionEnd).toBe(input.selectionStart);
+  expect(promptStart(input)).toBe("Inspect [README.md](<README.md>)".length);
+  expect(promptEnd(input)).toBe(promptStart(input));
 });
 
 it("preserves the unselected prefix and suffix around a collapsed caret", async () => {
   const { input } = setup({ workspaceDraft: true });
-  fireEvent.change(input, { target: { value: "beforeafter" } });
-  input.setSelectionRange(6, 6);
+  enterPrompt(input, "beforeafter");
+  selectPrompt(input, 6, 6);
   fireEvent.select(input);
   await openFileReference(input);
   insertReference();
   await waitFor(() =>
-    expect(input.value).toBe("before [README.md](<README.md>) after"),
+    expect(readPrompt(input)).toBe("before [README.md](<README.md>) after"),
   );
+});
+
+it("previews the exact file reference without changing the draft or activating a session chip", () => {
+  const onPreviewFile = vi.fn();
+  const { input, sendPrompt, update } = setup({ onPreviewFile });
+  const path = encodeURI("src/100% %20 文档.ts");
+  const draft = `Inspect [a.ts](<${path}>) with [Plan](<session:123>)`;
+  enterPrompt(input, draft);
+  const name = `${i18n.t("previewFileAttachment")} a.ts`;
+  const preview = screen.getByRole("button", { name });
+  expect(
+    screen.queryByRole("button", {
+      name: `${i18n.t("previewFileAttachment")} Plan`,
+    }),
+  ).toBeNull();
+
+  selectPrompt(input, 0, 3);
+  fireEvent.click(preview);
+  selectPrompt(input, 3, 3);
+  fireEvent.click(preview, { detail: 2 });
+  expect(onPreviewFile).not.toHaveBeenCalled();
+  fireEvent.keyDown(preview, { key: "Enter" });
+  fireEvent.click(preview);
+  expect(onPreviewFile).toHaveBeenCalledExactlyOnceWith(path);
+  expect(readPrompt(input)).toBe(draft);
+  expect(sendPrompt).not.toHaveBeenCalled();
+  update({ sessionSwitching: true });
+  expect(screen.queryByRole("button", { name })).toBeNull();
+  update({ sessionSwitching: false });
+  expect(screen.getByRole("button", { name })).toBeTruthy();
+  fireEvent.click(
+    screen.getByRole("button", { name: /(?:Remove|移除) a\.ts/u }),
+  );
+  expect(readPrompt(input)).toBe("Inspect  with [Plan](<session:123>)");
+  expect(onPreviewFile).toHaveBeenCalledTimes(1);
+  expect(sendPrompt).not.toHaveBeenCalled();
 });
 
 it("encodes literal percent and Unicode in a persisted, readable source link", async () => {
@@ -284,7 +382,7 @@ it("encodes literal percent and Unicode in a persisted, readable source link", a
   await openFileReference(input, path);
   insertReference();
   await waitFor(() =>
-    expect(input.value).toBe(`[100% %20 文档.txt](<${encodeURI(path)}>)`),
+    expect(readPrompt(input)).toBe(`[100% %20 文档.txt](<${encodeURI(path)}>)`),
   );
   expect(resolve.mock.calls[0]?.[1]).toBe(encodeURI(path));
   expect(decodeURIComponent(resolve.mock.calls[0]?.[1] ?? "")).toBe(path);
@@ -304,13 +402,13 @@ it("retains the path and reports a changed draft instead of inserting a late res
   });
   vi.spyOn(WebClient.prototype, "releaseArtifact").mockResolvedValue({});
   const { input } = setup();
-  fireEvent.change(input, { target: { value: "original draft" } });
-  input.setSelectionRange(0, 8);
+  enterPrompt(input, "original draft");
+  selectPrompt(input, 0, 8);
   const reference = await openFileReference(input);
   insertReference();
-  fireEvent.change(input, { target: { value: "newer draft" } });
+  enterPrompt(input, "newer draft");
   await act(async () => finish({ handle: "old-result" }));
-  expect(input.value).toBe("newer draft");
+  expect(readPrompt(input)).toBe("newer draft");
   expect(reference.value).toBe("README.md");
   expect(screen.getByRole("alert").textContent).toBe(
     i18n.t("fileReferenceDraftChanged"),
@@ -335,7 +433,7 @@ it("never inserts a pending reference into a copied Session with the same id", a
     .spyOn(WebClient.prototype, "releaseArtifact")
     .mockResolvedValue({});
   const { input, update } = setup();
-  fireEvent.change(input, { target: { value: "owner A" } });
+  enterPrompt(input, "owner A");
   await openFileReference(input);
   insertReference();
   update({ snapshot: snapshot("/workspace/copied.jsonl") });
@@ -343,18 +441,18 @@ it("never inserts a pending reference into a copied Session with the same id", a
   expect(resolve.mock.calls[0]?.[3]?.aborted).toBe(true);
   expect(metadata).not.toHaveBeenCalled();
   expect(release).toHaveBeenCalledWith("A", "old-owner-result");
-  expect(input.value).toBe("");
+  expect(readPrompt(input)).toBe("");
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
 it("retains the path when the draft memory limit rejects insertion", async () => {
   const { input } = setup({ workspaceDraft: true });
   const text = "x".repeat(512 * 1024);
-  fireEvent.change(input, { target: { value: text } });
-  input.setSelectionRange(text.length, text.length);
+  enterPrompt(input, text);
+  selectPrompt(input, text.length, text.length);
   const reference = await openFileReference(input);
   insertReference();
-  expect(input.value).toBe(text);
+  expect(readPrompt(input)).toBe(text);
   expect(reference.value).toBe("README.md");
   expect(screen.getByRole("dialog")).toBeTruthy();
   expect(
@@ -375,5 +473,5 @@ it("keeps native file validation errors separate from draft insertion errors", a
     ),
   );
   expect(reference.value).toBe("missing.md");
-  expect(input.value).toBe("");
+  expect(readPrompt(input)).toBe("");
 });

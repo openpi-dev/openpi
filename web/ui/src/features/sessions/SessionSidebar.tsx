@@ -3,13 +3,13 @@ import type { DropdownMenuOption } from "@astryxdesign/core/DropdownMenu";
 import { DropdownMenu } from "@astryxdesign/core/DropdownMenu";
 import { Tooltip } from "@astryxdesign/core/Tooltip";
 import {
+  Archive,
+  ArchiveRestore,
   ArrowDown,
-  ArrowLeft,
   ArrowUp,
-  Bell,
-  BrushCleaning,
-  Check,
   ChevronDown,
+  Check,
+  ChevronRight,
   Circle,
   CircleAlert,
   Folder,
@@ -17,18 +17,26 @@ import {
   ListOrdered,
   LoaderCircle,
   MailOpen,
-  MoreHorizontal,
-  PanelLeftClose,
+  BookOpen,
+  Bot,
+  Clock3,
+  FolderPlus,
+  LayoutGrid,
+  MessageCirclePlus,
+  PanelLeft,
+  PanelLeftOpen,
   Pin,
-  Plus,
+  Puzzle,
   RefreshCw,
   Search,
   Settings,
+  SlidersHorizontal,
   SquarePen,
   Trash2,
   X,
 } from "lucide-react";
 import {
+  type ReactNode,
   type RefObject,
   useCallback,
   useEffect,
@@ -39,29 +47,53 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  WEB_MAX_ARCHIVED_SESSION_PAGE,
+  WEB_MAX_ARCHIVED_SESSION_SCAN,
   WEB_MAX_ARCHIVED_SESSION_QUERY,
+  WEB_TRANSCRIPT_SEARCH_MAX_QUERY_CHARACTERS,
   type WebSessionSummary,
   type WebSidebarPinTarget,
   type WebSnapshot,
+  type WebTranscriptArchiveFilter,
 } from "../../../../protocol/types.ts";
-import { compactPath, sessionTitle } from "../../lib/format.ts";
+import type { WebTranscriptSearchResponse } from "../../../../search/transcript-search.ts";
+import { OpenPiLogo } from "../../components/OpenPiLogo.tsx";
+import { compactPath, relativeTime, sessionTitle } from "../../lib/format.ts";
 import {
   type ArchivedSessionPage,
   WebApiError,
   WebClient,
 } from "../../protocol/client.ts";
 import type { WebStoreActions } from "../../store/web-store.ts";
+import type { SettingsSection } from "../settings/ProviderSettingsPage.tsx";
 import { ConversationMenu, captureSidebarFocus } from "./ConversationMenu.tsx";
-import { TranscriptSearchDialog } from "./TranscriptSearchDialog.tsx";
 import { ManagedWorktreesDialog } from "./ManagedWorktreesDialog.tsx";
+import { stripMarkdownSnippet } from "./markdown-snippet.ts";
 import {
   dropIsAfter,
-  movedItemAnchor,
   droppedItemAnchor,
+  movedItemAnchor,
   sessionProject,
 } from "./sidebar-order.ts";
+import { ActionMenu } from "./SidebarActionMenu.tsx";
+import { SidebarActivity, type SidebarSession } from "./SidebarActivity.tsx";
+import { TranscriptSearchDialog } from "./TranscriptSearchDialog.tsx";
+import {
+  buildWorkspaceTree,
+  isWorkspaceAncestor,
+  type WorkspaceTreeNode,
+} from "./workspace-tree.ts";
+
+const CONNECTING_MIN_VISIBLE_MS = 800;
+const RECOVERY_CONFIRMATION_MS = 2_000;
+const INLINE_SEARCH_DEBOUNCE_MS = 250;
+const WORKSPACE_TREE_STORAGE_KEY = "openpi.dsh.workspaceTree";
+
+type ArchiveFilter = "hide" | "show" | "only";
+type SidebarGroupingMode = "project" | "workspace-tree" | "list";
 
 interface SessionSidebarProps {
+  archiveRevision?: number;
   snapshot: WebSnapshot | null;
   selectedPath: string | null;
   selectedWorkspace: string | null;
@@ -69,21 +101,21 @@ interface SessionSidebarProps {
   query: string;
   searchOpen: boolean;
   mobileOpen: boolean;
+  inert?: boolean;
   settingsDisabled: boolean;
   connected?: boolean;
   sessionViewVisible?: boolean;
+  activeGlobalPanel?: "plugins" | null;
+  sidebarCollapsed?: boolean;
   returnFocusRef?: RefObject<HTMLButtonElement | null>;
   onOpenSettings: () => void;
+  onOpenSettingsSection?: (section: SettingsSection) => void;
+  onOpenPlugins?: () => void;
   actions: WebStoreActions;
 }
 
 type EditTarget = { kind: "workspace" | "session"; path: string; name: string };
 type DeleteTarget = { path: string; name: string };
-type SidebarSession = Omit<
-  WebSessionSummary,
-  "source" | "origin" | "controller" | "readOnly"
->;
-
 function completionKey(
   session: Pick<WebSessionSummary, "path" | "id" | "execution">,
 ) {
@@ -98,59 +130,27 @@ function completionKey(
     : JSON.stringify([session.path, session.id]);
 }
 
-function activityTime(session: SidebarSession) {
-  return session.firstUnread?.type === "turn"
-    ? session.firstUnread.finishedAt
-    : (session.execution?.lastTurn?.finishedAt ?? Date.parse(session.modified));
-}
-
-function activitySessionKey(session: Pick<SidebarSession, "path" | "id">) {
-  return JSON.stringify([session.path, session.id]);
-}
-
-function activityPriority(session: SidebarSession, connected = true) {
-  return connected && session.execution?.waitingForInput
-    ? 0
-    : session.unread
-      ? 1
-      : connected && session.execution?.status === "running"
-        ? 2
-        : 3;
-}
-
-function ActionMenu({
-  items,
-  label,
-  alignment = "start",
-}: {
-  items: DropdownMenuOption[];
-  label: string;
-  alignment?: "start" | "end";
-}) {
-  return (
-    <span className="astryx-menu-trigger">
-      <DropdownMenu
-        className="sidebar-action-menu"
-        button={{
-          label,
-          icon: <MoreHorizontal />,
-          isIconOnly: true,
-          size: "sm",
-          variant: "ghost",
-          className: "menu-action-button",
-        }}
-        items={items}
-        menuWidth={240}
-        placement="below"
-        alignment={alignment}
-        hasChevron={false}
-      />
-    </span>
-  );
+function measureSessionTitle(row: HTMLElement) {
+  const title = row.querySelector<HTMLElement>(".session-title");
+  const clip = title?.parentElement;
+  if (!title || !clip) return;
+  const distance = title.scrollWidth - clip.clientWidth;
+  clip.toggleAttribute("data-overflow", distance > 8);
+  if (distance > 8) {
+    clip.style.setProperty("--title-offset", `${-distance}px`);
+    clip.style.setProperty(
+      "--title-duration",
+      `${Math.round(distance / 0.03)}ms`,
+    );
+  }
 }
 
 export function SessionSidebar(props: SessionSidebarProps) {
   const { t, i18n } = useTranslation();
+  const isZh = i18n.resolvedLanguage?.toLowerCase().startsWith("zh") ?? false;
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
   const [previewedSession, setPreviewedSession] = useState<string | null>(null);
   const worktreeFocus = useRef<(() => void) | null>(null);
   const [worktreeWorkspace, setWorktreeWorkspace] = useState<string | null>(
@@ -158,19 +158,14 @@ export function SessionSidebar(props: SessionSidebarProps) {
   );
   const [editTarget, setEditTarget] = useState<EditTarget | null>(null);
   const [transcriptSearchOpen, setTranscriptSearchOpen] = useState(false);
+  const [inlineSearchOpen, setInlineSearchOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
-  const [activityCount, setActivityCount] = useState(10);
-  const [showPriority, setShowPriority] = useState(true);
-  const [retainedPriority, setRetainedPriority] = useState(new Set<string>());
-  const activityCatalog = useRef<{
-    openedAt: number;
-    sessions: Set<string>;
-  } | null>(null);
-  const [projectsExpanded, setProjectsExpanded] = useState(false);
-  const [projectsCollapsed, setProjectsCollapsed] = useState(false);
+  const [showCollections, setShowCollections] = useState(false);
+  const [pinsCollapsed, setPinsCollapsed] = useState(false);
   const [recentsCollapsed, setRecentsCollapsed] = useState(false);
-  const [expandedGroups, setExpandedGroups] = useState(new Set<string>());
   const [recentCount, setRecentCount] = useState(10);
+  const [projectsExpanded, setProjectsExpanded] = useState(false);
+  const [expandedGroups, setExpandedGroups] = useState(new Set<string>());
   const [readError, setReadError] = useState(false);
   const [actionNotice, setActionNotice] = useState<{
     message: string;
@@ -189,19 +184,37 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const [editError, setEditError] = useState(false);
   const searchInput = useRef<HTMLInputElement>(null);
   const searchButton = useRef<HTMLButtonElement>(null);
+  const searchRoot = useRef<HTMLDivElement>(null);
   const editInput = useRef<HTMLInputElement>(null);
   const sidebar = useRef<HTMLDivElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
-  const activityTail = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!actionNotice) return;
     const timer = window.setTimeout(() => setActionNotice(null), 5_000);
     return () => window.clearTimeout(timer);
   }, [actionNotice]);
   const snapshot = props.snapshot;
+  const [now, setNow] = useState(Date.now);
+  const showTimes = Boolean(
+    snapshot?.sessions.length && (!props.sidebarCollapsed || props.mobileOpen),
+  );
+  useEffect(() => {
+    if (!showTimes) return;
+    const update = () => {
+      if (!document.hidden) setNow(Date.now());
+    };
+    update();
+    const timer = window.setInterval(update, 60_000);
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, [showTimes]);
+  const activeSessionPath = props.activeGlobalPanel ? null : props.selectedPath;
   const confirmedPath =
-    snapshot?.selectedSession?.path === props.selectedPath
-      ? props.selectedPath
+    snapshot?.selectedSession?.path === activeSessionPath
+      ? activeSessionPath
       : null;
   const selectedSummary = snapshot?.sessions.find(
     (session) =>
@@ -235,8 +248,9 @@ export function SessionSidebar(props: SessionSidebarProps) {
     }
     if (
       !props.sessionViewVisible ||
+      props.activeGlobalPanel ||
       !selectedSummary ||
-      props.selectedPath !== selectedSummary.path ||
+      activeSessionPath !== selectedSummary.path ||
       lastReadView.current === completedSelection ||
       props.connected === false
     )
@@ -299,13 +313,15 @@ export function SessionSidebar(props: SessionSidebarProps) {
     completedSelection,
     selectedSummary,
     props.sessionViewVisible,
-    props.selectedPath,
+    props.activeGlobalPanel,
+    activeSessionPath,
     props.connected,
     props.actions,
   ]);
   const client = useMemo(() => new WebClient(), []);
-  const [archived, setArchived] = useState(false);
-  const [pinsCollapsed, setPinsCollapsed] = useState(false);
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilter>("hide");
+  const archived = archiveFilter === "only";
+  const includeArchived = archiveFilter !== "hide";
   const [pinSaving, setPinSaving] = useState(false);
   const pinInFlight = useRef(false);
   const draggedPin = useRef<WebSidebarPinTarget | null>(null);
@@ -323,24 +339,92 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const [dropPath, setDropPath] = useState<string | null>(null);
   const [dropAfter, setDropAfter] = useState(false);
   const [pinError, setPinError] = useState(false);
-  const pinnedSort = snapshot?.preferences.pinnedSort ?? "manual";
   const grouping = snapshot?.preferences.sidebarGrouping ?? "project";
-  const chatsSort = snapshot?.preferences.chatsSort ?? "updated";
-  const pinnedSessions = (snapshot?.sessions ?? [])
-    .filter((session) => session.pinOrder !== undefined && !session.archived)
-    .sort(
-      (a, b) =>
-        (pinnedSort === "updated" ? b.modified.localeCompare(a.modified) : 0) ||
-        a.pinOrder! - b.pinOrder!,
-    );
-  const visiblePins = pinnedSessions.filter((session) => {
-    const workspace = snapshot?.workspaces.find(
-      (workspace) => workspace.path === sessionProject(session),
-    );
-    return `${sessionTitle(session, t("untitledSession"))} ${session.cwd} ${workspace?.name ?? ""}`
-      .toLowerCase()
-      .includes(props.query.trim().toLowerCase());
+  const [workspaceTreeMode, setWorkspaceTreeMode] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(WORKSPACE_TREE_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
   });
+  const setWorkspaceTreeEnabled = useCallback((enabled: boolean) => {
+    setWorkspaceTreeMode(enabled);
+    try {
+      if (enabled) {
+        window.localStorage.setItem(WORKSPACE_TREE_STORAGE_KEY, "1");
+      } else {
+        window.localStorage.removeItem(WORKSPACE_TREE_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage access failures in restricted environments.
+    }
+  }, []);
+  const effectiveGrouping: SidebarGroupingMode =
+    grouping === "list"
+      ? "list"
+      : workspaceTreeMode
+        ? "workspace-tree"
+        : "project";
+  const chatsSort = snapshot?.preferences.chatsSort ?? "updated";
+  const pinnedSort = snapshot?.preferences.pinnedSort ?? "manual";
+  const collections = showCollections && !includeArchived;
+
+  // DSH SettingsRoot.tsx connection indicator timing: connecting >= 800ms, recovered 2s
+  const connectionState =
+    props.connected === false ? "connecting" : "connected";
+  const previousConnectionState = useRef(connectionState);
+  const connectingShownAt = useRef<number | undefined>(
+    connectionState === "connecting" ? Date.now() : undefined,
+  );
+  const [holdConnecting, setHoldConnecting] = useState(false);
+  const [showRecovery, setShowRecovery] = useState(false);
+
+  useLayoutEffect(() => {
+    const previous = previousConnectionState.current;
+    previousConnectionState.current = connectionState;
+    if (connectionState !== "connected") {
+      setShowRecovery(false);
+      return;
+    }
+    if (previous !== "connecting") return;
+    setShowRecovery(true);
+  }, [connectionState]);
+
+  useLayoutEffect(() => {
+    if (!showRecovery || holdConnecting) return;
+    const timeout = window.setTimeout(
+      () => setShowRecovery(false),
+      RECOVERY_CONFIRMATION_MS,
+    );
+    return () => window.clearTimeout(timeout);
+  }, [showRecovery, holdConnecting]);
+
+  useLayoutEffect(() => {
+    if (connectionState === "connecting") {
+      connectingShownAt.current = Date.now();
+      return;
+    }
+    const shownAt = connectingShownAt.current;
+    if (shownAt === undefined) return;
+    connectingShownAt.current = undefined;
+    const remaining = CONNECTING_MIN_VISIBLE_MS - (Date.now() - shownAt);
+    if (remaining <= 0) return;
+    setHoldConnecting(true);
+    const timeout = window.setTimeout(() => {
+      setHoldConnecting(false);
+    }, remaining);
+    return () => {
+      window.clearTimeout(timeout);
+      setHoldConnecting(false);
+    };
+  }, [connectionState]);
+
+  const connectionIndicatorPhase: "connecting" | "recovered" | undefined =
+    connectionState === "connecting" || holdConnecting
+      ? "connecting"
+      : showRecovery
+        ? "recovered"
+        : undefined;
   const saveSidebarChange = async (change: () => Promise<unknown>) => {
     if (pinInFlight.current) return;
     pinInFlight.current = true;
@@ -382,7 +466,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
     if (!session.readRevision) return;
     const key = completionKey(session);
     if (reading.current.has(key)) return;
-    if (session.path === props.selectedPath) {
+    if (session.path === activeSessionPath) {
       automaticRead.current = null;
       lastReadView.current = key;
     }
@@ -401,8 +485,11 @@ export function SessionSidebar(props: SessionSidebarProps) {
       reading.current.delete(key);
     }
   };
-  const archiveQuery = props.query.trim();
-  const archiveScope = JSON.stringify([archived, archiveQuery]);
+  const archiveQuery = props.query
+    .trim()
+    .slice(0, WEB_MAX_ARCHIVED_SESSION_QUERY);
+  const archiveRevision = props.archiveRevision ?? 0;
+  const archiveScope = JSON.stringify([archiveFilter, archiveQuery]);
   const currentArchiveScope = useRef({ key: archiveScope });
   if (currentArchiveScope.current.key !== archiveScope)
     currentArchiveScope.current = { key: archiveScope };
@@ -410,6 +497,9 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const [archivePage, setArchivePage] = useState<
     (ArchivedSessionPage & { query: string }) | null
   >(null);
+  const [archiveCatalog, setArchiveCatalog] = useState<SidebarSession[] | null>(
+    null,
+  );
   const [archiveLoading, setArchiveLoading] = useState(false);
   const [archiveError, setArchiveError] = useState<{
     query: string;
@@ -418,13 +508,19 @@ export function SessionSidebar(props: SessionSidebarProps) {
     retainedCount?: number;
   } | null>(null);
   const archiveRequest = useRef<AbortController | null>(null);
+  const lastArchiveRevision = useRef(archiveRevision);
   const scopedArchivePage =
-    archivePage?.query === archiveQuery ? archivePage : null;
+    lastArchiveRevision.current === archiveRevision &&
+    archivePage?.query === archiveQuery
+      ? archivePage
+      : null;
+  const pageRange = useRef(archivePage);
+  pageRange.current = archivePage;
   const scopedArchiveError =
     archiveError?.query === archiveQuery ? archiveError : null;
   const loadArchives = useCallback(
     async (cursor?: string, retainedCount?: number) => {
-      if (!archived) return;
+      if (!includeArchived) return;
       archiveRequest.current?.abort();
       const controller = new AbortController();
       archiveRequest.current = controller;
@@ -461,22 +557,37 @@ export function SessionSidebar(props: SessionSidebarProps) {
           sessions.push(...additional);
           if (!additional.length) break;
         }
-        setArchivePage((previous) => ({
-          ...page,
-          query: archiveQuery,
-          sessions:
-            cursor && previous?.query === archiveQuery
-              ? [
-                  ...previous.sessions,
-                  ...sessions.filter(
-                    (session) =>
-                      !previous.sessions.some(
-                        (existing) => existing.path === session.path,
-                      ),
-                  ),
-                ]
-              : sessions,
-        }));
+        setArchivePage((previous) => {
+          const existing =
+            cursor && previous?.query === archiveQuery ? previous.sessions : [];
+          const paths = new Set(existing.map((session) => session.path));
+          const incoming = sessions.filter(
+            (session) => !paths.has(session.path),
+          );
+          return {
+            ...page,
+            query: archiveQuery,
+            sessions: [...existing, ...incoming],
+            // A repeated or empty cursor page must not keep reveal paging.
+            ...(cursor && (cursor === page.nextCursor || !incoming.length)
+              ? { nextCursor: undefined }
+              : {}),
+          };
+        });
+        if (archiveQuery === "") {
+          setArchiveCatalog((previous) => {
+            const nextSessions = sessions.map((session) => ({
+              ...session,
+              archived: true,
+            }));
+            if (!cursor || !previous) return nextSessions;
+            const seen = new Set(previous.map((item) => item.path));
+            return [
+              ...previous,
+              ...nextSessions.filter((item) => !seen.has(item.path)),
+            ];
+          });
+        }
       } catch (error) {
         if (!controller.signal.aborted && archiveRequest.current === controller)
           setArchiveError({
@@ -496,7 +607,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
         }
       }
     },
-    [archiveQuery, archived, client],
+    [archiveQuery, includeArchived, client],
   );
   const [archiveCollapsed, setArchiveCollapsed] = useState<Set<string>>(
     new Set(),
@@ -511,30 +622,96 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const [removeError, setRemoveError] = useState(false);
   const [creating, setCreating] = useState(false);
   const createInFlight = useRef(false);
-  const restore = async (path: string) => {
-    if (restoreInFlight.current.has(path)) return;
+  const restore = async (path: string): Promise<boolean> => {
+    if (restoreInFlight.current.has(path)) return false;
     restoreInFlight.current.add(path);
     setRestoring(new Set(restoreInFlight.current));
     setRestoreError(false);
     const scope = currentArchiveScope.current;
     try {
       const restored = await props.actions.unarchiveSession(path);
-      if (!mounted.current || currentArchiveScope.current !== scope) return;
-      if (!restored) setRestoreError(true);
-      else {
-        setArchivePage((page) =>
-          page
-            ? {
-                ...page,
-                sessions: page.sessions.filter((item) => item.path !== path),
-              }
-            : null,
-        );
-        await loadArchives();
+      if (!mounted.current) return restored;
+      if (!restored) {
+        if (currentArchiveScope.current === scope) setRestoreError(true);
+        return false;
       }
+      return true;
     } finally {
       restoreInFlight.current.delete(path);
       if (mounted.current) setRestoring(new Set(restoreInFlight.current));
+    }
+  };
+  const [unarchiveOpenTarget, setUnarchiveOpenTarget] = useState<{
+    path: string;
+    name: string;
+  } | null>(null);
+  const [unarchiveOpenPending, setUnarchiveOpenPending] = useState(false);
+  const [unarchiveOpenError, setUnarchiveOpenError] = useState(false);
+  const [pendingReveal, setPendingReveal] = useState<{
+    archive?: boolean;
+    path: string;
+    id?: string;
+  } | null>(null);
+  const requestOpenSession = (
+    session: Pick<
+      SidebarSession,
+      "path" | "name" | "firstMessage" | "archived"
+    >,
+  ) => {
+    if (session.archived) {
+      setUnarchiveOpenTarget({
+        path: session.path,
+        name: sessionTitle(session, t("untitledSession")),
+      });
+      setUnarchiveOpenError(false);
+      return;
+    }
+    void props.actions.selectSession(session.path);
+  };
+  const selectFromInlineSearch = async (session: SidebarSession) => {
+    if (session.archived) {
+      requestOpenSession(session);
+      return;
+    }
+    const selected = await props.actions.selectSession(session.path);
+    if (!mounted.current || selected === false) return;
+    const groupKey = session.ungrouped
+      ? "__ungrouped__"
+      : sessionProject(session);
+    setExpandedGroups((groups) => new Set(groups).add(groupKey));
+    setProjectsExpanded(true);
+    for (const path of props.collapsed) {
+      if (
+        path === groupKey ||
+        (effectiveGrouping === "workspace-tree" &&
+          isWorkspaceAncestor(path, groupKey))
+      )
+        props.actions.toggleWorkspace(path);
+    }
+    setPendingReveal({ path: session.path, id: session.id });
+    setInlineSearchOpen(false);
+    props.actions.setSearchOpen(false);
+    props.actions.setQuery("");
+  };
+  const confirmUnarchiveAndOpen = async () => {
+    if (!unarchiveOpenTarget || unarchiveOpenPending) return;
+    const target = unarchiveOpenTarget;
+    setUnarchiveOpenPending(true);
+    setUnarchiveOpenError(false);
+    try {
+      const restored = await restore(target.path);
+      if (!mounted.current) return;
+      if (!restored) {
+        setUnarchiveOpenError(true);
+        return;
+      }
+      setUnarchiveOpenTarget(null);
+      if (archiveFilter === "only") setArchiveFilter("hide");
+      await props.actions.selectSession(target.path);
+    } catch {
+      if (mounted.current) setUnarchiveOpenError(true);
+    } finally {
+      if (mounted.current) setUnarchiveOpenPending(false);
     }
   };
 
@@ -547,21 +724,321 @@ export function SessionSidebar(props: SessionSidebarProps) {
   useEffect(() => {
     setRestoreError(false);
     setArchiveError(null);
-    if (archived) {
-      setArchivePage((page) => (page?.query === archiveQuery ? page : null));
-      void loadArchives();
-    }
+    const changed = lastArchiveRevision.current !== archiveRevision;
+    lastArchiveRevision.current = archiveRevision;
+    const retainedCount =
+      pageRange.current?.query === archiveQuery
+        ? pageRange.current.sessions.length
+        : undefined;
+    if (changed) setArchiveCatalog(null);
+    setArchivePage((page) =>
+      !changed && page?.query === archiveQuery ? page : null,
+    );
+    if (includeArchived) void loadArchives(undefined, retainedCount);
     return () => {
       archiveRequest.current?.abort();
       archiveRequest.current = null;
     };
-  }, [archiveQuery, archived, loadArchives]);
+  }, [archiveQuery, archiveRevision, includeArchived, loadArchives]);
+
+  // Keep an unfiltered index of archived sessions when searching under
+  // "show" / "only" so transcript hits can resolve real archive state even if
+  // the session title/cwd did not match the archive query filter.
+  useEffect(() => {
+    void archiveRevision;
+    if (!includeArchived || archiveQuery === "" || archiveCatalog !== null) {
+      return;
+    }
+    const controller = new AbortController();
+    const loadCatalog = async () => {
+      try {
+        const collected: SidebarSession[] = [];
+        let cursor: string | undefined;
+        for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
+          const page = await client.listArchivedSessions(
+            {
+              query: "",
+              ...(cursor ? { cursor } : {}),
+              limit: WEB_MAX_ARCHIVED_SESSION_PAGE,
+            },
+            controller.signal,
+          );
+          if (controller.signal.aborted) return;
+          for (const item of page.sessions) {
+            if (!collected.some((existing) => existing.path === item.path)) {
+              collected.push({ ...item, archived: true });
+            }
+          }
+          if (!page.nextCursor) break;
+          cursor = page.nextCursor;
+        }
+        if (!controller.signal.aborted) setArchiveCatalog(collected);
+      } catch {
+        // Non-fatal: fail-closed resolution still prevents active leaks.
+      }
+    };
+    void loadCatalog();
+    return () => controller.abort();
+  }, [includeArchived, archiveQuery, archiveRevision, archiveCatalog, client]);
+
+  const remoteArchiveFilter: WebTranscriptArchiveFilter =
+    archiveFilter === "only"
+      ? "only"
+      : archiveFilter === "show"
+        ? "all"
+        : "exclude";
+  const maxQueryLength = includeArchived
+    ? WEB_MAX_ARCHIVED_SESSION_QUERY
+    : WEB_TRANSCRIPT_SEARCH_MAX_QUERY_CHARACTERS;
+  const searchExpanded =
+    inlineSearchOpen || props.searchOpen || Boolean(props.query.trim());
+  const trimmedQuery = props.query
+    .trim()
+    .slice(0, WEB_TRANSCRIPT_SEARCH_MAX_QUERY_CHARACTERS);
+  const queryTruncated = props.query.trim().length > maxQueryLength;
+  useEffect(() => {
+    window.dispatchEvent(
+      new CustomEvent("openpi:archive-filter-change", {
+        detail: includeArchived,
+      }),
+    );
+  }, [includeArchived]);
+  useEffect(() => {
+    const onRevealArchived = (event: Event) => {
+      if (!(event instanceof CustomEvent)) return;
+      const detail = event.detail as
+        | { path?: string; sessionId?: string }
+        | undefined;
+      if (!detail?.path) return;
+      event.preventDefault();
+      setActivityOpen(false);
+      setArchiveFilter((previous) => (previous === "hide" ? "only" : previous));
+      setInlineSearchOpen(false);
+      props.actions.setSearchOpen(false);
+      props.actions.setQuery("");
+      setPendingReveal({
+        path: detail.path,
+        id: detail.sessionId,
+        archive: true,
+      });
+    };
+    window.addEventListener("openpi:reveal-archived", onRevealArchived);
+    return () =>
+      window.removeEventListener("openpi:reveal-archived", onRevealArchived);
+  }, [props.actions]);
+  useEffect(() => {
+    if (!pendingReveal || trimmedQuery) return;
+    if (pendingReveal.archive && (!includeArchived || scopedArchiveError)) {
+      setPendingReveal(null);
+      return;
+    }
+    const target = Array.from(
+      sidebar.current?.querySelectorAll<HTMLElement>(".session-row") ?? [],
+    ).find((row) => {
+      const [path, id] = JSON.parse(row.dataset.sessionKey ?? "[]");
+      return (
+        path === pendingReveal.path &&
+        (!pendingReveal.id || pendingReveal.id === id)
+      );
+    });
+    if (target) {
+      target.scrollIntoView?.({ block: "nearest" });
+      setPendingReveal(null);
+      return;
+    }
+    if (!pendingReveal.archive) {
+      setPendingReveal(null);
+      return;
+    }
+    if (archiveLoading || archiveRequest.current || !scopedArchivePage) return;
+    const session = scopedArchivePage.sessions.find(
+      (item) => item.path === pendingReveal.path,
+    );
+    if (session) {
+      const key = session.ungrouped ? "__ungrouped__" : sessionProject(session);
+      const collapsed = archived ? archiveCollapsed : props.collapsed;
+      const parents = [...collapsed].filter(
+        (path) =>
+          path === key ||
+          (effectiveGrouping === "workspace-tree" &&
+            isWorkspaceAncestor(path, key)),
+      );
+      if (parents.length) {
+        if (archived)
+          setArchiveCollapsed(
+            new Set([...collapsed].filter((path) => !parents.includes(path))),
+          );
+        else for (const path of parents) props.actions.toggleWorkspace(path);
+        return;
+      }
+      if (!archived && (!projectsExpanded || !expandedGroups.has(key))) {
+        setProjectsExpanded(true);
+        setExpandedGroups((groups) => new Set(groups).add(key));
+        return;
+      }
+    } else if (
+      scopedArchivePage.nextCursor &&
+      scopedArchivePage.sessions.length < WEB_MAX_ARCHIVED_SESSION_SCAN
+    ) {
+      void loadArchives(scopedArchivePage.nextCursor);
+      return;
+    }
+    setPendingReveal(null);
+  }, [
+    pendingReveal,
+    trimmedQuery,
+    includeArchived,
+    archiveLoading,
+    scopedArchivePage,
+    scopedArchiveError,
+    loadArchives,
+    archiveCollapsed,
+    archived,
+    effectiveGrouping,
+    expandedGroups,
+    projectsExpanded,
+    props.actions,
+    props.collapsed,
+  ]);
+  const [remoteSearchRetry, setRemoteSearchRetry] = useState(0);
+  const [remoteSearch, setRemoteSearch] = useState<{
+    query: string;
+    archiveFilter: ArchiveFilter;
+    loading: boolean;
+    error: boolean;
+    partial: boolean;
+    limitReached: boolean;
+    matches: WebTranscriptSearchResponse["matches"];
+  }>({
+    query: "",
+    archiveFilter: "hide",
+    loading: false,
+    error: false,
+    partial: false,
+    limitReached: false,
+    matches: [],
+  });
 
   useEffect(() => {
-    if (!props.searchOpen) return;
-    searchInput.current?.focus();
-    return () => searchButton.current?.focus();
-  }, [props.searchOpen]);
+    void remoteSearchRetry;
+    void archiveRevision;
+    if (!trimmedQuery) {
+      setRemoteSearch({
+        query: "",
+        archiveFilter,
+        loading: false,
+        error: false,
+        partial: false,
+        limitReached: false,
+        matches: [],
+      });
+      return;
+    }
+    const controller = new AbortController();
+    setRemoteSearch({
+      query: trimmedQuery,
+      archiveFilter,
+      loading: true,
+      error: false,
+      partial: false,
+      limitReached: false,
+      matches: [],
+    });
+    const timer = window.setTimeout(() => {
+      void client
+        .searchTranscripts(trimmedQuery, {
+          archiveFilter: remoteArchiveFilter,
+          includeArchived,
+          signal: controller.signal,
+        })
+        .then((response) => {
+          if (!controller.signal.aborted) {
+            setRemoteSearch({
+              query: trimmedQuery,
+              archiveFilter,
+              loading: false,
+              error: false,
+              partial: Boolean(response.partial),
+              limitReached: Boolean(
+                response.partialReasons?.includes("result-limit"),
+              ),
+              matches: response.matches,
+            });
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setRemoteSearch({
+              query: trimmedQuery,
+              archiveFilter,
+              loading: false,
+              error: true,
+              partial: false,
+              limitReached: false,
+              matches: [],
+            });
+          }
+        });
+    }, INLINE_SEARCH_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [
+    client,
+    trimmedQuery,
+    archiveFilter,
+    remoteArchiveFilter,
+    includeArchived,
+    remoteSearchRetry,
+    archiveRevision,
+  ]);
+  const currentRemoteSearch =
+    trimmedQuery &&
+    remoteSearch.query === trimmedQuery &&
+    remoteSearch.archiveFilter === archiveFilter
+      ? remoteSearch
+      : null;
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        !(event.metaKey || event.ctrlKey) ||
+        event.shiftKey ||
+        event.altKey ||
+        event.key.toLowerCase() !== "k"
+      )
+        return;
+      if (document.querySelector("dialog[open]")) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && target.closest(".xterm")) return;
+      event.preventDefault();
+      setTranscriptSearchOpen(true);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    if (!searchExpanded) return;
+    const onDocumentClick = (event: MouseEvent) => {
+      if (searchRoot.current?.contains(event.target as Node)) return;
+      if (props.query.trim()) return;
+      setInlineSearchOpen(false);
+      props.actions.setSearchOpen(false);
+    };
+    document.addEventListener("click", onDocumentClick);
+    return () => document.removeEventListener("click", onDocumentClick);
+  }, [searchExpanded, props.query, props.actions]);
+
+  useEffect(() => {
+    if (!props.searchOpen && !inlineSearchOpen) return;
+    setActivityOpen(false);
+    searchInput.current?.focus({ preventScroll: true });
+  }, [props.searchOpen, inlineSearchOpen]);
   useEffect(() => {
     if (!props.mobileOpen) return;
     closeButton.current?.focus();
@@ -585,29 +1062,53 @@ export function SessionSidebar(props: SessionSidebarProps) {
     editInput.current?.select();
   }, [editTarget]);
 
+  const mergedSessions = useMemo(() => {
+    const base = snapshot?.sessions ?? [];
+    if (archiveFilter === "hide") return base.filter((s) => !s.archived);
+    const activePaths = new Set(
+      base.filter((item) => !item.archived).map((item) => item.path),
+    );
+    const archivedFromPage = (scopedArchivePage?.sessions ?? []).filter(
+      (item) => !activePaths.has(item.path),
+    );
+    if (archiveFilter === "only") {
+      const seen = new Set(archivedFromPage.map((s) => s.path));
+      return [
+        ...archivedFromPage,
+        ...base.filter((s) => Boolean(s.archived) && !seen.has(s.path)),
+      ];
+    }
+    const seen = new Set(base.map((s) => s.path));
+    return [...base, ...archivedFromPage.filter((s) => !seen.has(s.path))];
+  }, [archiveFilter, scopedArchivePage, snapshot?.sessions]);
+
+  const dialogSessions = useMemo(() => {
+    if (archiveFilter === "hide") return mergedSessions;
+    if (!archiveCatalog?.length) return mergedSessions;
+    const seen = new Set(mergedSessions.map((session) => session.path));
+    return [
+      ...mergedSessions,
+      ...archiveCatalog.filter((session) => !seen.has(session.path)),
+    ];
+  }, [archiveCatalog, archiveFilter, mergedSessions]);
+
   const grouped = useMemo(() => {
     const query = props.query.trim().toLowerCase();
-    const sessions = archived
-      ? (scopedArchivePage?.sessions ?? [])
-      : (snapshot?.sessions ?? []);
     const visible = (workspacePath: string, workspaceMatches: boolean) =>
-      sessions.filter(
+      mergedSessions.filter(
         (session) =>
-          Boolean(session.archived) === archived &&
-          (archived || session.pinOrder === undefined) &&
           (workspacePath === "__ungrouped__"
             ? session.ungrouped
             : sessionProject(session) === workspacePath &&
               !session.ungrouped) &&
           (!query ||
-            archived ||
             workspaceMatches ||
             `${sessionTitle(session, t("untitledSession"))} ${session.cwd}`
               .toLowerCase()
               .includes(query)),
       );
     const workspaces = [...(snapshot?.workspaces ?? [])];
-    for (const session of sessions) {
+    for (const session of mergedSessions) {
       if (
         !session.ungrouped &&
         !workspaces.some(
@@ -652,18 +1153,32 @@ export function SessionSidebar(props: SessionSidebarProps) {
         group.sessions.length > 0 ||
         (!archived && !group.ungrouped && (!query || group.matches)),
     );
-  }, [archived, props.query, scopedArchivePage, snapshot, t]);
+  }, [archived, mergedSessions, props.query, snapshot?.workspaces, t]);
 
-  const sortChats = (sessions: SidebarSession[]) =>
-    [...sessions].sort(
-      (a, b) =>
-        (chatsSort === "manual"
-          ? (a.order ?? Number.MAX_SAFE_INTEGER) -
-            (b.order ?? Number.MAX_SAFE_INTEGER)
-          : 0) ||
-        b.modified.localeCompare(a.modified) ||
-        a.path.localeCompare(b.path),
-    );
+  const sortChats = useCallback(
+    (sessions: SidebarSession[]) =>
+      [...sessions].sort((a, b) => {
+        const aPinned = !a.archived && a.pinOrder !== undefined ? 0 : 1;
+        const bPinned = !b.archived && b.pinOrder !== undefined ? 0 : 1;
+        if (aPinned !== bPinned) return aPinned - bPinned;
+        if (aPinned === 0 && bPinned === 0) {
+          return (
+            (pinnedSort === "updated"
+              ? b.modified.localeCompare(a.modified)
+              : 0) || (a.pinOrder ?? 0) - (b.pinOrder ?? 0)
+          );
+        }
+        return (
+          (chatsSort === "manual"
+            ? (a.order ?? Number.MAX_SAFE_INTEGER) -
+              (b.order ?? Number.MAX_SAFE_INTEGER)
+            : 0) ||
+          b.modified.localeCompare(a.modified) ||
+          a.path.localeCompare(b.path)
+        );
+      }),
+    [chatsSort, pinnedSort],
+  );
   const limitSessions = (sessions: SidebarSession[], limit: number) => {
     if (sessions.length <= limit + 1) return sessions;
     const visible = sessions.slice(0, limit);
@@ -675,9 +1190,38 @@ export function SessionSidebar(props: SessionSidebarProps) {
     if (selected && !visible.includes(selected)) visible.push(selected);
     return visible;
   };
-  const projectGroups = grouped.filter((group) => !group.ungrouped);
-  const pinnedProjects = projectGroups.filter(
-    (group) => group.pinOrder !== undefined,
+  const allProjects = useMemo(() => {
+    const projects = grouped.filter((group) => !group.ungrouped);
+    return [...projects].sort((a, b) => {
+      const aPinned = a.pinOrder !== undefined ? 0 : 1;
+      const bPinned = b.pinOrder !== undefined ? 0 : 1;
+      if (aPinned !== bPinned) return aPinned - bPinned;
+      if (aPinned === 0 && bPinned === 0) {
+        return (a.pinOrder ?? 0) - (b.pinOrder ?? 0);
+      }
+      return 0;
+    });
+  }, [grouped]);
+  const ungroupedGroup = grouped.find((group) => group.ungrouped);
+  const projectGroups = useMemo(
+    () =>
+      collections
+        ? allProjects.filter((group) => group.pinOrder === undefined)
+        : allProjects,
+    [collections, allProjects],
+  );
+  const visiblePins = collections
+    ? mergedSessions.filter(
+        (session) =>
+          session.pinOrder !== undefined &&
+          !session.archived &&
+          sessionTitle(session, t("untitledSession"))
+            .toLowerCase()
+            .includes(trimmedQuery.toLowerCase()),
+      )
+    : [];
+  const pinnedProjects = allProjects.filter(
+    (group) => collections && group.pinOrder !== undefined,
   );
   const sidebarPins = [
     ...visiblePins.map((session) => ({
@@ -708,17 +1252,33 @@ export function SessionSidebar(props: SessionSidebarProps) {
     pin.kind === "session"
       ? { kind: "session", path: pin.session.path, id: pin.session.id }
       : { kind: "workspace", path: pin.project.path };
-  const ordinaryProjects = projectGroups.filter(
-    (group) => group.pinOrder === undefined,
-  );
+  const recentSessions = collections
+    ? sortChats(
+        mergedSessions.filter(
+          (session) =>
+            !session.archived &&
+            session.pinOrder === undefined &&
+            !pinnedProjects.some(
+              (project) => project.path === sessionProject(session),
+            ) &&
+            (grouping === "list" ||
+              snapshot?.preferences.projectsInRecents !== false ||
+              session.ungrouped ||
+              !projectGroups.some(
+                (project) => project.path === sessionProject(session),
+              )),
+        ),
+      )
+    : [];
+  const shownRecent = limitSessions(recentSessions, recentCount);
   const shownProjects =
     projectsExpanded ||
     props.query.trim() ||
     archived ||
-    ordinaryProjects.length <= 6
-      ? ordinaryProjects
-      : ordinaryProjects.slice(0, 5);
-  const selectedProject = ordinaryProjects.find(
+    projectGroups.length <= 6
+      ? projectGroups
+      : projectGroups.slice(0, 5);
+  const selectedProject = projectGroups.find(
     (project) =>
       selectedSummary?.path === confirmedPath &&
       project.path ===
@@ -726,147 +1286,190 @@ export function SessionSidebar(props: SessionSidebarProps) {
   );
   if (selectedProject && !shownProjects.includes(selectedProject))
     shownProjects.push(selectedProject);
-  const recentSessions = sortChats(
-    (snapshot?.sessions ?? []).filter(
-      (session) =>
-        !session.archived &&
-        session.pinOrder === undefined &&
-        !snapshot?.workspaces.some(
-          (project) =>
-            project.pinOrder !== undefined &&
-            project.path === sessionProject(session),
-        ) &&
-        (grouping === "list" ||
-          snapshot?.preferences.projectsInRecents !== false ||
-          session.ungrouped ||
-          !projectGroups.some(
-            (project) => project.path === sessionProject(session),
-          )) &&
-        (!props.query.trim() ||
-          `${sessionTitle(session, t("untitledSession"))} ${session.cwd} ${snapshot?.workspaces.find((workspace) => workspace.path === sessionProject(session))?.name ?? ""}`
-            .toLowerCase()
-            .includes(props.query.trim().toLowerCase())),
-    ),
+  const flatSessions = useMemo(
+    () => sortChats(mergedSessions),
+    [mergedSessions, sortChats],
   );
-  const shownRecent = props.query.trim()
-    ? recentSessions
-    : limitSessions(recentSessions, recentCount);
-  const needsAttention = (session: SidebarSession) =>
-    activityPriority(session, props.connected) < 3;
-  const activityCutoff = new Date();
-  activityCutoff.setHours(0, 0, 0, 0);
-  activityCutoff.setDate(activityCutoff.getDate() - 6);
-  const activitySessions = (snapshot?.sessions ?? []).filter(
-    (session) =>
-      !session.archived &&
-      (needsAttention(session) ||
-        retainedPriority.has(activitySessionKey(session)) ||
-        (["completed", "failed"].includes(
-          session.execution?.lastTurn?.outcome ?? "",
-        ) &&
-          (session.execution?.lastTurn?.finishedAt ?? 0) >=
-            activityCutoff.getTime())),
-  );
-  const priorityOrder = new Map(
-    [...retainedPriority].map((key, index) => [key, index]),
-  );
-  const prioritySessions = activitySessions
-    .filter(
-      (session) =>
-        needsAttention(session) ||
-        retainedPriority.has(activitySessionKey(session)),
-    )
-    .sort(
-      (a, b) =>
-        (priorityOrder.get(activitySessionKey(a)) ?? Infinity) -
-          (priorityOrder.get(activitySessionKey(b)) ?? Infinity) ||
-        activityPriority(a, props.connected) -
-          activityPriority(b, props.connected) ||
-        b.modified.localeCompare(a.modified),
+
+  const inlineSearchResults = useMemo(() => {
+    if (!trimmedQuery) return [];
+    const needle = trimmedQuery.toLowerCase();
+    const workspaceNames = new Map(
+      (snapshot?.workspaces ?? []).map((ws) => [ws.path, ws.name]),
     );
-  const priorityPaths = new Set(
-    prioritySessions.map((session) => session.path),
-  );
-  const settledActivity = activitySessions
-    .filter((session) => !showPriority || !priorityPaths.has(session.path))
-    .sort((a, b) => activityTime(b) - activityTime(a));
-  const shownPriority = showPriority
-    ? prioritySessions.slice(0, activityCount)
-    : [];
-  const shownActivity = settledActivity.slice(
-    0,
-    Math.max(0, activityCount - shownPriority.length),
-  );
-  const hasMoreActivity =
-    activitySessions.length > shownPriority.length + shownActivity.length;
-  useEffect(() => {
-    const tail = activityTail.current;
-    if (!activityOpen || !hasMoreActivity || !tail) return;
-    if (typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (entry?.isIntersecting) {
-          observer.disconnect();
-          setActivityCount(activityCount + 10);
-        }
-      },
-      { root: tail.closest(".sidebar-navigation") },
-    );
-    observer.observe(tail);
-    return () => observer.disconnect();
-  }, [activityOpen, hasMoreActivity, activityCount]);
-  useEffect(() => {
-    if (!activityOpen) {
-      activityCatalog.current = null;
-      setRetainedPriority((previous) =>
-        previous.size ? new Set<string>() : previous,
-      );
-      setActivityCount(10);
-      return;
+    const remoteMatchesByKey = new Map<string, string>();
+    const currentRemote =
+      remoteSearch.query === trimmedQuery &&
+      remoteSearch.archiveFilter === archiveFilter
+        ? remoteSearch.matches
+        : [];
+    for (const match of currentRemote) {
+      if (archiveFilter === "only" && match.archived === false) continue;
+      if (archiveFilter === "hide" && match.archived === true) continue;
+      const key = `${match.sessionPath}\0${match.sessionId}`;
+      if (!remoteMatchesByKey.has(key)) {
+        remoteMatchesByKey.set(key, stripMarkdownSnippet(match.snippet));
+      }
     }
-    const catalog = activityCatalog.current ?? {
-      openedAt: Date.now(),
-      sessions: new Set((snapshot?.sessions ?? []).map(activitySessionKey)),
+    const results: Array<{
+      key: string;
+      session: SidebarSession;
+      title: string;
+      workspace: string;
+      snippet?: string;
+    }> = [];
+    const seen = new Set<string>();
+    const workspaceLabelFor = (
+      session: Pick<SidebarSession, "ungrouped" | "cwd" | "workspacePath">,
+    ) => {
+      if (session.ungrouped) return t("ungrouped");
+      const proj = sessionProject(session);
+      const label = workspaceNames.get(proj);
+      return label &&
+        (snapshot?.workspaces ?? []).some(
+          (w) => w.path !== proj && w.name === label,
+        )
+        ? proj
+        : label || compactPath(proj);
     };
-    const attentionSessions = (snapshot?.sessions ?? [])
-      .filter(
-        (session) =>
-          !session.archived && activityPriority(session, props.connected) < 3,
-      )
-      .sort(
-        (a, b) =>
-          activityPriority(a, props.connected) -
-            activityPriority(b, props.connected) ||
-          b.modified.localeCompare(a.modified),
-      );
-    const newlyCreated = attentionSessions.filter(
-      (session) =>
-        !catalog.sessions.has(activitySessionKey(session)) &&
-        Date.parse(session.created) >= catalog.openedAt,
-    );
-    for (const session of snapshot?.sessions ?? [])
-      catalog.sessions.add(activitySessionKey(session));
-    activityCatalog.current = catalog;
-    setRetainedPriority((previous) => {
-      const next = new Set([
-        ...newlyCreated.map(activitySessionKey),
-        ...previous,
-        ...attentionSessions.map(activitySessionKey),
-      ]);
-      return next.size === previous.size ? previous : next;
-    });
-  }, [activityOpen, snapshot?.sessions, props.connected]);
+    for (const session of sortChats(mergedSessions)) {
+      const title = sessionTitle(session, t("untitledSession"));
+      const wsLabel = workspaceLabelFor(session);
+      const key = `${session.path}\0${session.id}`;
+      const remoteSnippet = remoteMatchesByKey.get(key);
+      const haystack =
+        `${title} ${wsLabel} ${session.cwd} ${session.firstMessage ?? ""} ${session.id}`.toLowerCase();
+      if (!haystack.includes(needle) && remoteSnippet === undefined) continue;
+      seen.add(key);
+      const fallbackSnippet =
+        session.firstMessage &&
+        session.firstMessage !== "(no messages)" &&
+        session.firstMessage !== session.name
+          ? stripMarkdownSnippet(session.firstMessage)
+          : undefined;
+      results.push({
+        key,
+        session,
+        title,
+        workspace: wsLabel,
+        snippet: remoteSnippet || fallbackSnippet,
+      });
+    }
+    const knownActiveByPath = new Map<string, SidebarSession>();
+    const knownArchivedByPath = new Map<string, SidebarSession>();
+    for (const session of snapshot?.sessions ?? []) {
+      if (session.archived) {
+        knownArchivedByPath.set(session.path, { ...session, archived: true });
+      } else {
+        knownActiveByPath.set(session.path, session);
+      }
+    }
+    for (const session of archiveCatalog ?? []) {
+      if (!knownActiveByPath.has(session.path)) {
+        knownArchivedByPath.set(session.path, { ...session, archived: true });
+      }
+    }
+    for (const session of scopedArchivePage?.sessions ?? []) {
+      if (!knownActiveByPath.has(session.path)) {
+        knownArchivedByPath.set(session.path, { ...session, archived: true });
+      }
+    }
+    for (const match of currentRemote) {
+      const key = `${match.sessionPath}\0${match.sessionId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const knownArchived = knownArchivedByPath.get(match.sessionPath);
+      const knownActive = knownActiveByPath.get(match.sessionPath);
+      // Trust authoritative hit.archived when present before falling back to
+      // local catalog lookup so archived hits beyond page 1 are kept and
+      // active sessions never leak into "仅已归档".
+      const resolvedArchived =
+        typeof match.archived === "boolean"
+          ? match.archived
+          : knownArchived
+            ? true
+            : knownActive
+              ? false
+              : undefined;
+      if (archiveFilter === "only" && resolvedArchived !== true) continue;
+      if (archiveFilter === "hide" && resolvedArchived === true) continue;
+      const synthetic: SidebarSession =
+        resolvedArchived === true
+          ? knownArchived
+            ? {
+                ...knownArchived,
+                archived: true,
+                ...(knownArchived.firstMessage
+                  ? {}
+                  : { firstMessage: match.snippet }),
+              }
+            : {
+                id: match.sessionId,
+                path: match.sessionPath,
+                cwd: match.workspace ?? "",
+                name: match.sessionName,
+                archived: true,
+                modified: match.timestamp ?? "",
+                created: "",
+                messageCount: 1,
+                firstMessage: match.snippet,
+              }
+          : resolvedArchived === false && knownActive
+            ? {
+                ...knownActive,
+                archived: false,
+              }
+            : {
+                id: match.sessionId,
+                path: match.sessionPath,
+                cwd: match.workspace ?? "",
+                name: match.sessionName,
+                ...(resolvedArchived !== undefined
+                  ? { archived: resolvedArchived }
+                  : {}),
+                modified: match.timestamp ?? "",
+                created: "",
+                messageCount: 1,
+                firstMessage: match.snippet,
+              };
+      const resolvedWorkspace =
+        synthetic.ungrouped || !(synthetic.cwd || match.workspace)
+          ? t("ungrouped")
+          : workspaceNames.get(sessionProject(synthetic)) ||
+            workspaceNames.get(match.workspace) ||
+            compactPath(sessionProject(synthetic) || match.workspace);
+      results.push({
+        key,
+        session: synthetic,
+        title:
+          (resolvedArchived === true && knownArchived) ||
+          (resolvedArchived === false && knownActive)
+            ? sessionTitle(synthetic, t("untitledSession"))
+            : match.sessionName || t("untitledSession"),
+        workspace: resolvedWorkspace,
+        snippet: stripMarkdownSnippet(match.snippet),
+      });
+    }
+    return results;
+  }, [
+    archiveCatalog,
+    archiveFilter,
+    mergedSessions,
+    remoteSearch,
+    scopedArchivePage?.sessions,
+    snapshot?.sessions,
+    snapshot?.workspaces,
+    sortChats,
+    t,
+    trimmedQuery,
+  ]);
+
   const unreadSessions = (snapshot?.sessions ?? []).filter(
     (session) => !session.archived && session.unread,
   );
   const readableUnread = unreadSessions.filter(
     (session) => session.readRevision,
   );
-  const readablePriority = showPriority
-    ? prioritySessions.filter(
-        (session) => session.unread && session.readRevision,
-      )
-    : [];
   const markAllRead = async (sessions: SidebarSession[]) => {
     if (readingAll) return;
     setReadingAll(true);
@@ -916,7 +1519,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
       setEditTarget(null);
       if (
         target.kind === "session" &&
-        archived &&
+        includeArchived &&
         currentArchiveScope.current === scope
       )
         void loadArchives(undefined, retainedCount);
@@ -946,6 +1549,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
     }
   };
   const startSession = async (workspacePath: string | null) => {
+    setActivityOpen(false);
     if (createInFlight.current) return;
     const scope = currentArchiveScope.current;
     createInFlight.current = true;
@@ -964,8 +1568,8 @@ export function SessionSidebar(props: SessionSidebarProps) {
         target.workspacePath !== workspacePath
       )
         return;
-      setArchived(false);
-      setActivityOpen(false);
+      if (archiveFilter === "only") setArchiveFilter("hide");
+      setInlineSearchOpen(false);
       props.actions.setQuery("");
     } catch {
       // Native creation owns error feedback; preserve the reader's list scope.
@@ -1004,6 +1608,14 @@ export function SessionSidebar(props: SessionSidebarProps) {
       window.removeEventListener("blur", blur);
     };
   }, [endDrag]);
+  const dropPin = (
+    dragged: WebSidebarPinTarget,
+    index: number,
+    after: boolean,
+  ) => {
+    const before = droppedItemAnchor(sidebarPins, index, after);
+    void saveSidebarPin(dragged, true, before ? pinTarget(before) : null);
+  };
   const movePin = (index: number, down: boolean) => {
     const target = sidebarPins[index];
     if (!target) return;
@@ -1033,22 +1645,6 @@ export function SessionSidebar(props: SessionSidebarProps) {
           },
         ]
       : [];
-  const chatSortItems: DropdownMenuOption[] = [
-    {
-      id: "updated",
-      label: t("pinnedRecentlyUpdated"),
-      endContent: chatsSort === "updated" ? <Check size={16} /> : undefined,
-      isDisabled: pinSaving,
-      onClick: () => void savePreferences({ chatsSort: "updated" }),
-    },
-    {
-      id: "manual",
-      label: t("pinnedManualOrder"),
-      endContent: chatsSort === "manual" ? <Check size={16} /> : undefined,
-      isDisabled: pinSaving,
-      onClick: () => void savePreferences({ chatsSort: "manual" }),
-    },
-  ];
   const pinSortItems: DropdownMenuOption[] = [
     {
       id: "updated",
@@ -1065,122 +1661,131 @@ export function SessionSidebar(props: SessionSidebarProps) {
       onClick: () => void savePreferences({ pinnedSort: "manual" }),
     },
   ];
+  const recentOptions: DropdownMenuOption[] = [
+    {
+      id: "projects-in-recents",
+      label: t("sidebarProjectsInRecents"),
+      endContent:
+        snapshot?.preferences.projectsInRecents !== false ? (
+          <Check size={16} />
+        ) : undefined,
+      isDisabled: pinSaving,
+      onClick: () =>
+        void savePreferences({
+          projectsInRecents: snapshot?.preferences.projectsInRecents === false,
+        }),
+    },
+  ];
   const organizationItems: DropdownMenuOption[] = [
     {
-      label: t("sidebarGroupBy"),
+      type: "section",
+      title: t("sidebarGroupBy"),
       items: [
         {
-          label: t("sidebarByProject"),
-          endContent: grouping === "project" ? <Check size={16} /> : undefined,
+          id: "group-workspace",
+          label: isZh ? "按工作区" : "By workspace",
+          endContent:
+            effectiveGrouping === "project" ? <Check size={16} /> : undefined,
           isDisabled: pinSaving,
-          onClick: () => void savePreferences({ sidebarGrouping: "project" }),
+          onClick: () => {
+            setWorkspaceTreeEnabled(false);
+            if (grouping !== "project") {
+              void savePreferences({ sidebarGrouping: "project" });
+            }
+          },
         },
         {
-          label: t("sidebarFlatList"),
-          endContent: grouping === "list" ? <Check size={16} /> : undefined,
+          id: "group-workspace-tree",
+          label: isZh ? "工作区树" : "Workspace tree",
+          endContent:
+            effectiveGrouping === "workspace-tree" ? (
+              <Check size={16} />
+            ) : undefined,
           isDisabled: pinSaving,
-          onClick: () => void savePreferences({ sidebarGrouping: "list" }),
+          onClick: () => {
+            setWorkspaceTreeEnabled(true);
+            if (grouping !== "project") {
+              void savePreferences({ sidebarGrouping: "project" });
+            }
+          },
+        },
+        {
+          id: "group-list",
+          label: t("sidebarFlatList"),
+          endContent:
+            effectiveGrouping === "list" ? <Check size={16} /> : undefined,
+          isDisabled: pinSaving,
+          onClick: () => {
+            setWorkspaceTreeEnabled(false);
+            if (grouping !== "list") {
+              void savePreferences({ sidebarGrouping: "list" });
+            }
+          },
         },
       ],
     },
-    { label: t("sidebarChatSort"), items: chatSortItems },
+    { type: "divider" },
+    {
+      type: "section",
+      title: t("sidebarChatSort"),
+      items: [
+        {
+          id: "sort-manual",
+          label: t("pinnedManualOrder"),
+          endContent: chatsSort === "manual" ? <Check size={16} /> : undefined,
+          isDisabled: pinSaving,
+          onClick: () => void savePreferences({ chatsSort: "manual" }),
+        },
+        {
+          id: "sort-updated",
+          label: t("pinnedRecentlyUpdated"),
+          endContent: chatsSort === "updated" ? <Check size={16} /> : undefined,
+          isDisabled: pinSaving,
+          onClick: () => void savePreferences({ chatsSort: "updated" }),
+        },
+      ],
+    },
+    { type: "divider" },
+    {
+      type: "section",
+      title: isZh ? "筛选会话" : "Filter sessions",
+      items: [
+        {
+          id: "archive-hide",
+          label: isZh ? "隐藏已归档" : "Hide archived",
+          endContent:
+            archiveFilter === "hide" ? <Check size={16} /> : undefined,
+          onClick: () => setArchiveFilter("hide"),
+        },
+        {
+          id: "archive-show",
+          label: isZh ? "显示全部" : "Show all",
+          endContent:
+            archiveFilter === "show" ? <Check size={16} /> : undefined,
+          onClick: () => setArchiveFilter("show"),
+        },
+        {
+          id: "archive-only",
+          label: isZh ? "仅显示已归档" : "Only archived",
+          endContent:
+            archiveFilter === "only" ? <Check size={16} /> : undefined,
+          onClick: () => setArchiveFilter("only"),
+        },
+      ],
+    },
   ];
-  const recentOptions: DropdownMenuOption[] = [
-    ...organizationItems,
-    ...(grouping === "project"
-      ? [
-          {
-            label: t("sidebarShow"),
-            items: [
-              {
-                label: t("sidebarProjectsInRecents"),
-                endContent:
-                  snapshot?.preferences.projectsInRecents !== false ? (
-                    <Check size={16} />
-                  ) : undefined,
-                isDisabled: pinSaving,
-                onClick: () =>
-                  void savePreferences({
-                    projectsInRecents:
-                      snapshot?.preferences.projectsInRecents === false,
-                  }),
-              },
-            ],
-          },
-        ]
-      : []),
-  ];
-  const activityActions = (
-    <div className="sidebar-section-actions is-always-visible">
-      <ActionMenu
-        label={t("sidebarActivityOptions")}
-        items={[
-          {
-            type: "section",
-            title: t("sidebarShow"),
-            items: [
-              {
-                label: t("sidebarPriority"),
-                endContent: showPriority ? <Check size={16} /> : undefined,
-                onClick: () => setShowPriority((value) => !value),
-              },
-            ],
-          },
-          { type: "divider" },
-          {
-            label: t("sidebarMarkAllRead"),
-            icon: <MailOpen />,
-            isDisabled: readingAll || !readablePriority.length,
-            onClick: () => void markAllRead(readablePriority),
-          },
-        ]}
-      />
-      {showPriority &&
-        prioritySessions.some((session) => !needsAttention(session)) && (
-          <Tooltip content={t("sidebarClearRead")}>
-            <button
-              className="icon-button"
-              type="button"
-              aria-label={t("sidebarClearRead")}
-              onClick={() =>
-                setRetainedPriority(
-                  new Set(
-                    prioritySessions
-                      .filter(needsAttention)
-                      .map(activitySessionKey),
-                  ),
-                )
-              }
-            >
-              <BrushCleaning aria-hidden="true" />
-            </button>
-          </Tooltip>
-        )}
-    </div>
-  );
   const renderSession = (
     session: SidebarSession,
-    inPinned = false,
     orderScope?: { key: string; sessions: SidebarSession[] },
+    pinIndex?: number,
   ) => {
+    const isSessionArchived = Boolean(session.archived);
     const previewKey = JSON.stringify([
       session.path,
       session.id,
-      inPinned,
       orderScope?.key,
     ]);
-    const pinIndex = sidebarPins.findIndex(
-      (pin) =>
-        pin.kind === "session" &&
-        pin.session.path === session.path &&
-        pin.session.id === session.id,
-    );
-    const target: WebSidebarPinTarget = {
-      kind: "session",
-      path: session.path,
-      id: session.id,
-    };
-    const isPinned = session.pinOrder !== undefined;
+    const isPinned = session.pinOrder !== undefined && !isSessionArchived;
     const running =
       props.connected !== false && session.execution?.status === "running";
     const waiting =
@@ -1211,6 +1816,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
         ? (session.execution?.pendingFollowUps ?? 0)
         : 0;
     const selected =
+      Boolean(confirmedPath) &&
       session.path === confirmedPath &&
       session.id === snapshot?.selectedSession?.id;
     const stateLabel =
@@ -1221,16 +1827,25 @@ export function SessionSidebar(props: SessionSidebarProps) {
         : state === "running" && session.execution?.compacting
           ? "compacting"
           : state;
-    const statusLabel = [
+    const statusText = [
       ...(stateLabel ? [t("sidebarState_" + stateLabel)] : []),
       ...(queued > 0 ? [t("pendingFollowUpsHint", { count: queued })] : []),
     ].join(" · ");
+    const timeText =
+      session.modified &&
+      (session.name || session.firstMessage || session.execution?.lastTurn)
+        ? relativeTime(t, session.modified, now)
+        : "";
     const chatIndex =
       orderScope?.sessions.findIndex(
         (item) => item.path === session.path && item.id === session.id,
       ) ?? -1;
+    const manualPin = pinIndex !== undefined && pinnedSort === "manual";
     const manualChat =
-      !archived && !inPinned && chatsSort === "manual" && Boolean(orderScope);
+      !isSessionArchived &&
+      pinIndex === undefined &&
+      chatsSort === "manual" &&
+      Boolean(orderScope);
     const moveChat = (before?: SidebarSession | null) =>
       saveSidebarChange(() =>
         props.actions.setSessionOrder(
@@ -1239,38 +1854,40 @@ export function SessionSidebar(props: SessionSidebarProps) {
           before ? { path: before.path, id: before.id } : null,
         ),
       );
-    const movementItems: DropdownMenuOption[] = inPinned
-      ? pinMoveItems(pinIndex)
-      : manualChat && orderScope
-        ? [
-            {
-              id: "move-up",
-              label: t("movePinUp"),
-              icon: <ArrowUp />,
-              isDisabled: pinSaving || chatIndex <= 0,
-              onClick: () =>
-                void moveChat(
-                  movedItemAnchor(orderScope.sessions, chatIndex, false),
-                ),
-            },
-            {
-              id: "move-down",
-              label: t("movePinDown"),
-              icon: <ArrowDown />,
-              isDisabled:
-                pinSaving || chatIndex === orderScope.sessions.length - 1,
-              onClick: () =>
-                void moveChat(
-                  movedItemAnchor(orderScope.sessions, chatIndex, true),
-                ),
-            },
-          ]
-        : [];
+    const movementItems: DropdownMenuOption[] =
+      pinIndex !== undefined
+        ? pinMoveItems(pinIndex)
+        : manualChat && orderScope
+          ? [
+              {
+                id: "move-up",
+                label: t("movePinUp"),
+                icon: <ArrowUp />,
+                isDisabled: pinSaving || chatIndex <= 0,
+                onClick: () =>
+                  void moveChat(
+                    movedItemAnchor(orderScope.sessions, chatIndex, false),
+                  ),
+              },
+              {
+                id: "move-down",
+                label: t("movePinDown"),
+                icon: <ArrowDown />,
+                isDisabled:
+                  pinSaving || chatIndex === orderScope.sessions.length - 1,
+                onClick: () =>
+                  void moveChat(
+                    movedItemAnchor(orderScope.sessions, chatIndex, true),
+                  ),
+              },
+            ]
+          : [];
     return (
       <li
         className={
           "session-row " +
           (session.unread ? "is-unread " : "") +
+          (isSessionArchived ? "is-archived " : "") +
           (dropPath === session.path
             ? dropAfter
               ? "is-pin-drop-after"
@@ -1279,6 +1896,10 @@ export function SessionSidebar(props: SessionSidebarProps) {
         }
         aria-label={sessionTitle(session, t("untitledSession"))}
         data-session-key={JSON.stringify([session.path, session.id])}
+        onPointerEnter={(event) => {
+          if (event.pointerType !== "touch")
+            measureSessionTitle(event.currentTarget);
+        }}
         data-dragging={
           (draggingSidebar &&
             ((draggedPin.current?.kind === "session" &&
@@ -1290,13 +1911,16 @@ export function SessionSidebar(props: SessionSidebarProps) {
         }
         key={session.path}
         draggable={
-          !pinSaving &&
-          !props.query.trim() &&
-          (inPinned ? pinnedSort === "manual" : manualChat)
+          !pinSaving && !props.query.trim() && (manualPin || manualChat)
         }
         onDragStart={(event) => {
           event.stopPropagation();
-          if (inPinned && pinnedSort === "manual") draggedPin.current = target;
+          if (manualPin)
+            draggedPin.current = {
+              kind: "session",
+              path: session.path,
+              id: session.id,
+            };
           else if (manualChat && orderScope)
             draggedChat.current = {
               path: session.path,
@@ -1314,7 +1938,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
         }}
         onDragOver={(event) => {
           if (
-            !(inPinned && pinnedSort === "manual" && draggedPin.current) &&
+            !(manualPin && draggedPin.current) &&
             !(manualChat && draggedChat.current?.scope === orderScope?.key)
           )
             return;
@@ -1330,15 +1954,10 @@ export function SessionSidebar(props: SessionSidebarProps) {
         onDrop={(event) => {
           const bounds = event.currentTarget.getBoundingClientRect();
           const after = dropIsAfter(event.clientY, bounds);
-          if (inPinned && pinnedSort === "manual" && draggedPin.current) {
+          if (manualPin && draggedPin.current) {
             event.preventDefault();
             event.stopPropagation();
-            const next = sidebarPins[pinIndex + 1];
-            void saveSidebarPin(
-              draggedPin.current,
-              true,
-              after ? (next ? pinTarget(next) : null) : target,
-            );
+            dropPin(draggedPin.current, pinIndex, after);
           } else if (
             manualChat &&
             orderScope &&
@@ -1375,23 +1994,13 @@ export function SessionSidebar(props: SessionSidebarProps) {
             previewedSession === previewKey ? (
               <span className="session-hover-preview">
                 <strong>{sessionTitle(session, t("untitledSession"))}</strong>
-                {session.name &&
-                  session.firstMessage &&
-                  session.firstMessage !== "(no messages)" &&
-                  session.firstMessage !== session.name && (
-                    <span>{session.firstMessage}</span>
-                  )}
-                <time dateTime={session.modified}>
-                  {new Date(session.modified).toLocaleString(
-                    i18n.resolvedLanguage,
-                    {
-                      month: "short",
-                      day: "numeric",
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    },
-                  )}
-                </time>
+                {session.cwd && <span>{compactPath(session.cwd, 3)}</span>}
+                {timeText && (
+                  <time dateTime={session.modified}>
+                    {relativeTime(t, session.modified, now, "ago")}
+                  </time>
+                )}
+                {statusText && <span>{statusText}</span>}
               </span>
             ) : null
           }
@@ -1403,11 +2012,15 @@ export function SessionSidebar(props: SessionSidebarProps) {
             aria-label={[
               sessionTitle(session, t("untitledSession")),
               session.path,
-              statusLabel,
+              statusText,
             ]
               .filter(Boolean)
               .join(" · ")}
             onClick={() => {
+              if (isSessionArchived) {
+                requestOpenSession(session);
+                return;
+              }
               if (
                 selected &&
                 session.unread &&
@@ -1419,6 +2032,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
             }}
             onDoubleClick={(event) => {
               if (
+                !isSessionArchived &&
                 selected &&
                 props.connected !== false &&
                 event.target instanceof Element &&
@@ -1431,9 +2045,22 @@ export function SessionSidebar(props: SessionSidebarProps) {
                 });
             }}
           >
+            <span className="session-leading-slot" aria-hidden="true">
+              {!isSessionArchived && state && (
+                <Tooltip content={statusText}>
+                  <span className="session-state-wrap">
+                    <StatusIcon
+                      className={"session-state session-state-" + state}
+                    />
+                  </span>
+                </Tooltip>
+              )}
+            </span>
             <span className="session-copy">
-              <span className="session-title">
-                {sessionTitle(session, t("untitledSession"))}
+              <span className="session-title-clip">
+                <span className="session-title">
+                  {sessionTitle(session, t("untitledSession"))}
+                </span>
               </span>
               {activityOpen && (
                 <span className="session-project">
@@ -1444,26 +2071,33 @@ export function SessionSidebar(props: SessionSidebarProps) {
                 </span>
               )}
             </span>
-            {statusLabel && (
-              <Tooltip content={statusLabel}>
-                <span className="session-status" aria-hidden="true">
-                  {state && (
-                    <StatusIcon
-                      className={"session-state session-state-" + state}
-                    />
-                  )}
-                  {queued > 0 && (
-                    <span className="session-queue">
-                      <ListOrdered />
-                      <span>{queued > 99 ? "99+" : queued}</span>
+            {(statusText || timeText || isPinned) && (
+              <span className="session-resting" aria-hidden="true">
+                {statusText && (
+                  <Tooltip content={statusText}>
+                    <span className="session-status">
+                      {queued > 0 && (
+                        <span className="session-queue">
+                          <ListOrdered />
+                          <span>{queued > 99 ? "99+" : queued}</span>
+                        </span>
+                      )}
                     </span>
-                  )}
-                </span>
-              </Tooltip>
+                  </Tooltip>
+                )}
+                {timeText && (
+                  <time className="session-time" dateTime={session.modified}>
+                    {timeText}
+                  </time>
+                )}
+                {isPinned && (
+                  <Pin className="session-resting-pin" aria-hidden="true" />
+                )}
+              </span>
             )}
           </button>
         </Tooltip>
-        {!archived && (
+        {!isSessionArchived && (
           <Tooltip
             content={t(isPinned ? "unpinConversation" : "pinConversation")}
           >
@@ -1486,7 +2120,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
         )}
         <ConversationMenu
           session={session}
-          archived={archived}
+          archived={isSessionArchived}
           connected={props.connected !== false}
           pinSaving={pinSaving}
           restoring={restoring.has(session.path)}
@@ -1503,7 +2137,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
           onPin={() => savePin(session, !isPinned)}
           onRead={() => saveRead(session, Boolean(session.unread))}
           onArchive={() =>
-            archived
+            isSessionArchived
               ? restore(session.path)
               : props.actions.archiveSession(session.path)
           }
@@ -1515,31 +2149,52 @@ export function SessionSidebar(props: SessionSidebarProps) {
     );
   };
 
+  type SidebarGroup = (typeof grouped)[number];
+  const workspaceTree = useMemo(
+    () => buildWorkspaceTree(projectGroups),
+    [projectGroups],
+  );
+  const renderWorkspaceTreeNode = (
+    node: WorkspaceTreeNode<SidebarGroup>,
+  ): ReactNode => renderWorkspace(node.group, node.children);
+
   const renderWorkspace = (
-    group: (typeof grouped)[number],
-    inPinned = false,
-  ) => {
+    group: SidebarGroup,
+    childNodes?: WorkspaceTreeNode<SidebarGroup>[],
+    pinIndex?: number,
+  ): ReactNode => {
     const collapsed =
       (archived ? archiveCollapsed : props.collapsed).has(group.path) &&
       !props.query.trim();
     const active = !group.ungrouped && activeWorkspace === group.path;
-    const pinIndex = sidebarPins.findIndex(
-      (pin) => pin.kind === "workspace" && pin.project.path === group.path,
-    );
-    const projectIndex = ordinaryProjects.findIndex(
+    const isPinnedWorkspace = group.pinOrder !== undefined;
+    const projectIndex = projectGroups.findIndex(
       (project) => project.path === group.path,
     );
     const canReorder =
-      !archived && !group.ungrouped && !pinSaving && !props.query.trim();
+      (pinIndex === undefined || pinnedSort === "manual") &&
+      !archived &&
+      !group.ungrouped &&
+      !pinSaving &&
+      !props.query.trim();
+    const acceptsDrop = (source: WebSidebarPinTarget) =>
+      canReorder &&
+      (pinIndex !== undefined ||
+        (source.kind === "workspace" &&
+          projectGroups.some((project) => project.path === source.path)));
     const moveProject = (down: boolean) =>
       saveSidebarChange(() =>
         props.actions.setWorkspaceOrder(
           group.path,
-          movedItemAnchor(ordinaryProjects, projectIndex, down)?.path ?? null,
+          movedItemAnchor(projectGroups, projectIndex, down)?.path ?? null,
         ),
       );
     const target: WebSidebarPinTarget = { kind: "workspace", path: group.path };
-    const sessions = sortChats(group.sessions);
+    const sessions = sortChats(
+      collections
+        ? group.sessions.filter((session) => session.pinOrder === undefined)
+        : group.sessions,
+    );
     const projectUnread = readableUnread.filter(
       (session) => !session.ungrouped && sessionProject(session) === group.path,
     );
@@ -1553,10 +2208,10 @@ export function SessionSidebar(props: SessionSidebarProps) {
         ? [
             {
               id: "pin",
-              label: t(inPinned ? "unpinWorkspace" : "pinWorkspace"),
+              label: t(isPinnedWorkspace ? "unpinWorkspace" : "pinWorkspace"),
               icon: <Pin />,
               isDisabled: pinSaving,
-              onClick: () => void saveSidebarPin(target, !inPinned),
+              onClick: () => void saveSidebarPin(target, !isPinnedWorkspace),
             },
             {
               id: "mark-read",
@@ -1565,29 +2220,27 @@ export function SessionSidebar(props: SessionSidebarProps) {
               isDisabled: readingAll || !projectUnread.length,
               onClick: () => void markAllRead(projectUnread),
             },
+            ...(pinIndex !== undefined
+              ? pinMoveItems(pinIndex)
+              : [
+                  {
+                    id: "move-up",
+                    label: t("movePinUp"),
+                    icon: <ArrowUp />,
+                    isDisabled: !canReorder || projectIndex <= 0,
+                    onClick: () => void moveProject(false),
+                  },
+                  {
+                    id: "move-down",
+                    label: t("movePinDown"),
+                    icon: <ArrowDown />,
+                    isDisabled:
+                      !canReorder || projectIndex === projectGroups.length - 1,
+                    onClick: () => void moveProject(true),
+                  },
+                ]),
           ]
         : []),
-      ...(inPinned
-        ? pinMoveItems(pinIndex)
-        : !archived
-          ? [
-              {
-                id: "move-up",
-                label: t("movePinUp"),
-                icon: <ArrowUp />,
-                isDisabled: !canReorder || projectIndex <= 0,
-                onClick: () => void moveProject(false),
-              },
-              {
-                id: "move-down",
-                label: t("movePinDown"),
-                icon: <ArrowDown />,
-                isDisabled:
-                  !canReorder || projectIndex === ordinaryProjects.length - 1,
-                onClick: () => void moveProject(true),
-              },
-            ]
-          : []),
       ...(!group.ungrouped
         ? [
             {
@@ -1645,14 +2298,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
         data-workspace-key={group.path}
         aria-label={group.name}
         onDragOver={(event) => {
-          if (
-            !canReorder ||
-            !draggedPin.current ||
-            (inPinned
-              ? pinnedSort !== "manual"
-              : draggedPin.current.kind !== "workspace")
-          )
-            return;
+          if (!draggedPin.current || !acceptsDrop(draggedPin.current)) return;
           event.preventDefault();
           event.stopPropagation();
           event.dataTransfer.dropEffect = "move";
@@ -1670,37 +2316,26 @@ export function SessionSidebar(props: SessionSidebarProps) {
             setWorkspaceDrop(null);
         }}
         onDrop={(event) => {
-          if (
-            !canReorder ||
-            !draggedPin.current ||
-            (inPinned
-              ? pinnedSort !== "manual"
-              : draggedPin.current.kind !== "workspace")
-          )
-            return;
+          if (!draggedPin.current || !acceptsDrop(draggedPin.current)) return;
           event.preventDefault();
           event.stopPropagation();
           const bounds = event.currentTarget.getBoundingClientRect();
           const after = dropIsAfter(event.clientY, bounds);
           const dragged = draggedPin.current;
-          if (dragged.kind !== "workspace" || dragged.path !== group.path) {
-            if (inPinned) {
-              const next = sidebarPins[pinIndex + 1];
-              void saveSidebarPin(
-                dragged,
-                true,
-                after ? (next ? pinTarget(next) : null) : target,
-              );
-            } else {
-              void saveSidebarChange(() =>
-                props.actions.setWorkspaceOrder(
-                  dragged.path,
-                  after
-                    ? (ordinaryProjects[projectIndex + 1]?.path ?? null)
-                    : group.path,
-                ),
-              );
-            }
+          if (pinIndex !== undefined) {
+            dropPin(dragged, pinIndex, after);
+          } else if (
+            dragged.kind === "workspace" &&
+            dragged.path !== group.path
+          ) {
+            void saveSidebarChange(() =>
+              props.actions.setWorkspaceOrder(
+                dragged.path,
+                after
+                  ? (projectGroups[projectIndex + 1]?.path ?? null)
+                  : group.path,
+              ),
+            );
           }
           endDrag();
         }}
@@ -1708,11 +2343,10 @@ export function SessionSidebar(props: SessionSidebarProps) {
         {/* biome-ignore lint/a11y/noStaticElementInteractions: Dragging is an optional pointer shortcut; the adjacent menu provides keyboard reordering. */}
         <div
           className="workspace-button"
-          draggable={canReorder && (!inPinned || pinnedSort === "manual")}
+          draggable={canReorder}
           onDragStart={(event) => {
             if (
               !canReorder ||
-              (inPinned && pinnedSort !== "manual") ||
               (event.target instanceof Element &&
                 event.target.closest(".workspace-row-actions"))
             ) {
@@ -1750,11 +2384,20 @@ export function SessionSidebar(props: SessionSidebarProps) {
             }}
           >
             <span className="workspace-toggle" aria-hidden="true">
-              {collapsed ? (
-                <Folder className="workspace-folder" />
-              ) : (
-                <FolderOpen className="workspace-folder" />
-              )}
+              <span className="workspace-folder-slot">
+                {collapsed ? (
+                  <Folder className="workspace-folder" />
+                ) : (
+                  <FolderOpen className="workspace-folder" />
+                )}
+              </span>
+              <span className="workspace-chevron-slot">
+                <ChevronRight
+                  className={
+                    "workspace-chevron" + (collapsed ? "" : " is-open")
+                  }
+                />
+              </span>
             </span>
             <span className="workspace-identity">
               <strong>{group.name}</strong>
@@ -1779,65 +2422,95 @@ export function SessionSidebar(props: SessionSidebarProps) {
             </span>
           )}
         </div>
-        {!collapsed &&
-          !sessions.length &&
-          !archived &&
-          !props.query.trim() &&
-          !loadedHistoryBounded && (
-            <p className="workspace-empty">{t("noConversations")}</p>
-          )}
-        {!collapsed && sessions.length > 0 && (
+        {!collapsed && (
           <>
-            <ul className="workspace-sessions">
-              {(expanded ? sessions : limitSessions(sessions, 5)).map(
-                (session) =>
-                  renderSession(session, false, { key: group.path, sessions }),
+            {childNodes && childNodes.length > 0 && (
+              <div className="workspace-tree-children">
+                {childNodes.map((child) => renderWorkspaceTreeNode(child))}
+              </div>
+            )}
+            {!sessions.length &&
+              !childNodes?.length &&
+              !loadedHistoryBounded &&
+              !archived &&
+              !collections && (
+                <p className="workspace-empty">{t("noConversations")}</p>
               )}
-            </ul>
-            {!archived && !props.query.trim() && sessions.length > 6 && (
-              <button
-                className="sidebar-show-more is-indented"
-                type="button"
-                aria-expanded={expandedGroups.has(group.path)}
-                onClick={() =>
-                  setExpandedGroups((previous) => {
-                    const next = new Set(previous);
-                    if (next.has(group.path)) next.delete(group.path);
-                    else next.add(group.path);
-                    return next;
-                  })
-                }
-              >
-                {t(
-                  expandedGroups.has(group.path)
-                    ? "sidebarShowLess"
-                    : "sidebarShowMore",
+            {sessions.length > 0 && (
+              <>
+                <ul className="workspace-sessions">
+                  {(expanded ? sessions : limitSessions(sessions, 5)).map(
+                    (session) =>
+                      renderSession(session, { key: group.path, sessions }),
+                  )}
+                </ul>
+                {!archived && !props.query.trim() && sessions.length > 6 && (
+                  <button
+                    className="sidebar-show-more is-indented"
+                    type="button"
+                    aria-expanded={expandedGroups.has(group.path)}
+                    onClick={() =>
+                      setExpandedGroups((previous) => {
+                        const next = new Set(previous);
+                        if (next.has(group.path)) next.delete(group.path);
+                        else next.add(group.path);
+                        return next;
+                      })
+                    }
+                  >
+                    {t(
+                      expandedGroups.has(group.path)
+                        ? "sidebarShowLess"
+                        : "sidebarShowMore",
+                    )}
+                  </button>
                 )}
-              </button>
+              </>
             )}
           </>
         )}
       </section>
     );
   };
-  const activityByDay = new Map<string, SidebarSession[]>();
-  const today = new Date();
-  const yesterday = new Date(today);
-  yesterday.setDate(today.getDate() - 1);
-  for (const session of shownActivity) {
-    const date = new Date(activityTime(session));
-    const day =
-      date.toDateString() === today.toDateString()
-        ? t("sidebarToday")
-        : date.toDateString() === yesterday.toDateString()
-          ? t("sidebarYesterday")
-          : Number.isFinite(date.getTime())
-            ? date.toLocaleDateString(undefined, {
-                weekday: "long",
-              })
-            : t("sidebarEarlier");
-    activityByDay.set(day, [...(activityByDay.get(day) ?? []), session]);
-  }
+
+  const canStartFromBrand = props.connected !== false;
+  const newSessionVisibleText = isZh ? "新会话" : t("newSession");
+  const newSessionShortcutText = isMac ? "⌘N" : "Ctrl+N";
+  const newSessionKeyShortcut = isMac ? "Meta+N" : "Control+N";
+  const sectionHeadingText =
+    effectiveGrouping === "list"
+      ? isZh
+        ? "会话"
+        : "Sessions"
+      : isZh
+        ? "工作区"
+        : "Workspaces";
+  const openInlineSearch = () => {
+    const isRailCollapsed =
+      props.sidebarCollapsed ||
+      Boolean(sidebar.current?.closest(".sidebar-collapsed"));
+    if (isRailCollapsed && !props.mobileOpen) {
+      props.actions.toggleSidebar(false);
+    }
+    setInlineSearchOpen(true);
+    props.actions.setSearchOpen(true);
+    if (searchExpanded) searchInput.current?.focus({ preventScroll: true });
+  };
+  const closeInlineSearch = () => {
+    if (searchRoot.current?.contains(document.activeElement))
+      searchButton.current?.focus({ preventScroll: true });
+    setInlineSearchOpen(false);
+    props.actions.setQuery("");
+    props.actions.setSearchOpen(false);
+  };
+  const pluginsActive = props.activeGlobalPanel === "plugins";
+  const isListEmpty = trimmedQuery
+    ? inlineSearchResults.length === 0 &&
+      !currentRemoteSearch?.loading &&
+      !currentRemoteSearch?.error
+    : effectiveGrouping === "list"
+      ? flatSessions.length === 0
+      : projectGroups.length === 0 && !ungroupedGroup;
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: Only the modal dialog handles keys; the desktop complementary landmark does not.
     // biome-ignore lint/a11y/useAriaPropsSupportedByRole: aria-modal is present only with the responsive dialog role, verified by browser accessibility tests.
@@ -1845,6 +2518,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
       ref={sidebar}
       id="session-sidebar"
       className="session-sidebar"
+      inert={props.inert}
       role={props.mobileOpen ? "dialog" : "complementary"}
       aria-modal={props.mobileOpen || undefined}
       aria-label="Session navigation"
@@ -1905,88 +2579,233 @@ export function SessionSidebar(props: SessionSidebarProps) {
         }
       }}
     >
-      <div className="sidebar-brand">
-        <span className="sidebar-brand-title">OpenPI</span>
-        <div className="sidebar-header-actions">
-          <Tooltip
-            content={t(
-              activityOpen ? "sidebarViewChats" : "sidebarViewActivity",
-            )}
+      <div className="sidebar-brand dsh-sidebar-brand">
+        {canStartFromBrand ? (
+          <button
+            type="button"
+            className="dsh-sidebar-brand-btn"
+            aria-label={`OpenPI · ${t("newSession")}`}
+            aria-keyshortcuts={newSessionKeyShortcut}
+            disabled={creating}
+            onClick={() => void startSession(props.selectedWorkspace)}
           >
-            <button
-              className="icon-button sidebar-activity-toggle"
-              type="button"
-              aria-label={t(
-                activityOpen ? "sidebarViewChats" : "sidebarViewActivity",
-              )}
-              aria-pressed={activityOpen}
-              onClick={() => {
-                setArchived(false);
-                setActivityOpen((value) => !value);
-              }}
-            >
-              <Bell aria-hidden="true" />
-              {unreadSessions.length > 0 && (
-                <span className="sidebar-unread-dot" />
-              )}
-            </button>
-          </Tooltip>
-          <Tooltip content={t("searchConversations")}>
-            <button
-              ref={searchButton}
-              className="icon-button"
-              type="button"
-              aria-label={t("searchConversations")}
-              onClick={() => setTranscriptSearchOpen(true)}
-            >
-              <Search aria-hidden="true" />
-            </button>
-          </Tooltip>
-          <Tooltip content={t("collapseSidebar")} placement="end">
-            <button
-              ref={closeButton}
-              className="collapse-button sidebar-mobile-close"
-              type="button"
-              aria-label={t("collapseSidebar")}
-              onClick={() =>
-                props.mobileOpen
-                  ? props.actions.closeMobileSidebar()
-                  : props.actions.toggleSidebar(false)
-              }
-            >
-              <PanelLeftClose />
-            </button>
-          </Tooltip>
-        </div>
+            <span className="dsh-sidebar-brand-identity" aria-hidden="true">
+              <span className="dsh-sidebar-brand-mark">
+                <OpenPiLogo compact />
+              </span>
+              <span className="sidebar-brand-title dsh-sidebar-brand-title">
+                OpenPI
+              </span>
+            </span>
+          </button>
+        ) : (
+          <span className="dsh-sidebar-brand-btn is-static">
+            <span className="dsh-sidebar-brand-identity">
+              <span className="dsh-sidebar-brand-mark" aria-hidden="true">
+                <OpenPiLogo compact />
+              </span>
+              <span className="sidebar-brand-title dsh-sidebar-brand-title">
+                OpenPI
+              </span>
+            </span>
+          </span>
+        )}
+        <Tooltip
+          content={
+            props.sidebarCollapsed ? t("expandSidebar") : t("collapseSidebar")
+          }
+          placement="end"
+        >
+          <button
+            ref={closeButton}
+            className="collapse-button dsh-sidebar-collapse"
+            type="button"
+            aria-label={
+              props.sidebarCollapsed ? t("expandSidebar") : t("collapseSidebar")
+            }
+            onClick={() =>
+              props.mobileOpen
+                ? props.actions.closeMobileSidebar()
+                : props.actions.toggleSidebar(false)
+            }
+          >
+            <span className="dsh-rail-brand-mark" aria-hidden="true">
+              <OpenPiLogo compact />
+            </span>
+            <PanelLeft
+              size={16}
+              className="dsh-collapse-icon is-expanded-icon"
+              aria-hidden="true"
+            />
+            <PanelLeftOpen
+              size={18}
+              className="dsh-collapse-icon is-rail-icon"
+              aria-hidden="true"
+            />
+          </button>
+        </Tooltip>
       </div>
 
       <Tooltip content={t("newSession")} placement="end">
         <button
-          className="new-session-button"
+          className="new-session-button dsh-new-session-btn"
           type="button"
           aria-label={t("newSession")}
+          aria-keyshortcuts={newSessionKeyShortcut}
           disabled={creating}
           aria-busy={creating || undefined}
           onClick={() => void startSession(props.selectedWorkspace)}
         >
-          {creating ? (
-            <LoaderCircle className="new-session-spinner" />
-          ) : (
-            <Plus />
-          )}
-          <span>{t("newSession")}</span>
+          <span className="dsh-new-session-mask">
+            <span className="dsh-new-session-content">
+              {creating ? (
+                <LoaderCircle
+                  size={14}
+                  className="new-session-spinner"
+                  aria-hidden="true"
+                />
+              ) : (
+                <MessageCirclePlus size={14} aria-hidden="true" />
+              )}
+              <span className="dsh-new-session-label">
+                {newSessionVisibleText}
+              </span>
+            </span>
+          </span>
+          <span className="dsh-new-session-shortcut" aria-hidden="true">
+            {newSessionShortcutText}
+          </span>
         </button>
       </Tooltip>
+
+      <nav className="dsh-panel-list" aria-label={t("sidebarOptions")}>
+        <button
+          type="button"
+          className={"dsh-panel-item" + (pluginsActive ? " is-active" : "")}
+          aria-label={t("pluginsSettings")}
+          aria-current={pluginsActive ? "page" : undefined}
+          disabled={props.settingsDisabled}
+          onClick={() => {
+            if (props.onOpenPlugins) props.onOpenPlugins();
+            else if (props.onOpenSettingsSection)
+              props.onOpenSettingsSection("plugins");
+            else props.onOpenSettings();
+          }}
+        >
+          <Puzzle
+            size={16}
+            className="dsh-panel-item-icon"
+            aria-hidden="true"
+          />
+          <span className="dsh-panel-item-label">{t("pluginsSettings")}</span>
+        </button>
+        <button
+          type="button"
+          className="dsh-panel-item sidebar-activity-toggle"
+          aria-label={t(
+            activityOpen ? "sidebarViewChats" : "sidebarViewActivity",
+          )}
+          aria-pressed={activityOpen}
+          onClick={() => {
+            setActivityOpen(!activityOpen);
+            setArchiveFilter("hide");
+            setInlineSearchOpen(false);
+            props.actions.setSearchOpen(false);
+            props.actions.setQuery("");
+          }}
+        >
+          <Clock3 className="dsh-panel-item-icon" aria-hidden="true" />
+          <span className="dsh-panel-item-label">{t("sidebarActivity")}</span>
+          {unreadSessions.length > 0 && <span className="sidebar-unread-dot" />}
+        </button>
+        <DropdownMenu
+          className="sidebar-action-menu"
+          button={{
+            className: "dsh-panel-item dsh-panel-more",
+            label: isZh ? "更多" : "More",
+            "aria-label": isZh ? "更多" : "More",
+            variant: "ghost",
+            children: (
+              <span className="dsh-panel-more-row">
+                <LayoutGrid
+                  className="dsh-panel-item-icon"
+                  aria-hidden="true"
+                />
+                <span className="dsh-panel-item-label">
+                  {isZh ? "更多" : "More"}
+                </span>
+              </span>
+            ),
+          }}
+          items={[
+            ...(props.onOpenSettingsSection
+              ? [
+                  {
+                    id: "skills",
+                    label: t("skillsSettings"),
+                    icon: <BookOpen />,
+                    isDisabled: props.settingsDisabled,
+                    onClick: () => props.onOpenSettingsSection?.("skills"),
+                  },
+                  {
+                    id: "subagents",
+                    label: t("subagentsSettings"),
+                    icon: <Bot />,
+                    isDisabled: props.settingsDisabled,
+                    onClick: () => props.onOpenSettingsSection?.("subagents"),
+                  },
+                ]
+              : []),
+            {
+              id: "search",
+              label: t("transcriptSearch"),
+              icon: <Search />,
+              onClick: () => setTranscriptSearchOpen(true),
+            },
+            {
+              id: "collections",
+              label: isZh ? "置顶和最近会话" : "Pinned and recent",
+              icon: <Pin />,
+              endContent: collections ? <Check size={16} /> : undefined,
+              onClick: () => {
+                if (!collections) {
+                  setArchiveFilter("hide");
+                  setActivityOpen(false);
+                  closeInlineSearch();
+                }
+                setShowCollections(!collections);
+              },
+            },
+          ]}
+          menuWidth={220}
+          hasChevron={false}
+        />
+      </nav>
 
       <TranscriptSearchDialog
         open={transcriptSearchOpen}
         initialQuery={props.query}
-        initialIncludeArchived={archived}
-        sessions={snapshot?.sessions ?? []}
+        archiveFilter={remoteArchiveFilter}
+        sessions={dialogSessions}
         workspaces={snapshot?.workspaces ?? []}
         onClose={() => setTranscriptSearchOpen(false)}
-        onOpenMessage={props.actions.navigateToMessage}
-        onOpenSession={(path) => props.actions.selectSession(path)}
+        onOpenMessage={async (anchor, signal) => {
+          const opened = await props.actions.navigateToMessage(anchor, signal);
+          if (opened && archiveFilter === "only") setArchiveFilter("hide");
+          return opened;
+        }}
+        onOpenSession={async (path, signal) => {
+          const opened = await props.actions.selectSession(path);
+          if (
+            !signal?.aborted &&
+            opened !== false &&
+            archiveFilter === "only"
+          ) {
+            setArchiveFilter("hide");
+          }
+          return opened;
+        }}
+        onRestoreArchivedSession={restore}
         onCreateSession={() => void startSession(props.selectedWorkspace)}
       />
       <div className="sidebar-navigation">
@@ -2009,263 +2828,123 @@ export function SessionSidebar(props: SessionSidebarProps) {
           </p>
         )}
         {activityOpen ? (
-          <section
-            className="sidebar-activity"
-            aria-label={t("sidebarActivity")}
-          >
-            {showPriority && (
-              <section aria-label={t("sidebarPriority")}>
-                <div className="sidebar-section-heading">
-                  <h2 className="sidebar-section-label">
-                    {t("sidebarPriority")}
-                  </h2>
-                  {activityActions}
-                </div>
-                <ul className="sidebar-activity-sessions">
-                  {shownPriority.map((session) => renderSession(session))}
-                </ul>
-                {!shownPriority.length && (
-                  <p className="sidebar-activity-empty">
-                    {t("sidebarActivityEmpty")}
-                  </p>
-                )}
-              </section>
-            )}
-            {[...activityByDay].map(([day, sessions], index) => (
-              <section key={day} aria-label={day}>
-                <div className="sidebar-section-heading">
-                  <h2 className="sidebar-section-label">{day}</h2>
-                  {!showPriority && index === 0 && activityActions}
-                </div>
-                <ul className="sidebar-activity-sessions">
-                  {sessions.map((session) => renderSession(session))}
-                </ul>
-              </section>
-            ))}
-            {!showPriority && !activityByDay.size && (
-              <section aria-label={t("sidebarToday")}>
-                <div className="sidebar-section-heading">
-                  <h2 className="sidebar-section-label">{t("sidebarToday")}</h2>
-                  {activityActions}
-                </div>
-                <p className="sidebar-activity-empty">
-                  {t("sidebarActivityEmpty")}
-                </p>
-              </section>
-            )}
-            {hasMoreActivity && (
-              <div
-                ref={activityTail}
-                className="sidebar-activity-tail"
-                role="status"
-                aria-label={t("loading")}
-              >
-                <LoaderCircle aria-hidden="true" />
-              </div>
-            )}
-          </section>
+          <SidebarActivity
+            sessions={snapshot?.sessions ?? []}
+            connected={props.connected}
+            readingAll={readingAll}
+            markAllRead={markAllRead}
+            renderSession={renderSession}
+          />
         ) : (
           <>
-            {!archived &&
-              (sidebarPins.length > 0 ||
-                (draggingSidebar &&
-                  draggedPin.current &&
-                  pinnedSort === "manual")) && (
-                <section
+            <div
+              className={
+                "workspace-heading sidebar-section-heading" +
+                (searchExpanded ? " is-searching" : "")
+              }
+            >
+              <span
+                className={
+                  "workspace-heading-label" +
+                  (searchExpanded ? " is-hidden" : "")
+                }
+              >
+                {sectionHeadingText}
+              </span>
+              <div
+                ref={searchRoot}
+                className={
+                  "dsh-workspace-search-slot" +
+                  (searchExpanded ? " is-expanded" : "")
+                }
+              >
+                <div
                   className={
-                    "pinned-section " +
-                    (workspaceDrop === "pinned-tail" ? "is-pin-drop-after" : "")
+                    "dsh-workspace-search" +
+                    (searchExpanded ? " is-expanded" : "")
                   }
-                  aria-label={t("pinnedConversations")}
-                  onDragOver={(event) => {
-                    if (
-                      pinSaving ||
-                      pinnedSort !== "manual" ||
-                      !draggedPin.current ||
-                      props.query.trim()
-                    )
-                      return;
-                    event.preventDefault();
-                    event.dataTransfer.dropEffect = "move";
-                    setWorkspaceDrop("pinned-tail");
-                    setDropPath(null);
-                  }}
-                  onDragLeave={(event) => {
-                    if (
-                      !(event.relatedTarget instanceof Node) ||
-                      !event.currentTarget.contains(event.relatedTarget)
-                    )
-                      setWorkspaceDrop(null);
-                  }}
-                  onDrop={(event) => {
-                    if (
-                      pinSaving ||
-                      pinnedSort !== "manual" ||
-                      !draggedPin.current ||
-                      props.query.trim()
-                    )
-                      return;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    void saveSidebarPin(draggedPin.current, true, null);
-                    endDrag();
-                  }}
                 >
-                  <div className="sidebar-section-heading">
+                  <Tooltip content={t("searchConversations")} placement="below">
                     <button
+                      ref={searchButton}
                       type="button"
-                      className="workspace-heading-label"
-                      aria-expanded={
-                        !pinsCollapsed || Boolean(props.query.trim())
-                      }
-                      onClick={() => setPinsCollapsed((value) => !value)}
+                      className="dsh-workspace-search-btn"
+                      aria-label={t("searchConversations")}
+                      aria-expanded={searchExpanded}
+                      onClick={openInlineSearch}
                     >
-                      {t("pinnedConversations")}
-                      <ChevronDown
-                        className={
-                          pinsCollapsed && !props.query.trim()
-                            ? "is-collapsed"
-                            : ""
-                        }
+                      <Search
+                        size={searchExpanded ? 12 : 14}
                         aria-hidden="true"
                       />
                     </button>
-                    <div className="sidebar-section-actions">
-                      <ActionMenu
-                        label={t("pinnedOptions")}
-                        items={pinSortItems}
-                        alignment="end"
-                      />
-                    </div>
-                  </div>
-                  {draggingSidebar &&
-                    pinnedSort === "manual" &&
-                    (sidebarPins.length === 0 || pinsCollapsed) && (
-                      <p className="sidebar-drop-hint">{t("sidebarDropPin")}</p>
-                    )}
-                  {(!pinsCollapsed || Boolean(props.query.trim())) && (
-                    <ul className="pinned-sessions">
-                      {sidebarPins.map((pin) =>
-                        pin.kind === "session" ? (
-                          renderSession(pin.session, true)
-                        ) : (
-                          <li
-                            key={pin.project.path}
-                            className="pinned-workspace"
-                          >
-                            {renderWorkspace(pin.project, true)}
-                          </li>
-                        ),
-                      )}
-                    </ul>
-                  )}
-                </section>
-              )}
-            {(archived || grouping === "project" || props.searchOpen) && (
-              <div
-                className={
-                  "workspace-heading sidebar-section-heading " +
-                  (props.searchOpen ? "is-searching" : "")
-                }
-              >
-                <button
-                  type="button"
-                  className="workspace-heading-label"
-                  aria-label={
-                    archived ? t("currentConversations") : t("sidebarProjects")
-                  }
-                  aria-expanded={
-                    archived
-                      ? undefined
-                      : !projectsCollapsed || Boolean(props.query.trim())
-                  }
-                  onClick={() =>
-                    archived
-                      ? setArchived(false)
-                      : setProjectsCollapsed((value) => !value)
-                  }
-                >
-                  {archived && <ArrowLeft aria-hidden="true" />}
-                  {t(archived ? "archivedConversations" : "sidebarProjects")}
-                  {!archived && (
-                    <ChevronDown
-                      className={
-                        projectsCollapsed && !props.query.trim()
-                          ? "is-collapsed"
-                          : ""
-                      }
-                      aria-hidden="true"
-                    />
-                  )}
-                </button>
-                <div className="session-search">
-                  <Search />
+                  </Tooltip>
                   <input
                     ref={searchInput}
                     type="search"
+                    className="dsh-workspace-search-input"
                     value={props.query}
-                    placeholder={t("searchPlaceholder")}
-                    maxLength={
-                      archived ? WEB_MAX_ARCHIVED_SESSION_QUERY : undefined
-                    }
+                    placeholder={isZh ? "搜索会话名称" : t("searchPlaceholder")}
+                    maxLength={maxQueryLength}
                     aria-label={t("searchConversations")}
+                    inert={!searchExpanded}
+                    tabIndex={searchExpanded ? 0 : -1}
                     onChange={(event) =>
-                      props.actions.setQuery(event.target.value)
+                      props.actions.setQuery(
+                        event.target.value.slice(0, maxQueryLength),
+                      )
                     }
+                    onKeyDown={(event) => {
+                      if (
+                        event.key === "Escape" &&
+                        !event.nativeEvent.isComposing
+                      ) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        closeInlineSearch();
+                      }
+                    }}
                   />
-                  <button
-                    type="button"
-                    aria-label={t("closeSearch")}
-                    onClick={() => props.actions.setSearchOpen(false)}
-                  >
-                    <X />
-                  </button>
-                </div>
-                <div className="workspace-actions sidebar-section-actions">
-                  {!archived && (
-                    <ActionMenu
-                      label={t("sidebarProjectOptions")}
-                      items={organizationItems}
-                    />
-                  )}
-                  {archived && (
-                    <Tooltip content={t("sidebarFilterList")}>
-                      <button
-                        className="icon-button"
-                        type="button"
-                        aria-label={t("sidebarFilterList")}
-                        onClick={() => props.actions.setSearchOpen(true)}
-                      >
-                        <Search />
-                      </button>
-                    </Tooltip>
-                  )}
-                  {!archived && (
-                    <Tooltip content={t("addWorkspace")}>
-                      <button
-                        className="icon-button"
-                        type="button"
-                        aria-label={t("addWorkspace")}
-                        onClick={() => void props.actions.chooseWorkspace()}
-                      >
-                        <Plus />
-                      </button>
-                    </Tooltip>
+                  {searchExpanded && (
+                    <button
+                      type="button"
+                      className="dsh-workspace-search-clear"
+                      aria-label={t("closeSearch")}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        closeInlineSearch();
+                      }}
+                    >
+                      <X size={14} aria-hidden="true" />
+                    </button>
                   )}
                 </div>
               </div>
-            )}
-            {props.searchOpen && (
-              <button
-                type="button"
-                className="sidebar-content-search"
-                onClick={() => setTranscriptSearchOpen(true)}
+              <div
+                inert={searchExpanded}
+                className={
+                  "workspace-actions sidebar-section-actions is-always-visible" +
+                  (searchExpanded ? " is-hidden" : "")
+                }
               >
-                <Search aria-hidden="true" />
-                {t("transcriptSearch")}
-              </button>
-            )}
-            {archived && (
+                <ActionMenu
+                  label={t("sidebarProjectOptions")}
+                  items={organizationItems}
+                  icon={<SlidersHorizontal />}
+                />
+                <Tooltip content={t("addWorkspace")}>
+                  <button
+                    className="icon-button"
+                    type="button"
+                    aria-label={t("addWorkspace")}
+                    onClick={() => void props.actions.chooseWorkspace()}
+                  >
+                    <FolderPlus />
+                  </button>
+                </Tooltip>
+              </div>
+            </div>
+            {includeArchived && (
               <div className="sidebar-archive-actions">
                 <Tooltip content={t("refreshArchives")} placement="end">
                   <button
@@ -2283,7 +2962,14 @@ export function SessionSidebar(props: SessionSidebarProps) {
                 )}
               </div>
             )}
-            {archived && scopedArchiveError && (
+            {queryTruncated && (
+              <p className="sidebar-scope-note" role="status">
+                {isZh
+                  ? `搜索关键字已截断至前 ${maxQueryLength} 个字符。`
+                  : `Search query capped at ${maxQueryLength} characters.`}
+              </p>
+            )}
+            {includeArchived && scopedArchiveError && (
               <div className="sidebar-scope-note" role="alert">
                 <p>
                   {t(
@@ -2312,7 +2998,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
                 </button>
               </div>
             )}
-            {archived &&
+            {includeArchived &&
               Boolean(scopedArchivePage?.truncation.recordsUnscanned) && (
                 <p className="sidebar-scope-note">
                   {t("archiveScanBounded", {
@@ -2328,38 +3014,36 @@ export function SessionSidebar(props: SessionSidebarProps) {
                 })}
               </p>
             )}
-            {archived && restoreError && (
+            {includeArchived && restoreError && (
               <p className="sidebar-scope-note" role="alert">
                 {t("restoreFailed")}
               </p>
             )}
             <div className="workspace-tree">
-              {(archived
-                ? grouped
-                : grouping === "project" &&
-                    (!projectsCollapsed || props.query.trim())
-                  ? shownProjects
-                  : []
-              ).map((group) => renderWorkspace(group))}
               {!archived &&
-                grouping === "project" &&
-                draggingSidebar &&
-                draggedPin.current?.kind === "workspace" &&
-                !props.query.trim() && (
+                (sidebarPins.length > 0 ||
+                  (draggingSidebar &&
+                    draggedPin.current &&
+                    pinnedSort === "manual")) && (
                   <section
                     className={
-                      "sidebar-project-tail " +
-                      (workspaceDrop === "project-tail"
-                        ? "is-pin-drop-target"
+                      "pinned-section " +
+                      (workspaceDrop === "pinned-tail"
+                        ? "is-pin-drop-after"
                         : "")
                     }
-                    aria-label={t("sidebarDropProjectLast")}
+                    aria-label={t("pinnedConversations")}
                     onDragOver={(event) => {
-                      if (pinSaving || draggedPin.current?.kind !== "workspace")
+                      if (
+                        pinSaving ||
+                        pinnedSort !== "manual" ||
+                        !draggedPin.current ||
+                        props.query.trim()
+                      )
                         return;
                       event.preventDefault();
                       event.dataTransfer.dropEffect = "move";
-                      setWorkspaceDrop("project-tail");
+                      setWorkspaceDrop("pinned-tail");
                       setDropPath(null);
                     }}
                     onDragLeave={(event) => {
@@ -2370,36 +3054,337 @@ export function SessionSidebar(props: SessionSidebarProps) {
                         setWorkspaceDrop(null);
                     }}
                     onDrop={(event) => {
-                      if (pinSaving || draggedPin.current?.kind !== "workspace")
+                      if (
+                        pinSaving ||
+                        pinnedSort !== "manual" ||
+                        !draggedPin.current ||
+                        props.query.trim()
+                      )
                         return;
                       event.preventDefault();
-                      const target = draggedPin.current;
-                      void saveSidebarChange(() =>
-                        props.actions.setWorkspaceOrder(target.path, null),
-                      );
+                      event.stopPropagation();
+                      void saveSidebarPin(draggedPin.current, true, null);
                       endDrag();
                     }}
                   >
-                    {t("sidebarDropProjectLast")}
+                    <div className="sidebar-section-heading">
+                      <button
+                        type="button"
+                        className="workspace-heading-label"
+                        aria-expanded={
+                          !pinsCollapsed || Boolean(props.query.trim())
+                        }
+                        onClick={() => setPinsCollapsed((value) => !value)}
+                      >
+                        {t("pinnedConversations")}
+                        <ChevronDown
+                          className={
+                            pinsCollapsed && !props.query.trim()
+                              ? "is-collapsed"
+                              : ""
+                          }
+                          aria-hidden="true"
+                        />
+                      </button>
+                      <div className="sidebar-section-actions">
+                        <ActionMenu
+                          label={t("pinnedOptions")}
+                          items={pinSortItems}
+                          alignment="end"
+                        />
+                      </div>
+                    </div>
+                    {draggingSidebar &&
+                      pinnedSort === "manual" &&
+                      (sidebarPins.length === 0 || pinsCollapsed) && (
+                        <p className="sidebar-drop-hint">
+                          {t("sidebarDropPin")}
+                        </p>
+                      )}
+                    {(!pinsCollapsed || Boolean(props.query.trim())) && (
+                      <ul className="pinned-sessions">
+                        {sidebarPins.map((pin, index) =>
+                          pin.kind === "session" ? (
+                            renderSession(pin.session, undefined, index)
+                          ) : (
+                            <li
+                              key={pin.project.path}
+                              className="pinned-workspace"
+                            >
+                              {renderWorkspace(pin.project, undefined, index)}
+                            </li>
+                          ),
+                        )}
+                      </ul>
+                    )}
                   </section>
                 )}
-              {!archived &&
-                grouping === "project" &&
-                !projectsCollapsed &&
-                !props.query.trim() &&
-                ordinaryProjects.length > 6 && (
-                  <button
-                    className="sidebar-show-more"
-                    type="button"
-                    aria-expanded={projectsExpanded}
-                    onClick={() => setProjectsExpanded((value) => !value)}
-                  >
-                    {t(
-                      projectsExpanded ? "sidebarShowLess" : "sidebarShowMore",
+              {trimmedQuery ? (
+                <div
+                  className="dsh-search-results"
+                  role="listbox"
+                  aria-label={t("searchConversations")}
+                >
+                  {inlineSearchResults.map((item) => {
+                    const isSessionArchived = Boolean(item.session.archived);
+                    const selected =
+                      Boolean(confirmedPath) &&
+                      item.session.path === confirmedPath &&
+                      item.session.id === snapshot?.selectedSession?.id;
+                    const running =
+                      props.connected !== false &&
+                      item.session.execution?.status === "running";
+                    const waiting =
+                      props.connected !== false &&
+                      item.session.execution?.waitingForInput;
+                    return (
+                      <div
+                        key={item.key}
+                        className={
+                          "dsh-search-result-row" +
+                          (selected ? " is-selected" : "") +
+                          (isSessionArchived ? " is-archived" : "")
+                        }
+                        role="option"
+                        aria-selected={selected}
+                        tabIndex={0}
+                        onClick={() =>
+                          void selectFromInlineSearch(item.session)
+                        }
+                        onKeyDown={(event) => {
+                          if (event.target !== event.currentTarget) return;
+                          if (event.key !== "Enter" && event.key !== " ")
+                            return;
+                          event.preventDefault();
+                          void selectFromInlineSearch(item.session);
+                        }}
+                      >
+                        <span className="dsh-search-result-heading">
+                          <span
+                            className="session-leading-slot"
+                            aria-hidden="true"
+                          >
+                            {!isSessionArchived &&
+                              (running ? (
+                                <LoaderCircle className="session-state session-state-running" />
+                              ) : waiting ? (
+                                <CircleAlert className="session-state session-state-attention" />
+                              ) : item.session.unread ? (
+                                <Circle className="session-state session-state-unread" />
+                              ) : null)}
+                          </span>
+                          <span className="session-title dsh-search-result-title">
+                            {item.title}
+                          </span>
+                          {!isSessionArchived &&
+                            !item.session.ungrouped &&
+                            snapshot?.workspaces.some(
+                              (w) => w.path === sessionProject(item.session),
+                            ) && (
+                              <button
+                                type="button"
+                                className="dsh-search-unarchive-btn dsh-search-create"
+                                aria-label={
+                                  t("newSession") + " " + item.workspace
+                                }
+                                aria-busy={creating || undefined}
+                                disabled={creating}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  void startSession(
+                                    sessionProject(item.session),
+                                  );
+                                }}
+                              >
+                                <SquarePen size={14} aria-hidden="true" />
+                              </button>
+                            )}
+                          {isSessionArchived && (
+                            <Tooltip content={t("restoreConversation")}>
+                              <button
+                                type="button"
+                                className="dsh-search-unarchive-btn"
+                                aria-label={t("restoreConversation")}
+                                disabled={restoring.has(item.session.path)}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  void restore(item.session.path);
+                                }}
+                              >
+                                <ArchiveRestore size={14} aria-hidden="true" />
+                              </button>
+                            </Tooltip>
+                          )}
+                        </span>
+                        <span className="dsh-search-result-meta">
+                          <span className="dsh-search-result-workspace">
+                            {item.workspace}
+                          </span>
+                          {item.snippet && (
+                            <span className="dsh-search-result-snippet">
+                              {item.snippet}
+                            </span>
+                          )}
+                        </span>
+                      </div>
+                    );
+                  })}
+                  {currentRemoteSearch?.loading && (
+                    <div
+                      className="dsh-search-pending"
+                      role="status"
+                      aria-label={t("transcriptSearching")}
+                    >
+                      <LoaderCircle
+                        size={14}
+                        className="new-session-spinner"
+                        aria-hidden="true"
+                      />
+                      <span>{t("transcriptSearching")}</span>
+                    </div>
+                  )}
+                  {currentRemoteSearch?.error && (
+                    <div
+                      className="dsh-search-feedback dsh-search-error"
+                      role="alert"
+                    >
+                      <span>{t("transcriptSearchFailed")}</span>
+                      <button
+                        type="button"
+                        className="dsh-search-retry-btn"
+                        onClick={() =>
+                          setRemoteSearchRetry((value) => value + 1)
+                        }
+                      >
+                        {t("transcriptSearchRetry")}
+                      </button>
+                    </div>
+                  )}
+                  {currentRemoteSearch &&
+                    (currentRemoteSearch.partial ||
+                      currentRemoteSearch.limitReached) && (
+                      <p
+                        className="dsh-search-feedback dsh-search-partial"
+                        role="status"
+                      >
+                        {currentRemoteSearch.partial && (
+                          <span>{t("transcriptSearchPartial")}</span>
+                        )}
+                        {currentRemoteSearch.limitReached && (
+                          <span>
+                            {currentRemoteSearch.partial ? " " : ""}
+                            {isZh
+                              ? "匹配结果已达上限，请缩小搜索范围。"
+                              : "Result limit reached. Narrow your search to see more."}
+                          </span>
+                        )}
+                      </p>
                     )}
+                  <button
+                    type="button"
+                    className="sidebar-content-search"
+                    onClick={() => setTranscriptSearchOpen(true)}
+                  >
+                    <Search aria-hidden="true" />
+                    <span>{t("transcriptSearch")}</span>
+                    <span
+                      className="dsh-search-shortcut-kbd"
+                      aria-hidden="true"
+                    >
+                      {isMac ? "⌘K" : "Ctrl+K"}
+                    </span>
                   </button>
-                )}
-              {!archived && (
+                </div>
+              ) : collections &&
+                effectiveGrouping === "list" ? null : effectiveGrouping ===
+                "list" ? (
+                <ul className="recent-sessions">
+                  {flatSessions.map((session) =>
+                    renderSession(session, {
+                      key: "flat",
+                      sessions: flatSessions,
+                    }),
+                  )}
+                </ul>
+              ) : effectiveGrouping === "workspace-tree" ? (
+                <>
+                  {workspaceTree.map((node) => renderWorkspaceTreeNode(node))}
+                  {!collections &&
+                    ungroupedGroup &&
+                    renderWorkspace(ungroupedGroup)}
+                </>
+              ) : (
+                <>
+                  {(archived ? grouped : shownProjects).map((group) =>
+                    renderWorkspace(group),
+                  )}
+                  {!archived &&
+                    draggingSidebar &&
+                    draggedPin.current?.kind === "workspace" && (
+                      <section
+                        className={
+                          "sidebar-project-tail " +
+                          (workspaceDrop === "project-tail"
+                            ? "is-pin-drop-target"
+                            : "")
+                        }
+                        aria-label={t("sidebarDropProjectLast")}
+                        onDragOver={(event) => {
+                          if (
+                            pinSaving ||
+                            draggedPin.current?.kind !== "workspace"
+                          )
+                            return;
+                          event.preventDefault();
+                          event.dataTransfer.dropEffect = "move";
+                          setWorkspaceDrop("project-tail");
+                          setDropPath(null);
+                        }}
+                        onDragLeave={(event) => {
+                          if (
+                            !(event.relatedTarget instanceof Node) ||
+                            !event.currentTarget.contains(event.relatedTarget)
+                          )
+                            setWorkspaceDrop(null);
+                        }}
+                        onDrop={(event) => {
+                          if (
+                            pinSaving ||
+                            draggedPin.current?.kind !== "workspace"
+                          )
+                            return;
+                          event.preventDefault();
+                          const target = draggedPin.current;
+                          void saveSidebarChange(() =>
+                            props.actions.setWorkspaceOrder(target.path, null),
+                          );
+                          endDrag();
+                        }}
+                      >
+                        {t("sidebarDropProjectLast")}
+                      </section>
+                    )}
+                  {!archived && projectGroups.length > 6 && (
+                    <button
+                      className="sidebar-show-more"
+                      type="button"
+                      aria-expanded={projectsExpanded}
+                      onClick={() => setProjectsExpanded((value) => !value)}
+                    >
+                      {t(
+                        projectsExpanded
+                          ? "sidebarShowLess"
+                          : "sidebarShowMore",
+                      )}
+                    </button>
+                  )}
+                  {!collections &&
+                    !archived &&
+                    ungroupedGroup &&
+                    renderWorkspace(ungroupedGroup)}
+                </>
+              )}
+              {collections && !trimmedQuery && (
                 <section
                   className="sidebar-recents"
                   aria-label={t("sidebarRecent")}
@@ -2433,7 +3418,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
                   {(!recentsCollapsed || Boolean(props.query.trim())) && (
                     <ul className="recent-sessions">
                       {shownRecent.map((session) =>
-                        renderSession(session, false, {
+                        renderSession(session, {
                           key: "recent",
                           sessions: recentSessions,
                         }),
@@ -2452,36 +3437,48 @@ export function SessionSidebar(props: SessionSidebarProps) {
                     )}
                 </section>
               )}
-              {(archived
-                ? !grouped.length
-                : !sidebarPins.length &&
-                  !recentSessions.length &&
-                  (grouping === "list" || !ordinaryProjects.length)) && (
+              {isListEmpty && !sidebarPins.length && (
                 <div
-                  className="empty"
+                  className="dsh-empty-state"
                   hidden={
                     archived && (archiveLoading || Boolean(scopedArchiveError))
                   }
                 >
-                  {props.query.trim()
-                    ? t(
-                        archived &&
-                          scopedArchivePage?.truncation.recordsUnscanned
-                          ? "noMatchingScannedArchives"
-                          : !archived && loadedHistoryBounded
-                            ? "noMatchingLoaded"
-                            : "noMatching",
-                      )
-                    : t(
-                        archived
-                          ? scopedArchivePage?.truncation.recordsUnscanned
-                            ? "noScannedArchives"
-                            : "noArchivedSessions"
-                          : "noSessions",
-                      )}
+                  {archived ? (
+                    <Archive size={24} aria-hidden="true" />
+                  ) : (
+                    <Folder size={24} aria-hidden="true" />
+                  )}
+                  <span>
+                    {trimmedQuery
+                      ? t(
+                          archived &&
+                            scopedArchivePage?.truncation.recordsUnscanned
+                            ? "noMatchingScannedArchives"
+                            : !archived && loadedHistoryBounded
+                              ? "noMatchingLoaded"
+                              : "noMatching",
+                        )
+                      : t(
+                          archived
+                            ? scopedArchivePage?.truncation.recordsUnscanned
+                              ? "noScannedArchives"
+                              : "noArchivedSessions"
+                            : "noSessions",
+                        )}
+                  </span>
+                  {archived && !trimmedQuery && (
+                    <button
+                      type="button"
+                      className="dsh-empty-action"
+                      onClick={() => setArchiveFilter("hide")}
+                    >
+                      {isZh ? "查看其他会话" : "View other sessions"}
+                    </button>
+                  )}
                 </div>
               )}
-              {archived &&
+              {includeArchived &&
                 scopedArchivePage?.nextCursor &&
                 scopedArchiveError?.kind !== "stale" && (
                   <button
@@ -2499,20 +3496,50 @@ export function SessionSidebar(props: SessionSidebarProps) {
           </>
         )}
       </div>
-      <div className="sidebar-footer">
-        <Tooltip content={t("settings")} placement="above">
-          <button
-            className="sidebar-settings-button"
-            type="button"
-            aria-label={t("settings")}
-            data-provider-settings-trigger
-            disabled={props.settingsDisabled}
-            onClick={props.onOpenSettings}
-          >
-            <Settings aria-hidden="true" />
-            <span>{t("settings")}</span>
-          </button>
-        </Tooltip>
+      <span className="dsh-sidebar-fade" aria-hidden="true" />
+      <div className="sidebar-footer dsh-sidebar-footer">
+        <div className="dsh-sidebar-footer-row">
+          <Tooltip content={t("settings")} placement="above">
+            <button
+              className="sidebar-settings-button dsh-sidebar-settings-btn"
+              type="button"
+              aria-label={t("settings")}
+              data-provider-settings-trigger
+              disabled={props.settingsDisabled}
+              onClick={props.onOpenSettings}
+            >
+              <Settings size={16} aria-hidden="true" />
+              <span>{t("settings")}</span>
+            </button>
+          </Tooltip>
+          {connectionIndicatorPhase !== undefined && (
+            <div
+              className={
+                "dsh-sidebar-footer-status " +
+                (connectionIndicatorPhase === "recovered"
+                  ? "is-recovered"
+                  : "is-connecting")
+              }
+              role="status"
+            >
+              {connectionIndicatorPhase === "recovered" ? (
+                <>
+                  <Check size={14} aria-hidden="true" />
+                  <span>{isZh ? "已恢复连接" : "Reconnected"}</span>
+                </>
+              ) : (
+                <>
+                  <LoaderCircle
+                    size={14}
+                    className="new-session-spinner"
+                    aria-hidden="true"
+                  />
+                  <span>{t("reconnecting")}</span>
+                </>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       <Dialog
@@ -2634,6 +3661,63 @@ export function SessionSidebar(props: SessionSidebarProps) {
           </div>
         </div>
       </Dialog>
+      {unarchiveOpenTarget && (
+        <Dialog
+          isOpen
+          onOpenChange={(open: boolean) => {
+            if (!open && !unarchiveOpenPending) {
+              setUnarchiveOpenTarget(null);
+              setUnarchiveOpenError(false);
+            }
+          }}
+          purpose="form"
+          width={420}
+          aria-label={isZh ? "会话已归档" : "Conversation archived"}
+        >
+          <div className="openpi-dialog">
+            <strong>{isZh ? "会话已归档" : "Conversation archived"}</strong>
+            <p className="sidebar-dialog-path">{unarchiveOpenTarget.name}</p>
+            <p>
+              {isZh
+                ? "此会话已归档，需要先取消归档才能打开。"
+                : "This conversation is archived and must be unarchived before opening."}
+            </p>
+            {unarchiveOpenError && (
+              <p className="sidebar-dialog-error" role="alert">
+                {t("restoreFailed")}
+              </p>
+            )}
+            <div className="dialog-actions">
+              <button
+                type="button"
+                disabled={unarchiveOpenPending}
+                onClick={() => {
+                  if (!unarchiveOpenPending) {
+                    setUnarchiveOpenTarget(null);
+                    setUnarchiveOpenError(false);
+                  }
+                }}
+              >
+                {t("cancel")}
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={unarchiveOpenPending}
+                onClick={() => void confirmUnarchiveAndOpen()}
+              >
+                {unarchiveOpenPending
+                  ? isZh
+                    ? "正在取消归档…"
+                    : "Unarchiving…"
+                  : isZh
+                    ? "取消归档并打开"
+                    : "Unarchive & Open"}
+              </button>
+            </div>
+          </div>
+        </Dialog>
+      )}
     </div>
   );
 }

@@ -91,12 +91,12 @@ export function useBrowserControl(
       }
       const opening = new AbortController();
       stopOpen = () => opening.abort();
-      const containerId = await open.current(
+      const expectedPage = await open.current(
         url,
         AbortSignal.any([abort.signal, opening.signal]),
       );
       if (abort.signal.aborted || active !== requestId) return;
-      if (!containerId) {
+      if (!expectedPage) {
         reply(
           requestId,
           undefined,
@@ -105,16 +105,11 @@ export function useBrowserControl(
         return;
       }
       const inspect = () => {
-        const frame = document
-          .getElementById(containerId)
-          ?.querySelector<HTMLIFrameElement>(
-            "iframe[data-openpi-browser-document]",
-          );
-        const created =
-          frame &&
-          connectedPages().find(
-            (page) => page.id === frame.dataset.openpiBrowserPage,
-          );
+        // React may still be showing the previous connected frame. Only the
+        // revision reserved by this navigation can acknowledge the request.
+        const created = connectedPages().find(
+          (page) => page.id === expectedPage && page.document,
+        );
         if (created) reply(requestId, { root: created.id });
       };
       const observer = new MutationObserver(inspect);
@@ -122,7 +117,11 @@ export function useBrowserControl(
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ["data-openpi-browser-document"],
+        attributeFilter: [
+          "data-openpi-browser-document",
+          "data-openpi-browser-page",
+          "data-openpi-browser-extension",
+        ],
       });
       const timeout = setTimeout(
         () =>

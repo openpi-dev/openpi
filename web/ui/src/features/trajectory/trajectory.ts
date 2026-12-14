@@ -26,6 +26,9 @@ export interface TrajectoryNode {
   durationMs?: number;
   missingOutput?: boolean;
   error?: string;
+  turnTiming?: Entry["turnTiming"];
+  turnChanges?: Entry["turnChanges"];
+  forkSnapshotBoundary?: Entry["forkSnapshotBoundary"];
 }
 
 export function defaultTrajectoryNode(nodes: readonly TrajectoryNode[]) {
@@ -93,6 +96,11 @@ export function buildTrajectory(entries: readonly Entry[]) {
         kind: "event",
         title: entry.type,
         timestamp: entry.timestamp,
+        ...(entry.turnTiming ? { turnTiming: entry.turnTiming } : {}),
+        ...(entry.turnChanges ? { turnChanges: entry.turnChanges } : {}),
+        ...(entry.forkSnapshotBoundary
+          ? { forkSnapshotBoundary: entry.forkSnapshotBoundary }
+          : {}),
       });
       continue;
     }
@@ -133,7 +141,6 @@ export function buildTrajectory(entries: readonly Entry[]) {
         key: `${entry.id}:call:${index}`,
         kind: "call",
         title: part.name,
-        timestamp: entry.timestamp,
         callId: part.id,
         input: part.arguments,
         evidenceArguments: part.evidenceArguments,

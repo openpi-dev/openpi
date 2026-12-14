@@ -1,6 +1,6 @@
 import { AlertDialog } from "@astryxdesign/core/AlertDialog";
 import { Selector } from "@astryxdesign/core/Selector";
-import { ChevronRight, Plus } from "lucide-react";
+import { Plus } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { WebModelSummary } from "../../../../protocol/types.ts";
@@ -10,10 +10,11 @@ import type {
   WebProviderAuthProjection,
 } from "../../../../runtime/types.ts";
 import { WebApiError, WebClient } from "../../protocol/client.ts";
+import { ModelConnectionChoice } from "./ModelConnectionChoice.tsx";
 import { ProviderAccountLogin } from "./ProviderAccountLogin.tsx";
 import { ProviderConfigurationCard } from "./ProviderConfigurationCard.tsx";
 import { ProviderIcon } from "./ProviderIcon.tsx";
-import { ModelConnectionChoice } from "./ModelConnectionChoice.tsx";
+import { useSettingsCopy } from "./settings-copy.ts";
 import "./provider-models.css";
 
 export function ProviderModelsSection({
@@ -40,6 +41,7 @@ export function ProviderModelsSection({
   onSavingChange: (saving: boolean) => void;
 }) {
   const { t } = useTranslation();
+  const copy = useSettingsCopy();
   const [data, setData] = useState<{
     configuration: WebModelConfigurations;
     auth: WebProviderAuthProjection;
@@ -73,6 +75,9 @@ export function ProviderModelsSection({
   const returnFocus = useRef<string | null>(null);
   const editButtons = useRef(new Map<string, HTMLButtonElement>());
   const addButton = useRef<HTMLButtonElement>(null);
+  const sectionRef = useRef<HTMLDivElement>(null);
+  const removeTriggerFocus = useRef<HTMLButtonElement | null>(null);
+  const wasRemoveOpen = useRef(false);
   const choiceReturnFocus = useRef<HTMLButtonElement | null>(null);
   const callbacks = useRef({ onDraftChange, onSavingChange });
   callbacks.current = { onDraftChange, onSavingChange };
@@ -88,6 +93,29 @@ export function ProviderModelsSection({
       choiceReturnFocus.current = null;
     }
   }, [choice, saving]);
+  useEffect(() => {
+    if (remove) {
+      wasRemoveOpen.current = true;
+      return;
+    }
+    if (!wasRemoveOpen.current) return;
+    wasRemoveOpen.current = false;
+    const trigger = removeTriggerFocus.current;
+    removeTriggerFocus.current = null;
+    const frame = window.requestAnimationFrame(() => {
+      if (trigger && trigger.isConnected) {
+        trigger.focus({ preventScroll: true });
+        return;
+      }
+      const fallback =
+        (addButton.current?.isConnected ? addButton.current : null) ??
+        sectionRef.current?.querySelector<HTMLElement>(
+          ".models-provider-card button:not(:disabled), button:not(:disabled)",
+        );
+      fallback?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [remove]);
   useEffect(() => {
     if (!returnFocus.current) return;
     const target = returnFocus.current;
@@ -357,14 +385,12 @@ export function ProviderModelsSection({
   );
 
   return (
-    <div className="settings-content-page models-page">
+    <div className="settings-content-page models-page" ref={sectionRef}>
       <div className="models-section">
-        <header className="settings-page-heading">
-          <div>
-            <h1>{t("modelSettings")}</h1>
-            <p>{t("modelsIntro")}</p>
-          </div>
-        </header>
+        <div className="models-section-header">
+          <h2 className="dsh-settings-page-title">{t("modelSettings")}</h2>
+          <p className="models-intro">{t("modelsIntro")}</p>
+        </div>
         {saved && (
           <p className="models-saved" role="status">
             {t("providerSaved", { provider: saved })}
@@ -412,38 +438,30 @@ export function ProviderModelsSection({
             {t("providerLoading")}
           </p>
         )}
-        <div className="models-default-card">
-          <div className="models-default-row">
-            <div className="models-default-copy">
-              <span className="models-default-title">
-                {t("modelDefaultTitle")}
+        <div className="models-default-inline">
+          <div className="models-default-inline-row">
+            <span className="models-default-inline-copy">
+              <span className="models-default-inline-label">
+                {copy.defaultModelLabel}
               </span>
               {defaultError ? (
                 <span className="models-hint">
                   {t("modelDefaultReadFailed")}
                 </span>
               ) : defaults?.model ? (
-                <span className="models-default-value">
-                  <span className="models-default-avatar" aria-hidden="true">
-                    <ProviderIcon
-                      id={defaults.model.provider}
-                      modelId={defaults.model.id}
-                    />
-                  </span>
-                  <span>
-                    {modelName(defaults.model)}
-                    <small>{providerName(defaults.model.provider)}</small>
-                  </span>
+                <span className="models-default-inline-value">
+                  {modelName(defaults.model)}
+                  <small>{providerName(defaults.model.provider)}</small>
                 </span>
               ) : (
                 <span className="models-hint">
                   {t(defaults ? "modelDefaultNotSet" : "loadingModels")}
                 </span>
               )}
-            </div>
+            </span>
             <button
               type="button"
-              className="models-button primary models-default-choose"
+              className="models-button models-default-inline-btn"
               disabled={
                 saving ||
                 busy ||
@@ -459,10 +477,7 @@ export function ProviderModelsSection({
                     : choose("default", event.currentTarget)
               }
             >
-              <span>
-                {t(defaultError ? "refreshStatus" : "modelDefaultChoose")}
-              </span>
-              {!defaultError && <ChevronRight aria-hidden="true" />}
+              {t(defaultError ? "refreshStatus" : "modelDefaultChoose")}
             </button>
           </div>
           {defaults?.projectOverride && (
@@ -474,23 +489,19 @@ export function ProviderModelsSection({
           )}
           {choice?.purpose === "default" && chooser("default")}
         </div>
-        <div className="models-connections-heading">
-          <div>
-            <h2>{t("modelConnectionsTitle")}</h2>
-            <p>{t("modelConnectionsIntro")}</p>
-          </div>
-          <span aria-hidden="true">{providers.length}</span>
-        </div>
         <ul className="models-provider-list">
           {providers.map((provider) => {
             const open = !adding && editing === provider.id;
             const custom =
               provider.auth?.custom ?? configuredIds.has(provider.id);
             return (
-              <li key={provider.id} className="models-provider-card">
+              <li
+                key={provider.id}
+                className={`models-provider-card${open ? " is-open" : ""}`}
+              >
                 <div className="models-provider-head">
                   <div className="models-provider-identity">
-                    <span className="models-provider-avatar" aria-hidden="true">
+                    <span className="models-provider-mark" aria-hidden="true">
                       <ProviderIcon id={provider.id} />
                     </span>
                     <div className="models-provider-label">
@@ -512,31 +523,35 @@ export function ProviderModelsSection({
                           {t("modelCurrentBadge")}
                         </span>
                       )}
-                      {provider.auth && (
-                        <span className="models-provider-status">
+                      {provider.auth?.subscription &&
+                      provider.auth.configured ? (
+                        <span className="models-provider-account-status">
                           <span
-                            className={`models-credential-dot ${provider.auth.configured ? "configured" : "missing"}`}
+                            className="models-credential-dot configured"
                             role="img"
-                            aria-label={t(
-                              provider.auth.configured
-                                ? "credentialConfigured"
-                                : "credentialMissing",
-                            )}
-                            title={t(
-                              provider.auth.configured
-                                ? "credentialConfigured"
-                                : "credentialMissing",
-                            )}
+                            aria-label={t("credentialConfigured")}
+                            title={t("credentialConfigured")}
                           />
-                          {t(
-                            provider.auth.subscription
-                              ? "accountLoginConfigured"
-                              : provider.auth.configured
-                                ? "credentialConfigured"
-                                : "credentialMissing",
-                          )}
+                          {t("accountLoginConfigured")}
                         </span>
-                      )}
+                      ) : provider.auth?.configured ? (
+                        <span
+                          className="models-credential-dot configured"
+                          role="img"
+                          aria-label={t("credentialConfigured")}
+                          title={t("credentialConfigured")}
+                        />
+                      ) : provider.auth ? (
+                        <span className="models-provider-missing">
+                          <span
+                            className="models-credential-dot missing"
+                            role="img"
+                            aria-label={t("credentialMissing")}
+                            title={t("credentialMissing")}
+                          />
+                          {t("credentialMissing")}
+                        </span>
+                      ) : null}
                     </div>
                   </div>
                   <div className="models-provider-actions">
@@ -606,7 +621,8 @@ export function ProviderModelsSection({
                             ? t("providerCurrentRemoval")
                             : undefined
                         }
-                        onClick={() => {
+                        onClick={(event) => {
+                          removeTriggerFocus.current = event.currentTarget;
                           setRemove(provider.id);
                           setRemoveError(null);
                         }}
@@ -668,6 +684,7 @@ export function ProviderModelsSection({
                   <button
                     key={item.id}
                     type="button"
+                    tabIndex={mode === item.id ? 0 : -1}
                     aria-pressed={mode === item.id}
                     disabled={saving || !item.available}
                     onClick={() => selectAddMode(item.id)}

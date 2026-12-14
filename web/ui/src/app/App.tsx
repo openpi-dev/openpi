@@ -1,16 +1,21 @@
-import { Tooltip } from "@astryxdesign/core/Tooltip";
 import { DropdownMenu } from "@astryxdesign/core/DropdownMenu";
+import { Tooltip } from "@astryxdesign/core/Tooltip";
 import {
-  Menu,
-  PanelLeftClose,
-  PanelLeftOpen,
+  Bot,
+  ListChecks,
+  MoreHorizontal,
+  PanelLeft,
   PanelRight,
+  Puzzle,
   RefreshCw,
+  Sparkles,
   X,
 } from "lucide-react";
 import {
   type CSSProperties,
+  type ReactNode,
   useCallback,
+  useContext,
   useEffect,
   useEffectEvent,
   useMemo,
@@ -23,12 +28,17 @@ import type {
   WebHistoryAnchor,
   WebSessionProjection,
 } from "../../../protocol/types.ts";
+import {
+  type MarkdownOpenInWorkbar,
+  WorkbarLinkContext,
+} from "../components/Markdown.tsx";
 import { OpenPiLogo } from "../components/OpenPiLogo.tsx";
 import { PaneResizeHandle } from "../components/PaneResizeHandle.tsx";
 import {
   ArtifactProvider,
   type ArtifactProviderHandle,
 } from "../features/artifacts/Artifacts.tsx";
+import { ArtifactContext } from "../features/artifacts/context.ts";
 import { Composer } from "../features/composer/Composer.tsx";
 import {
   InspectionPanel,
@@ -38,15 +48,21 @@ import {
   QuestionPanel,
   type QuestionWorkingCache,
 } from "../features/questions/QuestionPanel.tsx";
-import type { PlanTextReference } from "../features/review/review-reference.ts";
 import type { DiffLineReference } from "../features/review/DiffCodePreview.tsx";
+import type { PlanTextReference } from "../features/review/review-reference.ts";
 import { useGitReview } from "../features/review/use-git-review.ts";
+import { WorkspaceToast } from "../features/sessions/WorkspaceToast.tsx";
+import { ConversationActions } from "../features/sessions/ConversationMenu.tsx";
 import { ArchiveNotifications } from "../features/sessions/ArchiveNotifications.tsx";
 import { SessionSidebar } from "../features/sessions/SessionSidebar.tsx";
 import {
+  PluginManagerPage,
+  type PluginManagerTab,
+} from "../features/settings/PluginManagerPage.tsx";
+import {
   ProviderSettingsPage,
-  settingsSectionFromUrl,
   type SettingsSection,
+  settingsSectionFromUrl,
 } from "../features/settings/ProviderSettingsPage.tsx";
 import { recordedSubagents } from "../features/subagents/recorded-subagents.ts";
 import { SessionOverview } from "../features/subagents/SessionOverview.tsx";
@@ -67,10 +83,7 @@ import { useBrowserConnector } from "../features/workbar/browser-connector.ts";
 import { useBrowserControl } from "../features/workbar/browser-control.ts";
 import { SessionUsageBar } from "../features/workbar/SessionUsageBar.tsx";
 import type { WorkbarTool } from "../features/workbar/types.ts";
-import {
-  launcherTools,
-  WorkbarPanel,
-} from "../features/workbar/WorkbarPanel.tsx";
+import { WorkbarPanel } from "../features/workbar/WorkbarPanel.tsx";
 import {
   loadWorkbarPositions,
   saveWorkbarPositions,
@@ -80,21 +93,80 @@ import { sessionTitle, workspaceName } from "../lib/format.ts";
 import { isControlledSession } from "../lib/session-control.ts";
 import { WebClient } from "../protocol/client.ts";
 import { webStore } from "../store/web-store.ts";
+import {
+  useMonotonicRevision,
+  useWorkbarOpenRequests,
+  type WorkbarOpenInput,
+} from "./workbar-open-requests.ts";
 
-const SIDEBAR_DEFAULT_WIDTH = 260;
-const SIDEBAR_MIN_WIDTH = 220;
-const SIDEBAR_MAX_WIDTH = 520;
-const SIDEBAR_COLLAPSE_THRESHOLD = 190;
-const AUXILIARY_DEFAULT_WIDTH = 520;
-const AUXILIARY_MIN_WIDTH = 360;
-const AUXILIARY_MAX_WIDTH = 720;
-const AUXILIARY_COLLAPSE_THRESHOLD = 320;
-const CENTER_MIN_WIDTH = 440;
+// DSH ui-layout/columns.ts: left 280 (264–420, rail 56), center >= 400,
+// right workbar 45% of the viewport (300–70%). <1024 auto-collapses the
+// left column into its rail; <768 uses the drawer.
+const SIDEBAR_DEFAULT_WIDTH = 280;
+const SIDEBAR_MIN_WIDTH = 264;
+const SIDEBAR_MAX_WIDTH = 420;
+const SIDEBAR_COLLAPSE_THRESHOLD = 200;
+const SIDEBAR_RAIL_WIDTH = 56;
+const SIDEBAR_AUTO_COLLAPSE_BELOW = 1_024;
+const AUXILIARY_DEFAULT_RATIO = 0.45;
+const AUXILIARY_MAX_RATIO = 0.7;
+const AUXILIARY_MIN_WIDTH = 300;
+const AUXILIARY_COLLAPSE_THRESHOLD = 260;
+// Persisted width bounds accepted by the Web host preference writer.
+const SAVED_SIDEBAR_RANGE = [264, 420] as const;
+const SAVED_AUXILIARY_RANGE = [300, 1200] as const;
+const CENTER_MIN_WIDTH = 400;
 const AUXILIARY_BREAKPOINT = 1_100;
 const MAX_WORKBAR_POSITIONS = 32;
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value));
+}
+
+const pluginSections: readonly string[] = [
+  "plugins",
+  "skills",
+  "subagents",
+  "web-search",
+  "browser",
+  "configuration",
+] satisfies PluginManagerTab[];
+
+function isPluginSection(
+  section: SettingsSection | PluginManagerTab,
+): section is PluginManagerTab {
+  return pluginSections.includes(section);
+}
+
+// While the Workbar is visible, top-level artifact opens become Dock tabs so
+// the shared auxiliary column is not taken away from the open Workbar. Nested
+// artifact references (with a parent handle) keep the artifact panel.
+function WorkbarArtifactRouter({
+  route,
+  children,
+}: {
+  route?: (reference: string) => void;
+  children: ReactNode;
+}) {
+  const artifacts = useContext(ArtifactContext);
+  const value = useMemo(
+    () =>
+      artifacts && route
+        ? {
+            ...artifacts,
+            open: (reference: string, parent?: string, opener?: HTMLElement) =>
+              parent
+                ? artifacts.open(reference, parent, opener)
+                : route(reference),
+          }
+        : artifacts,
+    [artifacts, route],
+  );
+  return (
+    <ArtifactContext.Provider value={value}>
+      {children}
+    </ArtifactContext.Provider>
+  );
 }
 
 export function App() {
@@ -104,7 +176,6 @@ export function App() {
   const { actions } = state;
   const sidebarTrigger = useRef<HTMLButtonElement>(null);
   const workbarTrigger = useRef<HTMLButtonElement>(null);
-  const sidebarExpandTrigger = useRef<HTMLButtonElement>(null);
   const auxiliaryTrigger = useRef<HTMLElement | null>(null);
   const auxiliaryOpen = useRef(false);
   const inspectionFallbackFocus = useRef<HTMLElement | null>(null);
@@ -136,6 +207,12 @@ export function App() {
     [],
   );
   const [artifactPanelOpen, setArtifactPanelOpen] = useState(false);
+  // One page-lifetime counter for every external request identity (Workbar
+  // opens, composer source additions); clearing a request never resets it.
+  const nextRequestRevision = useMonotonicRevision();
+  const workbarRequests = useWorkbarOpenRequests(nextRequestRevision);
+  const workbarOpenRequest = workbarRequests.request;
+  const clearWorkbarOpenRequest = workbarRequests.clear;
   const [addSourcesRequest, setAddSourcesRequest] = useState<{
     sessionId: string;
     path: string;
@@ -145,51 +222,93 @@ export function App() {
   const [resizingPane, setResizingPane] = useState(false);
   const [centerCollapsed, setCenterCollapsed] = useState(false);
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
-  const [paneWidths, setPaneWidths] = useState({
-    sidebar: SIDEBAR_DEFAULT_WIDTH,
-    auxiliary: AUXILIARY_DEFAULT_WIDTH,
-  });
-  const [paneWidthsEdited, setPaneWidthsEdited] = useState(false);
-  const preferencesLoaded = Boolean(state.snapshot);
-  const savedSidebarWidth = state.snapshot?.preferences.sidebarWidth;
-  const savedAuxiliaryWidth = state.snapshot?.preferences.auxiliaryWidth;
+  // A draft exists only while resizing or saving. On failure the last
+  // accepted snapshot remains authoritative, including its adaptive mode.
+  const [widthEdits, setWidthEdits] = useState<{
+    sidebar?: number;
+    auxiliary?: number | "auto";
+  }>({});
+  const [widthSaving, setWidthSaving] = useState(false);
+  // A refresh that started before a successful write can arrive afterwards.
+  // Keep this window's last acknowledged drag separate from in-flight edits.
+  const [savedWidths, setSavedWidths] = useState<typeof widthEdits>({});
+  const preferences = state.snapshot?.preferences;
+  const priorWidthEdits = useRef(widthEdits);
+  const trackResize = (dragging: boolean) => {
+    if (dragging) priorWidthEdits.current = widthEdits;
+    setResizingPane(dragging);
+  };
+  // A cancelled drag preserves the prior mode, including an unsaved auto reset.
+  const cancelResize = () => setWidthEdits(priorWidthEdits.current);
+  const paneWidths = {
+    sidebar:
+      widthEdits.sidebar ??
+      savedWidths.sidebar ??
+      (preferences?.sidebarWidth === 260
+        ? SIDEBAR_DEFAULT_WIDTH
+        : (preferences?.sidebarWidth ?? SIDEBAR_DEFAULT_WIDTH)),
+    auxiliary:
+      widthEdits.auxiliary ??
+      savedWidths.auxiliary ??
+      ((preferences?.auxiliaryWidthAuto ?? preferences?.auxiliaryWidth === 520)
+        ? undefined
+        : preferences?.auxiliaryWidth),
+  };
   useEffect(() => {
-    if (!preferencesLoaded || paneWidthsEdited || resizingPane) return;
-    setPaneWidths({
-      sidebar: savedSidebarWidth ?? SIDEBAR_DEFAULT_WIDTH,
-      auxiliary: savedAuxiliaryWidth ?? AUXILIARY_DEFAULT_WIDTH,
-    });
-  }, [
-    savedSidebarWidth,
-    savedAuxiliaryWidth,
-    preferencesLoaded,
-    paneWidthsEdited,
-    resizingPane,
-  ]);
-  useEffect(() => {
-    if (!paneWidthsEdited || resizingPane) return;
+    if (
+      resizingPane ||
+      widthSaving ||
+      (widthEdits.sidebar === undefined && widthEdits.auxiliary === undefined)
+    )
+      return;
     const timer = window.setTimeout(() => {
+      setWidthSaving(true);
+      const settle = () => {
+        setWidthEdits((current) => ({
+          sidebar:
+            current.sidebar === widthEdits.sidebar
+              ? undefined
+              : current.sidebar,
+          auxiliary:
+            current.auxiliary === widthEdits.auxiliary
+              ? undefined
+              : current.auxiliary,
+        }));
+        setWidthSaving(false);
+      };
       void actions
         .savePreferences({
-          sidebarWidth: paneWidths.sidebar,
-          auxiliaryWidth: paneWidths.auxiliary,
+          ...(widthEdits.sidebar === undefined
+            ? {}
+            : { sidebarWidth: widthEdits.sidebar }),
+          ...(widthEdits.auxiliary === undefined
+            ? {}
+            : { auxiliaryWidth: widthEdits.auxiliary }),
         })
-        .catch(() => undefined);
+        .then(() => {
+          setSavedWidths((previous) => ({
+            sidebar: widthEdits.sidebar ?? previous.sidebar,
+            auxiliary: widthEdits.auxiliary ?? previous.auxiliary,
+          }));
+          settle();
+        }, settle);
     }, 200);
     return () => window.clearTimeout(timer);
-  }, [actions, paneWidths, paneWidthsEdited, resizingPane]);
+  }, [actions, resizingPane, widthSaving, widthEdits]);
   const resizePane = (side: "sidebar" | "auxiliary", value: number) => {
-    // Once adjusted here, this page owns its widths until reload. A save
-    // acknowledgement or later snapshot must not overwrite newer input.
-    setPaneWidthsEdited(true);
-    setPaneWidths((current) => ({ ...current, [side]: value }));
+    const [min, max] =
+      side === "sidebar" ? SAVED_SIDEBAR_RANGE : SAVED_AUXILIARY_RANGE;
+    setWidthEdits((current) => ({
+      ...current,
+      [side]: Math.round(clamp(value, min, max)),
+    }));
   };
   const [narrow, setNarrow] = useState(
-    () => window.matchMedia?.("(max-width: 760px)").matches ?? false,
+    () => window.matchMedia?.("(max-width: 767px)").matches ?? false,
   );
   const mobileSidebarOpen = narrow && state.mobileSidebarOpen;
   useEffect(() => {
-    const media = window.matchMedia?.("(max-width: 760px)");
+    const media = window.matchMedia?.("(max-width: 767px)");
     if (!media) return;
     const update = () => {
       setNarrow(media.matches);
@@ -204,6 +323,61 @@ export function App() {
     window.addEventListener("resize", update);
     return () => window.removeEventListener("resize", update);
   }, []);
+  // Below 1024px the left column collapses to its rail until the operator
+  // explicitly expands it for this viewport class; it never rewrites the
+  // saved desktop collapse preference.
+  const compactViewport =
+    !narrow && viewportWidth < SIDEBAR_AUTO_COLLAPSE_BELOW;
+  const [compactSidebarExpanded, setCompactSidebarExpanded] = useState(false);
+  useEffect(() => {
+    if (!compactViewport) setCompactSidebarExpanded(false);
+  }, [compactViewport]);
+  const sidebarCollapsed =
+    !narrow &&
+    (compactViewport ? !compactSidebarExpanded : state.sidebarCollapsed);
+  const toggleSidebarShell = useCallback(
+    (narrowToggle: boolean) => {
+      if (narrowToggle || !compactViewport) {
+        actions.toggleSidebar(narrowToggle);
+        return;
+      }
+      setCompactSidebarExpanded(sidebarCollapsed);
+    },
+    [actions, compactViewport, sidebarCollapsed],
+  );
+  const [activeGlobalPanel, setActiveGlobalPanel] = useState<{
+    panel: "plugins";
+    tab?: PluginManagerTab;
+    revision: number;
+  } | null>(null);
+  const sidebarActions = useMemo(
+    () => ({
+      ...actions,
+      toggleSidebar: toggleSidebarShell,
+      // Choosing a conversation or starting a new one leaves global panels.
+      selectSession: (...args: Parameters<typeof actions.selectSession>) => {
+        setActiveGlobalPanel(null);
+        return actions.selectSession(...args);
+      },
+      createSession: (...args: Parameters<typeof actions.createSession>) => {
+        setActiveGlobalPanel(null);
+        return actions.createSession(...args);
+      },
+      chooseWorkspace: (
+        ...args: Parameters<typeof actions.chooseWorkspace>
+      ) => {
+        setActiveGlobalPanel(null);
+        return actions.chooseWorkspace(...args);
+      },
+      navigateToMessage: (
+        ...args: Parameters<typeof actions.navigateToMessage>
+      ) => {
+        setActiveGlobalPanel(null);
+        return actions.navigateToMessage(...args);
+      },
+    }),
+    [actions, toggleSidebarShell],
+  );
   const [view, setView] = useState<"chat" | "trajectory">("chat");
   const [inspection, setInspection] = useState<InspectionTarget | null>(null);
   const [providerSettings, setProviderSettings] = useState<{
@@ -271,35 +445,30 @@ export function App() {
     kind?: "workflows";
     navigation: number;
   } | null>(loadSubagentPanelPosition);
-  const inspectSubagent = useCallback(
-    (id?: string, kind?: "workflows") => {
-      const current = webStore.getState();
-      const session = current.snapshot?.selectedSession;
-      if (
-        current.workspaceDraft ||
-        current.sessionSwitching ||
-        !session ||
-        !session.id
-      )
-        return;
-      if (!auxiliaryOpen.current)
-        auxiliaryTrigger.current =
-          document.activeElement instanceof HTMLElement
-            ? document.activeElement
-            : null;
-      auxiliaryOpen.current = true;
-      workbarReturnFocus.current = null;
-      setWorkbarOpen(false);
-      setSubagentTarget((previous) => ({
-        sessionId: session.id,
-        sessionPath: session.path,
-        id,
-        kind,
-        navigation: (previous?.navigation ?? 0) + 1,
-      }));
-    },
-    [setWorkbarOpen],
-  );
+  const inspectSubagent = useCallback((id?: string, kind?: "workflows") => {
+    const current = webStore.getState();
+    const session = current.snapshot?.selectedSession;
+    if (
+      current.workspaceDraft ||
+      current.sessionSwitching ||
+      !session ||
+      !session.id
+    )
+      return;
+    if (!auxiliaryOpen.current)
+      auxiliaryTrigger.current =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+    auxiliaryOpen.current = true;
+    setSubagentTarget((previous) => ({
+      sessionId: session.id,
+      sessionPath: session.path,
+      id,
+      kind,
+      navigation: (previous?.navigation ?? 0) + 1,
+    }));
+  }, []);
   const subagentVisible =
     subagentTarget &&
     !state.workspaceDraft &&
@@ -405,9 +574,8 @@ export function App() {
       return;
     actions.closeMobileSidebar();
     setInspection(null);
-    setSubagentTarget(null);
-    workbarReturnFocus.current = null;
-    setWorkbarOpen(false);
+    // The settings dialog makes the shell inert. Keep the underlying readers
+    // mounted so theme and font changes apply without losing the active tab.
     setProviderSettings({
       sessionId: session.id,
       sessionPath: session.path,
@@ -417,17 +585,25 @@ export function App() {
   };
   const closeProviderSettings = useCallback(() => {
     setProviderSettings(null);
-    const url = new URL(window.location.href);
-    url.searchParams.delete("settings");
-    window.history.replaceState(window.history.state, "", url);
+    const trigger = providerSettingsTrigger.current;
+    providerSettingsTrigger.current = null;
     requestAnimationFrame(() => {
-      const trigger = providerSettingsTrigger.current;
-      providerSettingsTrigger.current = null;
-      if (trigger?.isConnected && trigger.checkVisibility()) trigger.focus();
-      else
-        document
-          .querySelector<HTMLButtonElement>("[data-provider-settings-trigger]")
-          ?.focus();
+      // Closing removes the inert shell. A newer focus choice wins.
+      if (document.activeElement && document.activeElement !== document.body)
+        return;
+      const menu = sidebarTrigger.current;
+      const origin =
+        trigger?.isConnected &&
+        trigger !== document.body &&
+        trigger.checkVisibility() &&
+        !trigger.matches(":disabled") &&
+        !(menu && trigger.closest("#session-sidebar"))
+          ? trigger
+          : (menu ??
+            document.querySelector<HTMLButtonElement>(
+              "[data-provider-settings-trigger]",
+            ));
+      origin?.focus({ preventScroll: true });
     });
   }, []);
   const openRuntimeStatusFromSettings = () => {
@@ -436,6 +612,23 @@ export function App() {
       document.querySelector<HTMLElement>("[data-provider-settings-trigger]");
     setProviderSettings(null);
     inspect();
+  };
+  const openPluginsPanel = (tab?: PluginManagerTab) => {
+    // Plugin browsing is read-only: open immediately without calling
+    // prepareSession(), so empty workspaces do not create a session.
+    const current = webStore.getState();
+    if (current.sessionSwitching) return;
+    actions.closeMobileSidebar();
+    setInspection(null);
+    setSubagentTarget(null);
+    setActiveGlobalPanel((previous) => ({
+      panel: "plugins",
+      tab,
+      revision: (previous?.revision ?? 0) + 1,
+    }));
+  };
+  const closePluginsPanel = () => {
+    setActiveGlobalPanel(null);
   };
   const configureOpenPiFromSettings = async (request: string) => {
     if (await actions.sendPrompt(`/openpi-setup ${request}`)) return true;
@@ -605,6 +798,7 @@ export function App() {
     readingCache,
   ]);
   const controlled = isControlledSession(state.snapshot, selected);
+  const planMode = controlled ? state.snapshot?.runtime?.plan : undefined;
   const savedSubagents = useMemo(
     () =>
       recordedSubagents(
@@ -660,18 +854,23 @@ export function App() {
       workbarTarget.sessionId === selected.id &&
       workbarTarget.sessionPath === selected.path,
   );
+  // Inspecting a subagent temporarily covers this session’s open documents.
   const workbarVisible =
+    !subagentVisible &&
+    !activeGlobalPanel &&
     workbarOpen &&
     workbarBound &&
-    workbarTarget?.tool !== "launcher" &&
     !state.sessionSwitching;
   useEffect(() => {
     // Switching only detaches this view. It never cancels a tool or discards
-    // its reading position; stale focus must not cross Session identities.
+    // its reading position; stale focus and external open requests must not
+    // cross Session identities.
     void selected?.id;
     void selected?.path;
     workbarReturnFocus.current = null;
-  }, [selected?.id, selected?.path]);
+    clearWorkbarOpenRequest();
+    setWorkbarFullscreen(false);
+  }, [selected?.id, selected?.path, clearWorkbarOpenRequest]);
   useEffect(() => {
     if (!workbarTarget || state.sessionSwitching) return;
     setWorkbarWorkspaces((workspaces) => {
@@ -715,8 +914,71 @@ export function App() {
       ].slice(-MAX_WORKBAR_POSITIONS);
     });
   };
+  const [workbarFullscreen, setWorkbarFullscreen] = useState(false);
+  // Transcript previews (plan cards, turn deliverables, per-turn reviews,
+  // Markdown file links) open as independent Dock tabs; an already visible
+  // Dock keeps its current tool and layout.
+  const openInWorkbar = (request: WorkbarOpenInput) => {
+    if (!selected || state.sessionSwitching) return;
+    if (!workbarVisible) openWorkbar("files");
+    workbarRequests.open(request, selected);
+  };
+  const openInWorkbarRef = useRef(openInWorkbar);
+  openInWorkbarRef.current = openInWorkbar;
+  // Stable identities keep memoized transcript Markdown from re-rendering on
+  // every App render while always targeting the current Session.
+  const openLinkInWorkbar = useCallback<MarkdownOpenInWorkbar>(
+    (reference, parent) => {
+      if (parent) artifactProvider.current?.open(reference, parent);
+      else openInWorkbarRef.current({ kind: "artifact", path: reference });
+    },
+    [],
+  );
+  const routeArtifactToWorkbar = useCallback(
+    (reference: string) =>
+      openInWorkbarRef.current({ kind: "artifact", path: reference }),
+    [],
+  );
+  const referencePlanInComposer = (feedback: PlanTextReference) => {
+    const current = webStore.getState();
+    const session = current.snapshot?.selectedSession;
+    if (
+      current.workspaceDraft ||
+      current.sessionSwitching ||
+      current.selectedPath !== feedback.sessionPath ||
+      session?.id !== feedback.sessionId ||
+      session.path !== feedback.sessionPath ||
+      !isControlledSession(current.snapshot, session)
+    )
+      return;
+    setView("chat");
+    setAddSourcesRequest({
+      sessionId: feedback.sessionId,
+      path: feedback.sessionPath,
+      revision: nextRequestRevision(),
+      feedback,
+    });
+  };
+  const focusComposer = () =>
+    requestAnimationFrame(() =>
+      document
+        .querySelector<HTMLElement>(
+          ".composer [data-composer-input], .composer textarea",
+        )
+        ?.focus({ preventScroll: true }),
+    );
+  const toggleWorkbarFullscreen = () => {
+    if (workbarFullscreen || centerCollapsed) {
+      setWorkbarFullscreen(false);
+      setCenterCollapsed(false);
+      focusComposer();
+      return;
+    }
+    setWorkbarFullscreen(true);
+  };
   const closeWorkbar = () => {
     setCenterCollapsed(false);
+    setWorkbarFullscreen(false);
     setWorkbarOpen(false);
     const trigger = workbarReturnFocus.current;
     workbarReturnFocus.current = null;
@@ -744,14 +1006,20 @@ export function App() {
       return signal.aborted ? undefined : browserOpener.current?.(url);
     },
   );
-  const settingsLink = useRef(
-    settingsSectionFromUrl(
-      new URLSearchParams(location.search).get("settings"),
-    ),
+  const settingsLink = useRef<SettingsSection | PluginManagerTab | undefined>(
+    (() => {
+      const raw = new URLSearchParams(location.search).get("settings");
+      // Configuration lives with the other capability pages in the main area.
+      return raw === "configuration" ? raw : settingsSectionFromUrl(raw);
+    })(),
   );
-  const openSettingsFromLink = useEffectEvent((section: SettingsSection) => {
-    void openProviderSettings(section);
-  });
+  const openSettingsFromLink = useEffectEvent(
+    (section: SettingsSection | PluginManagerTab) => {
+      if (isPluginSection(section))
+        openPluginsPanel(section === "plugins" ? undefined : section);
+      else void openProviderSettings(section);
+    },
+  );
   useEffect(() => {
     if (!settingsLink.current || !state.snapshot || state.sessionSwitching)
       return;
@@ -766,30 +1034,41 @@ export function App() {
     if (!auxiliaryVisible || viewportWidth <= AUXILIARY_BREAKPOINT)
       setCenterCollapsed(false);
   }, [auxiliaryVisible, viewportWidth]);
+  const auxiliaryUpperBound = Math.round(viewportWidth * AUXILIARY_MAX_RATIO);
+  const auxiliaryPreferred =
+    typeof paneWidths.auxiliary === "number"
+      ? paneWidths.auxiliary
+      : Math.round(viewportWidth * AUXILIARY_DEFAULT_RATIO);
+  // DSH computeColumns(): available = viewport - sidebarWidth - 400; when
+  // available < 300, collapse the ordinary rightbar track (0) before
+  // compressing a user's saved sidebar width.
   const sidebarMax = Math.max(
     SIDEBAR_MIN_WIDTH,
-    Math.min(
-      SIDEBAR_MAX_WIDTH,
-      viewportWidth -
-        CENTER_MIN_WIDTH -
-        (auxiliaryVisible && !centerCollapsed ? paneWidths.auxiliary : 0),
-    ),
+    Math.min(SIDEBAR_MAX_WIDTH, viewportWidth - CENTER_MIN_WIDTH),
   );
   const sidebarWidth = clamp(paneWidths.sidebar, SIDEBAR_MIN_WIDTH, sidebarMax);
-  const auxiliaryMax = Math.max(
-    AUXILIARY_MIN_WIDTH,
-    Math.min(
-      AUXILIARY_MAX_WIDTH,
-      viewportWidth -
-        (state.sidebarCollapsed ? 56 : sidebarWidth) -
-        CENTER_MIN_WIDTH,
-    ),
-  );
-  const auxiliaryWidth = clamp(
-    paneWidths.auxiliary,
-    AUXILIARY_MIN_WIDTH,
-    auxiliaryMax,
-  );
+  const leftTrackWidth = sidebarCollapsed ? SIDEBAR_RAIL_WIDTH : sidebarWidth;
+  const availableRightbar = viewportWidth - leftTrackWidth - CENTER_MIN_WIDTH;
+  const auxiliaryCollapsedBySpace =
+    auxiliaryVisible &&
+    !centerCollapsed &&
+    // Manual fullscreen owns the viewport; hiding its track would leave both
+    // the hidden center and the Workbar out of view (blank screen).
+    !(workbarVisible && workbarFullscreen) &&
+    !narrow &&
+    // At <= 1100px the subagent and artifact panels replace the center column
+    // instead of sharing tracks, so only the Workbar collapses there.
+    (workbarVisible || viewportWidth > AUXILIARY_BREAKPOINT) &&
+    availableRightbar < AUXILIARY_MIN_WIDTH;
+  const auxiliaryMax = auxiliaryCollapsedBySpace
+    ? 0
+    : Math.max(
+        AUXILIARY_MIN_WIDTH,
+        Math.min(auxiliaryUpperBound, availableRightbar),
+      );
+  const auxiliaryWidth = auxiliaryCollapsedBySpace
+    ? 0
+    : clamp(auxiliaryPreferred, AUXILIARY_MIN_WIDTH, auxiliaryMax);
   const shellStyle = {
     "--sidebar-width": `${sidebarWidth}px`,
     "--auxiliary-width": `${auxiliaryWidth}px`,
@@ -847,6 +1126,55 @@ export function App() {
           state.snapshot.selectedExecution?.sessionPath === selected.path &&
           state.snapshot.selectedExecution.compaction
         )));
+  // Plugin browsing never creates or activates a Session. Only the controlled
+  // Session (or the runtime's current Session inside a chosen workspace) can
+  // read the Session catalog; otherwise the read-only global catalog
+  // (`sessionId: ""`) is shown.
+  const pluginSession =
+    (!state.workspaceDraft && controlled ? selected : undefined) ??
+    (state.snapshot?.currentSessionId && state.selectedWorkspace
+      ? {
+          id: state.snapshot.currentSessionId,
+          path: state.snapshot.currentSessionPath,
+          cwd:
+            state.selectedWorkspace ?? state.snapshot.workspaces[0]?.path ?? "",
+        }
+      : state.snapshot
+        ? {
+            id: "",
+            path: undefined,
+            cwd:
+              state.selectedWorkspace ??
+              state.snapshot.workspaces[0]?.path ??
+              "",
+          }
+        : undefined);
+  const pluginsVisible = Boolean(
+    activeGlobalPanel && pluginSession && !state.sessionSwitching,
+  );
+  const composerOverlay =
+    !pluginsVisible && view === "trajectory" && Boolean(selected) && !landing;
+  const conversationShell = useRef<HTMLElement>(null);
+  useEffect(() => {
+    // DSH views.module.css: trajectory content reserves the measured floating
+    // composer height (+16px in CSS); 152px is the fallback before layout.
+    const shell = conversationShell.current;
+    if (!composerOverlay || !shell) return;
+    const dock = shell.querySelector<HTMLElement>(":scope > .composer-dock");
+    if (!dock) return;
+    const update = () =>
+      shell.style.setProperty(
+        "--dsh-composer-overlay-height",
+        `${Math.ceil(dock.getBoundingClientRect().height)}px`,
+      );
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(dock);
+    return () => {
+      observer.disconnect();
+      shell.style.removeProperty("--dsh-composer-overlay-height");
+    };
+  }, [composerOverlay]);
   const resend = useCallback(
     async (content: string, retryEntryId?: string) =>
       Boolean(
@@ -860,24 +1188,41 @@ export function App() {
     [actions],
   );
 
+  const sidebarToggle = narrow && (
+    <Tooltip content={t("openSidebar")} placement="below">
+      <button
+        className="task-header-menu sidebar-shell-toggle"
+        ref={sidebarTrigger}
+        type="button"
+        aria-label={t("openSidebar")}
+        aria-controls="session-sidebar"
+        aria-expanded={mobileSidebarOpen}
+        onClick={() => toggleSidebarShell(true)}
+      >
+        <PanelLeft aria-hidden="true" />
+      </button>
+    </Tooltip>
+  );
+  const filePreviewDisabled = Boolean(
+    state.workspaceDraft ||
+      state.sessionSwitching ||
+      subagentVisible ||
+      providerSettingsVisible,
+  );
+
   return (
     <>
       <div
         inert={providerSettingsVisible ? true : undefined}
         aria-hidden={providerSettingsVisible ? true : undefined}
-        className={`app-shell ${state.sidebarCollapsed ? "sidebar-collapsed" : ""} ${state.mobileSidebarOpen ? "sidebar-open" : ""} ${subagentVisible ? "with-subagent-panel" : ""} ${workbarVisible ? "with-workbar-panel" : ""} ${artifactPanelOpen ? "with-artifact-panel" : ""} ${centerCollapsed ? "center-collapsed" : ""} ${resizingPane ? "is-resizing" : ""} ${loading ? "shell-loading" : ""}`}
+        className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""} ${mobileSidebarOpen ? "sidebar-open" : ""} ${subagentVisible ? "with-subagent-panel" : ""} ${workbarVisible ? "with-workbar-panel" : ""} ${artifactPanelOpen ? "with-artifact-panel" : ""} ${auxiliaryCollapsedBySpace ? "auxiliary-track-collapsed" : ""} ${centerCollapsed ? "center-collapsed" : ""} ${workbarVisible && workbarFullscreen ? "workbar-fullscreen" : ""} ${resizingPane ? "is-resizing" : ""} ${loading ? "shell-loading" : ""}`}
         style={shellStyle}
       >
         <ArtifactProvider
           ref={artifactProvider}
           sessionId={selected?.id}
           sessionPath={selected?.path}
-          disabled={Boolean(
-            state.workspaceDraft ||
-              state.sessionSwitching ||
-              subagentVisible ||
-              providerSettingsVisible,
-          )}
+          disabled={filePreviewDisabled}
           onOpen={() => {
             setArtifactPanelOpen(true);
             setSubagentTarget(null);
@@ -888,647 +1233,824 @@ export function App() {
             setArtifactPanelOpen(false);
           }}
         >
-          <SessionSidebar
-            sessionViewVisible={
-              view === "chat" &&
-              !centerCollapsed &&
-              !providerSettingsVisible &&
-              !state.sessionSwitching &&
-              !state.workspaceDraft
-            }
-            connected={state.connection === "connected"}
-            snapshot={state.snapshot}
-            selectedPath={state.workspaceDraft ? null : state.selectedPath}
-            selectedWorkspace={state.selectedWorkspace}
-            collapsed={state.collapsed}
-            query={state.query}
-            searchOpen={state.searchOpen}
-            mobileOpen={mobileSidebarOpen}
-            settingsDisabled={Boolean(
-              state.sessionSwitching ||
-                state.modelSelectionPending ||
-                !state.snapshot,
-            )}
-            returnFocusRef={sidebarTrigger}
-            onOpenSettings={() => void openProviderSettings("general")}
-            actions={actions}
-          />
-          {state.sidebarCollapsed && (
-            <>
-              <button
-                ref={sidebarExpandTrigger}
-                className="sidebar-expand"
-                type="button"
-                aria-label={t("expandSidebar")}
-                onClick={() => actions.toggleSidebar(false)}
-              >
-                <PanelLeftOpen />
-              </button>
-              <Tooltip
-                anchorRef={sidebarExpandTrigger}
-                content={t("expandSidebar")}
-                placement="end"
-              />
-            </>
-          )}
-          <main
-            inert={mobileSidebarOpen}
-            className={`conversation-shell ${selected ? "has-view" : ""} ${landing && (!selected || view === "chat") ? "landing" : ""}`}
-          >
-            <header className="task-header">
-              <Tooltip
-                content={t(
-                  narrow
-                    ? "openSidebar"
-                    : state.sidebarCollapsed
-                      ? "expandSidebar"
-                      : "collapseSidebar",
-                )}
-                placement="below"
-              >
-                <button
-                  className="task-header-menu sidebar-shell-toggle"
-                  ref={sidebarTrigger}
-                  type="button"
-                  aria-label={t(
-                    narrow
-                      ? "openSidebar"
-                      : state.sidebarCollapsed
-                        ? "expandSidebar"
-                        : "collapseSidebar",
-                  )}
-                  aria-controls="session-sidebar"
-                  aria-expanded={
-                    narrow ? mobileSidebarOpen : !state.sidebarCollapsed
-                  }
-                  onClick={() => actions.toggleSidebar(narrow)}
-                >
-                  {narrow ? <Menu /> : <PanelLeftClose />}
-                </button>
-              </Tooltip>
-              <div className="task-identity">
-                {workspacePath && (
-                  <span className="task-workspace" title={workspacePath}>
-                    {workspace?.name || workspaceName(workspacePath)}
-                    <span className="sr-only"> {workspacePath}</span>
-                  </span>
-                )}
-                <h1 title={taskTitle}>{taskTitle}</h1>
-              </div>
-              <SessionUsageBar
-                key={
-                  selected
-                    ? `usage:${selected.id}:${selected.path}`
-                    : "usage:no-session"
-                }
-                usage={
-                  selected && !state.sessionSwitching
-                    ? state.snapshot?.usage
-                    : undefined
-                }
-                workspace={
-                  workspace?.name || (selected && workspaceName(selected.cwd))
-                }
-                sessionId={selected?.id}
-                model={controlled ? currentModel : undefined}
-              />
-              {selected && !state.sessionSwitching && (
-                <SessionOverview
-                  key={`overview:${selected.id}:${selected.path}`}
-                  sessionId={selected.id}
-                  workspace={workspace?.name || workspaceName(selected.cwd)}
-                  agents={overviewAgents}
-                  omitted={
-                    (liveSubagents?.omitted ?? 0) +
-                    (selectedCapabilities?.workflows?.items ?? []).reduce(
-                      (sum, item) => sum + (item.children?.omitted ?? 0),
-                      0,
-                    )
-                  }
-                  omittedWorkflows={
-                    selectedCapabilities?.workflows?.omitted ?? 0
-                  }
-                  review={gitReview.result}
-                  reviewLoading={gitReview.loading}
-                  reviewError={gitReview.error}
-                  sessionPath={selected.path}
-                  revision={selected.history?.leafEntryId ?? undefined}
-                  onAddSources={
-                    controlled
-                      ? () =>
-                          setAddSourcesRequest((previous) => ({
-                            sessionId: selected.id,
-                            path: selected.path,
-                            revision: (previous?.revision ?? 0) + 1,
-                          }))
-                      : undefined
-                  }
-                  onSubagents={() => inspectSubagent()}
-                  onReview={() => openWorkbar("review")}
-                  onSources={() => openWorkbar("sources")}
-                />
-              )}
-              {workbarBound &&
-              !workbarVisible &&
-              workbarTarget?.tool !== "launcher" ? (
-                <Tooltip
-                  content={t(selected ? "openTools" : "openToolsUnavailable")}
-                  placement="below"
-                >
-                  <button
-                    type="button"
-                    ref={workbarTrigger}
-                    className="task-tools-trigger"
-                    aria-label={t("openTools")}
-                    disabled={!selected || state.sessionSwitching}
-                    onClick={(event) => {
-                      if (artifactPanelOpen)
-                        artifactProvider.current?.close({
-                          restoreFocus: false,
-                        });
-                      workbarReturnFocus.current = event.currentTarget;
-                      setWorkbarOpen(true);
-                    }}
-                  >
-                    <PanelRight aria-hidden="true" />
-                  </button>
-                </Tooltip>
-              ) : (
-                <DropdownMenu
-                  button={{
-                    ref: workbarTrigger,
-                    className: "task-tools-trigger",
-                    label: t("openTools"),
-                    "aria-label": t("openTools"),
-                    icon: <PanelRight aria-hidden="true" />,
-                    isIconOnly: true,
-                    isDisabled: !selected || state.sessionSwitching,
-                    variant: "ghost",
-                    tooltip: t(selected ? "openTools" : "openToolsUnavailable"),
-                  }}
-                  items={launcherTools.map((tool) => ({
-                    id: tool.kind,
-                    icon: <tool.icon aria-hidden="true" />,
-                    label: t(tool.title),
-                    description: t(tool.description),
-                    onClick: () => {
-                      openWorkbar(tool.kind);
-                      workbarReturnFocus.current = workbarTrigger.current;
-                    },
-                  }))}
-                  menuWidth="min(300px, calc(100vw - 24px))"
-                  alignment="end"
-                  hasChevron={false}
-                />
-              )}
-              <span
-                className={`connection-state ${state.connection}`}
-                role="status"
-                title={t(state.connection)}
-                aria-label={t(state.connection)}
-              >
-                <span>{t(state.connection)}</span>
-              </span>
-            </header>
-            {selected && !state.sessionSwitching && (
-              <div className="conversation-view-row">
-                <fieldset
-                  className="conversation-view-switch"
-                  data-view={view}
-                  aria-label={t("conversationView")}
-                >
-                  <button
-                    type="button"
-                    aria-pressed={view === "chat"}
-                    onClick={() => setView("chat")}
-                  >
-                    {t("chatView")}
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={view === "trajectory"}
-                    onClick={() => setView("trajectory")}
-                  >
-                    {t("trajectory")}
-                  </button>
-                </fieldset>
-              </div>
-            )}
-            {loading ? (
-              <section className="shell-state" role="status" aria-live="polite">
-                <OpenPiLogo compact />
-                <p>
-                  {t(
-                    state.connection === "unavailable"
-                      ? "unavailable"
-                      : "connecting",
-                  )}
-                </p>
-                {state.connection === "unavailable" && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void actions.refreshSnapshot({ resetCursor: true })
-                    }
-                  >
-                    <RefreshCw aria-hidden="true" /> {t("retryAdmissionCheck")}
-                  </button>
-                )}
-              </section>
-            ) : state.sessionSwitching && !landing ? (
-              <div className="conversation switching" role="status">
-                <div className="conversation-running">
-                  <span className="conversation-running-dot" />
-                  <span>{t("switchingSession")}</span>
-                </div>
-              </div>
-            ) : view === "trajectory" && selected && state.snapshot ? (
-              <Trajectory
-                key={selected.path}
-                snapshot={state.snapshot}
-                running={selectedRunning}
-              />
-            ) : landing ? (
-              <section
-                className="conversation landing-conversation"
-                aria-label="Conversation"
-              >
-                <div className="landing-welcome">
-                  <h1 className="sr-only">{taskTitle}</h1>
-                  <OpenPiLogo animated />
-                  {state.sessionSwitching && (
-                    <span className="sr-only" role="status">
-                      {t("switchingSession")}
-                    </span>
-                  )}
-                </div>
-              </section>
-            ) : state.snapshot ? (
-              <Transcript
-                resultExposureEnabled={
+          <WorkbarLinkContext.Provider value={openLinkInWorkbar}>
+            <WorkbarArtifactRouter
+              route={workbarVisible ? routeArtifactToWorkbar : undefined}
+            >
+              <SessionSidebar
+                archiveRevision={state.archiveRevision}
+                sessionViewVisible={
+                  view === "chat" &&
+                  !pluginsVisible &&
                   !centerCollapsed &&
+                  !workbarFullscreen &&
                   !providerSettingsVisible &&
                   !state.sessionSwitching &&
-                  !state.workspaceDraft &&
-                  view === "chat"
+                  !state.workspaceDraft
                 }
-                key={`transcript:${JSON.stringify([selected?.id, selected?.path])}`}
-                readingCache={readingCache}
-                readingRestorePending={readingRestorePending}
+                connected={state.connection === "connected"}
                 snapshot={state.snapshot}
-                liveMessages={state.liveMessages}
-                liveRunning={state.liveRunning}
-                liveActiveTurn={state.activeTurn}
-                livePhase={state.livePhase}
-                activityObserved={state.connection === "connected"}
-                liveRetry={state.liveRetry}
-                thinkingStarts={state.thinkingStarts}
-                thinkingDurations={state.thinkingDurations}
-                scrollToBottom={state.scrollToBottom}
-                onResend={resend}
-                onEdit={actions.editMessage}
-                onRegenerate={actions.regenerateMessage}
-                onOpenOriginal={actions.navigateToMessage}
-                onFork={actions.forkMessage}
-                forkPending={state.sessionForkPending}
-                forkAvailable={
-                  controlled &&
-                  !selectedRunning &&
-                  state.snapshot.runtime.status === "idle" &&
-                  !state.promptAdmissionPending &&
-                  !state.promptAdmissionRecovery &&
-                  !state.activeTurn &&
-                  !state.modelSelectionPending &&
-                  !state.sessionSwitching &&
-                  !selected?.path.startsWith("current:") &&
-                  !(
-                    selectedExecution?.pendingFollowUps ||
-                    selectedExecution?.pendingSteering ||
-                    selectedExecution?.compaction?.state === "running"
-                  )
+                selectedPath={state.workspaceDraft ? null : state.selectedPath}
+                selectedWorkspace={state.selectedWorkspace}
+                collapsed={state.collapsed}
+                query={state.query}
+                searchOpen={state.searchOpen}
+                mobileOpen={mobileSidebarOpen}
+                inert={narrow && !mobileSidebarOpen}
+                settingsDisabled={Boolean(
+                  state.sessionSwitching ||
+                    state.modelSelectionPending ||
+                    !state.snapshot,
+                )}
+                returnFocusRef={sidebarTrigger}
+                sidebarCollapsed={sidebarCollapsed}
+                activeGlobalPanel={activeGlobalPanel?.panel ?? null}
+                onOpenPlugins={() => openPluginsPanel()}
+                onOpenSettings={() => void openProviderSettings("general")}
+                onOpenSettingsSection={(section) =>
+                  isPluginSection(section)
+                    ? openPluginsPanel(
+                        section === "plugins" ? undefined : section,
+                      )
+                    : void openProviderSettings(section)
                 }
-                onInspectSubagent={inspectSubagent}
-                onReviewTurn={(promptEntryId, filePath) => {
-                  openWorkbar("review");
-                  workbarReturnFocus.current =
-                    document.activeElement instanceof HTMLElement
-                      ? document.activeElement
-                      : null;
-                  setReviewTurn({
-                    promptEntryId,
-                    filePath,
-                    revision: (reviewTurn?.revision ?? 0) + 1,
-                  });
-                }}
-                onHistoryAnchorChange={actions.setHistoryAnchor}
-                historyNavigation={
-                  state.historyNavigation ??
-                  (restoredNavigation?.sessionId === selected?.id &&
-                  restoredNavigation?.sessionPath === selected?.path
-                    ? restoredNavigation
-                    : null)
-                }
-                onNavigateToMessage={actions.navigateToMessage}
-                onRefreshHistory={actions.refreshSnapshot}
-                onPromptProjection={actions.rememberPromptProjection}
-                onReferencePlan={(feedback) => {
-                  const current = webStore.getState();
-                  const session = current.snapshot?.selectedSession;
-                  if (
-                    current.workspaceDraft ||
-                    current.sessionSwitching ||
-                    current.selectedPath !== feedback.sessionPath ||
-                    session?.id !== feedback.sessionId ||
-                    session.path !== feedback.sessionPath ||
-                    !isControlledSession(current.snapshot, session)
-                  )
-                    return;
-                  setAddSourcesRequest((previous) => ({
-                    sessionId: feedback.sessionId,
-                    path: feedback.sessionPath,
-                    revision: (previous?.revision ?? 0) + 1,
-                    feedback,
-                  }));
-                }}
+                actions={sidebarActions}
               />
-            ) : null}
-            {!providerSettingsVisible &&
-              selected &&
-              state.snapshot &&
-              !state.sessionSwitching &&
-              isControlledSession(state.snapshot, selected) && (
-                <QuestionPanel
-                  key={JSON.stringify([selected.id, selected.path])}
+              <main
+                ref={conversationShell}
+                inert={mobileSidebarOpen}
+                className={`conversation-shell ${selected ? "has-view" : ""} ${pluginsVisible ? "global-panel-open" : ""} ${!pluginsVisible && landing && (!selected || view === "chat") ? "landing dsh-hero-stage" : ""} ${composerOverlay ? "composer-overlay" : ""}`}
+              >
+                {pluginsVisible && activeGlobalPanel && pluginSession ? (
+                  <>
+                    {narrow && (
+                      <header className="task-header">{sidebarToggle}</header>
+                    )}
+                    <PluginManagerPage
+                      key={`plugins:${pluginSession.id}:${pluginSession.path ?? ""}:${activeGlobalPanel.revision}`}
+                      sessionId={pluginSession.id}
+                      sessionPath={pluginSession.path}
+                      cwd={pluginSession.cwd}
+                      initialTab={activeGlobalPanel.tab}
+                      settingsOpen={Boolean(providerSettingsVisible)}
+                      models={state.snapshot?.models ?? []}
+                      currentModel={currentModel}
+                      thinkingLevel={
+                        state.thinkingPendingLevel ??
+                        state.snapshot?.thinking?.level
+                      }
+                      theme={state.snapshot?.preferences.theme ?? "system"}
+                      preferences={state.snapshot?.preferences}
+                      workspaces={state.snapshot?.workspaces ?? []}
+                      capabilities={state.snapshot?.runtime.capabilities}
+                      setupBusy={
+                        state.liveRunning ||
+                        state.promptAdmissionPending ||
+                        Boolean(state.activeTurn) ||
+                        state.modelSelectionPending ||
+                        state.thinkingPendingLevel !== null ||
+                        state.sessionSwitching
+                      }
+                      setupBlockedReason={
+                        state.promptAdmissionRecovery
+                          ? t("setupResolveAdmission")
+                          : undefined
+                      }
+                      plan={state.snapshot?.runtime.plan}
+                      planSelectionPending={state.planSelectionPending}
+                      onExitPlan={() => actions.selectPlanMode(false)}
+                      setupOutcome={state.snapshot?.runtime.setup}
+                      modelSelectionPending={state.modelSelectionPending}
+                      onSelectModel={(value) => actions.selectModel(value)}
+                      onConfigureOpenPi={configureOpenPiFromSettings}
+                      onPreferencesChanged={() => actions.refreshSnapshot()}
+                      onOpenRuntimeStatus={() => {
+                        closePluginsPanel();
+                        inspect();
+                      }}
+                      onClose={closePluginsPanel}
+                    />
+                  </>
+                ) : (
+                  <>
+                    <header className="task-header">
+                      {sidebarToggle}
+                      <div className="task-identity">
+                        {/* Root Sessions show only their title; Pi projects no
+                    parent/branch lineage here, so no slash breadcrumb. */}
+                        <h1 title={taskTitle}>{taskTitle}</h1>
+                        {selected && !state.sessionSwitching && planMode && (
+                          <span
+                            className="task-mode"
+                            title={t(`planMode_${planMode}`)}
+                          >
+                            {planMode === "inactive" ? (
+                              <Bot aria-hidden="true" />
+                            ) : (
+                              <ListChecks aria-hidden="true" />
+                            )}
+                            {planMode === "inactive"
+                              ? t("standardMode")
+                              : t(`planMode_${planMode}`)}
+                          </span>
+                        )}
+                      </div>
+                      {selected && !state.sessionSwitching && (
+                        <SessionOverview
+                          allowDock={view === "chat"}
+                          key={`overview:${selected.id}:${selected.path}`}
+                          sessionId={selected.id}
+                          workspace={
+                            workspace?.name || workspaceName(selected.cwd)
+                          }
+                          agents={overviewAgents}
+                          omitted={
+                            (liveSubagents?.omitted ?? 0) +
+                            (
+                              selectedCapabilities?.workflows?.items ?? []
+                            ).reduce(
+                              (sum, item) =>
+                                sum + (item.children?.omitted ?? 0),
+                              0,
+                            )
+                          }
+                          omittedWorkflows={
+                            selectedCapabilities?.workflows?.omitted ?? 0
+                          }
+                          review={gitReview.result}
+                          reviewLoading={gitReview.loading}
+                          reviewError={gitReview.error}
+                          sessionPath={selected.path}
+                          revision={selected.history?.leafEntryId ?? undefined}
+                          onAddSources={
+                            controlled
+                              ? () =>
+                                  setAddSourcesRequest({
+                                    sessionId: selected.id,
+                                    path: selected.path,
+                                    revision: nextRequestRevision(),
+                                  })
+                              : undefined
+                          }
+                          modelLabel={
+                            currentModel
+                              ? currentModel.name || currentModel.id
+                              : undefined
+                          }
+                          thinkingLabel={
+                            state.thinkingPendingLevel ??
+                            (state.snapshot?.thinking?.supported === false
+                              ? t("thinkingUnsupported")
+                              : state.snapshot?.thinking?.level)
+                          }
+                          onInspectRuntime={controlled ? inspect : undefined}
+                          onSubagents={() => inspectSubagent()}
+                          onReview={() => openWorkbar("review")}
+                          onSources={() => openWorkbar("sources")}
+                          onOpenInWorkbar={openInWorkbar}
+                        />
+                      )}
+                      {selected && !state.sessionSwitching && (
+                        <ConversationActions
+                          key={JSON.stringify([selected.id, selected.path])}
+                          session={selected}
+                          connected={state.connection === "connected"}
+                          onNotice={(message, error) =>
+                            webStore.setState({
+                              notice: error
+                                ? message
+                                : { kind: "success", message },
+                            })
+                          }
+                        />
+                      )}
+                      {!workbarVisible && (
+                        <Tooltip
+                          content={t(
+                            selected ? "openTools" : "openToolsUnavailable",
+                          )}
+                          placement="below"
+                        >
+                          <button
+                            type="button"
+                            ref={workbarTrigger}
+                            className="task-tools-trigger workbar-launch-trigger"
+                            aria-label={t("openTools")}
+                            disabled={!selected || state.sessionSwitching}
+                            onClick={(event) => {
+                              if (workbarBound) {
+                                if (artifactPanelOpen)
+                                  artifactProvider.current?.close({
+                                    restoreFocus: false,
+                                  });
+                                setSubagentTarget(null);
+                                setWorkbarOpen(true);
+                              } else openWorkbar();
+                              workbarReturnFocus.current = event.currentTarget;
+                            }}
+                          >
+                            <PanelRight aria-hidden="true" />
+                          </button>
+                        </Tooltip>
+                      )}
+                    </header>
+                    {selected && !state.sessionSwitching && (
+                      <div className="conversation-view-row">
+                        <div
+                          className="conversation-view-switch"
+                          data-view={view}
+                          role="tablist"
+                          aria-label={t("conversationView")}
+                        >
+                          <button
+                            type="button"
+                            role="tab"
+                            id="conversation-tab-chat"
+                            aria-selected={view === "chat"}
+                            tabIndex={view === "chat" ? 0 : -1}
+                            onClick={() => setView("chat")}
+                            onKeyDown={(event) => {
+                              if (
+                                event.key === "ArrowRight" ||
+                                event.key === "End"
+                              ) {
+                                event.preventDefault();
+                                setView("trajectory");
+                                document
+                                  .getElementById("conversation-tab-trajectory")
+                                  ?.focus();
+                              }
+                            }}
+                          >
+                            {t("chatView")}
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            id="conversation-tab-trajectory"
+                            aria-selected={view === "trajectory"}
+                            tabIndex={view === "trajectory" ? 0 : -1}
+                            onClick={() => setView("trajectory")}
+                            onKeyDown={(event) => {
+                              if (
+                                event.key === "ArrowLeft" ||
+                                event.key === "Home"
+                              ) {
+                                event.preventDefault();
+                                setView("chat");
+                                document
+                                  .getElementById("conversation-tab-chat")
+                                  ?.focus();
+                              }
+                            }}
+                          >
+                            {t("trajectory")}
+                          </button>
+                        </div>
+                        <DropdownMenu
+                          button={{
+                            label: t("sessionMoreViews"),
+                            tooltip: t("sessionMoreViews"),
+                            icon: <MoreHorizontal aria-hidden="true" />,
+                            isIconOnly: true,
+                            variant: "ghost",
+                            className: "conversation-more-views",
+                          }}
+                          items={[
+                            {
+                              id: "plugins",
+                              label: t("sessionBrowsePlugins"),
+                              icon: <Puzzle />,
+                              onClick: () => openPluginsPanel(),
+                            },
+                            {
+                              id: "skills",
+                              label: t("sessionManageSkills"),
+                              icon: <Sparkles />,
+                              onClick: () => openPluginsPanel("skills"),
+                            },
+                          ]}
+                          className="sidebar-action-menu"
+                          menuWidth={288}
+                          placement="below"
+                          alignment="start"
+                          hasChevron={false}
+                        />
+                      </div>
+                    )}
+                    {loading ? (
+                      <section
+                        className="shell-state"
+                        role="status"
+                        aria-live="polite"
+                      >
+                        <OpenPiLogo compact />
+                        <p>
+                          {t(
+                            state.connection === "unavailable"
+                              ? "unavailable"
+                              : "connecting",
+                          )}
+                        </p>
+                        {state.connection === "unavailable" && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void actions.refreshSnapshot({
+                                resetCursor: true,
+                              })
+                            }
+                          >
+                            <RefreshCw aria-hidden="true" />{" "}
+                            {t("retryAdmissionCheck")}
+                          </button>
+                        )}
+                      </section>
+                    ) : state.sessionSwitching && !landing ? (
+                      <div className="conversation switching" role="status">
+                        <div className="conversation-running">
+                          <span className="conversation-running-dot" />
+                          <span>{t("switchingSession")}</span>
+                        </div>
+                      </div>
+                    ) : view === "trajectory" && selected && state.snapshot ? (
+                      <Trajectory
+                        key={selected.path}
+                        snapshot={state.snapshot}
+                        running={selectedRunning}
+                      />
+                    ) : landing ? (
+                      <section
+                        className="conversation landing-conversation"
+                        aria-label="Conversation"
+                      >
+                        <div className="landing-welcome dsh-hero-header">
+                          <h1 className="sr-only">{taskTitle}</h1>
+                          <p className="dsh-hero-title" aria-hidden="true">
+                            <span className="dsh-hero-mark">
+                              <OpenPiLogo compact />
+                            </span>
+                            <span className="dsh-hero-name">OpenPI</span>
+                            <span className="dsh-hero-badge">Pi</span>
+                          </p>
+                          {state.sessionSwitching && (
+                            <span className="sr-only" role="status">
+                              {t("switchingSession")}
+                            </span>
+                          )}
+                        </div>
+                      </section>
+                    ) : state.snapshot ? (
+                      <Transcript
+                        resultExposureEnabled={
+                          !centerCollapsed &&
+                          !providerSettingsVisible &&
+                          !state.sessionSwitching &&
+                          !state.workspaceDraft &&
+                          view === "chat"
+                        }
+                        key={`transcript:${JSON.stringify([selected?.id, selected?.path])}`}
+                        readingCache={readingCache}
+                        readingRestorePending={readingRestorePending}
+                        snapshot={state.snapshot}
+                        liveMessages={state.liveMessages}
+                        liveRunning={state.liveRunning}
+                        liveActiveTurn={state.activeTurn}
+                        livePhase={state.livePhase}
+                        activityObserved={state.connection === "connected"}
+                        liveRetry={state.liveRetry}
+                        thinkingStarts={state.thinkingStarts}
+                        thinkingDurations={state.thinkingDurations}
+                        scrollToBottom={state.scrollToBottom}
+                        onResend={resend}
+                        onEdit={actions.editMessage}
+                        onRegenerate={actions.regenerateMessage}
+                        onOpenOriginal={actions.navigateToMessage}
+                        onFork={actions.forkMessage}
+                        forkPending={state.sessionForkPending}
+                        forkAvailable={
+                          controlled &&
+                          !selectedRunning &&
+                          state.snapshot.runtime.status === "idle" &&
+                          !state.promptAdmissionPending &&
+                          !state.promptAdmissionRecovery &&
+                          !state.activeTurn &&
+                          !state.modelSelectionPending &&
+                          !state.sessionSwitching &&
+                          !selected?.path.startsWith("current:") &&
+                          !(
+                            selectedExecution?.pendingFollowUps ||
+                            selectedExecution?.pendingSteering ||
+                            selectedExecution?.compaction?.state === "running"
+                          )
+                        }
+                        onInspectSubagent={inspectSubagent}
+                        onOpenPlanPreview={(plan) =>
+                          openInWorkbar({
+                            kind: "plan",
+                            id: plan.id,
+                            title: plan.title,
+                            markdown: plan.markdown,
+                            entryId: plan.entryId,
+                            toolCallId: plan.toolCallId,
+                            truncated: plan.truncated,
+                            ready: plan.ready,
+                            rawEvidence: plan.rawEvidence,
+                          })
+                        }
+                        onOpenArtifactTab={(path, opener) =>
+                          openInWorkbar({ kind: "file", path, opener })
+                        }
+                        onReviewTurn={(promptEntryId, filePath) => {
+                          // Each turn owns an independent review:<promptEntryId>
+                          // Dock tab instead of overwriting one shared slot.
+                          openInWorkbar({
+                            kind: "review",
+                            promptEntryId,
+                            filePath,
+                          });
+                        }}
+                        onHistoryAnchorChange={actions.setHistoryAnchor}
+                        historyNavigation={
+                          state.historyNavigation ??
+                          (restoredNavigation?.sessionId === selected?.id &&
+                          restoredNavigation?.sessionPath === selected?.path
+                            ? restoredNavigation
+                            : null)
+                        }
+                        onNavigateToMessage={actions.navigateToMessage}
+                        onRefreshHistory={actions.refreshSnapshot}
+                        onPromptProjection={actions.rememberPromptProjection}
+                        onReferencePlan={referencePlanInComposer}
+                      />
+                    ) : null}
+                    {!providerSettingsVisible &&
+                      selected &&
+                      state.snapshot &&
+                      !state.sessionSwitching &&
+                      isControlledSession(state.snapshot, selected) && (
+                        <QuestionPanel
+                          key={JSON.stringify([selected.id, selected.path])}
+                          sessionId={selected.id}
+                          sessionPath={selected.path}
+                          workingCache={questionWorkingCache}
+                          revision={state.snapshot.cursor}
+                          connected={state.connection === "connected"}
+                        />
+                      )}
+                    {!providerSettingsVisible &&
+                      selected &&
+                      controlled &&
+                      !state.sessionSwitching &&
+                      (state.activeTurn || state.liveRunning) && (
+                        // Shown only while a pending question owns the composer slot,
+                        // so Stop stays reachable when the composer card is hidden.
+                        <div className="question-composer-stop">
+                          <button
+                            type="button"
+                            disabled={state.turnCancellationPending}
+                            onClick={() => void actions.cancelActiveTurn()}
+                          >
+                            {t("stopTurn")}
+                          </button>
+                        </div>
+                      )}
+                    {state.snapshot && (
+                      <div
+                        className="workbar-chat-context"
+                        hidden={!workbarVisible}
+                      >
+                        <span className="workbar-chat-title" title={taskTitle}>
+                          {taskTitle}
+                        </span>
+                        <span className="workbar-chat-status" role="status">
+                          {t(
+                            selectedRunning
+                              ? "turnState_running"
+                              : state.connection,
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            closeWorkbar();
+                            focusComposer();
+                          }}
+                        >
+                          {t("workbarContinueInChat")}
+                        </button>
+                      </div>
+                    )}
+                    {state.snapshot && (
+                      <Composer
+                        addSourcesRequest={addSourcesRequest}
+                        planSelectionPending={state.planSelectionPending}
+                        workspaceDraft={state.workspaceDraft}
+                        draftModel={state.draftModel}
+                        createdSession={state.createdSession}
+                        modelSelectionPending={state.modelSelectionPending}
+                        modelSearch={state.modelSearch}
+                        thinkingPendingLevel={state.thinkingPendingLevel}
+                        onInspect={inspect}
+                        onWorkspaceFiles={() => openWorkbar("files")}
+                        onPreviewFile={
+                          filePreviewDisabled
+                            ? undefined
+                            : routeArtifactToWorkbar
+                        }
+                        onOpenProviders={() =>
+                          void openProviderSettings("credentials")
+                        }
+                        onCommandAction={(action) => {
+                          const current = webStore.getState();
+                          if (
+                            current.sessionSwitching ||
+                            current.workspaceDraft ||
+                            !selected ||
+                            current.snapshot?.selectedSession?.path !==
+                              selected.path ||
+                            current.snapshot.selectedSession.id !== selected.id
+                          )
+                            return false;
+                          if (
+                            action === "terminal" ||
+                            action === "review" ||
+                            action === "side-conversation"
+                          )
+                            openWorkbar(action);
+                          else if (action === "subagents") inspectSubagent();
+                          else inspect();
+                          return true;
+                        }}
+                        onInspectSubagent={inspectSubagent}
+                        activeTurn={state.activeTurn}
+                        activityObserved={state.connection === "connected"}
+                        turnCancellationPending={state.turnCancellationPending}
+                        turnTerminalStatus={state.turnTerminalStatus}
+                        pendingFollowUpsReceipt={state.pendingFollowUpsReceipt}
+                        promptQueueEvidence={state.promptQueueEvidence}
+                        pendingSteeringReceipt={state.pendingSteeringReceipt}
+                        commandDiscovery={state.commandDiscovery}
+                        snapshot={state.snapshot}
+                        selectedPath={state.selectedPath}
+                        selectedWorkspace={
+                          selected?.cwd ?? state.selectedWorkspace
+                        }
+                        sessionSwitching={
+                          state.sessionSwitching || state.sessionForkPending
+                        }
+                        promptAdmissionPending={state.promptAdmissionPending}
+                        promptAdmissionRecovery={state.promptAdmissionRecovery}
+                        promptAdmissionResolution={
+                          state.promptAdmissionResolution
+                        }
+                        restoredPromptDraft={state.restoredPromptDraft}
+                        liveRunning={state.liveRunning}
+                        landing={landing}
+                        footerDock={
+                          selected &&
+                          !state.sessionSwitching &&
+                          (!landing || !!state.snapshot?.usage?.total) ? (
+                            <SessionUsageBar
+                              variant="dock"
+                              key={
+                                selected
+                                  ? `usage:${selected.id}:${selected.path}`
+                                  : "usage:no-session"
+                              }
+                              usage={
+                                selected && !state.sessionSwitching
+                                  ? state.snapshot?.usage
+                                  : undefined
+                              }
+                              workspace={
+                                workspace?.name ||
+                                (selected && workspaceName(selected.cwd))
+                              }
+                              sessionId={selected?.id}
+                              model={controlled ? currentModel : undefined}
+                            />
+                          ) : undefined
+                        }
+                        actions={actions}
+                      />
+                    )}
+                  </>
+                )}
+                {state.sessionForkPending && (
+                  <div className="session-fork-progress" role="status">
+                    <span
+                      className="session-fork-progress-spinner"
+                      aria-hidden="true"
+                    />
+                    {t(
+                      state.sessionForkCancellation === "too-late"
+                        ? "sidebarForkFinishing"
+                        : state.sessionForkCancellation
+                          ? "sidebarForkCancelling"
+                          : state.sessionForkEnvironment === "worktree"
+                            ? "sidebarForkWorktreePending"
+                            : "forkSessionPending",
+                    )}
+                    {state.sessionForkEnvironment && (
+                      <button
+                        type="button"
+                        disabled={state.sessionForkCancellation !== null}
+                        onClick={() => void actions.cancelSessionFork()}
+                      >
+                        {t("cancel")}
+                      </button>
+                    )}
+                  </div>
+                )}
+                <ArchiveNotifications
+                  notices={state.archiveNotices}
+                  actions={actions}
+                />
+                {state.notice && !state.archiveNotices.length && (
+                  <WorkspaceToast
+                    key={
+                      typeof state.notice === "string"
+                        ? state.notice
+                        : state.notice.message
+                    }
+                    tone={
+                      typeof state.notice === "string" ? "warning" : "success"
+                    }
+                    holdMs={typeof state.notice === "string" ? 6000 : 3000}
+                    onDone={actions.clearNotice}
+                  >
+                    {typeof state.notice === "string" ? (
+                      <>
+                        {state.notice}
+                        <button
+                          type="button"
+                          aria-label={t("close")}
+                          onClick={actions.clearNotice}
+                        >
+                          <X aria-hidden="true" />
+                        </button>
+                      </>
+                    ) : (
+                      state.notice.message
+                    )}
+                  </WorkspaceToast>
+                )}
+              </main>
+              {inspectionVisible && (
+                <InspectionPanel
+                  key={`${inspection.sessionId}:${inspection.sessionPath}`}
+                  target={inspection}
+                  onClose={closeInspection}
+                  onOpenProviders={() =>
+                    void openProviderSettings("credentials")
+                  }
+                />
+              )}
+              {subagentVisible && (
+                <SubagentPanel
+                  key={`${subagentTarget.sessionId}:${subagentTarget.navigation}`}
+                  sessionId={subagentTarget.sessionId}
+                  sessionPath={subagentTarget.sessionPath}
+                  initialId={subagentTarget.id}
+                  initialKind={subagentTarget.kind}
+                  observed={state.connection === "connected"}
+                  activity={liveSubagents}
+                  records={savedSubagents}
+                  workflows={selectedCapabilities?.workflows}
+                  liveAvailable={
+                    selected?.id === subagentTarget.sessionId &&
+                    selected.path === subagentTarget.sessionPath
+                  }
+                  onClose={() => setSubagentTarget(null)}
+                />
+              )}
+              {workbarVisible && selected && workbarTarget && (
+                <WorkbarPanel
+                  key={`${selected.id}:${selected.path}`}
+                  visible={workbarVisible}
+                  requestedTool={workbarTarget.tool}
+                  requestRevision={workbarTarget.requestRevision}
                   sessionId={selected.id}
                   sessionPath={selected.path}
-                  workingCache={questionWorkingCache}
-                  revision={state.snapshot.cursor}
-                  connected={state.connection === "connected"}
-                />
-              )}
-            {state.snapshot && (
-              <div className="workbar-chat-context" hidden={!workbarVisible}>
-                <span className="workbar-chat-title" title={taskTitle}>
-                  {taskTitle}
-                </span>
-                <span className="workbar-chat-status" role="status">
-                  {t(selectedRunning ? "turnState_running" : state.connection)}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    closeWorkbar();
-                    requestAnimationFrame(() =>
-                      document
-                        .querySelector<HTMLTextAreaElement>(
-                          ".composer textarea",
-                        )
-                        ?.focus({ preventScroll: true }),
-                    );
-                  }}
-                >
-                  {t("workbarContinueInChat")}
-                </button>
-              </div>
-            )}
-            {state.snapshot && (
-              <Composer
-                addSourcesRequest={addSourcesRequest}
-                planSelectionPending={state.planSelectionPending}
-                workspaceDraft={state.workspaceDraft}
-                draftModel={state.draftModel}
-                createdSession={state.createdSession}
-                modelSelectionPending={state.modelSelectionPending}
-                modelSearch={state.modelSearch}
-                thinkingPendingLevel={state.thinkingPendingLevel}
-                onInspect={inspect}
-                onOpenProviders={() => void openProviderSettings("credentials")}
-                onCommandAction={(action) => {
-                  const current = webStore.getState();
-                  if (
-                    current.sessionSwitching ||
-                    current.workspaceDraft ||
-                    !selected ||
-                    current.snapshot?.selectedSession?.path !== selected.path ||
-                    current.snapshot.selectedSession.id !== selected.id
-                  )
-                    return false;
-                  if (
-                    action === "terminal" ||
-                    action === "review" ||
-                    action === "side-conversation"
-                  )
-                    openWorkbar(action);
-                  else if (action === "subagents") inspectSubagent();
-                  else inspect();
-                  return true;
-                }}
-                onInspectSubagent={inspectSubagent}
-                activeTurn={state.activeTurn}
-                activityObserved={state.connection === "connected"}
-                turnCancellationPending={state.turnCancellationPending}
-                turnTerminalStatus={state.turnTerminalStatus}
-                pendingFollowUpsReceipt={state.pendingFollowUpsReceipt}
-                promptQueueEvidence={state.promptQueueEvidence}
-                pendingSteeringReceipt={state.pendingSteeringReceipt}
-                commandDiscovery={state.commandDiscovery}
-                snapshot={state.snapshot}
-                selectedPath={state.selectedPath}
-                selectedWorkspace={selected?.cwd ?? state.selectedWorkspace}
-                sessionSwitching={
-                  state.sessionSwitching || state.sessionForkPending
-                }
-                promptAdmissionPending={state.promptAdmissionPending}
-                promptAdmissionRecovery={state.promptAdmissionRecovery}
-                promptAdmissionResolution={state.promptAdmissionResolution}
-                restoredPromptDraft={state.restoredPromptDraft}
-                liveRunning={state.liveRunning}
-                landing={landing}
-                actions={actions}
-              />
-            )}
-            {state.sessionForkPending && (
-              <div className="session-fork-progress" role="status">
-                <span
-                  className="session-fork-progress-spinner"
-                  aria-hidden="true"
-                />
-                {t(
-                  state.sessionForkCancellation === "too-late"
-                    ? "sidebarForkFinishing"
-                    : state.sessionForkCancellation
-                      ? "sidebarForkCancelling"
-                      : state.sessionForkEnvironment === "worktree"
-                        ? "sidebarForkWorktreePending"
-                        : "forkSessionPending",
-                )}
-                {state.sessionForkEnvironment && (
-                  <button
-                    type="button"
-                    disabled={state.sessionForkCancellation !== null}
-                    onClick={() => void actions.cancelSessionFork()}
-                  >
-                    {t("cancel")}
-                  </button>
-                )}
-              </div>
-            )}
-            <ArchiveNotifications
-              notices={state.archiveNotices}
-              actions={actions}
-            />
-            {state.notice && (
-              <div
-                className={
-                  typeof state.notice === "string"
-                    ? "notice"
-                    : "notice notice-success"
-                }
-                role={typeof state.notice === "string" ? "alert" : "status"}
-              >
-                <span>
-                  {typeof state.notice === "string"
-                    ? state.notice
-                    : state.notice.message}
-                </span>
-                <Tooltip content={t("close")} placement="below">
-                  <button
-                    type="button"
-                    aria-label={t("close")}
-                    onClick={actions.clearNotice}
-                  >
-                    <X />
-                  </button>
-                </Tooltip>
-              </div>
-            )}
-          </main>
-          {inspectionVisible && (
-            <InspectionPanel
-              key={`${inspection.sessionId}:${inspection.sessionPath}`}
-              target={inspection}
-              onClose={closeInspection}
-              onOpenProviders={() => void openProviderSettings("credentials")}
-            />
-          )}
-          {subagentVisible && (
-            <SubagentPanel
-              key={`${subagentTarget.sessionId}:${subagentTarget.navigation}`}
-              sessionId={subagentTarget.sessionId}
-              sessionPath={subagentTarget.sessionPath}
-              initialId={subagentTarget.id}
-              initialKind={subagentTarget.kind}
-              observed={state.connection === "connected"}
-              activity={liveSubagents}
-              records={savedSubagents}
-              workflows={selectedCapabilities?.workflows}
-              liveAvailable={
-                selected?.id === subagentTarget.sessionId &&
-                selected.path === subagentTarget.sessionPath
-              }
-              onClose={() => setSubagentTarget(null)}
-            />
-          )}
-          {workbarVisible && selected && workbarTarget && (
-            <WorkbarPanel
-              key={`${selected.id}:${selected.path}`}
-              visible={workbarVisible}
-              requestedTool={workbarTarget.tool}
-              requestRevision={workbarTarget.requestRevision}
-              sessionId={selected.id}
-              sessionPath={selected.path}
-              onBrowserReady={browserReady}
-              canControl={
-                !state.sessionSwitching &&
-                isControlledSession(state.snapshot, selected)
-              }
-              onActivateSession={() =>
-                void actions.selectSession(selected.path)
-              }
-              cwd={selected.cwd}
-              snapshot={state.snapshot ?? undefined}
-              capabilities={
-                isControlledSession(state.snapshot, selected)
-                  ? (state.snapshot?.runtime.capabilities ?? {})
-                  : {}
-              }
-              readingState={workbarTarget.reading}
-              onActiveToolChange={setWorkbarActiveTool}
-              review={gitReview}
-              reviewTurn={reviewTurn ?? undefined}
-              onWorkspaceReview={() => setReviewTurn(null)}
-              onReferenceLine={(feedback) => {
-                const current = webStore.getState();
-                const session = current.snapshot?.selectedSession;
-                if (
-                  current.workspaceDraft ||
-                  current.sessionSwitching ||
-                  current.selectedPath !== selected.path ||
-                  session?.id !== selected.id ||
-                  session.path !== selected.path ||
-                  !isControlledSession(current.snapshot, session)
-                )
-                  return;
-                setView("chat");
-                setAddSourcesRequest((previous) => ({
-                  sessionId: selected.id,
-                  path: selected.path,
-                  revision: (previous?.revision ?? 0) + 1,
-                  feedback,
-                }));
-              }}
-              conversationCollapsed={centerCollapsed}
-              onRestoreConversation={() => setCenterCollapsed(false)}
-              onExpandReview={() => setCenterCollapsed(true)}
-              onClose={closeWorkbar}
-            />
-          )}
-          <section
-            aria-label={t("resizePanes")}
-            style={{ display: "contents" }}
-          >
-            {!state.sidebarCollapsed &&
-              !narrow &&
-              (!auxiliaryVisible || viewportWidth > AUXILIARY_BREAKPOINT) && (
-                <PaneResizeHandle
-                  side="left"
-                  value={sidebarWidth}
-                  min={SIDEBAR_MIN_WIDTH}
-                  max={sidebarMax}
-                  defaultValue={SIDEBAR_DEFAULT_WIDTH}
-                  collapseThreshold={SIDEBAR_COLLAPSE_THRESHOLD}
-                  onCollapse={() => actions.toggleSidebar(false)}
-                  onChange={(sidebar) => resizePane("sidebar", sidebar)}
-                  onDraggingChange={setResizingPane}
-                />
-              )}
-            {auxiliaryVisible &&
-              !centerCollapsed &&
-              viewportWidth > AUXILIARY_BREAKPOINT && (
-                <PaneResizeHandle
-                  side="right"
-                  value={auxiliaryWidth}
-                  min={AUXILIARY_MIN_WIDTH}
-                  max={auxiliaryMax}
-                  defaultValue={AUXILIARY_DEFAULT_WIDTH}
-                  collapseThreshold={AUXILIARY_COLLAPSE_THRESHOLD}
-                  onCollapse={closeAuxiliaryPanel}
-                  onExpandPastMax={
-                    workbarVisible ? () => setCenterCollapsed(true) : undefined
+                  onBrowserReady={browserReady}
+                  canControl={
+                    !state.sessionSwitching &&
+                    isControlledSession(state.snapshot, selected)
                   }
-                  onChange={(auxiliary) => resizePane("auxiliary", auxiliary)}
-                  onDraggingChange={setResizingPane}
+                  onActivateSession={() =>
+                    void actions.selectSession(selected.path)
+                  }
+                  cwd={selected.cwd}
+                  snapshot={state.snapshot ?? undefined}
+                  capabilities={
+                    isControlledSession(state.snapshot, selected)
+                      ? (state.snapshot?.runtime.capabilities ?? {})
+                      : {}
+                  }
+                  readingState={workbarTarget.reading}
+                  onActiveToolChange={setWorkbarActiveTool}
+                  review={gitReview}
+                  reviewTurn={reviewTurn ?? undefined}
+                  onWorkspaceReview={() => setReviewTurn(null)}
+                  onReferenceLine={(feedback) => {
+                    const current = webStore.getState();
+                    const session = current.snapshot?.selectedSession;
+                    if (
+                      current.workspaceDraft ||
+                      current.sessionSwitching ||
+                      current.selectedPath !== selected.path ||
+                      session?.id !== selected.id ||
+                      session.path !== selected.path ||
+                      !isControlledSession(current.snapshot, session)
+                    )
+                      return;
+                    setView("chat");
+                    setAddSourcesRequest({
+                      sessionId: selected.id,
+                      path: selected.path,
+                      revision: nextRequestRevision(),
+                      feedback,
+                    });
+                  }}
+                  conversationCollapsed={centerCollapsed}
+                  onRestoreConversation={() => setCenterCollapsed(false)}
+                  onExpandReview={() => setCenterCollapsed(true)}
+                  onReferencePlan={referencePlanInComposer}
+                  fullscreen={workbarFullscreen}
+                  onToggleFullscreen={toggleWorkbarFullscreen}
+                  externalOpenRequest={workbarOpenRequest}
+                  onConsumeExternalRequest={workbarRequests.consume}
+                  onClose={closeWorkbar}
                 />
               )}
-          </section>
-          <button
-            className="sidebar-scrim"
-            type="button"
-            tabIndex={-1}
-            aria-hidden="true"
-            aria-label={t("close")}
-            onClick={actions.closeMobileSidebar}
-          />
+              <section
+                aria-label={t("resizePanes")}
+                style={{
+                  display:
+                    workbarVisible && workbarFullscreen ? "none" : "contents",
+                }}
+              >
+                {!sidebarCollapsed &&
+                  !narrow &&
+                  (!auxiliaryVisible ||
+                    viewportWidth > AUXILIARY_BREAKPOINT) && (
+                    <PaneResizeHandle
+                      side="left"
+                      value={sidebarWidth}
+                      min={SIDEBAR_MIN_WIDTH}
+                      max={sidebarMax}
+                      defaultValue={SIDEBAR_DEFAULT_WIDTH}
+                      collapseThreshold={SIDEBAR_COLLAPSE_THRESHOLD}
+                      onCollapse={() => toggleSidebarShell(false)}
+                      onChange={(sidebar) => resizePane("sidebar", sidebar)}
+                      onDraggingChange={trackResize}
+                      onCancelDrag={cancelResize}
+                    />
+                  )}
+                {auxiliaryVisible &&
+                  !centerCollapsed &&
+                  !auxiliaryCollapsedBySpace &&
+                  viewportWidth > AUXILIARY_BREAKPOINT && (
+                    <PaneResizeHandle
+                      side="right"
+                      value={auxiliaryWidth}
+                      min={AUXILIARY_MIN_WIDTH}
+                      max={auxiliaryMax}
+                      defaultValue={Math.round(
+                        viewportWidth * AUXILIARY_DEFAULT_RATIO,
+                      )}
+                      onReset={() =>
+                        setWidthEdits((previous) => ({
+                          ...previous,
+                          auxiliary: "auto",
+                        }))
+                      }
+                      collapseThreshold={AUXILIARY_COLLAPSE_THRESHOLD}
+                      onCollapse={closeAuxiliaryPanel}
+                      onExpandPastMax={
+                        workbarVisible
+                          ? () => setCenterCollapsed(true)
+                          : undefined
+                      }
+                      onChange={(auxiliary) =>
+                        resizePane("auxiliary", auxiliary)
+                      }
+                      onDraggingChange={trackResize}
+                      onCancelDrag={cancelResize}
+                    />
+                  )}
+              </section>
+              <button
+                className="sidebar-scrim"
+                type="button"
+                tabIndex={-1}
+                aria-hidden="true"
+                aria-label={t("close")}
+                onClick={actions.closeMobileSidebar}
+              />
+            </WorkbarArtifactRouter>
+          </WorkbarLinkContext.Provider>
         </ArtifactProvider>
       </div>
       {providerSettingsVisible && (

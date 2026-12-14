@@ -167,12 +167,12 @@ test("Configuration controls reach the owned Pi writer, persist, affect native R
     ).toBe(200);
     await page.setViewportSize({ width: 1440, height: 1000 });
     await page.goto("/?settings=configuration");
-    const dialog = page.getByRole("dialog", { name: "设置", exact: true });
-    const verbosity = dialog.getByRole("button", {
+    const plugins = page.getByRole("region", { name: "插件", exact: true });
+    const verbosity = plugins.getByRole("button", {
       name: "输出详细程度",
       exact: true,
     });
-    const summary = dialog.getByRole("button", {
+    const summary = plugins.getByRole("button", {
       name: "推理摘要",
       exact: true,
     });
@@ -188,7 +188,7 @@ test("Configuration controls reach the owned Pi writer, persist, affect native R
     };
     await choose(verbosity, "详细", { response_verbosity: "high" });
     await expect(
-      dialog.getByText("OpenPI 配置已保存并应用。", { exact: true }),
+      plugins.getByText("OpenPI 配置已保存并应用。", { exact: true }),
     ).toBeVisible();
     await expect(verbosity).toContainText("详细");
     await expect
@@ -218,7 +218,9 @@ test("Configuration controls reach the owned Pi writer, persist, affect native R
     await page.reload();
     await expect(verbosity).toContainText("详细");
     await expect(summary).toContainText("关闭");
-    await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+    await plugins
+      .getByRole("button", { name: "返回会话", exact: true })
+      .click();
     const input = page.getByRole("textbox", { name: "描述任务" });
     const before = requests.length;
     await input.fill("Verify the saved response preferences.");
@@ -234,12 +236,12 @@ test("Configuration controls reach the owned Pi writer, persist, affect native R
     expect(
       ordinary.tools.some((tool) => tool.name === "configure_my_pi_setup"),
     ).toBe(false);
-    await page.getByRole("button", { name: "设置", exact: true }).click();
-    await dialog.getByRole("tab", { name: "配置", exact: true }).click();
+    await page.getByRole("button", { name: "插件", exact: true }).click();
+    await plugins.locator('[data-plugin-view="configuration"]').click();
     await choose(verbosity, "简短", {
       response_verbosity: "invalid-fixture-value",
     });
-    await expect(dialog.getByRole("alert")).toContainText(
+    await expect(plugins.getByRole("alert")).toContainText(
       "配置请求失败，请查看错误和当前设置后再重试。",
     );
     await expect
@@ -248,7 +250,7 @@ test("Configuration controls reach the owned Pi writer, persist, affect native R
     expect((await disk()).response.verbosity).toBe("high");
     await expect(verbosity).toContainText("详细");
     await page.reload();
-    await expect(dialog.getByRole("alert")).toContainText(
+    await expect(plugins.getByRole("alert")).toContainText(
       "配置请求失败，请查看错误和当前设置后再重试。",
     );
     hold = true;
@@ -256,7 +258,9 @@ test("Configuration controls reach the owned Pi writer, persist, affect native R
     await choose(verbosity, "简短", { response_verbosity: "low" });
     await expect.poll(() => requests.length).toBe(beforeCancel + 1);
     await expect(verbosity).toBeDisabled();
-    await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+    await plugins
+      .getByRole("button", { name: "返回会话", exact: true })
+      .click();
     await page
       .getByRole("button", { name: "停止当前轮次", exact: true })
       .click();
@@ -265,10 +269,10 @@ test("Configuration controls reach the owned Pi writer, persist, affect native R
       .toBe("idle");
     hold = false;
     nextApply = undefined;
-    await page.getByRole("button", { name: "设置", exact: true }).click();
-    await dialog.getByRole("tab", { name: "配置", exact: true }).click();
+    await page.getByRole("button", { name: "插件", exact: true }).click();
+    await plugins.locator('[data-plugin-view="configuration"]').click();
     await expect(
-      dialog.getByText("配置过程已取消，未确认成功保存。", { exact: true }),
+      plugins.getByText("配置过程已取消，未确认成功保存。", { exact: true }),
     ).toBeVisible();
     expect((await disk()).response.verbosity).toBe("high");
     await expect(verbosity).toContainText("详细");
@@ -400,16 +404,24 @@ test("Appearance and reasoning visibility synchronize across browsers, share the
       name: "设置",
       exact: true,
     });
-    await firstDialog.getByRole("radio", { name: "深色", exact: true }).click();
+    for (const root of [firstDialog, secondDialog]) {
+      await root
+        .getByRole("button", { name: "更多字体设置", exact: true })
+        .click();
+      await root.getByRole("button", { name: "高级外观", exact: true }).click();
+    }
+    await firstDialog
+      .getByRole("button", { name: "深色", exact: true })
+      .click();
     await expect(
-      secondDialog.getByRole("radio", { name: "深色", exact: true }),
-    ).toBeChecked();
+      secondDialog.getByRole("button", { name: "深色", exact: true }),
+    ).toHaveAttribute("aria-pressed", "true");
     await secondDialog
-      .getByRole("button", { name: "字体", exact: true })
+      .getByRole("button", { name: "正文字体", exact: true })
       .click();
     await second.getByRole("menuitem", { name: "衬线", exact: true }).click();
     await expect(
-      firstDialog.getByRole("button", { name: "字体", exact: true }),
+      firstDialog.getByRole("button", { name: "正文字体", exact: true }),
     ).toContainText("衬线");
     await firstDialog
       .getByRole("button", { name: "强调色", exact: true })
@@ -435,7 +447,7 @@ test("Appearance and reasoning visibility synchronize across browsers, share the
       secondDialog.getByRole("button", { name: "强调色", exact: true }),
     ).toContainText("蓝色");
     await secondDialog
-      .getByRole("button", { name: "字体", exact: true })
+      .getByRole("button", { name: "正文字体", exact: true })
       .click();
     await expect(
       second.getByRole("menuitem", { name: "衬线", exact: true }),
@@ -488,9 +500,6 @@ test("Appearance and reasoning visibility synchronize across browsers, share the
     ).toBeDisabled();
     await page.keyboard.press("Escape");
     expect((await snapshot()).preferences.theme).toBe("dark");
-    await firstDialog
-      .getByRole("button", { name: "高级", exact: true })
-      .click();
     const width = firstDialog.getByRole("slider", {
       name: "聊天内容宽度",
       exact: true,
@@ -506,7 +515,7 @@ test("Appearance and reasoning visibility synchronize across browsers, share the
     await expect
       .poll(async () => (await snapshot()).preferences.chatWidth)
       .toBe(820);
-    const fontSize = firstDialog.getByRole("slider", {
+    const fontSize = firstDialog.getByRole("spinbutton", {
       name: "聊天字体大小",
       exact: true,
     });
@@ -514,13 +523,10 @@ test("Appearance and reasoning visibility synchronize across browsers, share the
     await fontSize.press("End");
     await expect
       .poll(async () => (await snapshot()).preferences.chatFontSize)
-      .toBe(24);
-    await firstDialog
-      .getByRole("button", { name: "恢复默认字体大小", exact: true })
-      .click();
-    await expect
-      .poll(async () => (await snapshot()).preferences.chatFontSize)
-      .toBe(14);
+      .toBe(22);
+    await expect(
+      secondDialog.getByRole("spinbutton", { name: "聊天字体大小" }),
+    ).toHaveAttribute("aria-valuenow", "22");
     await firstDialog
       .getByRole("switch", { name: "默认展开思考块", exact: true })
       .click();
@@ -533,10 +539,14 @@ test("Appearance and reasoning visibility synchronize across browsers, share the
     await expect
       .poll(async () => (await snapshot()).preferences.appearance)
       .toEqual(DEFAULT_WEB_APPEARANCE);
-    expect((await snapshot()).preferences.expandThinking).toBe(false);
+    // Resetting the appearance leaves the independent chat disclosure preference intact.
+    expect((await snapshot()).preferences.expandThinking).toBe(true);
+    await expect
+      .poll(async () => (await snapshot()).preferences.chatFontSize)
+      .toBe(14);
     await expect(
-      secondDialog.getByRole("radio", { name: "跟随系统", exact: true }),
-    ).toBeChecked();
+      secondDialog.getByRole("button", { name: "跟随系统", exact: true }),
+    ).toHaveAttribute("aria-pressed", "true");
     await firstDialog
       .getByRole("button", { name: "导入主题", exact: true })
       .click();
@@ -546,21 +556,28 @@ test("Appearance and reasoning visibility synchronize across browsers, share the
     await importer.getByRole("button", { name: "导入", exact: true }).click();
     await expect(importer).not.toBeVisible();
     await expect(
-      secondDialog.getByRole("radio", { name: "深色", exact: true }),
-    ).toBeChecked();
+      secondDialog.getByRole("button", { name: "深色", exact: true }),
+    ).toHaveAttribute("aria-pressed", "true");
     await expect(
-      secondDialog.getByRole("button", { name: "字体", exact: true }),
+      secondDialog.getByRole("button", { name: "正文字体", exact: true }),
     ).toContainText("衬线");
+    const firstConfiguration = page.getByRole("region", {
+      name: "插件",
+      exact: true,
+    });
+    const secondConfiguration = second.getByRole("region", {
+      name: "插件",
+      exact: true,
+    });
     await Promise.all([
-      firstDialog.getByRole("tab", { name: "配置", exact: true }).click(),
-      secondDialog.getByRole("tab", { name: "配置", exact: true }).click(),
+      page.goto("/?settings=configuration"),
+      second.goto("/?settings=configuration"),
     ]);
-    await firstDialog
-      .getByRole("button", { name: "可用推理强度", exact: true })
-      .click();
-    await secondDialog
-      .getByRole("button", { name: "可用推理强度", exact: true })
-      .click();
+    for (const configuration of [firstConfiguration, secondConfiguration]) {
+      await configuration
+        .getByRole("button", { name: "可用推理强度", exact: true })
+        .click();
+    }
     await expect(
       page.getByRole("menuitemcheckbox", { name: "off", exact: true }),
     ).toHaveCSS("color", "rgb(171, 205, 239)");
@@ -585,7 +602,7 @@ test("Appearance and reasoning visibility synchronize across browsers, share the
     await page.keyboard.press("Escape");
     await page.reload();
     await expect(
-      firstDialog.getByRole("heading", { name: "配置", exact: true }),
+      firstConfiguration.getByRole("heading", { name: "配置", exact: true }),
     ).toBeVisible();
     const after = await snapshot();
     expect(after.currentSessionId).toBe(before.currentSessionId);

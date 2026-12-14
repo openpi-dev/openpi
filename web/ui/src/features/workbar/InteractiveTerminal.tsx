@@ -21,14 +21,98 @@ type TerminalConnection = {
   reconnect: () => void;
   suspend: () => void;
   scrollToBottom: () => void;
+  activate: () => void;
 };
 
-function terminalTheme() {
+function isDarkMode() {
+  if (typeof document === "undefined") return true;
+  const root = document.documentElement;
+  const theme = root.dataset.theme;
+  if (theme === "dark" || theme === "pine") return true;
+  if (theme === "light" || theme === "mist" || theme === "rose") return false;
+  if (typeof getComputedStyle === "function") {
+    const scheme = getComputedStyle(root).colorScheme;
+    if (scheme.includes("dark")) return true;
+    if (scheme.includes("light")) return false;
+  }
+  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
+}
+
+const DEFAULT_TERMINAL_FONT_FAMILY =
+  '"SF Mono", "JetBrains Mono", "Fira Code", Consolas, "Liberation Mono", Menlo, monospace';
+const DEFAULT_TERMINAL_FONT_SIZE = 13;
+
+function readRootCssVar(name: string) {
+  if (typeof document === "undefined") return "";
+  const root = document.documentElement;
+  const inline = root.style?.getPropertyValue(name)?.trim() ?? "";
+  if (inline) return inline;
+  if (typeof getComputedStyle === "function") {
+    return getComputedStyle(root).getPropertyValue(name).trim();
+  }
+  return "";
+}
+
+function terminalFontOptions() {
+  const rawSize = readRootCssVar("--dsh-terminal-font-size");
+  const parsedSize = rawSize ? Number.parseFloat(rawSize) : Number.NaN;
+  const fontSize =
+    Number.isFinite(parsedSize) && parsedSize >= 8 && parsedSize <= 40
+      ? parsedSize
+      : DEFAULT_TERMINAL_FONT_SIZE;
+  const rawFamily = readRootCssVar("--dsh-terminal-font-family");
+  const fontFamily = rawFamily || DEFAULT_TERMINAL_FONT_FAMILY;
+  return { fontSize, fontFamily };
+}
+
+function readColor(value: string | undefined, fallback: string) {
+  if (!value || value === "transparent" || value === "rgba(0, 0, 0, 0)")
+    return fallback;
+  return value;
+}
+
+function terminalTheme(host?: HTMLElement | null) {
+  const dark = isDarkMode();
+  const style =
+    host && typeof getComputedStyle === "function"
+      ? getComputedStyle(host)
+      : null;
+  const background = readColor(
+    style?.backgroundColor,
+    dark ? "#151517" : "#ffffff",
+  );
+  const foreground = readColor(style?.color, dark ? "#f9fafb" : "#0f1115");
+  if (!dark) {
+    return {
+      background,
+      foreground,
+      cursor: foreground,
+      cursorAccent: background,
+      selectionBackground: "rgba(65, 118, 230, 0.22)",
+      black: "#1b1b1c",
+      red: "#c41a16",
+      green: "#01873c",
+      yellow: "#a36a16",
+      blue: "#2563eb",
+      magenta: "#7c3aed",
+      cyan: "#0e7490",
+      white: "#61666b",
+      brightBlack: "#81858c",
+      brightRed: "#dc2626",
+      brightGreen: "#16a34a",
+      brightYellow: "#ca8a04",
+      brightBlue: "#4176e6",
+      brightMagenta: "#9333ea",
+      brightCyan: "#0891b2",
+      brightWhite: "#0f1115",
+    };
+  }
   return {
-    background: "#101316",
-    foreground: "#d7dde3",
-    cursor: "#7db8ff",
-    selectionBackground: "#365b8a",
+    background,
+    foreground,
+    cursor: foreground,
+    cursorAccent: background,
+    selectionBackground: "rgba(122, 170, 255, 0.26)",
     black: "#1d2227",
     red: "#ff7b72",
     green: "#56d364",
@@ -127,21 +211,51 @@ export function InteractiveTerminal({
     setRestartPending(false);
     setRestartError(null);
 
+    const initialFont = terminalFontOptions();
     const terminal = new XTerm({
+      minimumContrastRatio: 4.5,
       cursorBlink: true,
-      fontFamily:
-        'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
-      fontSize: 13,
+      fontFamily: initialFont.fontFamily,
+      fontSize: initialFont.fontSize,
       lineHeight: 1.25,
       scrollback: 8_000,
       screenReaderMode: true,
       disableStdin: true,
-      theme: terminalTheme(),
+      theme: terminalTheme(host),
     });
     let restoreViewport = savedTerminal ? { ...savedTerminal } : undefined;
     const fit = new FitAddon();
     terminal.loadAddon(fit);
     terminal.open(host);
+    const syncTerminalAppearance = () => {
+      if (disposed) return;
+      terminal.options.theme = terminalTheme(host);
+      const nextFont = terminalFontOptions();
+      const fontChanged =
+        terminal.options.fontSize !== nextFont.fontSize ||
+        terminal.options.fontFamily !== nextFont.fontFamily;
+      if (fontChanged) {
+        terminal.options.fontSize = nextFont.fontSize;
+        terminal.options.fontFamily = nextFont.fontFamily;
+        if (host.offsetWidth && host.offsetHeight) {
+          try {
+            fit.fit();
+          } catch {}
+        }
+      }
+    };
+    const themeObserver =
+      typeof MutationObserver === "undefined"
+        ? undefined
+        : new MutationObserver(syncTerminalAppearance);
+    themeObserver?.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "data-palette", "style", "class"],
+    });
+    const colorSchemeMedia = window.matchMedia?.(
+      "(prefers-color-scheme: dark)",
+    );
+    colorSchemeMedia?.addEventListener?.("change", syncTerminalAppearance);
     const focusIntent = restartFocusIntent.current;
     restartFocusIntent.current = null;
     // Opening the tool is the focus intent. A delayed connection must not
@@ -364,12 +478,30 @@ export function InteractiveTerminal({
         terminal.scrollToBottom();
         terminal.focus();
       },
+      activate: () => {
+        if (disposed || !host.offsetWidth || !host.offsetHeight) return;
+        try {
+          fit.fit();
+        } catch {}
+        const focused = document.activeElement;
+        if (
+          !host.closest("[hidden], [inert]") &&
+          (focused === null ||
+            focused === document.body ||
+            Boolean(host.closest(".workbar-panel")?.contains(focused))) &&
+          !document.querySelector('[role="dialog"]')
+        ) {
+          terminal.focus();
+        }
+      },
     };
     connection.current = scope;
     void start();
 
     return () => {
       disposed = true;
+      themeObserver?.disconnect();
+      colorSchemeMedia?.removeEventListener?.("change", syncTerminalAppearance);
       suspend();
       if (connection.current === scope) connection.current = null;
       if (restartInFlight.current === scope) restartInFlight.current = null;
@@ -382,6 +514,15 @@ export function InteractiveTerminal({
       terminalId.current = null;
     };
   }, [client, cwd, generation, sessionId, t, reading, tabId]);
+
+  const wasActive = useRef(active);
+  useEffect(() => {
+    const previouslyActive = wasActive.current;
+    wasActive.current = active;
+    if (active && !previouslyActive) {
+      connection.current?.activate();
+    }
+  }, [active]);
 
   const restart = async (returnFocus: boolean) => {
     const scope = connection.current;
@@ -428,10 +569,20 @@ export function InteractiveTerminal({
     }
   };
 
+  const resting = status === "ready" && !error && !outputResynced;
+
   return (
-    <section className="interactive-terminal" aria-label={t("terminal")}>
-      <header className="interactive-terminal-status">
-        <div>
+    <section
+      className="interactive-terminal"
+      aria-label={t("terminal")}
+      data-resting={resting || undefined}
+      title={resting ? cwd : undefined}
+    >
+      <header
+        className="interactive-terminal-status"
+        data-resting={resting || undefined}
+      >
+        <div className={resting ? "sr-only" : undefined}>
           <span
             className={`terminal-status-dot ${status}`}
             aria-hidden="true"
@@ -439,9 +590,7 @@ export function InteractiveTerminal({
           <span className="terminal-cwd" title={cwd}>
             {cwdName}
           </span>
-          {status === "ready" && (
-            <span className="terminal-connection-state">{t("connected")}</span>
-          )}
+          {resting && <span>{t("connected")}</span>}
         </div>
         <div className="interactive-terminal-actions">
           {status === "error" && (
@@ -476,28 +625,30 @@ export function InteractiveTerminal({
           </Tooltip>
         </div>
       </header>
-      <div className="interactive-terminal-notice" aria-live="polite">
-        {error ? (
-          <span className="error">{error}</span>
-        ) : status === "exited" ? (
-          <span>
-            {exitCode === null
-              ? t("terminalExited")
-              : t("terminalExitCode", { code: exitCode })}
-          </span>
-        ) : status === "connecting" ? (
-          <span>{t("terminalConnecting")}</span>
-        ) : status === "reconnecting" ? (
-          <span>{t("terminalReconnecting")}</span>
-        ) : status === "restarting" ? (
-          <span>{t("terminalRestarting")}</span>
-        ) : null}
-        {outputResynced && (
-          <span className="terminal-output-resynced">
-            {t("terminalOutputResynced")}
-          </span>
-        )}
-      </div>
+      {!resting && (
+        <div className="interactive-terminal-notice" aria-live="polite">
+          {error ? (
+            <span className="error">{error}</span>
+          ) : status === "exited" ? (
+            <span>
+              {exitCode === null
+                ? t("terminalExited")
+                : t("terminalExitCode", { code: exitCode })}
+            </span>
+          ) : status === "connecting" ? (
+            <span>{t("terminalConnecting")}</span>
+          ) : status === "reconnecting" ? (
+            <span>{t("terminalReconnecting")}</span>
+          ) : status === "restarting" ? (
+            <span>{t("terminalRestarting")}</span>
+          ) : null}
+          {outputResynced && (
+            <span className="terminal-output-resynced">
+              {t("terminalOutputResynced")}
+            </span>
+          )}
+        </div>
+      )}
       <div className="interactive-terminal-viewport">
         <div ref={container} className="interactive-terminal-host" />
         {showScrollToBottom && (

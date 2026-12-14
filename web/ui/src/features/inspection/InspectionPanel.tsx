@@ -121,7 +121,14 @@ export function InspectionPanel({
           </p>
         )}
         {!data ? (
-          <p role="status">{t("inspectionLoading")}</p>
+          <div className="inspection-loading" role="status">
+            <p>{t("inspectionLoading")}</p>
+            <div aria-hidden="true">
+              <i />
+              <i />
+              <i />
+            </div>
+          </div>
         ) : (
           <>
             {data.errors.map((error) => (

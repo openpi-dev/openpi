@@ -131,4 +131,4 @@
   .appearance-palette-preview { transition: none; }
 }
 
-.appearance-palette-options + .appearance-row { border-top: 1px solid color-mix(in srgb, var(--text) 7%, var(--page)); }
+.appearance-palette-options + .appearance-row { border-top: 0.5px solid var(--dsw-alias-border-l2); }

@@ -20,9 +20,8 @@ import { restorePlanModeState } from "../plan-mode/persisted-state.ts";
 import { applySetupConfiguration } from "../shared/setup-apply.ts";
 import {
   applyFooterConfig,
-  DEFAULT_WEB_AUXILIARY_WIDTH,
+  webWidthPatch,
   DEFAULT_WEB_CHAT_FONT_SIZE,
-  DEFAULT_WEB_CHAT_WIDTH,
   DEFAULT_WEB_SIDEBAR_WIDTH,
   DETAIL_DISPLAYS,
   FOOTER_ITEMS,
@@ -195,7 +194,7 @@ export function buildInteractiveSetupPrompt(options: {
     "- Visible Web thinking levels: web_hidden_thinking_levels replaces the presentation-only hidden list. Empty (default) shows every native supported level; legal levels are off/minimal/low/medium/high/xhigh/max. A hidden current level stays visible. This does not change Pi model support, active thinking effort, defaults, or child authority.",
     "- Next-action suggestions: disabled, or model-generated after a fully settled main-agent run. A suggestion appears as dim inline text on the first row of an empty editor; reserved cells at the row end keep CJK IME preedit from overwriting it. Right accepts it without submitting, and any other editor input dismisses it. Enabling requires an available provider/model and reasoning level and adds one small model call per settled run.",
     "- Workflow fan-out: concurrency controls simultaneous agents and resource pressure; max agent calls controls the total capacity of one workflow. Valid ranges are 1-64 and 1-1024.",
-    `- UI: OpenPI Web mode is system (default), light, or dark. The complete ui_web_appearance object defaults to {palette:"default",accent:"",background:"",foreground:"",font:"codex"}; palette supports default/mist/rose/pine, font supports codex/sans/serif/mono (system is a legacy alias for codex), and each color must be empty for the theme default or #RRGGBB. Preserve unrequested fields when replacing this object. Legacy ui_web_theme values mist, rose, and pine remain valid and take precedence over the new palette; replacing a legacy preset requires selecting system/light/dark together with the appearance object. Chat content width defaults to ${DEFAULT_WEB_CHAT_WIDTH}px (${MIN_WEB_CHAT_WIDTH}-${MAX_WEB_CHAT_WIDTH}px), chat font size defaults to ${DEFAULT_WEB_CHAT_FONT_SIZE}px (${MIN_WEB_CHAT_FONT_SIZE}-${MAX_WEB_CHAT_FONT_SIZE}px), and thinking blocks are collapsed by default. These values are projected from canonical configuration without browser-local overrides. The large header costs vertical space; the custom footer is a declarative dashboard. Presets: powerline (one-line ANSI256 blocks), powerline-mono (one-line high-contrast gray powerline), and compact (one-line plain text); the default is plain with model/context on the left and git/pr/cwd on the right. Style can also be set independently: plain, powerline, powerline-mono. Custom lines are a 2D layout of cwd/model/thinking/context/cache/cost/throughput/git/pr plus at most one flex per line for left/right alignment. Footer metrics use Codicon outline glyphs for model, context, and directory; a Nerd Font renders them as designed while the text stays readable without it. Changes apply immediately in the active TUI session; Web appearance changes apply on its next canonical snapshot.`,
+    `- UI: OpenPI Web mode is system (default), light, or dark. The complete ui_web_appearance object defaults to {palette:"default",accent:"",background:"",foreground:"",font:"codex"}; palette supports default/mist/rose/pine, font supports codex/sans/serif/mono (system is a legacy alias for codex), and each color must be empty for the theme default or #RRGGBB. Preserve unrequested fields when replacing this object. Legacy ui_web_theme values mist, rose, and pine remain valid and take precedence over the new palette; replacing a legacy preset requires selecting system/light/dark together with the appearance object. Chat content width defaults to auto (fixed ${MIN_WEB_CHAT_WIDTH}-${MAX_WEB_CHAT_WIDTH}px), chat font size defaults to ${DEFAULT_WEB_CHAT_FONT_SIZE}px (${MIN_WEB_CHAT_FONT_SIZE}-${MAX_WEB_CHAT_FONT_SIZE}px), and thinking blocks are collapsed by default. These values are projected from canonical configuration without browser-local overrides. The large header costs vertical space; the custom footer is a declarative dashboard. Presets: powerline (one-line ANSI256 blocks), powerline-mono (one-line high-contrast gray powerline), and compact (one-line plain text); the default is plain with model/context on the left and git/pr/cwd on the right. Style can also be set independently: plain, powerline, powerline-mono. Custom lines are a 2D layout of cwd/model/thinking/context/cache/cost/throughput/git/pr plus at most one flex per line for left/right alignment. Footer metrics use Codicon outline glyphs for model, context, and directory; a Nerd Font renders them as designed while the text stays readable without it. Changes apply immediately in the active TUI session; Web appearance changes apply on its next canonical snapshot.`,
     "- Operational activity for Subagents and Workflows is core status and always remains visible whenever the custom footer is enabled.",
     "- Post-edit command: one optional shell command (maximum 500 characters) run in the background after a turn with successful Write/Edit operations (e.g. `npm run format`). Off by default, interactive TUI sessions only, failures surface as a notification. This is a single command, not an event-hook system.",
     "- Result detail display: Subagent results, Bash operations, and Write/Edit operations can each default to full or compact; all three default to compact. Compact Subagent results show only bounded status rows and keep raw child reports behind app.tools.expand; compact Bash and Write/Edit operations use one-line semantic activity summaries. Read, grep, find, and ls use the same compact activity-row projection. Ctrl+O restores Pi's native full arguments, output, errors, diffs, and timing. Recommend compact for users who scan activity first and inspect evidence on demand.",
@@ -206,7 +205,7 @@ export function buildInteractiveSetupPrompt(options: {
     '- "allow the model to use the embedded browser" → browser_control=true (off by default; Browser Bridge debugger permission is reviewed in Chrome/Edge)',
     '- "allow Chrome and use it by default" → browser_control=true, browser_external=["chrome"], browser_default="chrome"; preserve other existing grants unless the user asks to revoke them. Installation and connection remain native browser steps in Settings → Browser.',
     '- "set OpenPI Web chat width to 960px" → ui_web_chat_width=960',
-    `- Web sidebar width defaults to ${DEFAULT_WEB_SIDEBAR_WIDTH}px (${MIN_WEB_SIDEBAR_WIDTH}-${MAX_WEB_SIDEBAR_WIDTH}); tool pane width defaults to ${DEFAULT_WEB_AUXILIARY_WIDTH}px (${MIN_WEB_AUXILIARY_WIDTH}-${MAX_WEB_AUXILIARY_WIDTH}). Existing saved widths are preserved. Dragging a pane saves the same canonical preferences; small viewports temporarily clamp the visible width.`,
+    `- Web sidebar width defaults to ${DEFAULT_WEB_SIDEBAR_WIDTH}px (${MIN_WEB_SIDEBAR_WIDTH}-${MAX_WEB_SIDEBAR_WIDTH}); tool pane width defaults to auto (fixed ${MIN_WEB_AUXILIARY_WIDTH}-${MAX_WEB_AUXILIARY_WIDTH}px). Use "auto" to reset either the chat or tool pane width. Existing saved widths are preserved. Dragging a pane saves the same canonical preferences; small viewports temporarily clamp the visible width.`,
     '- "use a 320px sidebar and 600px tool pane" → ui_web_sidebar_width=320, ui_web_auxiliary_width=600',
     '- "use 16px chat text and expand thinking by default" → ui_web_chat_font_size=16, ui_web_expand_thinking=true',
     '- "give detailed responses without a reasoning summary" → response_verbosity=high, response_reasoning_summary=none',
@@ -700,11 +699,19 @@ export default function openPiSetup(pi: ExtensionAPI) {
         ),
       ),
       ui_web_chat_width: Type.Optional(
-        Type.Integer({
-          minimum: MIN_WEB_CHAT_WIDTH,
-          maximum: MAX_WEB_CHAT_WIDTH,
-          description: `OpenPI Web chat content width in pixels (${MIN_WEB_CHAT_WIDTH}-${MAX_WEB_CHAT_WIDTH}, default ${DEFAULT_WEB_CHAT_WIDTH}). Omit to preserve the current value.`,
-        }),
+        Type.Union(
+          [
+            Type.Integer({
+              minimum: MIN_WEB_CHAT_WIDTH,
+              maximum: MAX_WEB_CHAT_WIDTH,
+            }),
+            Type.Literal("auto"),
+          ],
+          {
+            description:
+              "Fixed Web chat content width in pixels or auto for responsive sizing.",
+          },
+        ),
       ),
       ui_web_chat_font_size: Type.Optional(
         Type.Integer({
@@ -721,11 +728,19 @@ export default function openPiSetup(pi: ExtensionAPI) {
         }),
       ),
       ui_web_auxiliary_width: Type.Optional(
-        Type.Integer({
-          minimum: MIN_WEB_AUXILIARY_WIDTH,
-          maximum: MAX_WEB_AUXILIARY_WIDTH,
-          description: `OpenPI Web tool pane width in pixels (default ${DEFAULT_WEB_AUXILIARY_WIDTH}). Omit to preserve the current value.`,
-        }),
+        Type.Union(
+          [
+            Type.Integer({
+              minimum: MIN_WEB_AUXILIARY_WIDTH,
+              maximum: MAX_WEB_AUXILIARY_WIDTH,
+            }),
+            Type.Literal("auto"),
+          ],
+          {
+            description:
+              "Fixed Web tool pane width in pixels or auto for responsive sizing.",
+          },
+        ),
       ),
       ui_web_expand_thinking: Type.Optional(
         Type.Boolean({
@@ -1029,11 +1044,16 @@ export default function openPiSetup(pi: ExtensionAPI) {
               (params.ui_web_theme as WebTheme | undefined) ??
               current.ui.webTheme,
             webAppearance: params.ui_web_appearance ?? current.ui.webAppearance,
-            webChatWidth: params.ui_web_chat_width ?? current.ui.webChatWidth,
+            webChatWidth: current.ui.webChatWidth,
+            webChatWidthAuto: current.ui.webChatWidthAuto,
+            webAuxiliaryWidth: current.ui.webAuxiliaryWidth,
+            webAuxiliaryWidthAuto: current.ui.webAuxiliaryWidthAuto,
+            ...webWidthPatch(
+              params.ui_web_chat_width,
+              params.ui_web_auxiliary_width,
+            ),
             webSidebarWidth:
               params.ui_web_sidebar_width ?? current.ui.webSidebarWidth,
-            webAuxiliaryWidth:
-              params.ui_web_auxiliary_width ?? current.ui.webAuxiliaryWidth,
             webChatFontSize:
               params.ui_web_chat_font_size ?? current.ui.webChatFontSize,
             webExpandThinking:

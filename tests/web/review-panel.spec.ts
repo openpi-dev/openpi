@@ -656,6 +656,42 @@ it("pairs changed lines and quotes the exact old or new side of a renamed file",
   });
 });
 
+it("focuses the requested diff when a hidden review list reopens, including repeated visits to the same file", () => {
+  const path = snapshot.files[0]!.path;
+  const makePanel = (active: boolean, revision: number) =>
+    withI18n(
+      createElement(ReviewPanel, {
+        active,
+        embedded: true,
+        initialFilePath: path,
+        navigationRevision: revision,
+        review: {
+          result: { ok: true, snapshot },
+          loading: false,
+          error: null,
+          refresh: async () => {},
+        },
+        onClose: () => {},
+      }),
+    );
+  const view = render(makePanel(true, 1));
+  const diff = () =>
+    view.container.querySelector<HTMLElement>(".review-file-preview")!;
+  expect(document.activeElement).toBe(diff());
+  fireEvent.keyDown(diff(), { key: "Escape" });
+  expect(diff()).toBeNull();
+  view.rerender(makePanel(false, 1));
+  view.rerender(makePanel(true, 2));
+  expect(document.activeElement).toBe(diff());
+  diff().blur();
+  view.rerender(makePanel(true, 2));
+  expect(document.activeElement).not.toBe(diff());
+  view.rerender(makePanel(true, 3));
+  expect(document.activeElement).toBe(diff());
+  expect(fireEvent.keyDown(diff(), { key: "Escape" })).toBe(false);
+  expect(diff()).toBeNull();
+});
+
 it("switches from the changed-file list to a separate full-height diff view", async () => {
   const onClose = vi.fn();
   const refresh = vi.fn(async () => {});

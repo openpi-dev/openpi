@@ -1,14 +1,16 @@
-import type { StagedPromptImage } from "./image-attachments.ts";
-import type { StagedPromptFile } from "./file-attachments.ts";
+import type { WebPromptIdentity } from "../../../../protocol/types.ts";
 import {
   COMPOSER_DRAFT_LIMITS,
   heldPromptIdentity,
   parseStoredComposerDraft,
 } from "./composer-draft-storage.ts";
-import type { WebPromptIdentity } from "../../../../protocol/types.ts";
+import type { StagedPromptFile } from "./file-attachments.ts";
+import type { StagedPromptImage } from "./image-attachments.ts";
 
 export interface ComposerDraft {
   prompt: string;
+  /** The leading token stays distinct even after its separator is deleted. */
+  commandName?: string;
   images: readonly StagedPromptImage[];
   files?: readonly StagedPromptFile[];
   caret: number;
@@ -199,7 +201,8 @@ export function createComposerDraftMemory(storage?: ComposerDraftStorage) {
       return flush();
     },
     read(key: string) {
-      return drafts.get(key) ?? empty();
+      const draft: ComposerDraft = drafts.get(key) ?? empty();
+      return draft;
     },
     heldPrompts: () => held,
     deleteHeldPrompts(sessionId: string, sessionPath: string) {
@@ -249,13 +252,19 @@ export function createComposerDraftMemory(storage?: ComposerDraftStorage) {
       key: string,
       current: ComposerDraft,
       patch: Partial<
-        Pick<ComposerDraft, "prompt" | "images" | "files" | "caret">
+        Pick<
+          ComposerDraft,
+          "prompt" | "commandName" | "images" | "files" | "caret"
+        >
       >,
     ) {
       const next = { ...current, ...patch };
+      if (next.commandName && !next.prompt.startsWith(`/${next.commandName}`))
+        delete next.commandName;
       next.caret = Math.min(Math.max(next.caret, 0), next.prompt.length);
       if (
         next.prompt !== current.prompt ||
+        next.commandName !== current.commandName ||
         next.images !== current.images ||
         next.files !== current.files
       ) {
@@ -266,6 +275,7 @@ export function createComposerDraftMemory(storage?: ComposerDraftStorage) {
       else drafts.delete(key);
       if (
         next.prompt !== current.prompt ||
+        next.commandName !== current.commandName ||
         next.images !== current.images ||
         next.files !== current.files ||
         next.caret !== current.caret

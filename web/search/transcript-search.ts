@@ -1,8 +1,25 @@
 import type { Stats } from "node:fs";
 import { lstat, open, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import type {
+  WebTranscriptArchiveFilter,
+  WebTranscriptMatchSource,
+  WebTranscriptSearchHit,
+  WebTranscriptSearchMatch,
+  WebTranscriptSearchSource,
+} from "../protocol/types.ts";
 
-export const WEB_TRANSCRIPT_SEARCH_MAX_QUERY_CHARACTERS = 200;
+export type {
+  WebTranscriptArchiveFilter,
+  WebTranscriptMatchSource,
+  WebTranscriptSearchHit,
+  WebTranscriptSearchMatch,
+  WebTranscriptSearchSource,
+} from "../protocol/types.ts";
+
+import { WEB_TRANSCRIPT_SEARCH_MAX_QUERY_CHARACTERS } from "../protocol/types.ts";
+
+export { WEB_TRANSCRIPT_SEARCH_MAX_QUERY_CHARACTERS };
 export const WEB_TRANSCRIPT_SEARCH_MAX_FILES = 250;
 export const WEB_TRANSCRIPT_SEARCH_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
 export const WEB_TRANSCRIPT_SEARCH_MAX_FILE_BYTES = 4 * 1024 * 1024;
@@ -13,13 +30,6 @@ export const WEB_TRANSCRIPT_SEARCH_MAX_DURATION_MS = 1_000;
 
 const READ_CHUNK_BYTES = 64 * 1024;
 const decoder = new TextDecoder("utf-8", { fatal: true });
-
-export type WebTranscriptSearchSource = "web" | "terminal";
-export type WebTranscriptMatchSource =
-  | "user"
-  | "assistant"
-  | "tool_call"
-  | "tool_result";
 
 export type WebTranscriptSearchPartialReason =
   | "file-limit"
@@ -52,24 +62,6 @@ export interface WebTranscriptSearchLimits {
   maxDurationMs: number;
 }
 
-export interface WebTranscriptSearchMatch {
-  sessionId: string;
-  sessionName?: string;
-  sessionPath: string;
-  workspace: string;
-  sessionSource: WebTranscriptSearchSource;
-  messageId: string;
-  turnId?: string;
-  parentId?: string;
-  timestamp?: string;
-  source: WebTranscriptMatchSource;
-  toolName?: string;
-  snippet: string;
-  snippetFormat: "plain-text";
-  snippetTruncated: boolean;
-  lineOffset: number;
-}
-
 export interface WebTranscriptSearchResponse {
   matches: WebTranscriptSearchMatch[];
   scannedFiles: number;
@@ -87,6 +79,7 @@ export interface WebTranscriptSearchOptions {
   allowedSessionRoots: readonly string[];
   allowedWorkspaces: readonly string[];
   includeArchived?: boolean;
+  archiveFilter?: WebTranscriptArchiveFilter;
   signal?: AbortSignal;
   limits?: Partial<WebTranscriptSearchLimits>;
   now?: () => number;
@@ -452,6 +445,9 @@ async function scanSessionFile(
               sessionPath: canonicalPath,
               workspace: authorizedWorkspace,
               sessionSource: session.source,
+              ...(typeof session.archived === "boolean"
+                ? { archived: session.archived }
+                : {}),
               ...(session.name ? { sessionName: session.name.slice(0, 160) } : {}),
               messageId: entry.id,
               ...(turnId ? { turnId } : {}),
@@ -554,14 +550,22 @@ export async function searchWebTranscripts(
     requestedSessionRoots.map((root) => realpath(root)),
   );
   const workspaces = new Set((await Promise.all(options.allowedWorkspaces.map((path) => realpath(path).catch(() => undefined)))).filter((path): path is string => path !== undefined));
-  if (options.sessions.length > limits.maxFiles) reasons.add("file-limit");
-  const sessions = options.sessions
-    .slice(0, limits.maxFiles)
-    .filter((session) => options.includeArchived === true || session.archived !== true)
+  const archiveFilter: WebTranscriptArchiveFilter =
+    options.archiveFilter ??
+    (options.includeArchived === true ? "all" : "exclude");
+  const filteredSessions = options.sessions.filter((session) => {
+    if (archiveFilter === "only") return session.archived === true;
+    if (archiveFilter === "all") return true;
+    return session.archived !== true;
+  });
+  if (filteredSessions.length > limits.maxFiles) reasons.add("file-limit");
+  const sessions = filteredSessions
     .sort((left, right) => {
-      const modified = (Date.parse(right.modified) || 0) - (Date.parse(left.modified) || 0);
+      const modified =
+        (Date.parse(right.modified) || 0) - (Date.parse(left.modified) || 0);
       return modified || left.path.localeCompare(right.path);
-    });
+    })
+    .slice(0, limits.maxFiles);
   let scannedFiles = 0;
   let scannedBytes = 0;
   let skippedFiles = 0;

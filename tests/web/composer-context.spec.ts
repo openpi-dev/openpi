@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 
 import {
+  enterPrompt,
+  isPromptDisabled,
+  promptStart,
+  readPrompt,
+  selectPrompt,
+} from "./composer-editor-fixture.ts";
+import {
   act,
   cleanup,
   createEvent,
@@ -142,10 +149,10 @@ it("accepts a message during preflight compaction and clears only an acknowledge
     compaction: { state: "running" },
   };
   const { sendPrompt, rerender, node, props } = setup({ snapshot: value });
-  fireEvent.change(screen.getByRole("textbox"), {
-    target: { value: "Keep this draft" },
-  });
-  expect(screen.getByRole<HTMLTextAreaElement>("textbox").disabled).toBe(false);
+  enterPrompt(screen.getByRole("textbox"), "Keep this draft");
+  expect(isPromptDisabled(screen.getByRole<HTMLElement>("textbox"))).toBe(
+    false,
+  );
   expect(
     screen.getByRole<HTMLButtonElement>("button", { name: i18n.t("send") })
       .disabled,
@@ -158,10 +165,8 @@ it("accepts a message during preflight compaction and clears only an acknowledge
     fireEvent.submit(screen.getByRole("textbox").closest("form")!),
   );
   expect(sendPrompt).toHaveBeenCalledWith("Keep this draft");
-  expect(screen.getByRole<HTMLTextAreaElement>("textbox").value).toBe("");
-  fireEvent.change(screen.getByRole("textbox"), {
-    target: { value: "Next draft" },
-  });
+  expect(readPrompt(screen.getByRole<HTMLElement>("textbox"))).toBe("");
+  enterPrompt(screen.getByRole("textbox"), "Next draft");
   rerender(
     node({
       ...props,
@@ -176,7 +181,7 @@ it("accepts a message during preflight compaction and clears only an acknowledge
       },
     }),
   );
-  expect(screen.getByRole<HTMLTextAreaElement>("textbox").value).toBe(
+  expect(readPrompt(screen.getByRole<HTMLElement>("textbox"))).toBe(
     "Next draft",
   );
   expect(
@@ -201,14 +206,14 @@ it("keeps a rejected compaction send in the draft and waits for acceptance befor
   });
   const { sendPrompt } = setup({ snapshot: data });
   sendPrompt.mockReturnValueOnce(pending);
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox");
-  fireEvent.change(input, { target: { value: "Preserve until acknowledged" } });
+  const input = screen.getByRole<HTMLElement>("textbox");
+  enterPrompt(input, "Preserve until acknowledged");
   fireEvent.submit(input.closest("form")!);
-  expect(input.value).toBe("Preserve until acknowledged");
+  expect(readPrompt(input)).toBe("Preserve until acknowledged");
   await act(async () => acknowledge(false));
-  expect(input.value).toBe("Preserve until acknowledged");
+  expect(readPrompt(input)).toBe("Preserve until acknowledged");
   await act(async () => fireEvent.submit(input.closest("form")!));
-  expect(input.value).toBe("");
+  expect(readPrompt(input)).toBe("");
 });
 
 it("supports keyboard navigation and returns focus only for keyboard dismissal", () => {
@@ -245,8 +250,8 @@ it("manual compaction and queue recovery use exact native Session endpoints with
   const { node, props, rerender } = setup({
     actions: { ...store.getState().actions, sendPrompt, refreshSnapshot },
   });
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox");
-  fireEvent.change(input, { target: { value: "Keep during compact" } });
+  const input = screen.getByRole<HTMLElement>("textbox");
+  enterPrompt(input, "Keep during compact");
   fireEvent.click(screen.getByRole("button", { name: i18n.t("addContext") }));
   await act(async () =>
     fireEvent.click(
@@ -254,7 +259,7 @@ it("manual compaction and queue recovery use exact native Session endpoints with
     ),
   );
   expect(compact).toHaveBeenCalledWith("session-1", "/tmp/workspace/one.jsonl");
-  expect(input.value).toBe("Keep during compact");
+  expect(readPrompt(input)).toBe("Keep during compact");
   expect(sendPrompt).not.toHaveBeenCalled();
   const data = snapshot();
   data.selectedExecution = {
@@ -295,7 +300,7 @@ it("manual compaction and queue recovery use exact native Session endpoints with
     "/tmp/workspace/one.jsonl",
     "clear",
   );
-  expect(input.value).toBe("Keep during compact");
+  expect(readPrompt(input)).toBe("Keep during compact");
   expect(sendPrompt).not.toHaveBeenCalled();
   expect(refreshSnapshot).toHaveBeenCalledTimes(3);
 });
@@ -323,9 +328,7 @@ it("lets a user click Send for a follow-up while Stop remains available", async 
     pendingFollowUpsReceipt: 1,
   });
   const cancel = vi.spyOn(props.actions, "cancelActiveTurn");
-  fireEvent.change(screen.getByRole("textbox"), {
-    target: { value: "Follow-up by button" },
-  });
+  enterPrompt(screen.getByRole("textbox"), "Follow-up by button");
   expect(
     screen.getByRole<HTMLButtonElement>("button", { name: i18n.t("stopTurn") })
       .disabled,
@@ -365,13 +368,13 @@ it("hides another controller's model and stale queue receipt while offering acti
   expect(
     screen.getByRole("button", { name: i18n.t("activateViewedSession") }),
   ).toBeTruthy();
-  expect(screen.getByRole<HTMLTextAreaElement>("textbox").disabled).toBe(false);
-  expect(screen.getByRole<HTMLTextAreaElement>("textbox").placeholder).toBe(
-    i18n.t("promptMessage"),
+  expect(isPromptDisabled(screen.getByRole<HTMLElement>("textbox"))).toBe(
+    false,
   );
-  fireEvent.change(screen.getByRole("textbox"), {
-    target: { value: "Continue this conversation" },
-  });
+  expect(
+    screen.getByRole<HTMLElement>("textbox").getAttribute("aria-placeholder"),
+  ).toBe(i18n.t("promptMessage"));
+  enterPrompt(screen.getByRole("textbox"), "Continue this conversation");
   expect(screen.queryByText(i18n.t("queuedHint"))).toBeNull();
   expect(screen.queryByRole("button", { name: i18n.t("stopTurn") })).toBeNull();
   expect(
@@ -412,10 +415,8 @@ it.each(["confirmed", "rejected", "different-session", "copied-id"])(
         sendPrompt,
       },
     });
-    const input = screen.getByRole<HTMLTextAreaElement>("textbox");
-    fireEvent.change(input, {
-      target: { value: "Continue this conversation" },
-    });
+    const input = screen.getByRole<HTMLElement>("textbox");
+    enterPrompt(input, "Continue this conversation");
     expect(prepareSession).not.toHaveBeenCalled();
     await act(async () => fireEvent.submit(input.closest("form")!));
     expect(prepareSession).toHaveBeenCalledOnce();
@@ -427,10 +428,10 @@ it.each(["confirmed", "rejected", "different-session", "copied-id"])(
         undefined,
         target,
       );
-      expect(input.value).toBe("");
+      expect(readPrompt(input)).toBe("");
     } else {
       expect(sendPrompt).not.toHaveBeenCalled();
-      expect(input.value).toBe("Continue this conversation");
+      expect(readPrompt(input)).toBe("Continue this conversation");
     }
   },
 );
@@ -452,7 +453,7 @@ it("groups native actions like DSH without extra settings, permission, feedback 
   expect(
     screen.queryByRole("button", { name: i18n.t("providerAvailability") }),
   ).toBeNull();
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+  const input = screen.getByRole<HTMLElement>("textbox", {
     name: i18n.t("describeTask"),
   });
   fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
@@ -479,8 +480,8 @@ it("bounds a prompt-derived target while retaining the complete identity", () =>
 
 it("keeps a nonempty draft and its exact text-only prompt contract", async () => {
   const { sendPrompt } = setup();
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox");
-  fireEvent.change(input, { target: { value: "  Review this\ncarefully  " } });
+  const input = screen.getByRole<HTMLElement>("textbox");
+  enterPrompt(input, "  Review this\ncarefully  ");
   fireEvent.click(screen.getByRole("button", { name: i18n.t("addContext") }));
   expect(
     screen.getByRole<HTMLButtonElement>("menuitem", { name: /^Plan plan/u })
@@ -496,11 +497,13 @@ it("keeps a nonempty draft and its exact text-only prompt contract", async () =>
       isComposing: true,
     }),
   );
+  selectPrompt(input, readPrompt(input).length);
   fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
   expect(sendPrompt).not.toHaveBeenCalled();
+  expect(readPrompt(input)).toBe("  Review this\ncarefully  \n");
   fireEvent.keyDown(input, { key: "Enter" });
-  expect(sendPrompt).toHaveBeenCalledWith("  Review this\ncarefully  ");
-  await waitFor(() => expect(input.value).toBe(""));
+  expect(sendPrompt).toHaveBeenCalledWith("  Review this\ncarefully  \n");
+  await waitFor(() => expect(readPrompt(input)).toBe(""));
 });
 
 it("validates and inserts a workspace file reference at the caret", async () => {
@@ -514,11 +517,11 @@ it("validates and inserts a workspace file reference at the caret", async () => 
     .spyOn(WebClient.prototype, "releaseArtifact")
     .mockResolvedValue({});
   setup();
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+  const input = screen.getByRole<HTMLElement>("textbox", {
     name: i18n.t("describeTask"),
   });
-  fireEvent.change(input, { target: { value: "Review carefully" } });
-  input.setSelectionRange(7, 7);
+  enterPrompt(input, "Review carefully");
+  selectPrompt(input, 7, 7);
   fireEvent.select(input);
 
   fireEvent.click(screen.getByRole("button", { name: i18n.t("addContext") }));
@@ -536,7 +539,7 @@ it("validates and inserts a workspace file reference at the caret", async () => 
   );
 
   await waitFor(() =>
-    expect(input.value).toBe(
+    expect(readPrompt(input)).toBe(
       "Review [App.tsx](<web/ui/src/app/App.tsx>) carefully",
     ),
   );
@@ -558,7 +561,7 @@ it("validates and inserts a workspace file reference at the caret", async () => 
   // Artifact release and text insertion can finish before that timer fires.
   await waitFor(() => {
     expect(document.activeElement).toBe(input);
-    expect(input.selectionStart).toBe(
+    expect(promptStart(input)).toBe(
       "Review [App.tsx](<web/ui/src/app/App.tsx>)".length,
     );
   });
@@ -668,7 +671,7 @@ it.each(["session-change", "unmount"])(
 it("can add a visible file path to the first message of a new session", async () => {
   const resolve = vi.spyOn(WebClient.prototype, "resolveArtifact");
   setup({ workspaceDraft: true });
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+  const input = screen.getByRole<HTMLElement>("textbox", {
     name: i18n.t("describeTask"),
   });
   fireEvent.click(screen.getByRole("button", { name: i18n.t("addContext") }));
@@ -689,19 +692,21 @@ it("can add a visible file path to the first message of a new session", async ()
     screen.getByRole("button", { name: i18n.t("insertReference") }),
   );
 
-  await waitFor(() => expect(input.value).toBe("[README.md](<README.md>)"));
+  await waitFor(() =>
+    expect(readPrompt(input)).toBe("[README.md](<README.md>)"),
+  );
   expect(resolve).not.toHaveBeenCalled();
   await waitFor(() => expect(document.activeElement).toBe(input));
 });
 
 it("does not submit with Enter while a model choice is unconfirmed", () => {
   const { sendPrompt } = setup({ modelSelectionPending: true });
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox");
-  fireEvent.change(input, { target: { value: "keep me" } });
+  const input = screen.getByRole<HTMLElement>("textbox");
+  enterPrompt(input, "keep me");
   expect(screen.getByText(i18n.t("thinkingModelPendingHint"))).toBeTruthy();
   fireEvent.keyDown(input, { key: "Enter" });
   expect(sendPrompt).not.toHaveBeenCalled();
-  expect(input.value).toBe("keep me");
+  expect(readPrompt(input)).toBe("keep me");
 });
 
 it("retains the first draft when opening a control prepares an empty Session", () => {
@@ -712,8 +717,8 @@ it("retains the first draft when opening a control prepares an empty Session", (
     workspaceDraft: true,
     snapshot: empty,
   });
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox");
-  fireEvent.change(input, { target: { value: "do not lose my first draft" } });
+  const input = screen.getByRole<HTMLElement>("textbox");
+  enterPrompt(input, "do not lose my first draft");
   rerender(node({ ...props, sessionSwitching: true }));
   rerender(
     node({
@@ -728,7 +733,7 @@ it("retains the first draft when opening a control prepares an empty Session", (
       },
     }),
   );
-  expect(input.value).toBe("do not lose my first draft");
+  expect(readPrompt(input)).toBe("do not lose my first draft");
   expect(sendPrompt).not.toHaveBeenCalled();
 });
 
@@ -764,7 +769,8 @@ it("accepts a clipboard image exposed through items without swallowing accompany
     },
   });
   fireEvent(input, event);
-  expect(event.defaultPrevented).toBe(false);
+  expect(event.defaultPrevented).toBe(true);
+  expect(readPrompt(input)).toBe("copied caption");
   expect(
     screen.getByText(i18n.t("imageAttachmentsLoading")).getAttribute("role"),
   ).toBe("status");
@@ -821,8 +827,8 @@ it.each(["read", "format"])(
   "reports an image %s failure without losing the caption or another valid attachment",
   async (failure) => {
     const { sendPrompt } = setup();
-    const input = screen.getByRole<HTMLTextAreaElement>("textbox");
-    fireEvent.change(input, { target: { value: "Keep this caption" } });
+    const input = screen.getByRole<HTMLElement>("textbox");
+    enterPrompt(input, "Keep this caption");
     const bad = new File(["not readable image bytes"], "bad.png", {
       type: "image/png",
     });
@@ -842,7 +848,7 @@ it.each(["read", "format"])(
     expect(screen.getByRole("alert").textContent).toBe(
       `bad.png: ${i18n.t(failure === "read" ? "imageAttachmentReadFailed" : "imageAttachmentUnsupported")}`,
     );
-    expect(input.value).toBe("Keep this caption");
+    expect(readPrompt(input)).toBe("Keep this caption");
     expect(
       screen.queryByRole("button", { name: "Remove attachment bad.png" }),
     ).toBeNull();
@@ -900,7 +906,7 @@ it("discards queued clipboard images when their session is changed", async () =>
 it("keeps pending images when the exact creation receipt transfers the draft to its first Session", async () => {
   const { node, props, rerender, sendPrompt } = setup({ workspaceDraft: true });
   const input = screen.getByRole("textbox");
-  fireEvent.change(input, { target: { value: "Inspect the pasted image" } });
+  enterPrompt(input, "Inspect the pasted image");
   const image = pendingImage("created.png");
   pasteImages(input, [image.file]);
   const path = "/tmp/workspace/created.jsonl";
@@ -980,8 +986,8 @@ it.each(["missing", "different-id", "different-path", "different-workspace"])(
 
 it("waits for an in-progress attachment before either send gesture", async () => {
   const { container, sendPrompt } = setup();
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox");
-  fireEvent.change(input, { target: { value: "Inspect the attached image" } });
+  const input = screen.getByRole<HTMLElement>("textbox");
+  enterPrompt(input, "Inspect the attached image");
   const image = pendingImage();
   fireEvent.change(container.querySelector('input[type="file"]')!, {
     target: { files: [image.file] },
@@ -1039,9 +1045,7 @@ it("does not let an old import settle a newer import after returning to the same
   fireEvent.change(container.querySelector('input[type="file"]')!, {
     target: { files: [current.file] },
   });
-  fireEvent.change(screen.getByRole("textbox"), {
-    target: { value: "new draft" },
-  });
+  enterPrompt(screen.getByRole("textbox"), "new draft");
   await act(async () => old.finish());
   expect(screen.queryByText("old.png")).toBeNull();
   expect(
@@ -1065,8 +1069,8 @@ it("does not transfer a settled submission into a different session", async () =
   const { node, props, rerender } = setup({
     actions: { ...createWebStore().getState().actions, sendPrompt },
   });
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox");
-  fireEvent.change(input, { target: { value: "old draft" } });
+  const input = screen.getByRole<HTMLElement>("textbox");
+  enterPrompt(input, "old draft");
   fireEvent.keyDown(input, { key: "Enter" });
   expect(sendPrompt).toHaveBeenCalledWith("old draft");
 
@@ -1078,12 +1082,12 @@ it("does not transfer a settled submission into a different session", async () =
     }),
   );
   expect(screen.getByTitle("Workspace / Second task")).toBeTruthy();
-  fireEvent.change(input, { target: { value: "new draft" } });
+  enterPrompt(input, "new draft");
   await act(async () => {
     resolve(true);
     await receipt;
   });
-  expect(input.value).toBe("new draft");
+  expect(readPrompt(input)).toBe("new draft");
 });
 
 it("allows a copied Session draft without exposing the controller's stop action", () => {
@@ -1102,5 +1106,7 @@ it("allows a copied Session draft without exposing the controller's stop action"
     liveRunning: true,
   });
   expect(screen.queryByRole("button", { name: i18n.t("stopTurn") })).toBeNull();
-  expect(screen.getByRole<HTMLTextAreaElement>("textbox").disabled).toBe(false);
+  expect(isPromptDisabled(screen.getByRole<HTMLElement>("textbox"))).toBe(
+    false,
+  );
 });

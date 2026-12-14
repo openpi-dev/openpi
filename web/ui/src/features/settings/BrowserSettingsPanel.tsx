@@ -24,16 +24,16 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import {
   BROWSER_IDS,
-  EXTERNAL_BROWSERS,
   type BrowserConfig,
   type BrowserId,
+  EXTERNAL_BROWSERS,
   type ExternalBrowser,
 } from "../../../../../extensions/shared/browser-config.ts";
 import type { BrowserSettingsStatus } from "../../../../protocol/browser.ts";
 import { copyText } from "../../lib/clipboard.ts";
 import { WebClient } from "../../protocol/client.ts";
-import { useBrowserGuideWindow } from "./use-browser-guide-window.ts";
 import { SettingsSelect } from "./SettingsSelect.tsx";
+import { useBrowserGuideWindow } from "./use-browser-guide-window.ts";
 
 const names = {
   chrome: "Chrome",

@@ -262,7 +262,14 @@ it.each(["completed", "failed", "cancelled", "uncertain"] as const)(
         id: "update",
         type: "message",
         timestamp: "2026-09-22T00:00:00Z",
-        message: { role: "assistant", content: "Run evidence" },
+        message: {
+          role: "assistant",
+          content: "Run evidence",
+          parts: [
+            { type: "thinking", text: "Checking dependencies" },
+            { type: "text", text: "Run evidence" },
+          ],
+        },
       },
       {
         id: "timing",
@@ -469,7 +476,9 @@ it("defaults completed execution to folded, keeps the final answer visible and p
   fireEvent.click(toggle);
   expect(body.hidden).toBe(false);
   const groups = [
-    ...body.querySelectorAll<HTMLDetailsElement>(".process-sequence"),
+    ...view.container.querySelectorAll<HTMLDetailsElement>(
+      ".turn-response-body .process-sequence",
+    ),
   ];
   expect(groups).toHaveLength(2);
   expect(groups.every((group) => !group.open)).toBe(true);
@@ -479,18 +488,24 @@ it("defaults completed execution to folded, keeps the final answer visible and p
   expect(groups[1]?.querySelector("summary")?.textContent).toContain(
     i18n.t("toolActionGroup_command"),
   );
-  expect(body.querySelector(".thinking-line summary")?.textContent).toBe(
-    "Verifying the result",
-  );
+  expect(
+    body.querySelector(".thinking-line summary .tool-summary")?.textContent,
+  ).toBe("Verifying the result");
   groups[0]!.open = true;
   fireEvent(groups[0]!, new Event("toggle"));
   expect(toggle.getAttribute("aria-expanded")).toBe("true");
-  expect(toggle.getAttribute("aria-controls")).toBe(body.id);
+  const bodies = Array.from(
+    view.container.querySelectorAll<HTMLElement>(".turn-response-body"),
+  );
+  expect(toggle.getAttribute("aria-controls")?.split(" ")).toEqual(
+    bodies.map((part) => part.id),
+  );
   fireEvent.click(toggle);
   expect(body.hidden).toBe(true);
   expect(toggle.getAttribute("aria-expanded")).toBe("false");
   for (const text of ["First update", "Second update"])
-    expect(screen.getByText(text).closest("[hidden]")).toBe(body);
+    expect(screen.getByText(text).closest("[hidden]")).toBeNull();
+  expect(bodies.every((part) => part.hidden)).toBe(true);
   expect(answer.closest("[hidden]")).toBeNull();
   expect(screen.getByText("Question").closest("[hidden]")).toBeNull();
   fireEvent.click(toggle);
@@ -507,7 +522,7 @@ it("defaults completed execution to folded, keeps the final answer visible and p
       historyNavigation: {
         sessionId: value.selectedSession!.id,
         sessionPath: value.selectedSession!.path,
-        entryId: "first-update",
+        entryId: "read-result",
         revision: 1,
         session: value.selectedSession!,
       },
@@ -613,6 +628,7 @@ it("folds one native execution across steering while preserving user inputs, its
       message: {
         role: "assistant",
         content: "First progress",
+        parts: [{ type: "thinking", text: "Planning step" }],
         stopReason: "stop",
       },
     },
@@ -694,9 +710,12 @@ it("folds one native execution across steering while preserving user inputs, its
   expect(
     screen.getByText("Native final answer").closest("[hidden]"),
   ).toBeNull();
-  expect(
-    screen.getByText("First progress").closest<HTMLElement>("[hidden]")?.hidden,
-  ).toBe(true);
+  for (const text of ["First progress", "Second progress"])
+    expect(screen.getByText(text).closest("[hidden]")).toBeNull();
+  for (const text of ["Planning step", "Complete available thought"])
+    expect(
+      screen.getByText(text, { selector: ".tool-summary" }).closest("[hidden]"),
+    ).toBeTruthy();
   const button = view.container.querySelector<HTMLButtonElement>(
     ".turn-duration-toggle",
   )!;
@@ -714,9 +733,10 @@ it("folds one native execution across steering while preserving user inputs, its
   expect(visible).toEqual([
     "Initial task",
     i18n.t("turnElapsedFinished", { duration: "1s" }),
+    "ThinkingPlanning step",
     "First progress",
     "First additional detail",
-    "Complete available thought",
+    "ThinkingComplete available thought",
     "Second progress",
     "Second additional detail",
     "Native final answer",
@@ -744,7 +764,11 @@ it("does not fold an earlier execution when a native timing input is missing fro
       id: "old-progress",
       type: "message",
       timestamp: "2026-09-22T00:00:01Z",
-      message: { role: "assistant", content: "Earlier visible progress" },
+      message: {
+        role: "assistant",
+        content: "Earlier visible progress",
+        parts: [{ type: "thinking", text: "Earlier thought" }],
+      },
     },
     {
       id: "new-input",
@@ -756,7 +780,11 @@ it("does not fold an earlier execution when a native timing input is missing fro
       id: "new-progress",
       type: "message",
       timestamp: "2026-09-22T00:00:03Z",
-      message: { role: "assistant", content: "New hidden progress" },
+      message: {
+        role: "assistant",
+        content: "New progress",
+        parts: [{ type: "thinking", text: "New thought" }],
+      },
     },
     {
       id: "timing",
@@ -780,9 +808,16 @@ it("does not fold an earlier execution when a native timing input is missing fro
     screen.getByText("Earlier visible progress").closest("[hidden]"),
   ).toBeNull();
   expect(
-    screen.getByText("New hidden progress").closest<HTMLElement>("[hidden]")
-      ?.hidden,
-  ).toBe(true);
+    screen
+      .getByText("Earlier thought", { selector: ".tool-summary" })
+      .closest("[hidden]"),
+  ).toBeNull();
+  expect(screen.getByText("New progress").closest("[hidden]")).toBeNull();
+  expect(
+    screen
+      .getByText("New thought", { selector: ".tool-summary" })
+      .closest("[hidden]"),
+  ).toBeTruthy();
 });
 
 it("offers animated latest activity only while reading above the bottom and replaces it with an arrow at settlement", () => {

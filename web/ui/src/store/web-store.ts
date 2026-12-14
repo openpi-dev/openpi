@@ -9,8 +9,8 @@ import {
   type WebLiveMessage,
   type WebModelSummary,
   type WebPromptDelivery,
-  type WebPromptImage,
   type WebPromptIdentity,
+  type WebPromptImage,
   type WebPromptQueueEvidence,
   type WebSessionProjection,
   type WebSettingsPreferencesPatch,
@@ -23,9 +23,9 @@ import type {
   WebWorktreeReleaseResult,
   WebWorktreeReleaseTarget,
 } from "../../../runtime/types.ts";
-import { i18n } from "../i18n.ts";
 import { createBrowserComposerDraftStorage } from "../features/composer/composer-draft-storage.ts";
 import { createComposerDraftMemory } from "../features/composer/composer-drafts.ts";
+import { i18n } from "../i18n.ts";
 import { sessionTitle } from "../lib/format.ts";
 import { isControlledSession } from "../lib/session-control.ts";
 import { WebApiError, WebClient } from "../protocol/client.ts";
@@ -315,6 +315,7 @@ export interface WebStoreState {
   connection: "connected" | "connecting" | "reconnecting" | "unavailable";
   notice: string | { kind: "success"; message: string } | null;
   archiveNotices: ArchiveNotice[];
+  archiveRevision: number;
   liveMessages: LiveEntry[];
   liveRunning: boolean;
   livePhase: "idle" | "preparing" | "running";
@@ -2600,10 +2601,9 @@ export function createWebStore(
             title: sessionTitle(session ?? {}, i18n.t("untitledSession")),
           };
           set((state) => ({
-            archiveNotices: [
-              notice,
-              ...state.archiveNotices.filter((item) => item.path !== path),
-            ].slice(0, 3),
+            archiveRevision: state.archiveRevision + 1,
+            notice: null,
+            archiveNotices: [notice],
           }));
           await actions.refreshSnapshot();
         } catch (error) {
@@ -2678,6 +2678,9 @@ export function createWebStore(
           }));
         try {
           await client.unarchiveSession(path);
+          // The write is authoritative even when a later snapshot refresh
+          // fails. Invalidate sidebar pages, catalog and search for every entry point.
+          set((state) => ({ archiveRevision: state.archiveRevision + 1 }));
           if (epoch !== sessionEpoch) {
             dismissConfirmedNotices();
             return true;
@@ -3746,6 +3749,7 @@ export function createWebStore(
       searchOpen: false,
       connection: "connecting",
       archiveNotices: [],
+      archiveRevision: 0,
       notice:
         hasSessionLink && !sessionLink
           ? i18n.t("sessionLinkUnavailable")

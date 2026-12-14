@@ -91,21 +91,11 @@ async function configurationFixture(page: Page) {
 
 async function openConfiguration(page: Page) {
   await page.goto("/");
-  await page.getByRole("button", { name: "设置", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "设置", exact: true });
-  if (
-    await dialog
-      .getByRole("combobox", { name: "设置导航", exact: true })
-      .isVisible()
-  ) {
-    await dialog
-      .getByRole("combobox", { name: "设置导航", exact: true })
-      .selectOption("configuration");
-  } else {
-    await dialog.getByRole("tab", { name: "配置", exact: true }).click();
-  }
-  await expect(dialog.getByText("用户配置", { exact: true })).toBeVisible();
-  return dialog;
+  await page.getByRole("button", { name: "插件", exact: true }).click();
+  const plugins = page.getByRole("region", { name: "插件", exact: true });
+  await plugins.locator('[data-plugin-view="configuration"]').click();
+  await expect(plugins.getByText("用户配置", { exact: true })).toBeVisible();
+  return plugins;
 }
 
 test("C12 editing the same model's API refreshes capabilities before returning to Configuration", async ({
@@ -163,22 +153,30 @@ test("C12 editing the same model's API refreshes capabilities before returning t
     await route.fulfill({ json: { saved: true } });
   });
   await page.setViewportSize({ width: 1440, height: 1000 });
-  const dialog = await openConfiguration(page);
+  const plugins = await openConfiguration(page);
   await expect(
-    dialog.getByRole("button", { name: "输出详细程度", exact: true }),
+    plugins.getByRole("button", { name: "输出详细程度", exact: true }),
   ).toBeEnabled();
   const initialReads = state.catalogReads;
-  await dialog.getByRole("tab", { name: "模型", exact: true }).click();
-  await dialog.getByRole("button", { name: "编辑 Mock", exact: true }).click();
-  await dialog.getByText("自定义设置", { exact: true }).click();
-  await dialog.getByRole("button", { name: "API 格式", exact: true }).click();
+  await expect(page).toHaveURL(/\?settings=configuration$/);
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "设置", exact: true });
+  await settings.getByRole("tab", { name: "模型", exact: true }).click();
+  await settings
+    .getByRole("button", { name: "编辑 Mock", exact: true })
+    .click();
+  await settings.getByText("自定义设置", { exact: true }).click();
+  await settings.getByRole("button", { name: "API 格式", exact: true }).click();
   await page
     .getByRole("menuitemradio", {
       name: "OpenAI Chat Completions",
       exact: true,
     })
     .click();
-  await dialog.getByRole("button", { name: "保存", exact: true }).click();
+  await settings.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(page).toHaveURL(/\?settings=models$/);
+  await settings.getByRole("button", { name: "关闭", exact: true }).click();
+  await expect(page).toHaveURL(/\?settings=configuration$/);
   await expect.poll(() => state.catalogReads).toBeGreaterThan(initialReads);
   expect(written).toMatchObject({
     change: {
@@ -189,12 +187,11 @@ test("C12 editing the same model's API refreshes capabilities before returning t
       },
     },
   });
-  await dialog.getByRole("tab", { name: "配置", exact: true }).click();
   await expect(
-    dialog.getByRole("button", { name: "输出详细程度", exact: true }),
+    plugins.getByRole("button", { name: "输出详细程度", exact: true }),
   ).toBeDisabled();
   await expect(
-    dialog.getByRole("button", { name: "推理摘要", exact: true }),
+    plugins.getByRole("button", { name: "推理摘要", exact: true }),
   ).toBeDisabled();
 });
 
@@ -203,8 +200,8 @@ test("C02-C05 configuration menus keep hover, keyboard focus, escape and outside
 }, testInfo) => {
   const { state } = await configurationFixture(page);
   await page.setViewportSize({ width: 1440, height: 1000 });
-  const dialog = await openConfiguration(page);
-  const verbosity = dialog.getByRole("button", {
+  const plugins = await openConfiguration(page);
+  const verbosity = plugins.getByRole("button", {
     name: "输出详细程度",
     exact: true,
   });
@@ -226,7 +223,7 @@ test("C02-C05 configuration menus keep hover, keyboard focus, escape and outside
   await page.keyboard.press("Escape");
   await expect(page.getByRole("menu")).toHaveCount(0);
   await expect(verbosity).toBeFocused();
-  const levels = dialog.getByRole("button", {
+  const levels = plugins.getByRole("button", {
     name: "可用推理强度",
     exact: true,
   });
@@ -247,14 +244,14 @@ test("C02-C05 configuration menus keep hover, keyboard focus, escape and outside
   await expect(page.getByRole("menuitemcheckbox")).toHaveCount(0);
   await expect(levels).toBeFocused();
   await levels.click();
-  await dialog.getByRole("heading", { name: "配置", exact: true }).click();
+  await plugins.getByRole("heading", { name: "配置", exact: true }).click();
   await expect(page.getByRole("menuitemcheckbox")).toHaveCount(0);
   expect(state.writes).toEqual([]);
-  await dialog.screenshot({
+  await plugins.screenshot({
     path: testInfo.outputPath("configuration-desktop-light.png"),
   });
   const accessibility = await new AxeBuilder({ page })
-    .include(".provider-settings-dialog")
+    .include(".dsh-plugin-page")
     .analyze();
   expect(accessibility.violations).toEqual([]);
 });
@@ -265,19 +262,19 @@ test("C03 configuration stays readable and keyboard reachable in dark and narrow
   await configurationFixture(page);
   await page.emulateMedia({ colorScheme: "dark" });
   await page.setViewportSize({ width: 1440, height: 1000 });
-  const dialog = await openConfiguration(page);
-  await dialog.screenshot({
+  const plugins = await openConfiguration(page);
+  await plugins.screenshot({
     path: testInfo.outputPath("configuration-desktop-dark.png"),
   });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(
-    dialog.getByRole("combobox", { name: "设置导航", exact: true }),
-  ).toHaveValue("configuration");
-  await dialog
+    plugins.getByRole("heading", { name: "配置", exact: true }),
+  ).toBeInViewport();
+  await plugins
     .getByRole("button", { name: "输出详细程度", exact: true })
     .scrollIntoViewIfNeeded();
   expect(
-    await dialog.evaluate(
+    await plugins.evaluate(
       (element) => element.scrollWidth <= element.clientWidth,
     ),
   ).toBe(true);
@@ -286,19 +283,19 @@ test("C03 configuration stays readable and keyboard reachable in dark and narrow
       () => document.documentElement.scrollWidth <= innerWidth,
     ),
   ).toBe(true);
-  await dialog.screenshot({
+  await plugins.screenshot({
     path: testInfo.outputPath("configuration-mobile-dark.png"),
   });
-  await dialog
+  await plugins
     .getByRole("button", { name: "运行状态", exact: true })
     .scrollIntoViewIfNeeded();
   await expect(
-    dialog.getByRole("button", { name: "运行状态", exact: true }),
+    plugins.getByRole("button", { name: "运行状态", exact: true }),
   ).toBeInViewport();
-  await dialog.screenshot({
+  await plugins.screenshot({
     path: testInfo.outputPath("configuration-mobile-dependencies.png"),
   });
-  const summary = dialog.getByRole("button", {
+  const summary = plugins.getByRole("button", {
     name: "推理摘要",
     exact: true,
   });
@@ -328,21 +325,21 @@ test("C06 admission and a delayed catalog refresh never imply response settings 
     });
   });
   await page.setViewportSize({ width: 1440, height: 1000 });
-  const dialog = await openConfiguration(page);
-  const verbosity = dialog.getByRole("button", {
+  const plugins = await openConfiguration(page);
+  const verbosity = plugins.getByRole("button", {
     name: "输出详细程度",
     exact: true,
   });
   await verbosity.click();
   await page.getByRole("menuitem", { name: "详细", exact: false }).click();
   await expect(
-    dialog.getByText("配置请求已接收。", { exact: true }),
+    plugins.getByText("配置请求已接收。", { exact: true }),
   ).toBeVisible();
   await expect.poll(() => state.catalogReads).toBeGreaterThan(1);
   await expect(verbosity).toBeDisabled();
   await expect(verbosity).toContainText("模型默认");
   await expect(
-    dialog.getByText("OpenPI 配置已保存并应用。", { exact: true }),
+    plugins.getByText("OpenPI 配置已保存并应用。", { exact: true }),
   ).toHaveCount(0);
   expect(prompts).toHaveLength(1);
   expect(prompts[0]).toMatchObject({
@@ -356,15 +353,15 @@ test("C08-C09 failed display saves retain canonical checks; retry and refresh pr
 }, testInfo) => {
   const { state, thinking } = await configurationFixture(page);
   await page.setViewportSize({ width: 1440, height: 1000 });
-  let dialog = await openConfiguration(page);
-  await dialog
+  let plugins = await openConfiguration(page);
+  await plugins
     .getByRole("button", { name: "可用推理强度", exact: true })
     .click();
   state.fail = true;
   const max = page.getByRole("menuitemcheckbox", { name: "max", exact: true });
   await max.click();
   await expect(
-    dialog.getByText("无法保存显示设置，请检查配置诊断后重试。", {
+    plugins.getByText("无法保存显示设置，请检查配置诊断后重试。", {
       exact: true,
     }),
   ).toBeVisible();
@@ -381,33 +378,32 @@ test("C08-C09 failed display saves retain canonical checks; retry and refresh pr
   ).not.toBeChecked();
   await page.keyboard.press("Escape");
   await expect(
-    dialog.getByRole("button", { name: "可用推理强度", exact: true }),
+    plugins.getByRole("button", { name: "可用推理强度", exact: true }),
   ).toContainText("已选择 5 个");
   expect(thinking.posts).toEqual([]);
   await page.reload();
-  dialog = page.getByRole("dialog", { name: "设置", exact: true });
-  await expect(dialog).toBeVisible();
+  plugins = page.getByRole("region", { name: "插件", exact: true });
+  await expect(plugins).toBeVisible();
   await expect(
-    dialog.getByRole("tab", { name: "配置", exact: true }),
-  ).toHaveAttribute("aria-selected", "true");
+    plugins.getByRole("heading", { name: "配置", exact: true }),
+  ).toBeVisible();
   await expect(page).toHaveURL(/\?settings=configuration$/);
-  await dialog
+  await plugins
     .getByRole("button", { name: "可用推理强度", exact: true })
     .click();
   await expect(
     page.getByRole("menuitemcheckbox", { name: "max", exact: true }),
   ).not.toBeChecked();
   await page.keyboard.press("Escape");
-  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await plugins.getByRole("button", { name: "返回会话", exact: true }).click();
+  await expect(page).not.toHaveURL(/settings=/);
   await page.locator(".model-picker button[aria-haspopup]").click();
-  await expect(page.getByRole("slider", { name: "思考等级" })).toHaveAttribute(
-    "max",
-    "2",
-  );
-  await expect(page.getByRole("slider", { name: "思考等级" })).toHaveAttribute(
-    "aria-valuetext",
-    "High",
-  );
+  await page.getByRole("menuitem", { name: "推理等级 High" }).click();
+  const options = page.getByRole("menuitemradio");
+  await expect(options).toHaveText(["Off", "Low", "High"]);
+  await expect(
+    page.getByRole("menuitemradio", { name: "High", exact: true }),
+  ).toBeChecked();
   await page.screenshot({
     path: testInfo.outputPath("configuration-filter-restored.png"),
   });

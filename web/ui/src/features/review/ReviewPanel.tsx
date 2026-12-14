@@ -1,12 +1,13 @@
-import { Tooltip } from "@astryxdesign/core/Tooltip";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { HStack, VStack } from "@astryxdesign/core/Layout";
 import { Skeleton } from "@astryxdesign/core/Skeleton";
 import { Text } from "@astryxdesign/core/Text";
+import { Tooltip } from "@astryxdesign/core/Tooltip";
 import {
   ArrowLeft,
+  ExternalLink,
   FileCode2,
   FileDiff,
   GitBranch,
@@ -74,25 +75,30 @@ export interface GitReviewViewState {
 export function ReviewPanel({
   review,
   initialFilePath,
+  navigationRevision,
   onClose,
   onOpenTools,
   embedded = false,
   active = true,
   onOpenFiles,
+  onOpenFileInDock,
   readingScope,
   onReferenceLine,
 }: {
   review: GitReviewViewState;
   initialFilePath?: string;
+  navigationRevision?: number;
   onClose: () => void;
   onOpenTools?: () => void;
   embedded?: boolean;
   active?: boolean;
   onOpenFiles?: () => void;
+  onOpenFileInDock?: (path: string) => void;
   readingScope?: string;
   onReferenceLine?: (reference: DiffLineReference) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const isZh = i18n.language?.toLowerCase().startsWith("zh");
   const reading = useWorkbarReadingState();
   // Workbar's exact Session key owns this component. Retain only branch
   // choices during a base switch so its focused trigger survives loading;
@@ -106,7 +112,10 @@ export function ReviewPanel({
   const scope = `${readingScope ?? review.source ?? "unstaged"}:${review.baseRef ?? ""}`;
   const savedReading =
     reading?.review?.scope === scope ? reading.review : undefined;
-  const previousScope = useRef(JSON.stringify([scope, initialFilePath]));
+  const previousScope = useRef(scope);
+  const previousNavigation = useRef(
+    JSON.stringify([scope, initialFilePath, navigationRevision]),
+  );
   const panel = useRef<HTMLElement>(null);
   const [wide, setWide] = useState(false);
   const [collapsedDirectories, setCollapsedDirectories] = useState<
@@ -124,10 +133,11 @@ export function ReviewPanel({
   const listCloseButton = useRef<HTMLButtonElement>(null);
   const listBody = useRef<HTMLDivElement>(null);
   const preview = useRef<HTMLElement>(null);
-  const focusRequested = useRef(true);
+  const pendingFocus = useRef<{ path: string | null } | null>(null);
   const wasActive = useRef(false);
   const listScrollTop = useRef<number | null>(savedReading?.listScroll ?? null);
   const returnFocusPath = useRef<string | null>(null);
+  const requestedList = useRef(savedReading?.selected === null);
   const [visibleFiles, setVisibleFiles] = useState(
     savedReading?.visibleFiles ?? FILE_PAGE_SIZE,
   );
@@ -204,36 +214,45 @@ export function ReviewPanel({
   } | null>(null);
   const [fileRetry, setFileRetry] = useState(0);
   const [narrow, setNarrow] = useState(
-    () => window.matchMedia?.("(max-width: 1100px)").matches ?? false,
+    () => window.matchMedia?.("(max-width: 767px)").matches ?? false,
   );
   useEffect(() => {
-    const media = window.matchMedia?.("(max-width: 1100px)");
+    const media = window.matchMedia?.("(max-width: 767px)");
     if (!media) return;
     const update = () => setNarrow(media.matches);
     update();
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
   }, []);
-  useEffect(() => {
-    // Scope changes invalidate the pinned comparison even for the same path.
-    const next = JSON.stringify([scope, initialFilePath]);
-    if (previousScope.current === next) return;
-    previousScope.current = next;
-    focusRequested.current =
-      Boolean(initialFilePath) ||
-      !(
-        document.activeElement instanceof Element &&
-        document.activeElement.closest(
-          ".review-base-picker, .review-base-popup",
-        )
-      );
-    listScrollTop.current = null;
+  useLayoutEffect(() => {
+    const scopeChanged = previousScope.current !== scope;
+    const nextNav = JSON.stringify([
+      scope,
+      initialFilePath,
+      navigationRevision,
+    ]);
+    const navChanged = previousNavigation.current !== nextNav;
+    if (!scopeChanged && !navChanged) return;
+    previousScope.current = scope;
+    previousNavigation.current = nextNav;
+    pendingFocus.current =
+      initialFilePath ||
+      !document.activeElement?.closest(
+        ".review-base-picker, .review-base-popup",
+      )
+        ? { path: initialFilePath ?? null }
+        : null;
+    requestedList.current = false;
     setSelectedPath(initialFilePath ?? null);
-    setQuery("");
-    setCollapsedDirectories(new Set());
-    setPinnedSnapshot(null);
-    setViewedState(null);
-  }, [initialFilePath, scope]);
+    if (scopeChanged) {
+      // Scope changes invalidate the pinned comparison and prior marks.
+      listScrollTop.current = null;
+      setQuery("");
+      setCollapsedDirectories(new Set());
+      setPinnedSnapshot(null);
+      setViewedState(null);
+    }
+  }, [initialFilePath, navigationRevision, scope]);
   const Surface = embedded ? "section" : narrow ? "main" : "aside";
   const latestSnapshot = review.result?.ok ? review.result.snapshot : null;
   const snapshot =
@@ -373,11 +392,17 @@ export function ReviewPanel({
   );
   const files = wide ? matchingFiles : matchingFiles.slice(0, visibleFiles);
   useEffect(() => {
-    if (!wide || selectedPath || !snapshot?.files.length) return;
-    // Opening a wide review selects a file without moving focus out of the chat.
-    focusRequested.current = false;
+    if (
+      pendingFocus.current?.path ||
+      (!wide && (!review.historical || requestedList.current)) ||
+      selectedPath ||
+      !snapshot?.files.length
+    )
+      return;
+    // Opening a wide review or turn review selects a file without moving focus out of the chat.
+    pendingFocus.current = null;
     setSelectedPath(snapshot.files[0]!.path);
-  }, [wide, selectedPath, snapshot]);
+  }, [wide, review.historical, selectedPath, snapshot]);
   const remaining = Math.max(0, matchingFiles.length - files.length);
   const partialList =
     snapshot?.listComplete === false ||
@@ -407,17 +432,32 @@ export function ReviewPanel({
               : t("gitReviewWorkingTree")
       : null;
 
-  useEffect(() => {
-    // Snapshot refreshes can remove a preview without a navigation intent.
+  // Establish the initial reading focus before the dock records the focus
+  // owner for its next frame. Later user focus changes still take priority.
+  useLayoutEffect(() => {
+    // Check on each commit. A new navigation can request the already selected
+    // path, while a snapshot refresh can change it without a focus request.
     const activated = active && !wasActive.current;
     wasActive.current = active;
     if (!active) return;
-    if (!activated && !focusRequested.current) return;
-    focusRequested.current = false;
+    const request = pendingFocus.current;
+    if (!activated && !request) return;
+    // A reopened tab can still be showing its saved list until the requested
+    // file commits. Focusing that outgoing list would leave focus on the body.
+    if (request && request.path !== selectedPath) return;
+    pendingFocus.current = null;
+    // When switching tabs, keep keyboard navigation on the tab strip.
+    // Opening a file inside this review still focuses the selected diff.
+    if (
+      activated &&
+      embedded &&
+      document.activeElement?.closest(".workbar-tab")
+    )
+      return;
     if (selectedPath) preview.current?.focus();
     else if (embedded) listBody.current?.focus();
     else listCloseButton.current?.focus();
-  }, [active, embedded, selectedPath]);
+  });
 
   const openFile = (path: string) => {
     listScrollTop.current = listBody.current?.scrollTop ?? null;
@@ -429,8 +469,9 @@ export function ReviewPanel({
       if (preview.current) preview.current.scrollTop = 0;
       if (reading?.review?.scope === scope) reading.review.previewScroll = 0;
     }
-    focusRequested.current = !wide;
+    pendingFocus.current = wide ? null : { path };
     setPinnedSnapshot(snapshot);
+    requestedList.current = false;
     setSelectedPath(path);
   };
   useLayoutEffect(() => {
@@ -453,8 +494,9 @@ export function ReviewPanel({
     const index = matchingFiles.findIndex((file) => file.path === path);
     if (index >= visibleFiles)
       setVisibleFiles(Math.ceil((index + 1) / FILE_PAGE_SIZE) * FILE_PAGE_SIZE);
-    focusRequested.current = false;
+    pendingFocus.current = null;
     returnFocusPath.current = path;
+    requestedList.current = true;
     setSelectedPath(null);
     setPinnedSnapshot(null);
   };
@@ -484,71 +526,175 @@ export function ReviewPanel({
         else if (!embedded) onClose();
       }}
     >
-      <div className="review-source-picker">
-        {review.setSource && (
-          <label>
-            {t("gitReviewSource")}{" "}
-            <select
-              value={review.historical ? "turn" : (review.source ?? "unstaged")}
-              onChange={(event) =>
-                review.setSource?.(
-                  event.currentTarget.value as WebGitReviewSource,
-                )
-              }
+      {review.historical ? (
+        <div
+          className="review-source-picker review-turn-header"
+          data-scope="turn"
+        >
+          <span className="review-turn-badge" title={comparison ?? undefined}>
+            {comparison ?? t("turnChangesReview")}
+          </span>
+          {snapshot && (snapshot.additions > 0 || snapshot.deletions > 0) && (
+            <HStack
+              gap={2}
+              align="center"
+              className="review-summary-counts"
+              aria-hidden="true"
             >
-              {review.historical && (
-                <option value="turn">{t("turnChangesReview")}</option>
+              {snapshot.additions > 0 && (
+                <Text
+                  type="supporting"
+                  hasTabularNumbers
+                  className="review-additions"
+                >
+                  +{snapshot.additions}
+                </Text>
               )}
-              <option value="unstaged">{t("gitReviewUnstaged")}</option>
-              <option value="staged">{t("gitReviewStaged")}</option>
-              <option value="branch">{t("gitReviewBranch")}</option>
-              <option value="session">{t("gitReviewSessionSnapshot")}</option>
-            </select>
-          </label>
-        )}
-        {review.source === "branch" && review.setBaseRef && branches && (
-          <ReviewBasePicker
-            branches={branches}
-            value={
-              review.baseRef ??
-              (review.result?.ok
-                ? (review.result.snapshot.baseBranch ?? undefined)
-                : undefined)
-            }
-            loading={review.loading}
-            onChange={review.setBaseRef}
-          />
-        )}
-        {comparison &&
-          (!review.setSource ||
-            review.historical ||
-            snapshot?.comparison === "branch") && (
-            <span className="review-source-summary" title={comparison}>
-              {comparison}
-            </span>
+              {snapshot.deletions > 0 && (
+                <Text
+                  type="supporting"
+                  hasTabularNumbers
+                  className="review-deletions"
+                >
+                  -{snapshot.deletions}
+                </Text>
+              )}
+            </HStack>
           )}
-        <div className="review-source-actions">
-          {onOpenFiles && (
-            <button type="button" onClick={onOpenFiles}>
-              {t("sessionFileRecords")}
-            </button>
-          )}
-          <Tooltip content={t("gitReviewRefresh")} placement="below">
-            <button
-              type="button"
-              className="icon-button"
-              aria-label={t("gitReviewRefresh")}
-              disabled={review.loading}
-              aria-busy={review.loading || undefined}
-              onClick={() => {
-                if (!review.loading) void review.refresh();
+          {matchingFiles.length > 0 && (
+            <select
+              className="review-turn-file-select"
+              aria-label={
+                isZh ? "选择回合变更文件" : "Select turn changed file"
+              }
+              value={selectedPath ?? ""}
+              onChange={(event) => {
+                const next = event.currentTarget.value;
+                if (next) openFile(next);
+                else showFileList();
               }}
             >
-              <RefreshCw aria-hidden="true" />
-            </button>
-          </Tooltip>
+              {!wide && (
+                <option value="">
+                  {isZh
+                    ? `全部变更 (${matchingFiles.length})`
+                    : `All files (${matchingFiles.length})`}
+                </option>
+              )}
+              {matchingFiles.map((file, index) => (
+                <option key={file.path} value={file.path}>
+                  {`${index + 1}/${matchingFiles.length} · ${file.path}`}
+                </option>
+              ))}
+            </select>
+          )}
+          <div className="review-source-actions">
+            {onOpenFileInDock && selectedPath && (
+              <Tooltip
+                content={isZh ? "在工作台打开文件" : "Open file in dock"}
+                placement="below"
+              >
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label={isZh ? "在工作台打开文件" : "Open file in dock"}
+                  onClick={() => onOpenFileInDock(selectedPath)}
+                >
+                  <ExternalLink aria-hidden="true" />
+                </button>
+              </Tooltip>
+            )}
+            {review.setSource && (
+              <button
+                type="button"
+                onClick={() => review.setSource?.("unstaged")}
+              >
+                {isZh ? "工作区 Git" : "Workspace Git"}
+              </button>
+            )}
+            {onOpenFiles && (
+              <button type="button" onClick={onOpenFiles}>
+                {t("sessionFileRecords")}
+              </button>
+            )}
+            <Tooltip content={t("gitReviewRefresh")} placement="below">
+              <button
+                type="button"
+                className="icon-button"
+                aria-label={t("gitReviewRefresh")}
+                disabled={review.loading}
+                aria-busy={review.loading || undefined}
+                onClick={() => {
+                  if (!review.loading) void review.refresh();
+                }}
+              >
+                <RefreshCw aria-hidden="true" />
+              </button>
+            </Tooltip>
+          </div>
         </div>
-      </div>
+      ) : (
+        <div className="review-source-picker" data-scope="workspace">
+          {review.setSource && (
+            <label>
+              {t("gitReviewSource")}{" "}
+              <select
+                value={review.source ?? "unstaged"}
+                onChange={(event) =>
+                  review.setSource?.(
+                    event.currentTarget.value as WebGitReviewSource,
+                  )
+                }
+              >
+                <option value="unstaged">{t("gitReviewUnstaged")}</option>
+                <option value="staged">{t("gitReviewStaged")}</option>
+                <option value="branch">{t("gitReviewBranch")}</option>
+                <option value="session">{t("gitReviewSessionSnapshot")}</option>
+              </select>
+            </label>
+          )}
+          {review.source === "branch" && review.setBaseRef && branches && (
+            <ReviewBasePicker
+              branches={branches}
+              value={
+                review.baseRef ??
+                (review.result?.ok
+                  ? (review.result.snapshot.baseBranch ?? undefined)
+                  : undefined)
+              }
+              loading={review.loading}
+              onChange={review.setBaseRef}
+            />
+          )}
+          {comparison &&
+            (!review.setSource || snapshot?.comparison === "branch") && (
+              <span className="review-source-summary" title={comparison}>
+                {comparison}
+              </span>
+            )}
+          <div className="review-source-actions">
+            {onOpenFiles && (
+              <button type="button" onClick={onOpenFiles}>
+                {t("sessionFileRecords")}
+              </button>
+            )}
+            <Tooltip content={t("gitReviewRefresh")} placement="below">
+              <button
+                type="button"
+                className="icon-button"
+                aria-label={t("gitReviewRefresh")}
+                disabled={review.loading}
+                aria-busy={review.loading || undefined}
+                onClick={() => {
+                  if (!review.loading) void review.refresh();
+                }}
+              >
+                <RefreshCw aria-hidden="true" />
+              </button>
+            </Tooltip>
+          </div>
+        </div>
+      )}
       {updated && (
         <div className="review-update" role="status">
           <span>{t("gitReviewNewVersion")}</span>
@@ -676,6 +822,24 @@ export function ReviewPanel({
                       -{selectedFile.deletions}
                     </Text>
                   )}
+                {onOpenFileInDock && !review.historical && (
+                  <Tooltip
+                    content={isZh ? "在工作台打开文件" : "Open file in dock"}
+                    placement="below"
+                  >
+                    <button
+                      type="button"
+                      className="review-open-file-button"
+                      aria-label={
+                        isZh ? "在工作台打开文件" : "Open file in dock"
+                      }
+                      onClick={() => onOpenFileInDock(selectedPath)}
+                    >
+                      <ExternalLink aria-hidden="true" />
+                      <span>{isZh ? "打开文件" : "Open file"}</span>
+                    </button>
+                  </Tooltip>
+                )}
               </HStack>
             </div>
             <section
@@ -726,26 +890,19 @@ export function ReviewPanel({
                   isCompact
                 />
               ) : selectedFile.diff ? (
-                <>
-                  {selectedFile.diffTruncated && (
-                    <p className="review-hidden-lines">
-                      {t("gitReviewDiffTruncated")}
-                    </p>
-                  )}
-                  <DiffCodePreview
-                    file={selectedFile}
-                    source={
-                      snapshot
-                        ? {
-                            repositoryRoot: snapshot.repositoryRoot,
-                            comparison: snapshot.comparison,
-                            revision: snapshot.revision,
-                          }
-                        : undefined
-                    }
-                    onReferenceLine={onReferenceLine}
-                  />
-                </>
+                <DiffCodePreview
+                  file={selectedFile}
+                  source={
+                    snapshot
+                      ? {
+                          repositoryRoot: snapshot.repositoryRoot,
+                          comparison: snapshot.comparison,
+                          revision: snapshot.revision,
+                        }
+                      : undefined
+                  }
+                  onReferenceLine={onReferenceLine}
+                />
               ) : (
                 <EmptyState
                   icon={<FileCode2 aria-hidden="true" />}

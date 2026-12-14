@@ -1,7 +1,8 @@
-import { useId } from "react";
 import { Bot, ChevronRight, LoaderCircle } from "lucide-react";
+import { useId } from "react";
 import { useTranslation } from "react-i18next";
 import { SubagentAvatar } from "./SubagentAvatar.tsx";
+import "./session-sources.css";
 
 /** A child or operation links to the same transcript; its owner supplies exact facts. */
 export function SubagentTaskRow({

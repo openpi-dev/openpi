@@ -1,3 +1,4 @@
+import { expectPrompt } from "./composer-browser.ts";
 import { execFile } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -82,10 +83,17 @@ test("overview totals and native sources survive reload, preview and mobile navi
   try {
     await host.start();
     await page.goto(host.origin);
-    await page.getByRole("button", { name: "会话概览", exact: true }).click();
     const overview = page.locator(".session-overview");
+    const openOverview = async () => {
+      await page.getByRole("button", { name: "会话概览", exact: true }).click();
+      await expect(overview).toBeVisible();
+    };
+    await expect(overview).toHaveAttribute("data-session-panel", "docked");
     await expect(overview.locator(".session-source-row")).toHaveCount(3);
-    await expect(overview.locator(".session-overview-diff")).toHaveText("+2−0");
+    await expect(overview.locator(".session-overview-diff")).toHaveText([
+      "+2−0",
+      "+2−0",
+    ]);
     await expect(overview.locator(".session-source-icon img")).toHaveCount(3);
     const sourceToggle = overview.getByRole("button", { name: /^来源.*5/ });
     await sourceToggle.click();
@@ -130,7 +138,7 @@ test("overview totals and native sources survive reload, preview and mobile navi
     );
     await page.keyboard.press("Escape");
     await page.reload();
-    await page.getByRole("button", { name: "会话概览", exact: true }).click();
+    await expect(overview).toHaveAttribute("data-session-panel", "docked");
     await overview
       .getByRole("button", { name: "查看全部", exact: true })
       .click();
@@ -139,20 +147,20 @@ test("overview totals and native sources survive reload, preview and mobile navi
     await expect(sourcePanel.locator(".session-sources-panel")).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(sourcePanel).toBeHidden();
-    const input = page.locator(".composer textarea");
+    const input = page.getByRole("textbox", { name: "描述任务" });
     await input.fill("Preserve my draft");
-    await page.getByRole("button", { name: "会话概览", exact: true }).click();
+    await expect(overview).toHaveAttribute("data-session-panel", "docked");
     await overview
       .getByRole("button", { name: "添加来源", exact: true })
       .click();
     await expect(
       page.getByRole("menuitem", { name: /引用工作区文件/u }),
     ).toBeVisible();
-    await expect(input).toHaveValue("Preserve my draft");
+    await expectPrompt(input, "Preserve my draft");
     await page.keyboard.press("Escape");
     await page.setViewportSize({ width: 390, height: 844 });
     await page.emulateMedia({ colorScheme: "dark" });
-    await page.getByRole("button", { name: "会话概览", exact: true }).click();
+    await openOverview();
     await expect(overview).toBeVisible();
     const bounds = await overview.boundingBox();
     expect(bounds!.x).toBeGreaterThanOrEqual(0);
@@ -182,7 +190,7 @@ test("overview totals and native sources survive reload, preview and mobile navi
     });
     await page.keyboard.press("Escape");
     await expect(sourcePanel).toBeHidden();
-    await page.getByRole("button", { name: "会话概览", exact: true }).click();
+    await openOverview();
     await overview
       .getByRole("button", { name: "Design 2.png", exact: true })
       .click();

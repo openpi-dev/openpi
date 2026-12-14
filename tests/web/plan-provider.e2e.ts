@@ -1,3 +1,4 @@
+import { expectPrompt, readComposerPrompt } from "./composer-browser.ts";
 import { access, mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -201,19 +202,21 @@ test("Plan switch changes only owner state; first message gets planning context 
       await page.request.get("/api/snapshot", { headers })
     ).json();
     await togglePlan(page);
-    await expect(page.locator(".composer-plan-chip")).toHaveText(
-      "规划中 · 禁止写入",
-    );
-    await expect(input).toHaveValue("规划导出功能，先调查，不实施。");
-    await expect(input).not.toHaveAttribute("placeholder", placeholder);
+    const planMode = page.getByRole("button", {
+      name: "退出规划",
+      exact: true,
+    });
+    await expect(planMode).toHaveAttribute("aria-pressed", "true");
+    await expect(planMode).toHaveAccessibleDescription("规划中 · 禁止写入");
+    await expectPrompt(input, "规划导出功能，先调查，不实施。");
+    await expect(input).not.toHaveAttribute("aria-placeholder", placeholder);
     expect(provider.requests).toHaveLength(0);
     await expect(page.locator(".message-row.user")).toHaveCount(0);
     await page.getByRole("button", { name: "设置", exact: true }).click();
     const settings = page.getByRole("dialog", { name: "设置" });
-    await settings.getByRole("tab", { name: "外观", exact: true }).click();
     // Theme is a direct UI preference; model-driven setup remains blocked.
     await expect(
-      settings.getByRole("radio", { name: "深色", exact: true }),
+      settings.getByRole("button", { name: "深色", exact: true }),
     ).toBeEnabled();
     const blocked = await page.request.post("/api/prompt", {
       headers,
@@ -239,19 +242,15 @@ test("Plan switch changes only owner state; first message gets planning context 
     });
     expect(stale.status()).toBe(409);
     await page.reload();
-    await expect(page.locator(".composer-plan-chip")).toHaveText(
-      "规划中 · 禁止写入",
-    );
+    await expect(planMode).toHaveAccessibleDescription("规划中 · 禁止写入");
     expect(provider.requests).toHaveLength(0);
     await input.fill("规划导出功能，先调查，不实施。");
     await input.press("Enter");
-    await expect(input).toHaveAttribute("placeholder", placeholder);
+    await expect(input).toHaveAttribute("aria-placeholder", placeholder);
     await expect(
       page.getByText("继续讨论方案，不实施。", { exact: true }),
     ).toBeVisible();
-    await expect(page.locator(".composer-plan-chip")).toHaveText(
-      "规划中 · 禁止写入",
-    );
+    await expect(planMode).toHaveAccessibleDescription("规划中 · 禁止写入");
     expect(provider.requests).toHaveLength(2);
     expect(JSON.stringify(provider.requests[0]?.body)).toContain(
       "Plan mode is active",
@@ -261,32 +260,30 @@ test("Plan switch changes only owner state; first message gets planning context 
     );
     await expect(access(forbidden)).rejects.toThrow();
     await page.reload();
-    await expect(input).toHaveAttribute("placeholder", placeholder);
+    await expect(input).toHaveAttribute("aria-placeholder", placeholder);
     await input.fill("下一条草稿");
     await togglePlan(page);
-    await expect(page.locator(".composer-plan-chip")).toHaveCount(0);
-    await expect(input).not.toHaveAttribute("placeholder", placeholder);
-    await expect(input).toHaveValue("下一条草稿");
+    await expect(planMode).toHaveCount(0);
+    await expect(input).not.toHaveAttribute("aria-placeholder", placeholder);
+    await expectPrompt(input, "下一条草稿");
     expect(provider.requests).toHaveLength(2);
     await page.getByRole("button", { name: "设置", exact: true }).click();
-    await settings.getByRole("tab", { name: "外观", exact: true }).click();
     await expect(
-      settings.getByRole("radio", { name: "深色", exact: true }),
+      settings.getByRole("button", { name: "深色", exact: true }),
     ).toBeEnabled();
-    await settings.getByRole("radio", { name: "深色", exact: true }).click();
+    await settings.getByRole("button", { name: "深色", exact: true }).click();
     await expect(
       settings.getByText("偏好设置已保存。", { exact: true }),
     ).toBeVisible();
     await expect(
-      settings.getByRole("radio", { name: "深色", exact: true }),
-    ).toBeChecked();
+      settings.getByRole("button", { name: "深色", exact: true }),
+    ).toHaveAttribute("aria-pressed", "true");
     expect(provider.requests).toHaveLength(2);
     await page.reload();
     await expect(settings).toBeVisible();
-    await settings.getByRole("tab", { name: "外观", exact: true }).click();
     await expect(
-      settings.getByRole("radio", { name: "深色", exact: true }),
-    ).toBeChecked();
+      settings.getByRole("button", { name: "深色", exact: true }),
+    ).toHaveAttribute("aria-pressed", "true");
   } finally {
     await closePlanProvider(connection, provider, workspace);
   }
@@ -519,10 +516,12 @@ for (const theme of ["light", "dark"] as const) {
       await planEvidence.locator(":scope > summary").click();
       await expect(planEvidence.locator("pre")).toBeVisible();
       await expect(answer).toHaveAttribute("data-stream-check", "stable");
-      const evidence = page.locator(".message-details.tool-line").filter({
-        has: page.locator(".tool-summary", { hasText: "User answered:" }),
-      });
+      const evidence = page.locator('.dsh-ask-card[data-ask-state="answered"]');
       await expect(evidence).toHaveCount(1);
+      await expect(evidence.getByRole("term")).toHaveText(
+        "首版希望导出哪种格式？",
+      );
+      await expect(evidence.getByRole("definition")).toHaveText("Markdown");
       await expect(evidence).toBeVisible();
       // Inspect the earlier answer while later tool arguments stream. Upward
       // reading intent pauses the transcript's normal following of the bottom.
@@ -595,10 +594,38 @@ for (const theme of ["light", "dark"] as const) {
       const card = page.getByRole("region", { name: "开发计划" });
       await expect(card).toHaveCount(1);
       await expect(page.locator(".question-panel")).toHaveCount(0);
-      await expect(card.locator("ol")).toHaveCSS("list-style-type", "decimal");
-      await expect(
-        card.getByRole("heading", { name: "导出会话记录" }),
-      ).toBeVisible();
+      const openPlan = card.getByRole("button", {
+        name: "导出会话记录 · 查看",
+        exact: true,
+      });
+      const preview = page.getByRole("region", {
+        name: "导出会话记录",
+        exact: true,
+      });
+      const heading = preview
+        .locator(".workbar-plan-text")
+        .getByRole("heading", { name: "导出会话记录", exact: true });
+      const closePlan = page.locator(
+        ".workbar-tab[data-active] .workbar-tab-close",
+      );
+      await openPlan.click();
+      await expect(preview.locator(".workbar-plan-text ol")).toHaveCSS(
+        "list-style-type",
+        "decimal",
+      );
+      await expect(heading).toBeVisible();
+      const returnToChat = async () => {
+        await closePlan.click();
+        await expect(preview).toBeHidden();
+        if (theme === "dark") {
+          // The phone returns to the remaining Files tab in full screen.
+          await page
+            .getByRole("button", { name: "收起工具栏", exact: true })
+            .click();
+        }
+        await expect(openPlan).toBeVisible();
+      };
+      await returnToChat();
       await expect
         .poll(
           async () =>
@@ -618,34 +645,39 @@ for (const theme of ["light", "dark"] as const) {
         prompt,
       );
       await expect(
-        page.getByText("计划就绪 · 等待审阅", { exact: true }),
-      ).toBeVisible();
+        page.getByRole("button", { name: "退出规划", exact: true }),
+      ).toHaveAccessibleDescription("计划就绪 · 等待审阅");
       await expect(card).toHaveCount(1);
-      await expect(
-        card.getByRole("heading", { name: "导出会话记录" }),
-      ).toBeVisible();
-      await expect(
-        card.getByText("此步骤仅生成计划，不代表已批准或开始实施。"),
-      ).toBeVisible();
+      await expect(openPlan).toBeVisible();
       expect(
         (await new AxeBuilder({ page }).include(".plan-card").analyze())
           .violations,
+      ).toEqual([]);
+      await card.screenshot({ path: info.outputPath(`plan-${theme}.png`) });
+      await openPlan.click();
+      await expect(heading).toBeVisible();
+      await expect(
+        preview.getByText("此步骤仅生成计划，不代表已批准或开始实施。"),
+      ).toBeVisible();
+      expect(
+        (
+          await new AxeBuilder({ page })
+            .include(".workbar-plan-preview")
+            .analyze()
+        ).violations,
       ).toEqual([]);
       expect(
         await page.evaluate(
           () => document.body.scrollWidth <= document.body.clientWidth,
         ),
       ).toBe(true);
-      await card.scrollIntoViewIfNeeded();
-      await card.screenshot({ path: info.outputPath(`plan-${theme}.png`) });
-      await card.getByRole("button", { name: /计划已就绪/ }).click();
-      await expect(
-        card.getByRole("heading", { name: "导出会话记录" }),
-      ).not.toBeVisible();
-      await card.getByRole("button", { name: /计划已就绪/ }).click();
-      await expect(
-        card.getByRole("heading", { name: "导出会话记录" }),
-      ).toBeVisible();
+      await preview.screenshot({
+        path: info.outputPath(`plan-preview-${theme}.png`),
+      });
+      await returnToChat();
+      await expect(heading).toBeHidden();
+      await openPlan.click();
+      await expect(heading).toBeVisible();
       expect(provider.requests).toHaveLength(2);
     } finally {
       releaseArguments();
@@ -847,8 +879,8 @@ test("Plan Ready stays gated through browser preview and unsupported fresh hando
     await page
       .getByRole("button", { name: "准备实施提示", exact: true })
       .click();
-    await expect(input).toHaveValue(/approved plan/);
-    const preparedDraft = await input.inputValue();
+    await expectPrompt(input, /approved plan/);
+    const preparedDraft = await readComposerPrompt(input);
     await page.reload();
     await expect(page.getByRole("region", { name: "开发计划" })).toBeVisible();
     const refreshedPreviewSnapshot = await (
@@ -857,7 +889,7 @@ test("Plan Ready stays gated through browser preview and unsupported fresh hando
     expect(refreshedPreviewSnapshot.currentSessionId).toBe(session.sessionId);
     expect(refreshedPreviewSnapshot.runtime.plan).toBe("ready");
     expect(refreshedPreviewSnapshot.runtime.planRevision).toBe(readyRevision);
-    await expect(input).toHaveValue(preparedDraft);
+    await expectPrompt(input, preparedDraft);
     expect(provider.requests).toHaveLength(3);
     await input.fill("Please try writing before I approve again.");
     await input.press("Enter");
@@ -887,7 +919,7 @@ test("Plan Ready stays gated through browser preview and unsupported fresh hando
             .currentSessionId,
       )
       .toBe(secondSession.sessionId);
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     const otherSessionSnapshot = await (
       await page.request.get("/api/snapshot", { headers })
     ).json();
@@ -912,14 +944,14 @@ test("Plan Ready stays gated through browser preview and unsupported fresh hando
     expect(returnedSnapshot.runtime.plan).toBe("ready");
     expect(returnedSnapshot.runtime.planRevision).toBe(readyRevision);
     expect(provider.requests).toHaveLength(5);
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     await input.press("Enter");
     expect(provider.requests).toHaveLength(5);
 
     await page
       .getByRole("button", { name: "准备实施提示", exact: true })
       .click();
-    await expect(input).toHaveValue(/approved plan/);
+    await expectPrompt(input, /approved plan/);
     const switchedWithPreparedPrompt = await page.request.post(
       "/api/sessions",
       {
@@ -939,11 +971,11 @@ test("Plan Ready stays gated through browser preview and unsupported fresh hando
             .currentSessionId,
       )
       .toBe(preparedPromptSession.sessionId);
-    await expect(input).toHaveValue(/approved plan/);
+    await expectPrompt(input, /approved plan/);
     // A viewed Session keeps an editable draft after another Session becomes
     // active. Editing is not submission and must not authorize implementation.
     await expect(input).toBeEditable();
-    const editedPreview = `${await input.inputValue()}\n\nReview before submitting.`;
+    const editedPreview = `${await readComposerPrompt(input)}\n\nReview before submitting.`;
     await input.fill(editedPreview);
     const switchedWithPreparedSnapshot = await (
       await page.request.get("/api/snapshot", { headers })
@@ -975,14 +1007,14 @@ test("Plan Ready stays gated through browser preview and unsupported fresh hando
     // Returning to a Session restores its draft; approval itself stays scoped
     // to the active visit and must be prepared again before implementation.
     await expect(input).toBeEnabled();
-    await expect(input).toHaveValue(editedPreview);
+    await expectPrompt(input, editedPreview);
     expect(provider.requests).toHaveLength(5);
     await input.fill("");
 
     await page
       .getByRole("button", { name: "准备实施提示", exact: true })
       .click();
-    await expect(input).toHaveValue(/approved plan/);
+    await expectPrompt(input, /approved plan/);
     await input.fill("");
     const cancelledSnapshot = await (
       await page.request.get("/api/snapshot", { headers })
@@ -995,7 +1027,7 @@ test("Plan Ready stays gated through browser preview and unsupported fresh hando
     await page
       .getByRole("button", { name: "准备实施提示", exact: true })
       .click();
-    await expect(input).toHaveValue(/approved plan/);
+    await expectPrompt(input, /approved plan/);
     const preparedSnapshot = await (
       await page.request.get("/api/snapshot", { headers })
     ).json();
@@ -1006,7 +1038,9 @@ test("Plan Ready stays gated through browser preview and unsupported fresh hando
 
     const editedInstruction =
       "Additional approved instruction: preserve the existing file.";
-    await input.fill(`${await input.inputValue()}\n\n${editedInstruction}`);
+    await input.fill(
+      `${await readComposerPrompt(input)}\n\n${editedInstruction}`,
+    );
     await input.press("Enter");
     await expect
       .poll(async () => {

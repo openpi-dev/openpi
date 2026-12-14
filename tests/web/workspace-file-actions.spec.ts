@@ -142,7 +142,7 @@ it.each(["empty", "preview", "hidden", "explorer"] as const)(
       );
     const target = view.container.querySelector(
       area === "empty"
-        ? ".files-preview-empty"
+        ? ".files-workspace"
         : area === "explorer"
           ? ".file-explorer"
           : ".artifact-panel-body",
@@ -203,7 +203,7 @@ it("uses the selected directory for a later canvas drop instead of the listener'
   const view = render(node());
   fireEvent.click(await screen.findByRole("button", { name: "src" }));
   dropFile(
-    view.container.querySelector(".files-preview-empty")!,
+    view.container.querySelector(".files-workspace")!,
     new File(["file"], "nested.txt"),
   );
   await screen.findByText(i18n.t("filesImported"));
@@ -230,7 +230,7 @@ it.each(["session", "workspace"] as const)(
     const view = render(node());
     await screen.findByRole("button", { name: "src" });
     dropFile(
-      view.container.querySelector(".files-preview-empty")!,
+      view.container.querySelector(".files-workspace")!,
       new File(["original"], "old-drop.txt"),
     );
     await waitFor(() =>
@@ -264,7 +264,7 @@ it("cancels a dropped file read when the owning native Session changes before up
   const view = render(node());
   await screen.findByRole("button", { name: "src" });
   dropFile(
-    view.container.querySelector(".files-preview-empty")!,
+    view.container.querySelector(".files-workspace")!,
     new File(["original"], "cancel-read.txt"),
   );
   await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
@@ -292,7 +292,7 @@ it("groups file actions into named menus and returns focus to New when creation 
   await screen.findByRole("button", { name: "report.md" });
   for (const key of ["filesCreateMenu", "filesImportMenu", "filesMoreMenu"]) {
     const trigger = screen.getByRole("button", { name: i18n.t(key) });
-    expect(trigger.textContent).toContain(i18n.t(key));
+    expect(trigger.querySelector("svg")).toBeTruthy();
     expect(trigger.getAttribute("aria-haspopup")).toBe("menu");
   }
   expect(
@@ -474,7 +474,7 @@ it("rejects a dropped directory instead of creating an empty directory-shaped fi
   const view = render(node());
   await screen.findByRole("button", { name: "src" });
   const shell = new File([], "folder");
-  fireEvent.drop(view.container.querySelector(".files-preview-empty")!, {
+  fireEvent.drop(view.container.querySelector(".files-workspace")!, {
     dataTransfer: {
       types: ["Files"],
       files: [shell],
@@ -498,7 +498,7 @@ it("preserves a too-large file as a failed import without reading or sending it"
   await screen.findByRole("button", { name: "src" });
   const file = new File(["small fixture"], "large.bin");
   Object.defineProperty(file, "size", { value: WEB_PROMPT_FILE_MAX_BYTES + 1 });
-  dropFile(view.container.querySelector(".files-preview-empty")!, file);
+  dropFile(view.container.querySelector(".files-workspace")!, file);
   expect(await screen.findByText(i18n.t("filesImportTooLarge"))).toBeTruthy();
   expect(
     screen.getByRole("button", { name: i18n.t("filesRetryImport") }),
@@ -566,7 +566,7 @@ it("keeps write controls disabled for a viewing session while path copying remai
     fireEvent.click(trigger);
     expect(screen.queryByRole("menu")).toBeNull();
   }
-  const preview = view.container.querySelector(".files-preview-empty")!;
+  const preview = view.container.querySelector(".files-workspace")!;
   const file = new File(["not writable"], "readonly-drop.txt");
   expect(fireEvent.dragOver(preview, { dataTransfer: droppedFile(file) })).toBe(
     false,
@@ -629,7 +629,7 @@ it("does not refresh another workspace when a delayed result shares the Session 
   expect(
     screen.queryByText(i18n.t("filesCreated", { path: "old-workspace.txt" })),
   ).toBeNull();
-  expect(screen.getByText("other-workspace")).toBeTruthy();
+  expect(screen.getByText("/other-workspace")).toBeTruthy();
 });
 
 it("reports saved files above the preview limit without issuing a doomed preview request", async () => {

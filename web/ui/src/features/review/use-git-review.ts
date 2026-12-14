@@ -6,13 +6,13 @@ import {
   useRef,
   useState,
 } from "react";
+import { useTranslation } from "react-i18next";
 import type {
   WebGitReviewResult,
   WebGitReviewSource,
   WebSessionProjection,
 } from "../../../../protocol/types.ts";
 import { WebClient } from "../../protocol/client.ts";
-import { useTranslation } from "react-i18next";
 
 export function useGitReview(
   session: WebSessionProjection | undefined,

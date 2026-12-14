@@ -4,12 +4,12 @@
  * the same after a reload and never becomes a second store of user input.
  */
 
-import type { WebSnapshot } from "../../../../protocol/types.ts";
 import {
   isSetupPromptEcho,
   setupDisplayMessage,
   setupPromptParent,
 } from "../../../../protocol/prompt-navigation.ts";
+import type { WebSnapshot } from "../../../../protocol/types.ts";
 
 type SessionEntry = NonNullable<
   WebSnapshot["selectedSession"]
@@ -48,7 +48,7 @@ export function promptHistory(entries: readonly SessionEntry[]) {
 export interface PromptHistoryState {
   /** -1 while not browsing; 0 is the most recent prompt. */
   index: number;
-  draft?: { prompt: string; caret: number };
+  draft?: { prompt: string; caret: number; commandName?: string };
   /** The text history last placed in the editor. */
   applied?: string;
 }

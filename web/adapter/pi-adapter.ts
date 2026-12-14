@@ -52,6 +52,7 @@ import {
   type WebSessionSummary,
   type WebSidebarPinTarget,
   type WebSnapshotTruncation,
+  type WebTranscriptArchiveFilter,
   type WebWorkspaceSummary,
 } from "../protocol/types.ts";
 import type {
@@ -1272,7 +1273,14 @@ export class PiWebAdapter {
     return (await this.listSessionProjection(pinnedPath)).sessions;
   }
 
-  async searchTranscripts(query: string, options: { includeArchived?: boolean; signal?: AbortSignal } = {}) {
+  async searchTranscripts(
+    query: string,
+    options: {
+      archiveFilter?: WebTranscriptArchiveFilter;
+      includeArchived?: boolean;
+      signal?: AbortSignal;
+    } = {},
+  ) {
     await this.ensureWorkspaceStateLoaded();
     await this.ensureArchivesLoaded();
     options.signal?.throwIfAborted();
@@ -1286,15 +1294,21 @@ export class PiWebAdapter {
     });
     const catalog = catalogPage.sessions;
     options.signal?.throwIfAborted();
-    const sessions = catalog.filter((session) =>
-      (options.includeArchived || !this.archivedSessions.has(resolve(session.path))) &&
-      (!this.hiddenWorkspaces.has(resolve(session.cwd)) || this.ungroupedSessions.has(session.path)),
-    ).map((session) => ({
+    const archiveFilter: WebTranscriptArchiveFilter =
+      options.archiveFilter ??
+      (options.includeArchived ? "all" : "exclude");
+    const sessions = catalog.filter((session) => {
+      const archived = this.archivedSessions.has(resolve(session.path));
+      if (archiveFilter === "only" && !archived) return false;
+      if (archiveFilter === "exclude" && archived) return false;
+      return !this.hiddenWorkspaces.has(resolve(session.cwd)) || this.ungroupedSessions.has(session.path);
+    }).map((session) => ({
       id: session.id,
       path: session.path,
       cwd: resolve(session.cwd),
       modified: session.modified.toISOString(),
       source: "web" as const,
+      archived: this.archivedSessions.has(resolve(session.path)),
       ...(session.name ? { name: session.name } : {}),
     }));
     const elapsed = Date.now() - startedAt;
@@ -1309,6 +1323,7 @@ export class PiWebAdapter {
       sessions: searchable,
       allowedSessionRoots: [this.runtime.sessionDirectory],
       allowedWorkspaces: [...new Set(searchable.map((session) => session.cwd))],
+      archiveFilter,
       signal: options.signal,
       ...(budgetRemains ? { limits: { maxDurationMs: remainingMs, maxTotalBytes: remainingBytes } } : {}),
     });

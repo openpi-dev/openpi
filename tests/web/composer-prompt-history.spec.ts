@@ -1,6 +1,11 @@
 // @vitest-environment jsdom
 
 import {
+  enterPrompt,
+  readPrompt,
+  selectPrompt,
+} from "./composer-editor-fixture.ts";
+import {
   act,
   cleanup,
   fireEvent,
@@ -141,7 +146,7 @@ function setup(entries: Entry[], overrides: Partial<Props> = {}) {
   const node = () =>
     createElement(I18nextProvider, { i18n }, createElement(Composer, props));
   const view = render(node());
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+  const input = screen.getByRole<HTMLElement>("textbox", {
     name: i18n.t("describeTask"),
   });
   return {
@@ -155,14 +160,14 @@ function setup(entries: Entry[], overrides: Partial<Props> = {}) {
 }
 
 const press = (
-  input: HTMLTextAreaElement,
+  input: HTMLElement,
   key: "ArrowUp" | "ArrowDown",
   init: Partial<KeyboardEventInit> = {},
 ) => fireEvent.keyDown(input, { key, ...init });
 
-const type = (input: HTMLTextAreaElement, value: string) => {
-  fireEvent.change(input, { target: { value } });
-  input.setSelectionRange(value.length, value.length);
+const type = (input: HTMLElement, value: string) => {
+  enterPrompt(input, value);
+  selectPrompt(input, value.length, value.length);
 };
 
 const history = () => [
@@ -183,33 +188,33 @@ it("Up recalls earlier prompts newest first and Down returns to the draft", () =
   const { input } = setup(history());
   type(input, "");
   press(input, "ArrowUp");
-  expect(input.value).toBe("latest question");
+  expect(readPrompt(input)).toBe("latest question");
   press(input, "ArrowUp");
   // A consecutive repeat counts once, like Pi's TUI.
-  expect(input.value).toBe("second question");
+  expect(readPrompt(input)).toBe("second question");
   press(input, "ArrowUp");
-  expect(input.value).toBe("first question");
+  expect(readPrompt(input)).toBe("first question");
   press(input, "ArrowUp");
-  expect(input.value).toBe("first question");
+  expect(readPrompt(input)).toBe("first question");
 
-  input.setSelectionRange(input.value.length, input.value.length);
+  selectPrompt(input, readPrompt(input).length, readPrompt(input).length);
   press(input, "ArrowDown");
-  expect(input.value).toBe("second question");
+  expect(readPrompt(input)).toBe("second question");
   press(input, "ArrowDown");
-  expect(input.value).toBe("latest question");
+  expect(readPrompt(input)).toBe("latest question");
   press(input, "ArrowDown");
-  expect(input.value).toBe("");
+  expect(readPrompt(input)).toBe("");
 });
 
 it("Up keeps the unsent draft and restores it after browsing", () => {
   const { input } = setup(history());
   type(input, "half written");
-  input.setSelectionRange(0, 0);
+  selectPrompt(input, 0, 0);
   press(input, "ArrowUp");
-  expect(input.value).toBe("latest question");
-  input.setSelectionRange(input.value.length, input.value.length);
+  expect(readPrompt(input)).toBe("latest question");
+  selectPrompt(input, readPrompt(input).length, readPrompt(input).length);
   press(input, "ArrowDown");
-  expect(input.value).toBe("half written");
+  expect(readPrompt(input)).toBe("half written");
 });
 
 it("modified keys and IME composition never recall history", () => {
@@ -217,12 +222,12 @@ it("modified keys and IME composition never recall history", () => {
   type(input, "");
   for (const modifier of ["shiftKey", "ctrlKey", "altKey", "metaKey"]) {
     press(input, "ArrowUp", { [modifier]: true });
-    expect(input.value).toBe("");
+    expect(readPrompt(input)).toBe("");
   }
   press(input, "ArrowUp", { isComposing: true });
-  expect(input.value).toBe("");
+  expect(readPrompt(input)).toBe("");
   press(input, "ArrowUp", { keyCode: 229 });
-  expect(input.value).toBe("");
+  expect(readPrompt(input)).toBe("");
 });
 
 it("the slash command menu keeps Up and Down for command selection", () => {
@@ -253,18 +258,18 @@ it("the slash command menu keeps Up and Down for command selection", () => {
   type(input, "/p");
   press(input, "ArrowDown");
   press(input, "ArrowUp");
-  expect(input.value).toBe("/p");
+  expect(readPrompt(input)).toBe("/p");
 });
 
 it("editing a recalled prompt sends the edit and leaves history unchanged", async () => {
   const { input, sendPrompt } = setup(history());
   type(input, "");
   press(input, "ArrowUp");
-  expect(input.value).toBe("latest question");
+  expect(readPrompt(input)).toBe("latest question");
   type(input, "latest question, but shorter");
   // Editing ends browsing; Down no longer walks history.
   press(input, "ArrowDown");
-  expect(input.value).toBe("latest question, but shorter");
+  expect(readPrompt(input)).toBe("latest question, but shorter");
   fireEvent.keyDown(input, { key: "Enter" });
   await waitFor(() => expect(sendPrompt).toHaveBeenCalledTimes(1));
   expect(sendPrompt.mock.calls[0]?.[0]).toBe("latest question, but shorter");
@@ -293,8 +298,8 @@ it("a recalled truncated prompt is filled with its complete native text", async 
   type(input, "");
   press(input, "ArrowUp");
   // Never place the shortened preview as if it were the original prompt.
-  expect(input.value).toBe("");
-  await waitFor(() => expect(input.value).toBe(full));
+  expect(readPrompt(input)).toBe("");
+  await waitFor(() => expect(readPrompt(input)).toBe(full));
   expect(sessionItem).toHaveBeenCalledTimes(2);
 });
 
@@ -314,10 +319,10 @@ it("a failed full-text load recalls nothing and the next Up tries again", async 
   press(input, "ArrowUp");
   await waitFor(() => expect(sessionItem).toHaveBeenCalledTimes(1));
   await act(async () => {});
-  expect(input.value).toBe("");
+  expect(readPrompt(input)).toBe("");
 
   press(input, "ArrowUp");
-  await waitFor(() => expect(input.value).toBe(full));
+  await waitFor(() => expect(readPrompt(input)).toBe(full));
   expect(sessionItem).toHaveBeenCalledTimes(2);
 });
 
@@ -338,26 +343,26 @@ it("a pending full-text load does not swallow caret movement", async () => {
   );
   const { input } = setup([truncatedPrompt()]);
   type(input, "line one\nline two");
-  input.setSelectionRange(0, 0);
+  selectPrompt(input, 0, 0);
   press(input, "ArrowUp");
-  expect(input.value).toBe("line one\nline two");
+  expect(readPrompt(input)).toBe("line one\nline two");
 
   // Off the first line, Up is ordinary caret movement and is not prevented.
-  input.setSelectionRange(input.value.length, input.value.length);
+  selectPrompt(input, readPrompt(input).length, readPrompt(input).length);
   expect(press(input, "ArrowUp")).toBe(true);
   expect(press(input, "ArrowDown")).toBe(true);
   // A history key still waits for the load in flight.
-  input.setSelectionRange(0, 0);
+  selectPrompt(input, 0, 0);
   expect(press(input, "ArrowUp")).toBe(false);
 
   await act(async () => finish());
-  await waitFor(() => expect(input.value).toBe(full));
+  await waitFor(() => expect(readPrompt(input)).toBe(full));
 });
 
 it("history follows the selected session", () => {
   const view = setup([userEntry("from session A")]);
   type(view.input, "");
-  view.input.setSelectionRange(0, 0);
+  selectPrompt(view.input, 0, 0);
   view.update({
     snapshot: snapshot(
       [userEntry("from session B")],
@@ -366,10 +371,10 @@ it("history follows the selected session", () => {
     ),
     selectedPath: "/workspace/b.jsonl",
   });
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+  const input = screen.getByRole<HTMLElement>("textbox", {
     name: i18n.t("describeTask"),
   });
   type(input, "");
   press(input, "ArrowUp");
-  expect(input.value).toBe("from session B");
+  expect(readPrompt(input)).toBe("from session B");
 });

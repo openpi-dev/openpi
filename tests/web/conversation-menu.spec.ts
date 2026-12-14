@@ -20,7 +20,11 @@ import {
   it,
   vi,
 } from "vitest";
-import { ConversationMenu } from "../../web/ui/src/features/sessions/ConversationMenu.tsx";
+import { WebClient } from "../../web/ui/src/protocol/client.ts";
+import {
+  ConversationMenu,
+  ConversationActions,
+} from "../../web/ui/src/features/sessions/ConversationMenu.tsx";
 import { i18n } from "../../web/ui/src/i18n.ts";
 import * as clipboard from "../../web/ui/src/lib/clipboard.ts";
 
@@ -138,6 +142,55 @@ function mount(
     },
   };
 }
+
+it("keeps the selected Session's header actions read-only, including when detached", async () => {
+  const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue(true);
+  const targets = vi
+    .spyOn(WebClient.prototype, "sessionOpenTargets")
+    .mockResolvedValue({ targets: [] });
+  const markdown = vi
+    .spyOn(WebClient.prototype, "sessionMarkdown")
+    .mockResolvedValue({ markdown: "# Branch B" });
+  const session = {
+    path: "/fixture/reused.jsonl",
+    cwd: "/fixture",
+    id: "branch-b",
+  };
+  const onNotice = vi.fn();
+  const element = (connected: boolean) =>
+    createElement(
+      I18nextProvider,
+      { i18n },
+      createElement(ConversationActions, { session, connected, onNotice }),
+    );
+  const view = render(element(false));
+  const open = () =>
+    fireEvent.click(
+      screen.getByRole("button", { name: i18n.t("sessionMoreActions") }),
+    );
+  open();
+  const disabled = await screen.findByRole("menuitem", {
+    name: i18n.t("sessionCopyMarkdown"),
+  });
+  expect(disabled.matches(":disabled,[aria-disabled=true]")).toBe(true);
+  fireEvent.click(
+    screen.getByRole("menuitem", { name: i18n.t("sessionCopyId") }),
+  );
+  await waitFor(() => expect(copy).toHaveBeenCalledWith("branch-b"));
+  expect(targets).not.toHaveBeenCalled();
+  expect(markdown).not.toHaveBeenCalled();
+  view.rerender(element(true));
+  open();
+  fireEvent.click(
+    await screen.findByRole("menuitem", {
+      name: i18n.t("sessionCopyMarkdown"),
+    }),
+  );
+  await waitFor(() => expect(copy).toHaveBeenLastCalledWith("# Branch B"));
+  expect(targets).toHaveBeenCalledWith(session.path, session.id);
+  expect(markdown).toHaveBeenCalledWith(session.path, session.id);
+  expect(onNotice).toHaveBeenLastCalledWith(i18n.t("sidebarCopied"), false);
+});
 
 async function openMenu() {
   const trigger = screen.getByRole("button", {

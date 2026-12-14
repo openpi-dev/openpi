@@ -1,5 +1,6 @@
 import { FileText, Puzzle, Sparkles } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
+import { useSuggestionMenu } from "./useSuggestionMenu.ts";
 import { useTranslation } from "react-i18next";
 import type { WebCommandSummary } from "../../../../protocol/types.ts";
 import type { CommandDiscoveryState } from "../../store/web-store.ts";
@@ -21,16 +22,34 @@ export function slashCommandOptionId(index: number) {
   return `openpi-slash-command-${index}`;
 }
 
+function matchesSubsequence(text: string, query: string) {
+  const haystack = text.toLocaleLowerCase();
+  let qi = 0;
+  for (let i = 0; i < haystack.length && qi < query.length; i++) {
+    if (haystack[i] === query[qi]) qi++;
+  }
+  return qi === query.length;
+}
+
 export function filterWebCommands(
   commands: readonly WebCommandSummary[],
   query: string,
 ) {
   const normalized = query.trim().toLocaleLowerCase();
-  const nameMatches = normalized
+  const directNameMatches = normalized
     ? commands.filter((command) =>
         command.name.toLocaleLowerCase().includes(normalized),
       )
     : [];
+  const fuzzySkillMatches = normalized
+    ? commands.filter(
+        (command) =>
+          (command.source === "skill" || command.name.startsWith("skill:")) &&
+          !command.name.toLocaleLowerCase().includes(normalized) &&
+          matchesSubsequence(command.name, normalized),
+      )
+    : [];
+  const nameMatches = [...directNameMatches, ...fuzzySkillMatches];
   const matches = !normalized
     ? [...commands]
     : nameMatches.length > 0
@@ -55,7 +74,6 @@ function SourceIcon({ source }: Pick<WebCommandSummary, "source">) {
 
 export function SlashCommandMenu(current: SlashCommandMenuProps) {
   const { t } = useTranslation();
-  const menu = useRef<HTMLDivElement>(null);
   const open = current.open !== false;
   const previous = useRef(current);
   useLayoutEffect(() => {
@@ -64,69 +82,11 @@ export function SlashCommandMenu(current: SlashCommandMenuProps) {
   const props = open ? current : previous.current;
   const visibility = { hidden: !open, inert: !open };
 
-  useLayoutEffect(() => {
-    const element = menu.current;
-    const composer = element?.parentElement;
-    if (!open || !element || !composer || !props.preferBelow) return;
-
-    const placeMenu = () => {
-      const viewport = window.visualViewport;
-      const viewportTop = viewport?.offsetTop ?? 0;
-      const viewportHeight = viewport?.height ?? window.innerHeight;
-      const viewportBottom = viewportTop + viewportHeight;
-      const composerRect = composer.getBoundingClientRect();
-      const gap = 8;
-      const viewportMargin = 12;
-      const availableBelow = Math.max(
-        0,
-        viewportBottom - composerRect.bottom - gap - viewportMargin,
-      );
-      const availableAbove = Math.max(
-        0,
-        composerRect.top - viewportTop - gap - viewportMargin,
-      );
-      const desiredHeight = Math.min(
-        element.scrollHeight,
-        224,
-        viewportHeight * 0.32,
-      );
-      const placement =
-        availableBelow >= desiredHeight || availableBelow >= availableAbove
-          ? "below"
-          : "above";
-      const availableHeight =
-        placement === "below" ? availableBelow : availableAbove;
-
-      element.dataset.placement = placement;
-      element.style.setProperty(
-        "--slash-command-available-height",
-        `${Math.floor(availableHeight)}px`,
-      );
-    };
-
-    placeMenu();
-    const resizeObserver = new ResizeObserver(placeMenu);
-    resizeObserver.observe(element);
-    resizeObserver.observe(composer);
-    window.addEventListener("resize", placeMenu);
-    window.visualViewport?.addEventListener("resize", placeMenu);
-    window.visualViewport?.addEventListener("scroll", placeMenu);
-    return () => {
-      resizeObserver.disconnect();
-      window.removeEventListener("resize", placeMenu);
-      window.visualViewport?.removeEventListener("resize", placeMenu);
-      window.visualViewport?.removeEventListener("scroll", placeMenu);
-    };
-  }, [open, props.preferBelow]);
-
-  const activeCommand = props.commands[props.activeIndex];
-  useEffect(() => {
-    if (!open || !activeCommand) return;
-    const option = menu.current?.querySelector<HTMLElement>(
-      `[data-command-index="${props.activeIndex}"]`,
-    );
-    option?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }, [open, activeCommand, props.activeIndex]);
+  const menu = useSuggestionMenu<HTMLDivElement>(
+    open,
+    props.preferBelow,
+    props.commands[props.activeIndex],
+  );
 
   if (props.draft) {
     return (
@@ -200,7 +160,9 @@ export function SlashCommandMenu(current: SlashCommandMenuProps) {
               aria-selected={index === props.activeIndex}
               aria-disabled={unsupported}
               disabled={unsupported}
-              onMouseEnter={() => props.onSelect(index)}
+              onMouseMove={() => {
+                if (index !== props.activeIndex) props.onSelect(index);
+              }}
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => props.onComplete(command)}
             >

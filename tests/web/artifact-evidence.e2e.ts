@@ -250,8 +250,8 @@ test("real file evidence, authenticated downloads, edits, refresh and failure st
       .click();
     const workbar = page.locator(".workbar-panel");
     await page
-      .getByRole("menu", { name: /打开工具|Open tools/u })
-      .getByRole("menuitem", { name: /^(文件|Files)/u })
+      .getByRole("region", { name: /打开工具|Open tools/u })
+      .getByRole("button", { name: /^(工作区文件|Workspace files)/u })
       .click();
     const generatedReport = workbar.locator(
       '[data-file-row="report space.md"]',
@@ -328,9 +328,6 @@ test("real file evidence, authenticated downloads, edits, refresh and failure st
     await expect(
       page.getByText("unknown tool evidence", { exact: true }).first(),
     ).toBeAttached();
-    await page
-      .getByRole("button", { name: /打开工具|Open tools/u, exact: true })
-      .click();
     await workbar.locator(".workbar-add-tab").click();
     await page
       .getByRole("menu", { name: /打开工具|Open tools/u })
@@ -375,10 +372,11 @@ test("real file evidence, authenticated downloads, edits, refresh and failure st
     });
     await expect(mobileReview).toBeVisible();
     await expect(page.locator(".composer")).toHaveCount(1);
-    await expect(page.locator(".composer")).toBeVisible();
+    await expect(page.locator(".composer")).toBeHidden();
+    await expect(workbar).toHaveAttribute("data-auto-fullscreen", "true");
     await expect(page.locator(".task-header")).toBeHidden();
     await expect(
-      workbar.getByRole("button", { name: /返回聊天|Back to chat/u }),
+      workbar.getByRole("button", { name: /退出全屏|Exit fullscreen/u }),
     ).toBeVisible();
     expect(
       await mobileReview.evaluate(
@@ -389,6 +387,7 @@ test("real file evidence, authenticated downloads, edits, refresh and failure st
       .getByRole("button", { name: /收起工具栏|Collapse tools/u })
       .click();
     await page.setViewportSize({ width: 1280, height: 844 });
+    await expect(page.locator(".composer")).toBeVisible();
     await page.getByRole("button", { name: "Report", exact: true }).click();
     const artifactPanel = page.getByRole("complementary", {
       name: /文件预览|File preview/u,
@@ -409,6 +408,9 @@ test("real file evidence, authenticated downloads, edits, refresh and failure st
       .analyze();
     expect(accessibility.violations).toEqual([]);
     await page.getByRole("button", { name: "Related", exact: true }).click();
+    await expect(workbar.locator(".workbar-tab[data-active]")).toContainText(
+      "sibling.md",
+    );
     await expect(
       page.getByRole("heading", { name: "Related report" }),
     ).toBeVisible();
@@ -416,7 +418,17 @@ test("real file evidence, authenticated downloads, edits, refresh and failure st
     await expect(
       page.getByRole("heading", { name: "Related report" }),
     ).toBeVisible();
-    await page.getByRole("button", { name: /关闭预览|Close preview/u }).click();
+    await workbar
+      .locator(".workbar-tab[data-active] .workbar-tab-close")
+      .click();
+    await expect(workbar.locator(".workbar-tab[data-active]")).toContainText(
+      "report space.md",
+    );
+    await expect(artifactPanel).toContainText("Reviewed content");
+    await workbar
+      .locator(".workbar-tab[data-active] .workbar-tab-close")
+      .click();
+    await expect(artifactPanel).toBeHidden();
     const prompt = page.getByRole("textbox", { name: /描述任务|Describe/i });
     await prompt.fill("Update the report");
     await prompt.press("Enter");
@@ -454,10 +466,14 @@ test("real file evidence, authenticated downloads, edits, refresh and failure st
     await expect(
       page.getByRole("heading", { name: "Restored report" }),
     ).toBeVisible();
-    await page.getByRole("button", { name: /关闭预览|Close preview/u }).click();
+    await workbar
+      .locator(".workbar-tab[data-active] .workbar-tab-close")
+      .click();
     await page.getByRole("button", { name: "Missing", exact: true }).click();
     await expect(artifactPanel).toContainText("File no longer exists");
-    await page.getByRole("button", { name: /关闭预览|Close preview/u }).click();
+    await workbar
+      .locator(".workbar-tab[data-active] .workbar-tab-close")
+      .click();
     await page
       .getByRole("button", { name: "Other worktree", exact: true })
       .click();

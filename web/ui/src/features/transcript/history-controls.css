@@ -1,4 +1,4 @@
-.conversation-history {
+:root body .conversation-history {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -7,23 +7,33 @@
   margin: 0 auto 12px;
   padding: 8px 16px;
   max-width: var(--conversation-content-width);
-  color: var(--muted);
+  color: var(--subtle);
   font-size: 12px;
 }
+
 .conversation-history p {
   width: 100%;
   margin: 0;
   text-align: center;
 }
-.conversation-history button {
-  padding: 6px 12px;
-  border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  background: var(--page);
-  color: var(--text);
+
+:root body .conversation-history button {
+  padding: 4px 12px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-interactive-bg-hover-solid);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
   cursor: pointer;
 }
-.conversation-history button:disabled {
-  opacity: .6;
+
+:root body .conversation-history button:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--text);
+}
+
+:root body .conversation-history button:disabled {
+  opacity: 0.6;
   cursor: default;
 }

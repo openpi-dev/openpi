@@ -229,42 +229,37 @@ test("archive notifications view or undo the exact native session and expire wit
     };
     const beta = await archive("Beta conversation");
     const gamma = await archive("Gamma conversation");
-    await expect(page.locator(".archive-notification")).toHaveCount(2);
-    await page.screenshot({
-      path: test.info().outputPath("archive-notifications-stacked.png"),
-      animations: "disabled",
-    });
-
-    await beta.getByRole("button", { name: "查看", exact: true }).click();
     await expect(beta).toBeHidden();
-    await expect
-      .poll(async () => (await fixture.snapshot()).selectedSession?.id)
-      .toBe(fixture.sessions[1]!.id);
-    expect(
-      (await fixture.snapshot()).sessions.find(
-        (session) => session.id === fixture.sessions[1]!.id,
-      )?.archived,
-    ).toBe(true);
-    await gamma.getByRole("button", { name: "撤销", exact: true }).click();
+    await expect(page.locator(".archive-notification")).toHaveCount(1);
+    await expect(gamma).toBeVisible();
+    await page.screenshot({
+      path: test.info().outputPath("archive-notification-current.png"),
+      // Finishing the fade would conceal the undo button before the click.
+      animations: "allow",
+    });
+    await gamma
+      .getByRole("button", { name: /撤销.*Gamma conversation/u })
+      .click();
     await expect(gamma).toBeHidden();
     await expect(
       rows.getByText("Gamma conversation", { exact: true }),
     ).toBeVisible();
-    expect(
-      (await fixture.snapshot()).sessions.find(
-        (session) => session.id === fixture.sessions[1]!.id,
-      )?.archived,
-    ).toBe(true);
+    expect((await fixture.archived()).sessions).toContainEqual(
+      expect.objectContaining({ id: fixture.sessions[1]!.id, archived: true }),
+    );
 
     const timed = await archive("Gamma conversation");
-    await timed.hover();
-    await page.clock.runFor(9000);
-    await expect(timed).toBeVisible();
-    await page.mouse.move(5, 5);
-    await page.clock.runFor(7000);
+    await timed.getByRole("button", { name: /撤销/u }).hover();
+    await page.clock.runFor(6000);
     await expect(timed).toBeVisible();
     await page.clock.runFor(1000);
     await expect(timed).toBeHidden();
+    const current = await archive("Alpha conversation");
+    await current.getByRole("button", { name: /筛选已归档会话/u }).click();
+    await expect(current).toBeHidden();
+    await expect(
+      rows.getByText("Beta conversation", { exact: true }),
+    ).toBeVisible();
     expect((await fixture.archived()).sessions).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -274,7 +269,7 @@ test("archive notifications view or undo the exact native session and expire wit
       ]),
     );
     await page.reload();
-    await expect(rows).toHaveCount(1);
+    await expect(rows).toHaveCount(0);
     await expect(page.locator(".archive-notification")).toHaveCount(0);
     expect(fixture.prohibited).toEqual([]);
     expect(fixture.errors).toEqual([]);

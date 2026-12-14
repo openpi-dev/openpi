@@ -1,5 +1,5 @@
-import { Tooltip } from "@astryxdesign/core/Tooltip";
 import { Dialog } from "@astryxdesign/core/Dialog";
+import { Tooltip } from "@astryxdesign/core/Tooltip";
 import { FileText, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";

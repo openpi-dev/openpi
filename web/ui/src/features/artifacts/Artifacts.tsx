@@ -10,8 +10,8 @@ import {
   Code2,
   Download,
   Eye,
-  RotateCcw,
   RefreshCw,
+  RotateCcw,
   Save,
   X,
 } from "lucide-react";
@@ -36,11 +36,12 @@ import { WebApiError, WebClient } from "../../protocol/client.ts";
 import { sniffPromptImageMime } from "../composer/image-attachments.ts";
 import { FileContent, hasVisualFilePreview } from "../files/FileContent.tsx";
 import { useFileEditor } from "../files/use-file-editor.ts";
-import { ArtifactContext } from "./context.ts";
 import { useWorkbarReadingState } from "../workbar/workbar-reading-state.ts";
+import { ArtifactContext } from "./context.ts";
 import "../files/files.css";
 
 export interface ArtifactProviderHandle {
+  open: (reference: string, parent?: string, source?: HTMLElement) => void;
   close: (options?: { restoreFocus?: boolean }) => void;
 }
 
@@ -142,6 +143,9 @@ export const ArtifactProvider = forwardRef<
     disabled?: boolean;
     embedded?: boolean;
     active?: boolean;
+    initialReference?: string;
+    persistReading?: boolean;
+    showCloseButton?: boolean;
     onOpen?: (nested: boolean) => void;
     onClose?: (reason: "user" | "context") => void;
   }
@@ -153,6 +157,9 @@ export const ArtifactProvider = forwardRef<
     disabled = false,
     embedded = false,
     active = true,
+    initialReference,
+    persistReading = true,
+    showCloseButton = true,
     onOpen,
     onClose,
   },
@@ -161,7 +168,8 @@ export const ArtifactProvider = forwardRef<
   const { t } = useTranslation();
   const client = useMemo(() => new WebClient(), []);
   const reading = useWorkbarReadingState();
-  const savedReading = embedded ? reading?.artifact : undefined;
+  const savedReading =
+    embedded && persistReading ? reading?.artifact : undefined;
   const [request, setRequest] = useState<{
     sessionId?: string;
     sessionPath?: string;
@@ -169,13 +177,19 @@ export const ArtifactProvider = forwardRef<
     parent?: string;
     external?: boolean;
   } | null>(() =>
-    savedReading
+    initialReference
       ? {
           sessionId,
           sessionPath,
-          reference: savedReading.reference,
+          reference: initialReference,
         }
-      : null,
+      : savedReading
+        ? {
+            sessionId,
+            sessionPath,
+            reference: savedReading.reference,
+          }
+        : null,
   );
   const [preview, setPreview] = useState<ArtifactPreview | null>(null);
   const [source, setSource] = useState(savedReading?.source ?? false);
@@ -198,7 +212,7 @@ export const ArtifactProvider = forwardRef<
   const previewScroll = useRef(savedReading?.scroll ?? 0);
   const restoringScroll = useRef(Boolean(savedReading));
   useLayoutEffect(() => {
-    if (!embedded || !reading) return;
+    if (!embedded || !persistReading || !reading) return;
     reading.artifact = request
       ? {
           reference: preview?.artifact.path
@@ -210,7 +224,27 @@ export const ArtifactProvider = forwardRef<
           document: reading.artifact?.document,
         }
       : undefined;
-  }, [embedded, reading, request, preview?.artifact.path, source, editing]);
+  }, [
+    embedded,
+    persistReading,
+    reading,
+    request,
+    preview?.artifact.path,
+    source,
+    editing,
+  ]);
+  const lastInitialReference = useRef(initialReference);
+  useEffect(() => {
+    if (lastInitialReference.current === initialReference) return;
+    lastInitialReference.current = initialReference;
+    if (!initialReference) return;
+    setPreview(null);
+    setError(null);
+    setAccessDenied(false);
+    setChanged(false);
+    setEditing(false);
+    setRequest({ sessionId, sessionPath, reference: initialReference });
+  }, [initialReference, sessionId, sessionPath]);
   const downloadAbort = useRef<AbortController | null>(null);
   const blobUrls = useRef(new Set<string>());
   const nextParent = useRef<string | undefined>(undefined);
@@ -305,18 +339,27 @@ export const ArtifactProvider = forwardRef<
     getContainer: () => panel.current,
     isPresent: () => panel.current?.contains(document.activeElement) ?? false,
   });
-  useImperativeHandle(ref, () => ({ close }), [close]);
+  useImperativeHandle(ref, () => ({ open, close }), [open, close]);
   useLayoutEffect(() => {
-    if (editing) editorInput.current?.focus({ preventScroll: true });
-    else if (previewBody.current)
+    if (editing) {
+      editorInput.current?.focus({ preventScroll: true });
+      if (previewBody.current)
+        previewBody.current.scrollTop = previewScroll.current;
+    } else if (previewBody.current)
       previewBody.current.scrollTop = previewScroll.current;
   }, [editing]);
   useLayoutEffect(() => {
-    if (!active || !preview || !restoringScroll.current || !previewBody.current)
+    if (!active) {
+      if (embedded && persistReading) restoringScroll.current = true;
+      // Release inactive canvases, object URLs and document workers. A new
+      // preview must confirm the revision before restoring a binary document.
+      if (preview && preview.text === undefined) setPreview(null);
       return;
+    }
+    if (!preview || !restoringScroll.current || !previewBody.current) return;
     previewBody.current.scrollTop = previewScroll.current;
     restoringScroll.current = false;
-  }, [active, preview]);
+  }, [active, embedded, persistReading, preview]);
   useEffect(() => {
     if (!request || requestInScope) return;
     copyGeneration.current++;
@@ -728,17 +771,19 @@ export const ArtifactProvider = forwardRef<
                     {busy ? t("downloadingFile") : t("downloadFile")}
                   </button>
                 </Tooltip>
-                <Tooltip content={t("closePreview")} placement="below">
-                  <button
-                    className="artifact-icon-button"
-                    ref={closeButton}
-                    type="button"
-                    aria-label={t("closePreview")}
-                    onClick={() => close()}
-                  >
-                    <X aria-hidden="true" />
-                  </button>
-                </Tooltip>
+                {showCloseButton && (
+                  <Tooltip content={t("closePreview")} placement="below">
+                    <button
+                      className="artifact-icon-button"
+                      ref={closeButton}
+                      type="button"
+                      aria-label={t("closePreview")}
+                      onClick={() => close()}
+                    >
+                      <X aria-hidden="true" />
+                    </button>
+                  </Tooltip>
+                )}
               </div>
             </header>
             <div
@@ -869,6 +914,7 @@ export const ArtifactProvider = forwardRef<
                       )}
                       {!(embedded && editing && editor.canEdit) && (
                         <FileContent
+                          embedded={embedded}
                           key={`${preview.artifact.path}:${preview.artifact.revision}`}
                           preview={
                             editor.dirty

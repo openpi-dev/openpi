@@ -20,6 +20,7 @@ import type {
   WebQuestionRequest,
 } from "../../../../protocol/questions.ts";
 import { WebClient } from "../../protocol/client.ts";
+import "../transcript/conversation-reading.css";
 
 type Draft = {
   choice: number | "custom" | null;
@@ -125,7 +126,10 @@ export function QuestionCard({
   sessionPath?: string;
   workingCache?: QuestionWorkingCache;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const isZh = (i18n.resolvedLanguage ?? i18n.language ?? "en")
+    .toLowerCase()
+    .startsWith("zh");
   const id = useId();
   const localCache = useMemo<QuestionWorkingCache>(() => new Map(), []);
   const cache = workingCache ?? localCache;
@@ -154,6 +158,12 @@ export function QuestionCard({
   const { drafts, index, review, submission } = working;
   const [error, setError] = useState(Boolean(working.submission));
   const [draftLimit, setDraftLimit] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const keepAnswering = useRef<HTMLButtonElement>(null);
+  const discardTrigger = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (confirmDiscard) keepAnswering.current?.focus();
+  }, [confirmDiscard]);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const submitted = Boolean(submission);
@@ -169,6 +179,12 @@ export function QuestionCard({
         !answerDraftFits(d.notes[d.choice] ?? ""),
   );
   const complete = drafts.every((d) => d.choice !== null) && !overflow;
+  const hasAnyAnswer = drafts.some(
+    (d) =>
+      d.choice !== null ||
+      Boolean(d.custom.trim()) ||
+      Object.values(d.notes).some((note) => Boolean(note.trim())),
+  );
   const choiceLabel = (label: string | undefined, index: number) =>
     request.handoff ? t(index === 0 ? "handoffDone" : "handoffUnable") : label;
 
@@ -185,10 +201,12 @@ export function QuestionCard({
   };
   // Focus moves only after deliberate navigation, never on a background refresh.
   const navigate = (next: number, toReview = false) => {
+    setConfirmDiscard(false);
     commitWorking({ ...workingRef.current, index: next, review: toReview });
     requestAnimationFrame(() => heading.current?.focus());
   };
   const update = (patch: Partial<Draft>) => {
+    setConfirmDiscard(false);
     const current = workingRef.current;
     commitWorking({
       ...current,
@@ -217,6 +235,7 @@ export function QuestionCard({
   const send = async (dismiss = false) => {
     if (busyRef.current || !connected || (!dismiss && !submitted && !complete))
       return;
+    setConfirmDiscard(false);
     const original = workingRef.current.submission ?? {
       answers: dismiss ? null : answers(),
     };
@@ -240,6 +259,20 @@ export function QuestionCard({
         setBusy(false);
       }
     }
+  };
+
+  const requestDiscard = (event: React.MouseEvent<HTMLButtonElement>) => {
+    if (!hasAnyAnswer) return void send(true);
+    discardTrigger.current = event.currentTarget;
+    setConfirmDiscard(true);
+  };
+  const cancelDiscard = () => {
+    setConfirmDiscard(false);
+    requestAnimationFrame(() => {
+      const trigger = discardTrigger.current;
+      if (trigger?.isConnected) trigger.focus();
+      else heading.current?.focus();
+    });
   };
 
   return (
@@ -267,7 +300,7 @@ export function QuestionCard({
           aria-label={t("questionDismiss")}
           title={t("questionDismiss")}
           disabled={locked}
-          onClick={() => void send(true)}
+          onClick={requestDiscard}
         >
           <X />
         </button>
@@ -473,72 +506,136 @@ export function QuestionCard({
           </label>
         )}
         <div className="question-actions">
-          {(review || index > 0) && (
-            <button
-              type="button"
-              className="question-secondary"
-              disabled={locked || (!review && index === 0)}
-              onClick={() =>
-                navigate(review ? request.questions.length - 1 : index - 1)
-              }
+          {confirmDiscard && !submitted ? (
+            <div
+              className="question-discard-confirm"
+              role="alert"
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  event.stopPropagation();
+                  cancelDiscard();
+                }
+              }}
             >
-              <ArrowLeft />
-              {t("questionBack")}
-            </button>
-          )}
-          {!submitted && (
-            <button
-              type="button"
-              className="question-secondary question-skip"
-              disabled={locked}
-              title={t("questionDismiss")}
-              onClick={() => void send(true)}
-            >
-              {t("questionSkip")}
-            </button>
-          )}
-          {submitted ? (
-            <button
-              type="button"
-              className="question-primary"
-              disabled={busy || !connected}
-              onClick={() => void send()}
-            >
-              <RotateCcw />
-              {busy ? t("questionSubmitting") : t("questionRetry")}
-            </button>
-          ) : review ? (
-            <button
-              type="button"
-              className="question-primary"
-              disabled={locked || !complete}
-              onClick={() => void send()}
-            >
-              <Check />
-              {t(request.handoff ? "handoffSubmit" : "questionSubmit")}
-            </button>
+              <span className="question-discard-message">
+                {isZh
+                  ? "已有回答尚未提交，确定放弃全部回答吗？"
+                  : "You have unsaved answers. Discard all answers?"}
+              </span>
+              <button
+                type="button"
+                className="question-secondary"
+                ref={keepAnswering}
+                onClick={cancelDiscard}
+              >
+                {isZh ? "继续填写" : "Keep answering"}
+              </button>
+              <button
+                type="button"
+                className="question-secondary question-discard-confirm-action"
+                disabled={locked}
+                onClick={() => void send(true)}
+              >
+                {isZh ? "确认放弃全部回答" : "Confirm discard all"}
+              </button>
+            </div>
           ) : (
-            <button
-              type="button"
-              className="question-primary"
-              disabled={locked || draft.choice === null || overflow}
-              onClick={() =>
-                navigate(
-                  index < request.questions.length - 1 ? index + 1 : index,
-                  index === request.questions.length - 1,
-                )
-              }
-            >
-              {index === request.questions.length - 1
-                ? t(request.handoff ? "handoffReview" : "questionReview")
-                : t("questionNext")}
-              <ArrowRight />
-            </button>
+            <>
+              {(review || index > 0) && (
+                <button
+                  type="button"
+                  className="question-secondary"
+                  disabled={locked || (!review && index === 0)}
+                  onClick={() =>
+                    navigate(review ? request.questions.length - 1 : index - 1)
+                  }
+                >
+                  <ArrowLeft />
+                  {t("questionBack")}
+                </button>
+              )}
+              {!submitted && !review && (
+                <button
+                  type="button"
+                  className="question-secondary question-skip"
+                  disabled={locked}
+                  title={
+                    isZh
+                      ? "放弃全部回答，不提交答案"
+                      : "Discard all answers without submitting"
+                  }
+                  onClick={requestDiscard}
+                >
+                  {isZh ? "放弃全部回答" : "Discard all answers"}
+                </button>
+              )}
+              {submitted ? (
+                <button
+                  type="button"
+                  className="question-primary"
+                  disabled={busy || !connected}
+                  onClick={() => void send()}
+                >
+                  <RotateCcw />
+                  {busy ? t("questionSubmitting") : t("questionRetry")}
+                </button>
+              ) : review ? (
+                <button
+                  type="button"
+                  className="question-primary"
+                  disabled={locked || !complete}
+                  onClick={() => void send()}
+                >
+                  <Check />
+                  {t(request.handoff ? "handoffSubmit" : "questionSubmit")}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="question-primary"
+                  disabled={locked || draft.choice === null || overflow}
+                  onClick={() =>
+                    navigate(
+                      index < request.questions.length - 1 ? index + 1 : index,
+                      index === request.questions.length - 1,
+                    )
+                  }
+                >
+                  {index === request.questions.length - 1
+                    ? t(request.handoff ? "handoffReview" : "questionReview")
+                    : t("questionNext")}
+                  <ArrowRight />
+                </button>
+              )}
+            </>
           )}
         </div>
       </footer>
     </section>
   );
+}
+
+function focusComposerInput() {
+  if (document.querySelector("dialog[open]")) return;
+  const target = document.querySelector<HTMLElement>(
+    ".composer [data-composer-input]:not([aria-disabled='true']), .composer textarea:not(:disabled)",
+  );
+  if (!target) return;
+  target.focus({ preventScroll: true });
+  if (
+    target.isContentEditable &&
+    window.getSelection &&
+    document.activeElement === target
+  ) {
+    const selection = window.getSelection();
+    if (selection && selection.rangeCount === 0) {
+      const range = document.createRange();
+      range.selectNodeContents(target);
+      range.collapse(false);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+  }
 }
 
 /** Refresh from canonical snapshots, including SSE reconnects, not every token. */
@@ -563,8 +660,38 @@ export function QuestionPanel({
   const [receipt, setReceipt] = useState<WebQuestionReceipt | null>(null);
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const hadPending = useRef(false);
+  const focusInPanel = useRef(false);
   const settled = useRef<string | null>(null);
   const currentRequest = useRef<string | null>(null);
+  useEffect(() => {
+    if (pending) {
+      hadPending.current = true;
+      return;
+    }
+    if (!hadPending.current) return;
+    hadPending.current = false;
+    const active = document.activeElement;
+    const lostFocus =
+      active === null ||
+      active === document.body ||
+      active === document.documentElement;
+    if (!focusInPanel.current && !lostFocus) return;
+    focusInPanel.current = false;
+    focusComposerInput();
+    const frame = requestAnimationFrame(() => {
+      const current = document.activeElement;
+      if (
+        current === null ||
+        current === document.body ||
+        current === document.documentElement
+      ) {
+        focusComposerInput();
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [pending]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: canonical snapshot revisions and explicit retries refresh pending questions.
   useEffect(() => {
     const controller = new AbortController();
@@ -587,7 +714,20 @@ export function QuestionPanel({
   }, [client, sessionId, sessionPath, cache, revision, retry]);
   if (!pending && !receipt && !failed) return null;
   return (
-    <div className="question-panel">
+    <div
+      ref={panelRef}
+      className="question-panel"
+      data-dock-slot="composer"
+      onFocusCapture={() => {
+        focusInPanel.current = true;
+      }}
+      onBlurCapture={(event) => {
+        const next = event.relatedTarget;
+        if (next instanceof Node && !panelRef.current?.contains(next)) {
+          focusInPanel.current = false;
+        }
+      }}
+    >
       {pending ? (
         <QuestionCard
           key={pending.requestId}
@@ -600,6 +740,14 @@ export function QuestionPanel({
           }
           onSettled={(result) => {
             if (currentRequest.current !== pending.requestId) return;
+            const active = document.activeElement;
+            if (
+              active === null ||
+              active === document.body ||
+              panelRef.current?.contains(active)
+            ) {
+              focusInPanel.current = true;
+            }
             currentRequest.current = null;
             settled.current = pending.requestId;
             setPending(null);
@@ -615,7 +763,10 @@ export function QuestionPanel({
             type="button"
             className="question-icon"
             aria-label={t("questionCloseReceipt")}
-            onClick={() => setReceipt(null)}
+            onClick={() => {
+              setReceipt(null);
+              requestAnimationFrame(() => focusComposerInput());
+            }}
           >
             <X />
           </button>

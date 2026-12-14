@@ -1,13 +1,15 @@
+import { Button } from "@astryxdesign/core/Button";
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
 } from "@astryxdesign/core/DropdownMenu";
-import { ArrowUpRight, Check, RefreshCw, UserRound } from "lucide-react";
+import { ArrowUpRight, Check, UserRound, Wrench } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type {
   WebSettingsCatalog,
   WebSettingsPreferencesPatch,
 } from "../../../../protocol/types.ts";
+import { useSettingsCopy } from "./settings-copy.ts";
 
 function ConfigurationMenu({
   label,
@@ -62,30 +64,32 @@ export function ConfigurationSettingsPanel({
   catalog,
   error,
   pending,
+  awaitingReceipt,
   preferencePending,
   onConfigure,
   onUpdatePreferences,
-  onRefresh,
   onOpenRuntimeStatus,
 }: {
   catalog: WebSettingsCatalog | null;
   error: string | null;
   pending: boolean;
+  awaitingReceipt: boolean;
   preferencePending: boolean;
   onConfigure: (request: string) => Promise<boolean>;
   onUpdatePreferences: (patch: WebSettingsPreferencesPatch) => Promise<boolean>;
-  onRefresh: () => void;
   onOpenRuntimeStatus: () => void;
 }) {
   const { t } = useTranslation();
+  const copy = useSettingsCopy();
   const unreadable =
     catalog?.setupWritable === false ||
     Boolean(catalog?.resources.diagnostics.settingsErrors);
-  const blocked =
+  const displayBlocked =
     pending ||
     preferencePending ||
     Boolean(error) ||
     Boolean(catalog?.resources.diagnostics.settingsErrors);
+  const blocked = displayBlocked || awaitingReceipt;
   const hidden = catalog?.setup.ui.webHiddenThinkingLevels ?? [];
   // Visibility is a global preference, independent of the currently selected model.
   const levels = [
@@ -101,19 +105,6 @@ export function ConfigurationSettingsPanel({
   const summary = catalog?.setup.response?.reasoningSummary ?? "default";
   return (
     <section className="settings-content-page settings-configuration-panel">
-      <header className="settings-page-heading">
-        <div>
-          <h1>{t("configurationSettings")}</h1>
-          <p>{t("configurationIntro")}</p>
-        </div>
-        <button
-          type="button"
-          aria-label={t("refreshStatus")}
-          onClick={onRefresh}
-        >
-          <RefreshCw aria-hidden="true" />
-        </button>
-      </header>
       {error && (
         <p className="inspection-warning" role="alert">
           {error}
@@ -288,7 +279,7 @@ export function ConfigurationSettingsPanel({
                       variant: "secondary",
                       size: "sm",
                       className: "configuration-menu-trigger",
-                      isDisabled: blocked,
+                      isDisabled: displayBlocked,
                     }}
                     className="configuration-level-menu"
                     menuWidth="min(240px, calc(100vw - 32px))"
@@ -299,7 +290,7 @@ export function ConfigurationSettingsPanel({
                         key={level}
                         label={level}
                         value={!hidden.includes(level)}
-                        isDisabled={blocked}
+                        isDisabled={displayBlocked}
                         endContent={
                           <span className="configuration-check">
                             {!hidden.includes(level) && (
@@ -318,6 +309,35 @@ export function ConfigurationSettingsPanel({
                       />
                     ))}
                   </DropdownMenu>
+                </div>
+              </div>
+            </div>
+          </section>
+          <section className="configuration-section">
+            <h2>{copy.executionConfigHeading}</h2>
+            <div className="configuration-group">
+              <div className="configuration-row">
+                <div className="configuration-copy">
+                  <strong>
+                    {t("postEditCommand")} ·{" "}
+                    {t(
+                      catalog.setup.postEditConfigured
+                        ? "configured"
+                        : "disabled",
+                    )}
+                  </strong>
+                  <p>{t("postEditCommandDetail")}</p>
+                </div>
+                <div className="configuration-control">
+                  <Button
+                    label={t("configurePostEdit")}
+                    variant="secondary"
+                    size="sm"
+                    icon={<Wrench aria-hidden="true" />}
+                    isDisabled={blocked}
+                    isLoading={pending}
+                    onClick={() => void onConfigure(t("setupRequestPostEdit"))}
+                  />
                 </div>
               </div>
             </div>

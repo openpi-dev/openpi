@@ -36,9 +36,10 @@ function TurnTick({
     [item.entryId, onPreview],
   );
   const preview = useHoverCard({
-    placement: "start",
-    delay: 150,
-    hideDelay: 100,
+    placement: "end",
+    // Avoid reading unloaded native turns while the pointer passes over them.
+    delay: item.previewState === "idle" ? 150 : 0,
+    hideDelay: 0,
     touchTrigger: "none",
     onShow,
   });
@@ -50,6 +51,8 @@ function TurnTick({
         className="turn-tick"
         type="button"
         data-turn-entry={item.entryId}
+        data-unloaded={item.previewState !== undefined || undefined}
+        aria-busy={item.previewState === "loading" || undefined}
         aria-label={t("conversationTurnPosition", { position })}
         aria-describedby={preview.describedBy}
         aria-current={current ? "location" : undefined}
@@ -199,22 +202,25 @@ export function TurnNavigation({
         root.querySelector<HTMLElement>(".conversation-turn") ??
         targets.values().next().value;
       const scale = root.offsetWidth > 0 ? bounds.width / root.offsetWidth : 1;
+      const jumpBounds = jump?.getBoundingClientRect();
+      const bottom = Math.min(
+        bounds.bottom,
+        jumpBounds && jumpBounds.height > 0 ? jumpBounds.top - 12 : Infinity,
+      );
+      const availableHeight = Math.max(0, bottom - bounds.top);
+      // The main transcript shares its start gutter with the width handle.
+      const gutter = root.closest(".subagent-conversation") ? 48 : 74;
       const visible =
         enabled &&
-        bounds.height > 0 &&
+        availableHeight > 64 &&
         scale > 0 &&
         !!content &&
-        (bounds.right - content.getBoundingClientRect().right) / scale >= 48 &&
+        (content.getBoundingClientRect().left - bounds.left) / scale >=
+          gutter &&
         root.checkVisibility?.() !== false &&
         getComputedStyle(root).display !== "none" &&
         (!rail.current || getComputedStyle(rail.current).display !== "none");
       if (!visible) close();
-      const jumpBounds = jump?.getBoundingClientRect();
-      const bottom = Math.min(
-        bounds.bottom - 8,
-        jumpBounds && jumpBounds.height > 0 ? jumpBounds.top - 12 : Infinity,
-      );
-      const availableHeight = Math.max(0, bottom - bounds.top - 8);
       const current = entryIds.flatMap((entryId) => {
         const target = targets.get(entryId);
         if (!target) return [];
@@ -226,8 +232,8 @@ export function TurnNavigation({
           : [];
       });
       const next = {
-        top: bounds.top - parentBounds.top + 8 + availableHeight / 2,
-        height: Math.min(availableHeight, window.innerHeight * 0.7, 640),
+        top: bounds.top - parentBounds.top + availableHeight / 2,
+        height: Math.max(0, Math.min(availableHeight - 64, 420)),
         visible,
         current,
       };
@@ -264,6 +270,22 @@ export function TurnNavigation({
       mutation.disconnect();
     };
   }, [itemIdentity, viewport, readingHistory, enabled, close]);
+
+  useLayoutEffect(() => {
+    const element = rail.current;
+    if (!element || !layout.visible || layout.height === 0 || items.length < 2)
+      return;
+    const fades = () => {
+      element.toggleAttribute("data-fade-top", element.scrollTop > 1);
+      element.toggleAttribute(
+        "data-fade-bottom",
+        element.scrollTop + element.clientHeight < element.scrollHeight - 1,
+      );
+    };
+    fades();
+    element.addEventListener("scroll", fades);
+    return () => element.removeEventListener("scroll", fades);
+  }, [items.length, layout.height, layout.visible]);
 
   useLayoutEffect(() => {
     void itemIdentity;
@@ -355,7 +377,7 @@ export function TurnNavigation({
   }, [viewport, enabled, items, navigate]);
   useLayoutEffect(() => () => close(), [close]);
 
-  if (items.length < 4) return null;
+  if (items.length < 2) return null;
   return (
     <>
       <nav

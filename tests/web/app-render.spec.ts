@@ -1,6 +1,11 @@
 // @vitest-environment jsdom
 
 import {
+  enterPrompt,
+  isPromptDisabled,
+  readPrompt,
+} from "./composer-editor-fixture.ts";
+import {
   act,
   cleanup,
   fireEvent,
@@ -11,7 +16,15 @@ import {
 } from "@testing-library/react";
 import { createElement } from "react";
 import { I18nextProvider } from "react-i18next";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  beforeAll,
+  afterEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { useStore } from "zustand";
 import {
   projectEntry,
@@ -40,12 +53,38 @@ import { installCheckVisibilityFixture } from "./check-visibility-fixture.ts";
 import { questionFixture } from "./question-fixtures.ts";
 
 installCheckVisibilityFixture();
-
+const originalDialogs = Object.getOwnPropertyDescriptors(
+  HTMLDialogElement.prototype,
+);
+beforeAll(() => {
+  Object.defineProperties(HTMLDialogElement.prototype, {
+    showModal: {
+      configurable: true,
+      value(this: HTMLDialogElement) {
+        this.open = true;
+      },
+    },
+    close: {
+      configurable: true,
+      value(this: HTMLDialogElement) {
+        this.open = false;
+      },
+    },
+  });
+});
+afterAll(() => {
+  for (const method of ["showModal", "close"] as const) {
+    const previous = originalDialogs[method];
+    if (previous)
+      Object.defineProperty(HTMLDialogElement.prototype, method, previous);
+    else Reflect.deleteProperty(HTMLDialogElement.prototype, method);
+  }
+});
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
-
 it("presents fork success as status and a subsequent ordinary error as an alert", () => {
   const initial = webStore.getState();
   const start = vi.spyOn(initial.actions, "start").mockImplementation(() => {});
@@ -122,9 +161,13 @@ it("keeps one usage strip with the selected Session when its sibling overview al
           },
         }),
       );
-      expect(view.container.querySelectorAll(".session-usage")).toHaveLength(1);
+      expect(view.container.querySelectorAll(".dsh-usage-dock")).toHaveLength(
+        1,
+      );
       expect(
-        view.container.querySelector(".session-usage-trigger")?.textContent,
+        view.container
+          .querySelector(".dsh-context-trigger")
+          ?.getAttribute("aria-label"),
       ).toContain(String(output));
       expect(
         screen.getAllByRole("button", {
@@ -133,9 +176,9 @@ it("keeps one usage strip with the selected Session when its sibling overview al
       ).toHaveLength(1);
     }
     act(() => webStore.setState({ sessionSwitching: true }));
-    expect(view.container.querySelector(".session-usage")).toBeNull();
+    expect(view.container.querySelector(".dsh-usage-dock")).toBeNull();
     act(() => webStore.setState({ sessionSwitching: false, snapshot }));
-    expect(view.container.querySelectorAll(".session-usage")).toHaveLength(1);
+    expect(view.container.querySelectorAll(".dsh-usage-dock")).toHaveLength(1);
   } finally {
     view.unmount();
     start.mockRestore();
@@ -167,15 +210,15 @@ it("Plan controls preserve drafts without sending prompts, and the placeholder f
     actions: { ...store.getState().actions, selectPlanMode, sendPrompt },
   };
   const view = renderWithI18n(createElement(Composer, props));
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+  const input = screen.getByRole<HTMLElement>("textbox", {
     name: i18n.t("describeTask"),
   });
-  fireEvent.change(input, { target: { value: "Keep my draft" } });
+  enterPrompt(input, "Keep my draft");
   fireEvent.click(screen.getByRole("button", { name: i18n.t("addContext") }));
   fireEvent.click(screen.getByRole("menuitem", { name: /^Plan plan/u }));
   expect(selectPlanMode).toHaveBeenCalledWith(true);
   expect(sendPrompt).not.toHaveBeenCalled();
-  expect(input.value).toBe("Keep my draft");
+  expect(readPrompt(input)).toBe("Keep my draft");
   const rerender = (
     plan: "planning" | "inactive",
     hasPrompt: boolean,
@@ -196,21 +239,27 @@ it("Plan controls preserve drafts without sending prompts, and the placeholder f
       ),
     );
   rerender("planning", false);
-  expect(input.placeholder).not.toBe(i18n.t("promptPlanMessage"));
+  expect(input.getAttribute("aria-placeholder")).not.toBe(
+    i18n.t("promptPlanMessage"),
+  );
   rerender("planning", true);
-  expect(input.placeholder).toBe(i18n.t("promptPlanMessage"));
+  expect(input.getAttribute("aria-placeholder")).toBe(
+    i18n.t("promptPlanMessage"),
+  );
   fireEvent.click(screen.getByRole("button", { name: i18n.t("addContext") }));
   fireEvent.click(screen.getByRole("menuitem", { name: /^Plan plan/u }));
   expect(selectPlanMode).toHaveBeenLastCalledWith(false);
   expect(sendPrompt).not.toHaveBeenCalled();
   rerender("inactive", false);
-  expect(input.placeholder).not.toBe(i18n.t("promptPlanMessage"));
-  expect(input.value).toBe("Keep my draft");
+  expect(input.getAttribute("aria-placeholder")).not.toBe(
+    i18n.t("promptPlanMessage"),
+  );
+  expect(readPrompt(input)).toBe("Keep my draft");
   rerender("planning", true, true);
   expect(
     screen.queryByRole("button", { name: i18n.t("addContext") }),
   ).toBeNull();
-  expect(input.disabled).toBe(true);
+  expect(isPromptDisabled(input)).toBe(true);
   await act(async () => fireEvent.submit(input.closest("form")!));
   expect(sendPrompt).not.toHaveBeenCalled();
 });
@@ -251,21 +300,21 @@ it("prepares an editable implementation prompt only after confirming draft repla
       },
     });
   const view = renderWithI18n(renderComposer(snapshot));
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+  const input = screen.getByRole<HTMLElement>("textbox", {
     name: i18n.t("describeTask"),
   });
-  fireEvent.change(input, { target: { value: "Keep this draft" } });
+  enterPrompt(input, "Keep this draft");
   const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
   const implement = screen.getByRole("button", {
     name: i18n.t("planModeImplement"),
   });
   fireEvent.click(implement);
   expect(preparePlanImplementation).not.toHaveBeenCalled();
-  expect(input.value).toBe("Keep this draft");
+  expect(readPrompt(input)).toBe("Keep this draft");
 
   confirm.mockReturnValue(true);
   fireEvent.click(implement);
-  await waitFor(() => expect(input.value).toBe("Implementation prompt"));
+  await waitFor(() => expect(readPrompt(input)).toBe("Implementation prompt"));
   expect(preparePlanImplementation).toHaveBeenCalledExactlyOnceWith();
   expect(sendPrompt).not.toHaveBeenCalled();
 
@@ -275,11 +324,11 @@ it("prepares an editable implementation prompt only after confirming draft repla
   copy.currentSessionPath = "/tmp/copied-session";
   copy.selectedSession!.path = copy.currentSessionPath;
   view.rerender(createElement(I18nextProvider, { i18n }, renderComposer(copy)));
-  expect(input.value).toBe("");
+  expect(readPrompt(input)).toBe("");
   view.rerender(
     createElement(I18nextProvider, { i18n }, renderComposer(snapshot)),
   );
-  expect(input.value).toBe("Implementation prompt");
+  expect(readPrompt(input)).toBe("Implementation prompt");
   sendPrompt.mockResolvedValueOnce(false);
   await act(async () => fireEvent.submit(input.closest("form")!));
   expect(sendPrompt).toHaveBeenCalledExactlyOnceWith("Implementation prompt");
@@ -356,15 +405,15 @@ it("keeps a workspace draft separate from the old Session UI and retains text af
     expect(
       screen.queryByText(i18n.t("pendingFollowUpsHint", { count: 4 })),
     ).toBeNull();
-    const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+    const input = screen.getByRole<HTMLElement>("textbox", {
       name: i18n.t("describeTask"),
     });
-    fireEvent.change(input, { target: { value: "Only change B" } });
+    enterPrompt(input, "Only change B");
     await act(async () =>
       fireEvent.click(screen.getByRole("button", { name: i18n.t("send") })),
     );
     expect(send).toHaveBeenCalledWith("Only change B");
-    expect(input.value).toBe("Only change B");
+    expect(readPrompt(input)).toBe("Only change B");
   } finally {
     view.unmount();
     start.mockRestore();
@@ -776,7 +825,8 @@ describe("OpenPI React transcript", () => {
     );
 
     expect(screen.getByRole<HTMLInputElement>("searchbox").value).toBe("foo ");
-    expect(screen.getAllByText("foo bar")).toHaveLength(2);
+    expect(screen.getAllByText("foo bar")).toHaveLength(1);
+    expect(screen.getByRole("option", { name: /foo bar/u })).toBeTruthy();
   });
 
   it("keeps the 16-cell logo animation replayable", () => {
@@ -1030,7 +1080,8 @@ it("folds saved native searches with ordinary tool groups while retaining provid
     ".turn-duration-toggle",
   )!;
   expect(elapsed.getAttribute("aria-expanded")).toBe("false");
-  expect(intro.closest<HTMLElement>("[hidden]")?.hidden).toBe(true);
+  expect(intro.closest("[hidden]")).toBeNull();
+  expect(interim.closest("[hidden]")).toBeNull();
   expect(firstSearch.closest<HTMLElement>("[hidden]")?.hidden).toBe(true);
   expect(
     screen.getByRole("link", { name: "IANA" }).closest("[hidden]"),
@@ -1073,7 +1124,8 @@ it("folds saved native searches with ordinary tool groups while retaining provid
     ".si IANA",
   );
   fireEvent.click(elapsed);
-  expect(intro.closest<HTMLElement>("[hidden]")?.hidden).toBe(true);
+  expect(intro.closest("[hidden]")).toBeNull();
+  expect(firstSearch.closest("[hidden]")).toBeTruthy();
   expect(screen.getByRole("link", { name: "IANA" }).getAttribute("href")).toBe(
     "https://www.iana.org/domains/root/db/si.html",
   );
@@ -2712,6 +2764,14 @@ it("keeps background Session files, trajectory and activity scoped to the select
       },
     ],
   });
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
   const view = renderWithI18n(createElement(App));
   try {
     expect(screen.getByText(i18n.t("backgroundSessionRunning"))).toBeTruthy();
@@ -2723,7 +2783,7 @@ it("keeps background Session files, trajectory and activity scoped to the select
       screen.queryByRole("button", { name: i18n.t("stopTurn") }),
     ).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: i18n.t("trajectory") }));
+    fireEvent.click(screen.getByRole("tab", { name: i18n.t("trajectory") }));
     expect(screen.getByText(i18n.t("trajectoryRunning"))).toBeTruthy();
     act(() =>
       webStore.setState({
@@ -2735,11 +2795,11 @@ it("keeps background Session files, trajectory and activity scoped to the select
     );
     expect(screen.queryByText(i18n.t("trajectoryRunning"))).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: i18n.t("chatView") }));
+    fireEvent.click(screen.getByRole("tab", { name: i18n.t("chatView") }));
     fireEvent.click(screen.getByRole("button", { name: i18n.t("openTools") }));
     fireEvent.click(
-      screen.getByRole("menuitem", {
-        name: new RegExp(i18n.t("files"), "u"),
+      screen.getByRole("button", {
+        name: new RegExp(i18n.t("workbarWorkspaceFiles"), "u"),
       }),
     );
     const files = view.container.querySelector<HTMLElement>(".file-tree")!;
@@ -2966,8 +3026,11 @@ it("keeps the reader and editable draft across an external controller change wit
     expect(screen.getByText("Earlier answer")).toBeTruthy();
     expect(store.getState().historyAnchor).toEqual(anchor);
     expect(
-      view.container.querySelector<HTMLTextAreaElement>(".composer textarea")
-        ?.disabled,
+      isPromptDisabled(
+        view.container.querySelector<HTMLElement>(
+          ".composer [data-composer-input]",
+        )!,
+      ),
     ).toBe(false);
     expect(
       await store.getState().actions.sendPrompt("Must not reach old A"),
@@ -3162,7 +3225,7 @@ it("locks message edits during admission and retains rejected edits for retry", 
   expect(resend).toHaveBeenCalledTimes(1);
 });
 
-it("resizes the composer when a session switch clears a tall draft", () => {
+it("clears all editor rows and resets the scroll position when switching away from a tall draft", () => {
   const snapshot = activeSnapshot();
   const props = {
     snapshot,
@@ -3193,17 +3256,15 @@ it("resizes the composer when a session switch clears a tall draft", () => {
       }),
     );
   const view = render(node("/tmp/session"));
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox");
-  Object.defineProperty(input, "scrollHeight", {
-    configurable: true,
-    get: () => (input.value ? 400 : 52),
-  });
-  fireEvent.change(input, { target: { value: "Long draft" } });
-  expect(input.style.height).toBe("220px");
+  const input = screen.getByRole<HTMLElement>("textbox");
+  const draft = Array.from({ length: 20 }, (_, i) => `Line ${i}`).join("\n");
+  enterPrompt(input, draft);
+  expect(readPrompt(input)).toBe(draft);
+  input.closest<HTMLElement>(".dsh-composer-scroll")!.scrollTop = 110;
   view.rerender(node("/tmp/other-session"));
-  expect(input.value).toBe("");
-  expect(input.style.height).toBe("52px");
-  expect(input.style.overflowY).toBe("hidden");
+  const fresh = screen.getByRole<HTMLElement>("textbox");
+  expect(readPrompt(fresh)).toBe("");
+  expect(fresh.closest<HTMLElement>(".dsh-composer-scroll")?.scrollTop).toBe(0);
 });
 
 it("keeps a pinned transcript at the bottom on viewport resize without moving a reader", () => {
@@ -3472,13 +3533,21 @@ it("keeps the App reader through switching and trajectory without transferring i
       liveRunning: false,
       liveMessages: [],
     });
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
     const view = render(createElement(Providers, null, createElement(App)));
     const scroller = () =>
       view.container.querySelector<HTMLElement>(".conversation")!;
     scroller().scrollTop = 180;
     fireEvent.scroll(scroller());
-    fireEvent.click(screen.getByRole("button", { name: i18n.t("trajectory") }));
-    fireEvent.click(screen.getByRole("button", { name: i18n.t("chatView") }));
+    fireEvent.click(screen.getByRole("tab", { name: i18n.t("trajectory") }));
+    fireEvent.click(screen.getByRole("tab", { name: i18n.t("chatView") }));
     expect(scroller().scrollTop).toBe(180);
     act(() =>
       webStore.setState({ sessionSwitching: true, selectedPath: "/tmp/other" }),
@@ -4212,6 +4281,13 @@ function thinkingPickerName(level: string) {
   return `${i18n.t("configureModels")}, ${i18n.t("thinkingLevel")}: ${level}`;
 }
 
+function openThinkingChoices() {
+  fireEvent.click(
+    screen.getByRole("menuitem", {
+      name: (name) => name.startsWith(i18n.t("thinkingLevel")),
+    }),
+  );
+}
 it.each([null, "/tmp/copy"])(
   "disables the stale composer until file selection %s is confirmed",
   (selectedPath) => {
@@ -4223,9 +4299,11 @@ it.each([null, "/tmp/copy"])(
       }),
     );
     expect(
-      screen.getByRole<HTMLTextAreaElement>("textbox", {
-        name: i18n.t("describeTask"),
-      }).disabled,
+      isPromptDisabled(
+        screen.getByRole<HTMLElement>("textbox", {
+          name: i18n.t("describeTask"),
+        }),
+      ),
     ).toBe(true);
     rerender(
       createElement(
@@ -4238,9 +4316,11 @@ it.each([null, "/tmp/copy"])(
       ),
     );
     expect(
-      screen.getByRole<HTMLTextAreaElement>("textbox", {
-        name: i18n.t("describeTask"),
-      }).disabled,
+      isPromptDisabled(
+        screen.getByRole<HTMLElement>("textbox", {
+          name: i18n.t("describeTask"),
+        }),
+      ),
     ).toBe(false);
   },
 );
@@ -4295,6 +4375,8 @@ describe("thinking level picker", () => {
         screen.getByRole("button", { name: thinkingPickerName("medium") }),
       ),
     );
+    expect(prepareSession).not.toHaveBeenCalled();
+    openThinkingChoices();
     expect(prepareSession).toHaveBeenCalledOnce();
   });
 
@@ -4329,7 +4411,7 @@ describe("thinking level picker", () => {
     ).toBe(i18n.t("thinkingLockedRunning"));
   });
 
-  it("opens a slider with the native supported range and confirmed level", () => {
+  it("opens a menu with the native supported range and confirmed level", () => {
     renderWithI18n(
       createElement(Composer, thinkingProps(idleThinkingSnapshot())),
     );
@@ -4342,12 +4424,18 @@ describe("thinking level picker", () => {
     expect(
       screen.getByRole("dialog", { name: thinkingPickerName("medium") }),
     ).toBeTruthy();
-    const slider = screen.getByRole<HTMLInputElement>("slider", {
-      name: i18n.t("thinkingLevel"),
-    });
-    expect(slider.value).toBe("3");
-    expect(slider.max).toBe("4");
-    expect(slider.getAttribute("aria-valuetext")).toBe("Medium");
+    openThinkingChoices();
+    const levels = screen.getAllByRole("menuitemradio");
+    expect(levels.map((level) => level.textContent)).toEqual([
+      "Off",
+      "Minimal",
+      "Low",
+      "Medium",
+      "High",
+    ]);
+    expect(
+      screen.getByRole("menuitemradio", { checked: true }).textContent,
+    ).toBe("Medium");
   });
 
   it("sends nothing for the confirmed level and one request for another", async () => {
@@ -4367,16 +4455,16 @@ describe("thinking level picker", () => {
       fireEvent.click(
         screen.getByRole("button", { name: thinkingPickerName("medium") }),
       );
-      const slider = screen.getByRole("slider", {
-        name: i18n.t("thinkingLevel"),
-      });
-      fireEvent.change(slider, { target: { value: "3" } });
-      fireEvent.pointerUp(slider);
+      openThinkingChoices();
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "Medium" }));
       expect(client.thinkings).toEqual([]);
       expect(selectThinking).not.toHaveBeenCalled();
+      fireEvent.click(
+        screen.getByRole("button", { name: thinkingPickerName("medium") }),
+      );
+      openThinkingChoices();
       await act(async () => {
-        fireEvent.change(slider, { target: { value: "4" } });
-        fireEvent.pointerUp(slider);
+        fireEvent.click(screen.getByRole("menuitemradio", { name: "High" }));
       });
       expect(selectThinking).toHaveBeenLastCalledWith("high");
       expect(client.thinkings).toEqual([
@@ -4388,7 +4476,7 @@ describe("thinking level picker", () => {
     }
   });
 
-  it("discards an unfinished slider edit when the session controller changes", () => {
+  it("discards a focused effort choice when the session controller changes", () => {
     const snapshot = idleThinkingSnapshot();
     const props = thinkingProps(snapshot);
     const selectThinking = vi.fn();
@@ -4397,11 +4485,12 @@ describe("thinking level picker", () => {
     fireEvent.click(
       screen.getByRole("button", { name: thinkingPickerName("medium") }),
     );
-    const slider = screen.getByRole("slider", {
-      name: i18n.t("thinkingLevel"),
+    openThinkingChoices();
+    const high = screen.getByRole("menuitemradio", { name: "High" });
+    fireEvent.keyDown(screen.getByRole("menuitemradio", { name: "Medium" }), {
+      key: "ArrowDown",
     });
-    fireEvent.change(slider, { target: { value: "4" } });
-    expect(slider.getAttribute("aria-valuetext")).toBe("High");
+    expect(document.activeElement).toBe(high);
     view.rerender(
       createElement(
         I18nextProvider,
@@ -4412,12 +4501,12 @@ describe("thinking level picker", () => {
         }),
       ),
     );
-    fireEvent.pointerUp(slider);
+    fireEvent.click(high);
     expect(selectThinking).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("discards a slider preview when the model's supported levels change", () => {
+  it("discards an obsolete effort choice when the model's supported levels change", () => {
     const snapshot = idleThinkingSnapshot();
     const props = thinkingProps(snapshot);
     const selectThinking = vi.fn();
@@ -4426,8 +4515,9 @@ describe("thinking level picker", () => {
     fireEvent.click(
       screen.getByRole("button", { name: thinkingPickerName("medium") }),
     );
-    const stale = screen.getByRole("slider", { name: i18n.t("thinkingLevel") });
-    fireEvent.change(stale, { target: { value: "4" } });
+    openThinkingChoices();
+    const stale = screen.getByRole("menuitemradio", { name: "Minimal" });
+    stale.focus();
     view.rerender(
       createElement(
         I18nextProvider,
@@ -4446,16 +4536,15 @@ describe("thinking level picker", () => {
         }),
       ),
     );
-    fireEvent.pointerUp(stale);
+    fireEvent.click(stale);
     expect(selectThinking).not.toHaveBeenCalled();
-    const current = screen.getByRole<HTMLInputElement>("slider", {
-      name: i18n.t("thinkingLevel"),
-    });
-    expect(current.max).toBe("2");
-    expect(current.value).toBe("0");
-    expect(current.getAttribute("aria-valuetext")).toBe("Low");
-    fireEvent.change(current, { target: { value: "2" } });
-    fireEvent.pointerUp(current);
+    expect(
+      screen.getAllByRole("menuitemradio").map((item) => item.textContent),
+    ).toEqual(["Low", "High", "Max"]);
+    expect(
+      screen.getByRole("menuitemradio", { checked: true }).textContent,
+    ).toBe("Low");
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Max" }));
     expect(selectThinking).toHaveBeenCalledExactlyOnceWith("max");
   });
 
@@ -4474,11 +4563,11 @@ describe("thinking level picker", () => {
         .querySelector(".model-picker-wrap")
         ?.getAttribute("data-pending"),
     ).toBe("true");
-    fireEvent.change(
-      screen.getByRole<HTMLTextAreaElement>("textbox", {
+    enterPrompt(
+      screen.getByRole<HTMLElement>("textbox", {
         name: i18n.t("describeTask"),
       }),
-      { target: { value: "hello" } },
+      "hello",
     );
     expect(
       screen.getByRole<HTMLButtonElement>("button", {
@@ -4793,7 +4882,11 @@ it("shows empty and error feedback for bounded model search", () => {
       }),
     ),
   );
-  expect(screen.getByRole("alert").textContent).toBe("Model lookup failed");
+  const feedback = within(screen.getByRole("alert"));
+  expect(feedback.getByText("Model lookup failed")).toBeTruthy();
+  expect(
+    feedback.getByRole("button", { name: i18n.t("retryModelSearch") }),
+  ).toBeTruthy();
 });
 
 it("renders explicit choices for an unknown prompt admission", () => {
@@ -4826,7 +4919,7 @@ it("renders explicit choices for an unknown prompt admission", () => {
   );
 
   expect(screen.getByRole("alert")).toBeTruthy();
-  expect(screen.getByDisplayValue("keep this draft")).toBeTruthy();
+  expect(readPrompt(screen.getByRole("textbox"))).toBe("keep this draft");
   expect(screen.queryByRole("button", { name: "Refresh status" })).toBeNull();
   expect(
     screen.getByRole("button", { name: "Don't resend for now" }),
@@ -4851,12 +4944,12 @@ it("retains an over-limit draft, explains the exact trimmed limit, and sends not
       actions: { ...store.getState().actions, sendPrompt: send },
     }),
   );
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+  const input = screen.getByRole<HTMLElement>("textbox", {
     name: i18n.t("describeTask"),
   });
   const content = "\ud83d\ude42".repeat(WEB_PROMPT_MAX_TEXT_LENGTH / 2 + 1);
-  fireEvent.change(input, { target: { value: `  ${content}  ` } });
-  expect(input.value).toBe(`  ${content}  `);
+  enterPrompt(input, `  ${content}  `);
+  expect(readPrompt(input)).toBe(`  ${content}  `);
   expect(input.getAttribute("aria-invalid")).toBe("true");
   expect(screen.getByRole("alert").textContent).toBe(
     i18n.t("promptTooLong", {
@@ -4872,8 +4965,8 @@ it("retains an over-limit draft, explains the exact trimmed limit, and sends not
   expect(send).not.toHaveBeenCalled();
 
   const atLimit = `  ${"x".repeat(WEB_PROMPT_MAX_TEXT_LENGTH)}  `;
-  fireEvent.change(input, { target: { value: atLimit } });
-  expect(input.value).toBe(atLimit);
+  enterPrompt(input, atLimit);
+  expect(readPrompt(input)).toBe(atLimit);
   expect(input.getAttribute("aria-invalid")).toBeNull();
   expect(screen.queryByRole("alert")).toBeNull();
   expect(
@@ -4925,17 +5018,17 @@ it("retries only the original uncertain request and retains the current revised 
   }
   try {
     const view = renderWithI18n(createElement(ConnectedComposer));
-    const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+    const input = screen.getByRole<HTMLElement>("textbox", {
       name: i18n.t("describeTask"),
     });
-    fireEvent.change(input, { target: { value: "original" } });
+    enterPrompt(input, "original");
     await act(async () =>
       fireEvent.submit(view.container.querySelector("form")!),
     );
     expect(prompt).toHaveBeenCalledOnce();
-    expect(input.value).toBe("original");
+    expect(readPrompt(input)).toBe("original");
     expect(store.getState().promptAdmissionRecovery?.retryable).toBe(true);
-    fireEvent.change(input, { target: { value: "edited current draft" } });
+    enterPrompt(input, "edited current draft");
     fireEvent.submit(view.container.querySelector("form")!);
     expect(prompt).toHaveBeenCalledOnce();
     fireEvent.click(
@@ -4950,11 +5043,11 @@ it("retries only the original uncertain request and retains the current revised 
       true,
       [],
     ]);
-    fireEvent.change(input, { target: { value: "edited again during retry" } });
+    enterPrompt(input, "edited again during retry");
     await act(async () =>
       receipt.resolve({ id: prompt.mock.calls[0]![2], accepted: true }),
     );
-    expect(input.value).toBe("edited again during retry");
+    expect(readPrompt(input)).toBe("edited again during retry");
     expect(store.getState().promptAdmissionRecovery).toBeNull();
     expect(store.getState().promptAdmissionResolution).toBeNull();
     expect(store.getState().liveMessages).toHaveLength(1);
@@ -5041,23 +5134,22 @@ it.each([
     }
     try {
       const view = renderWithI18n(createElement(ConnectedComposer));
-      const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      const input = screen.getByRole<HTMLElement>("textbox", {
         name: i18n.t("describeTask"),
       });
-      fireEvent.change(input, { target: { value: "original" } });
+      enterPrompt(input, "original");
       fireEvent.submit(view.container.querySelector("form")!);
       expect(prompt).toHaveBeenCalledOnce();
       if (revision !== "unchanged") {
-        fireEvent.change(input, { target: { value: "edited" } });
-        if (revision === "retyped")
-          fireEvent.change(input, { target: { value: "original" } });
+        enterPrompt(input, "edited");
+        if (revision === "retyped") enterPrompt(input, "original");
       }
       await act(async () => loseReceipt(new TypeError("lost receipt")));
       expect(store.getState().promptAdmissionRecovery).toBeNull();
       expect(store.getState().promptAdmissionResolution).toBeNull();
       if (type === "prompt_failed")
         expect(store.getState().notice).toBe("Native execution failed");
-      expect(input.value).toBe(
+      expect(readPrompt(input)).toBe(
         revision === "unchanged"
           ? ""
           : revision === "retyped"
@@ -5080,10 +5172,10 @@ it("does not lend a rejected composer submission's revision to an external admis
   };
   const props = thinkingProps(snapshot, actions);
   const view = renderWithI18n(createElement(Composer, props));
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+  const input = screen.getByRole<HTMLElement>("textbox", {
     name: i18n.t("describeTask"),
   });
-  fireEvent.change(input, { target: { value: "unrelated rejected draft" } });
+  enterPrompt(input, "unrelated rejected draft");
   await act(async () =>
     fireEvent.submit(view.container.querySelector("form")!),
   );
@@ -5103,7 +5195,7 @@ it("does not lend a rejected composer submission's revision to an external admis
       createElement(Composer, { ...props, promptAdmissionRecovery: recovery }),
     ),
   );
-  expect(input.value).toBe("unrelated rejected draft");
+  expect(readPrompt(input)).toBe("unrelated rejected draft");
   view.rerender(
     createElement(
       I18nextProvider,
@@ -5119,7 +5211,7 @@ it("does not lend a rejected composer submission's revision to an external admis
       }),
     ),
   );
-  expect(input.value).toBe("unrelated rejected draft");
+  expect(readPrompt(input)).toBe("unrelated rejected draft");
 });
 
 it.each([
@@ -5149,10 +5241,10 @@ it.each([
       acknowledgePromptAdmissionResolution: acknowledge,
     });
     const view = renderWithI18n(createElement(Composer, props));
-    let input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+    let input = screen.getByRole<HTMLElement>("textbox", {
       name: i18n.t("describeTask"),
     });
-    fireEvent.change(input, { target: { value: "first X" } });
+    enterPrompt(input, "first X");
     await act(async () =>
       fireEvent.submit(view.container.querySelector("form")!),
     );
@@ -5193,9 +5285,9 @@ it.each([
     view.rerender(
       createElement(I18nextProvider, { i18n }, createElement(Composer, props)),
     );
-    expect(input.value).toBe("first X");
+    expect(readPrompt(input)).toBe("first X");
 
-    fireEvent.change(input, { target: { value: "second Y" } });
+    enterPrompt(input, "second Y");
     await act(async () =>
       fireEvent.submit(view.container.querySelector("form")!),
     );
@@ -5219,9 +5311,11 @@ it.each([
         ),
       );
       expect(
-        screen.getByRole<HTMLTextAreaElement>("textbox", {
-          name: i18n.t("describeTask"),
-        }).value,
+        readPrompt(
+          screen.getByRole<HTMLElement>("textbox", {
+            name: i18n.t("describeTask"),
+          }),
+        ),
       ).toBe("");
       view.rerender(
         createElement(
@@ -5230,15 +5324,14 @@ it.each([
           createElement(Composer, props),
         ),
       );
-      input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      input = screen.getByRole<HTMLElement>("textbox", {
         name: i18n.t("describeTask"),
       });
-      expect(input.value).toBe("second Y");
+      expect(readPrompt(input)).toBe("second Y");
     }
     if (revision !== "unchanged") {
-      fireEvent.change(input, { target: { value: "third revision" } });
-      if (revision === "retyped")
-        fireEvent.change(input, { target: { value: "second Y" } });
+      enterPrompt(input, "third revision");
+      if (revision === "retyped") enterPrompt(input, "second Y");
     }
     view.rerender(
       createElement(
@@ -5256,7 +5349,7 @@ it.each([
         }),
       ),
     );
-    expect(input.value).toBe(
+    expect(readPrompt(input)).toBe(
       revision === "unchanged"
         ? ""
         : revision === "retyped"
@@ -5346,11 +5439,11 @@ it.each(["keep this draft", "  keep this draft  ", "\nkeep this draft\n"])(
       },
     };
     const { rerender } = renderWithI18n(createElement(Composer, baseProps));
-    const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+    const input = screen.getByRole<HTMLElement>("textbox", {
       name: i18n.t("describeTask"),
     });
-    expect(input.value).toBe("keep this draft");
-    fireEvent.change(input, { target: { value: draft } });
+    expect(readPrompt(input)).toBe("keep this draft");
+    enterPrompt(input, draft);
 
     rerender(
       createElement(
@@ -5369,7 +5462,7 @@ it.each(["keep this draft", "  keep this draft  ", "\nkeep this draft\n"])(
       ),
     );
 
-    expect(input.value).toBe(draft === "keep this draft" ? "" : draft);
+    expect(readPrompt(input)).toBe(draft === "keep this draft" ? "" : draft);
     expect(acknowledge).toHaveBeenCalledWith("unknown-command");
   },
 );
@@ -5402,11 +5495,11 @@ it("keeps an emptied recovery draft empty across verification and submission pha
     actions: { ...store.getState().actions, sendPromptAsNew: sendAsNew },
   };
   const { rerender } = renderWithI18n(createElement(Composer, baseProps));
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+  const input = screen.getByRole<HTMLElement>("textbox", {
     name: i18n.t("describeTask"),
   });
-  expect(input.value).toBe("original");
-  fireEvent.change(input, { target: { value: "" } });
+  expect(readPrompt(input)).toBe("original");
+  enterPrompt(input, "");
 
   for (const phase of [
     "checking",
@@ -5429,7 +5522,7 @@ it("keeps an emptied recovery draft empty across verification and submission pha
         }),
       ),
     );
-    expect(input.value).toBe("");
+    expect(readPrompt(input)).toBe("");
     const button = screen.getByRole<HTMLButtonElement>("button", {
       name: phase === "submitting" ? "Sending…" : "Send as new message",
     });
@@ -5453,7 +5546,7 @@ it("keeps an emptied recovery draft empty across verification and submission pha
       }),
     ),
   );
-  expect(input.value).toBe("next draft");
+  expect(readPrompt(input)).toBe("next draft");
 });
 
 it("preserves an edited recovered draft when late evidence arrives", () => {
@@ -5487,10 +5580,10 @@ it("preserves an edited recovered draft when late evidence arrives", () => {
     },
   };
   const { rerender } = renderWithI18n(createElement(Composer, baseProps));
-  const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
+  const input = screen.getByRole<HTMLElement>("textbox", {
     name: i18n.t("describeTask"),
   });
-  fireEvent.change(input, { target: { value: "edited" } });
+  enterPrompt(input, "edited");
 
   rerender(
     createElement(
@@ -5509,7 +5602,7 @@ it("preserves an edited recovered draft when late evidence arrives", () => {
     ),
   );
 
-  expect(input.value).toBe("edited");
+  expect(readPrompt(input)).toBe("edited");
   expect(acknowledge).toHaveBeenCalledWith("unknown-command");
 });
 
@@ -5545,17 +5638,17 @@ it("keeps a retyped draft when an earlier send settles", async () => {
   renderWithI18n(createElement(Composer, props));
   const input = screen.getByRole<HTMLTextAreaElement>("textbox");
 
-  fireEvent.change(input, { target: { value: "first" } });
+  enterPrompt(input, "first");
   fireEvent.click(screen.getByRole("button", { name: i18n.t("send") }));
-  fireEvent.change(input, { target: { value: "second" } });
-  fireEvent.change(input, { target: { value: "first" } });
+  enterPrompt(input, "second");
+  enterPrompt(input, "first");
 
   await act(async () => {
     result.resolve(true);
     await result.promise;
   });
 
-  expect(input.value).toBe("first");
+  expect(readPrompt(input)).toBe("first");
 });
 
 it("keeps a draft after a failed send", async () => {
@@ -5583,14 +5676,14 @@ it("keeps a draft after a failed send", async () => {
   );
   const input = screen.getByRole<HTMLTextAreaElement>("textbox");
 
-  fireEvent.change(input, { target: { value: "keep me" } });
+  enterPrompt(input, "keep me");
   fireEvent.click(screen.getByRole("button", { name: i18n.t("send") }));
   await act(async () => {
     result.resolve(false);
     await result.promise;
   });
 
-  expect(input.value).toBe("keep me");
+  expect(readPrompt(input)).toBe("keep me");
 });
 
 it("clears an old session draft without letting its late send clear the new one", async () => {
@@ -5616,7 +5709,7 @@ it("clears an old session draft without letting its late send clear the new one"
   };
   const view = renderWithI18n(createElement(Composer, props));
   const input = screen.getByRole<HTMLTextAreaElement>("textbox");
-  fireEvent.change(input, { target: { value: "old session" } });
+  enterPrompt(input, "old session");
   fireEvent.click(screen.getByRole("button", { name: i18n.t("send") }));
 
   const nextSnapshot = {
@@ -5640,15 +5733,15 @@ it("clears an old session draft without letting its late send clear the new one"
       }),
     ),
   );
-  expect(input.value).toBe("");
+  expect(readPrompt(input)).toBe("");
 
-  fireEvent.change(input, { target: { value: "new session" } });
+  enterPrompt(input, "new session");
   await act(async () => {
     result.resolve(true);
     await result.promise;
   });
 
-  expect(input.value).toBe("new session");
+  expect(readPrompt(input)).toBe("new session");
 });
 
 it("clears an active Session draft when switching to another workspace", () => {
@@ -5675,7 +5768,7 @@ it("clears an active Session draft when switching to another workspace", () => {
   };
   const view = renderWithI18n(createElement(Composer, props));
   const input = screen.getByRole<HTMLTextAreaElement>("textbox");
-  fireEvent.change(input, { target: { value: "Session A draft" } });
+  enterPrompt(input, "Session A draft");
 
   view.rerender(
     createElement(
@@ -5690,7 +5783,7 @@ it("clears an active Session draft when switching to another workspace", () => {
     ),
   );
 
-  expect(input.value).toBe("");
+  expect(readPrompt(input)).toBe("");
 });
 
 it("transfers an unsent draft through manual new-session creation", () => {
@@ -5713,7 +5806,7 @@ it("transfers an unsent draft through manual new-session creation", () => {
   };
   const view = renderWithI18n(createElement(Composer, props));
   const input = screen.getByRole<HTMLTextAreaElement>("textbox");
-  fireEvent.change(input, { target: { value: "keep this draft" } });
+  enterPrompt(input, "keep this draft");
 
   view.rerender(
     createElement(
@@ -5727,7 +5820,7 @@ it("transfers an unsent draft through manual new-session creation", () => {
       }),
     ),
   );
-  expect(input.value).toBe("keep this draft");
+  expect(readPrompt(input)).toBe("keep this draft");
 
   const createdSnapshot = {
     ...snapshot,
@@ -5757,7 +5850,7 @@ it("transfers an unsent draft through manual new-session creation", () => {
       }),
     ),
   );
-  expect(input.value).toBe("keep this draft");
+  expect(readPrompt(input)).toBe("keep this draft");
 });
 
 it("ignores a rapid second Enter while admission is pending", async () => {
@@ -5784,7 +5877,7 @@ it("ignores a rapid second Enter while admission is pending", async () => {
     }),
   );
   const input = screen.getByRole<HTMLTextAreaElement>("textbox");
-  fireEvent.change(input, { target: { value: "once" } });
+  enterPrompt(input, "once");
   fireEvent.keyDown(input, {
     key: "Enter",
     nativeEvent: { isComposing: false },
@@ -5799,7 +5892,7 @@ it("ignores a rapid second Enter while admission is pending", async () => {
     result.resolve(true);
     await result.promise;
   });
-  expect(input.value).toBe("");
+  expect(readPrompt(input)).toBe("");
 });
 
 it("transfers a new-session draft until its first send is accepted", async () => {
@@ -5828,7 +5921,7 @@ it("transfers a new-session draft until its first send is accepted", async () =>
   };
   const view = renderWithI18n(createElement(Composer, props));
   const input = screen.getByRole<HTMLTextAreaElement>("textbox");
-  fireEvent.change(input, { target: { value: "first prompt" } });
+  enterPrompt(input, "first prompt");
   fireEvent.click(screen.getByRole("button", { name: i18n.t("send") }));
 
   const createdSnapshot = {
@@ -5856,13 +5949,13 @@ it("transfers a new-session draft until its first send is accepted", async () =>
       }),
     ),
   );
-  expect(input.value).toBe("first prompt");
+  expect(readPrompt(input)).toBe("first prompt");
 
   await act(async () => {
     result.resolve(true);
     await result.promise;
   });
-  expect(input.value).toBe("");
+  expect(readPrompt(input)).toBe("");
 });
 
 it("keeps a retyped recovery draft when sending as new settles", async () => {
@@ -5897,17 +5990,17 @@ it("keeps a retyped recovery draft when sending as new settles", async () => {
   renderWithI18n(createElement(Composer, props));
   const input = screen.getByRole<HTMLTextAreaElement>("textbox");
 
-  fireEvent.change(input, { target: { value: "first" } });
+  enterPrompt(input, "first");
   fireEvent.click(screen.getByRole("button", { name: "Send as new message" }));
-  fireEvent.change(input, { target: { value: "second" } });
-  fireEvent.change(input, { target: { value: "first" } });
+  enterPrompt(input, "second");
+  enterPrompt(input, "first");
 
   await act(async () => {
     result.resolve(true);
     await result.promise;
   });
 
-  expect(input.value).toBe("first");
+  expect(readPrompt(input)).toBe("first");
 });
 
 it("keeps the draft when a creation path arrives before failed canonical confirmation", async () => {
@@ -5922,7 +6015,7 @@ it("keeps the draft when a creation path arrives before failed canonical confirm
   };
   const view = renderWithI18n(createElement(Composer, props));
   const input = screen.getByRole<HTMLTextAreaElement>("textbox");
-  fireEvent.change(input, { target: { value: "keep creation draft" } });
+  enterPrompt(input, "keep creation draft");
   fireEvent.click(screen.getByRole("button", { name: i18n.t("send") }));
   view.rerender(
     createElement(
@@ -5934,10 +6027,10 @@ it("keeps the draft when a creation path arrives before failed canonical confirm
       }),
     ),
   );
-  expect(input.value).toBe("keep creation draft");
+  expect(readPrompt(input)).toBe("keep creation draft");
   await act(async () => {
     result.resolve(false);
     await result.promise;
   });
-  expect(input.value).toBe("keep creation draft");
+  expect(readPrompt(input)).toBe("keep creation draft");
 });
