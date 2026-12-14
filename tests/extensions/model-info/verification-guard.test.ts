@@ -526,4 +526,26 @@ test("wave R: stale-scope reminder stays silent when the same kind, a wildcard c
     /`pytest` passed earlier.*app\/models\.py/,
     "a collection-only run must not clear the test scope",
   );
+
+  const pathArgsNotMisclassified = runStaleScopeScript([
+    { bash: "pytest tests/lint/", exitCode: 0, output: "2 passed in 0.05s" },
+    { edit: "app/models.py" },
+    { bash: "mypy app", exitCode: 0 },
+  ]);
+  assert.match(
+    pathArgsNotMisclassified.checkBeforeSettle() ?? "",
+    /`pytest tests\/lint\/` passed earlier.*app\/models\.py/,
+    "a test path containing 'lint' must stay classified as test, not lint",
+  );
+
+  const verifyPathNotWildcard = runStaleScopeScript([
+    { bash: "mypy app", exitCode: 0 },
+    { edit: "app/models.py" },
+    { bash: "pytest tests/verify/", exitCode: 0, output: "2 passed in 0.05s" },
+  ]);
+  assert.match(
+    verifyPathNotWildcard.checkBeforeSettle() ?? "",
+    /`mypy app` passed earlier.*app\/models\.py/,
+    "a test path containing 'verify' must not act as a wildcard check clearing typecheck",
+  );
 });

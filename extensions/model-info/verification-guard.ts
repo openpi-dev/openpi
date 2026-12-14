@@ -247,13 +247,18 @@ type ScopeKind = "test" | "typecheck" | "lint";
  * a wildcard: they clear every scope but are never themselves reported stale,
  * because what they run differs per repository.
  */
+const HEAD_VERIFY_RE =
+  /^(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?verify(?::\S+)?(?=\s|$))/u;
+const HEAD_LINT_RE =
+  /^(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?lint(?::\S+)?(?=\s|$)|cargo\s+clippy(?=\s|$)|pylint(?=\s|$))/u;
+
 function scopeKindsOf(command: string) {
   const kinds = new Set<ScopeKind>();
   let wildcard = false;
   for (const segment of matchVerificationSegments(command)?.segments ?? []) {
     const kind = classifyVerificationKind(segment);
-    if (kind === "check" || /\bverify\b/u.test(segment)) wildcard = true;
-    else if (kind === "test" && /\b(?:lint|clippy)\b/u.test(segment)) {
+    if (kind === "check" || HEAD_VERIFY_RE.test(segment)) wildcard = true;
+    else if (kind === "test" && HEAD_LINT_RE.test(segment)) {
       // `bun lint` / `cargo clippy` fall through to the `test` default kind.
       kinds.add("lint");
     } else kinds.add(kind);
@@ -382,6 +387,7 @@ export function createStaleVerificationTracker() {
     }
     for (const kind of kinds) {
       const prev = scopes.get(kind);
+      if (prev && coveredSeq < prev.attemptedSeq) continue;
       scopes.set(kind, {
         label: summarizeCommand(command),
         lastOutcome: outcome,

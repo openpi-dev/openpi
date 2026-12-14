@@ -579,7 +579,7 @@ test("failed working-tree apply preserves concurrent external edits instead of r
       "a.txt",
       "new.txt",
     ]);
-    assert.match(result.reason, /rollback incomplete: preserved/);
+    assert.match(result.reason, /rolled back patch writes; preserved/);
     assert.match(result.reason, /a\.txt/);
     assert.match(result.reason, /new\.txt/);
     // External work survives the failed apply's rollback byte-for-byte.

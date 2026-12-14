@@ -1157,6 +1157,8 @@ export type ApplyHandoffResult =
       readonly touchedPaths?: readonly string[];
       /** Paths a failed apply's rollback left untouched because an external writer changed them. */
       readonly preservedPaths?: readonly string[];
+      /** Paths a failed apply's rollback could not inspect or restore. */
+      readonly failedPaths?: readonly string[];
     };
 
 /**
@@ -1747,9 +1749,9 @@ async function hashRollbackDiskState(
 ) {
   if (state.kind === "file") {
     const res = await runGitWithEnv(
-      ["hash-object", "--stdin-paths"],
+      ["hash-object", "--stdin", `--path=${rel}`],
       targetRoot,
-      { input: `${rel}\n` },
+      { input: state.data },
     );
     return res.code === 0 ? firstLine(res.stdout) : undefined;
   }
@@ -1779,9 +1781,13 @@ async function rollbackOwnedPaths(options: {
   const failed: string[] = [];
   const changed: [string, RollbackDiskState, RollbackDiskState][] = [];
   for (const [rel, pre] of options.preimages) {
-    const current = readRollbackDiskState(
-      path.resolve(options.targetRoot, rel),
-    );
+    let current: RollbackDiskState;
+    try {
+      current = readRollbackDiskState(path.resolve(options.targetRoot, rel));
+    } catch {
+      failed.push(rel);
+      continue;
+    }
     if (!sameRollbackDiskState(current, pre)) changed.push([rel, pre, current]);
   }
   if (changed.length === 0) return { preserved, failed };
@@ -1808,7 +1814,14 @@ async function rollbackOwnedPaths(options: {
       }
     }
     // Re-read right before mutating so a write that landed during hashing is not destroyed.
-    if (!owned || !sameRollbackDiskState(readRollbackDiskState(abs), current)) {
+    let rechecked: RollbackDiskState;
+    try {
+      rechecked = readRollbackDiskState(abs);
+    } catch {
+      failed.push(rel);
+      continue;
+    }
+    if (!owned || !sameRollbackDiskState(rechecked, current)) {
       preserved.push(rel);
       continue;
     }
@@ -2172,11 +2185,20 @@ export async function applyWorkspaceHandoff(options: {
           preApplyIndexPath: tmpPreApplyIdx,
           patchPath: tmpPatchPath,
         });
+        const rollbackParts: string[] = [];
+        if (rollback.failed.length > 0) {
+          rollbackParts.push(`could not restore ${rollback.failed.join(", ")}`);
+        }
+        if (rollback.preserved.length > 0) {
+          rollbackParts.push(
+            `preserved concurrently modified path(s) ${rollback.preserved.join(", ")} — on-disk content matches neither the preimage nor this patch's result, so it was left untouched`,
+          );
+        }
         const rollbackStatus =
-          rollback.preserved.length > 0
-            ? `rollback incomplete: preserved concurrently modified path(s) ${rollback.preserved.join(", ")} — on-disk content matches neither the preimage nor this patch's result, so it was left untouched; inspect with git status`
-            : rollback.failed.length > 0
-              ? `rollback incomplete: could not restore ${rollback.failed.join(", ")} — check git status`
+          rollback.failed.length > 0
+            ? `rollback incomplete: ${rollbackParts.join("; ")} — check git status`
+            : rollback.preserved.length > 0
+              ? `rolled back patch writes; ${rollbackParts.join("; ")} — inspect with git status`
               : "changes rolled back";
         return {
           ok: false,
@@ -2185,6 +2207,9 @@ export async function applyWorkspaceHandoff(options: {
           touchedPaths: filtered.touchedPaths,
           ...(rollback.preserved.length > 0
             ? { preservedPaths: rollback.preserved }
+            : {}),
+          ...(rollback.failed.length > 0
+            ? { failedPaths: rollback.failed }
             : {}),
         };
       }
