@@ -26,7 +26,9 @@
 
 import { spawn as spawnChildProcess } from "node:child_process";
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
@@ -103,23 +105,54 @@ import {
   registerWebCapability,
   registerWebCapabilityActions,
 } from "../shared/web-observer-registry.ts";
-import {
-  applyWorkspaceHandoff,
-  formatWorkspaceHandoffHeader,
-  prepareCounterfactualTrial,
-} from "../shared/workspace-handoff.ts";
-import {
-  captureWorkspaceSnapshotTree,
-  checkoutDetachedTrialWorktree,
-  cleanupEphemeralTrialWorktree,
-  cleanupSessionSnapshotRefs,
-  createSnapshotWorktree,
-  createWorktree,
-  formatWorktreeCleanupWarning,
-  reclaimWorktree,
-  runGitWithEnv,
-  type Worktree,
-} from "../shared/worktree.ts";
+import type { Worktree } from "../shared/worktree.ts";
+
+const SUBAGENTS_MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const subagentsModuleRequire =
+  typeof require === "function" && typeof __filename === "string"
+    ? require
+    : createRequire(import.meta.url);
+const requireSubagentsLocal = (relPath: string) =>
+  subagentsModuleRequire(path.resolve(SUBAGENTS_MODULE_DIR, relPath));
+
+let cachedWorkspaceHandoff:
+  | typeof import("../shared/workspace-handoff.ts")
+  | undefined;
+const getWorkspaceHandoff = () =>
+  (cachedWorkspaceHandoff ??= requireSubagentsLocal(
+    "../shared/workspace-handoff.ts",
+  ) as typeof import("../shared/workspace-handoff.ts"));
+const applyWorkspaceHandoff: typeof import("../shared/workspace-handoff.ts")["applyWorkspaceHandoff"] =
+  (...args) => getWorkspaceHandoff().applyWorkspaceHandoff(...args);
+const formatWorkspaceHandoffHeader: typeof import("../shared/workspace-handoff.ts")["formatWorkspaceHandoffHeader"] =
+  (...args) => getWorkspaceHandoff().formatWorkspaceHandoffHeader(...args);
+const prepareCounterfactualTrial: typeof import("../shared/workspace-handoff.ts")["prepareCounterfactualTrial"] =
+  (...args) => getWorkspaceHandoff().prepareCounterfactualTrial(...args);
+
+let cachedWorktree: typeof import("../shared/worktree.ts") | undefined;
+const getWorktree = () =>
+  (cachedWorktree ??= requireSubagentsLocal(
+    "../shared/worktree.ts",
+  ) as typeof import("../shared/worktree.ts"));
+const captureWorkspaceSnapshotTree: typeof import("../shared/worktree.ts")["captureWorkspaceSnapshotTree"] =
+  (...args) => getWorktree().captureWorkspaceSnapshotTree(...args);
+const checkoutDetachedTrialWorktree: typeof import("../shared/worktree.ts")["checkoutDetachedTrialWorktree"] =
+  (...args) => getWorktree().checkoutDetachedTrialWorktree(...args);
+const cleanupEphemeralTrialWorktree: typeof import("../shared/worktree.ts")["cleanupEphemeralTrialWorktree"] =
+  (...args) => getWorktree().cleanupEphemeralTrialWorktree(...args);
+const cleanupSessionSnapshotRefs: typeof import("../shared/worktree.ts")["cleanupSessionSnapshotRefs"] =
+  (...args) => getWorktree().cleanupSessionSnapshotRefs(...args);
+const createSnapshotWorktree: typeof import("../shared/worktree.ts")["createSnapshotWorktree"] =
+  (...args) => getWorktree().createSnapshotWorktree(...args);
+const createWorktree: typeof import("../shared/worktree.ts")["createWorktree"] =
+  (...args) => getWorktree().createWorktree(...args);
+const formatWorktreeCleanupWarning: typeof import("../shared/worktree.ts")["formatWorktreeCleanupWarning"] =
+  (...args) => getWorktree().formatWorktreeCleanupWarning(...args);
+const reclaimWorktree: typeof import("../shared/worktree.ts")["reclaimWorktree"] =
+  (...args) => getWorktree().reclaimWorktree(...args);
+const runGitWithEnv: typeof import("../shared/worktree.ts")["runGitWithEnv"] = (
+  ...args
+) => getWorktree().runGitWithEnv(...args);
 import {
   normalizeSubagentTitle,
   SubagentStripWidget,

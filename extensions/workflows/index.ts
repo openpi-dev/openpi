@@ -31,6 +31,7 @@
 
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -55,11 +56,6 @@ import {
   type ChildExecutionAdmission,
   sessionChildExecutionAdmission,
 } from "../shared/child-execution-admission.ts";
-import {
-  inheritedChildToolAllowlist,
-  resolveStandaloneChildProjectTrust,
-  waitBounded,
-} from "../shared/child-session.ts";
 import { completionOwnerFor } from "../shared/completion-inbox.ts";
 import { contextPercent } from "../shared/context-utilization.ts";
 import {
@@ -81,12 +77,7 @@ import {
   registerWebCapability,
   type WebCapabilityScope,
 } from "../shared/web-observer-registry.ts";
-import {
-  createWorktree,
-  reclaimWorktree,
-  type Worktree,
-  type WorktreeCleanup,
-} from "../shared/worktree.ts";
+import type { Worktree, WorktreeCleanup } from "../shared/worktree.ts";
 import {
   loadAgentTypes,
   resolveAgentModel,
@@ -101,15 +92,6 @@ import {
 } from "./acceptance.ts";
 import { workflowAgentCompletion } from "./agent-completion.ts";
 import {
-  createWorkflowPersistence,
-  loadJournal,
-  persistWorkflowAgentResult,
-  persistWorkflowAgentTiming,
-  persistWorkflowDeliveryState,
-  persistWorkflowJson,
-  persistWorkflowTerminalState,
-} from "./artifacts.ts";
-import {
   buildExpandedWorkflowCompletion,
   buildWorkflowCompletionDisplay,
   isWorkflowCompletionDisplay,
@@ -122,13 +104,72 @@ import {
   resolveWorkflowLaunchMode,
   waitForWorkflowCompletion,
 } from "./coordinator.ts";
-import {
-  listPersistedRunIds,
-  readPersistedWorkflowDetails,
-  recoverStaleWorkflowDetails,
-  sessionWorkflowRunIds,
-  showWorkflowDashboard,
-} from "./dashboard.ts";
+
+const WORKFLOWS_MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const workflowsModuleRequire =
+  typeof require === "function" && typeof __filename === "string"
+    ? require
+    : createRequire(import.meta.url);
+const requireWorkflowsLocal = (relPath: string) =>
+  workflowsModuleRequire(path.resolve(WORKFLOWS_MODULE_DIR, relPath));
+
+let cachedChildSession: typeof import("../shared/child-session.ts") | undefined;
+const getChildSession = () =>
+  (cachedChildSession ??= requireWorkflowsLocal(
+    "../shared/child-session.ts",
+  ) as typeof import("../shared/child-session.ts"));
+const inheritedChildToolAllowlist: typeof import("../shared/child-session.ts")["inheritedChildToolAllowlist"] =
+  (...args) => getChildSession().inheritedChildToolAllowlist(...args);
+const resolveStandaloneChildProjectTrust: typeof import("../shared/child-session.ts")["resolveStandaloneChildProjectTrust"] =
+  (...args) => getChildSession().resolveStandaloneChildProjectTrust(...args);
+const waitBounded: typeof import("../shared/child-session.ts")["waitBounded"] =
+  (...args) => getChildSession().waitBounded(...args);
+
+let cachedWfWorktree: typeof import("../shared/worktree.ts") | undefined;
+const getWfWorktree = () =>
+  (cachedWfWorktree ??= requireWorkflowsLocal(
+    "../shared/worktree.ts",
+  ) as typeof import("../shared/worktree.ts"));
+const createWorktree: typeof import("../shared/worktree.ts")["createWorktree"] =
+  (...args) => getWfWorktree().createWorktree(...args);
+const reclaimWorktree: typeof import("../shared/worktree.ts")["reclaimWorktree"] =
+  (...args) => getWfWorktree().reclaimWorktree(...args);
+
+let cachedArtifacts: typeof import("./artifacts.ts") | undefined;
+const getArtifacts = () =>
+  (cachedArtifacts ??= requireWorkflowsLocal(
+    "./artifacts.ts",
+  ) as typeof import("./artifacts.ts"));
+const createWorkflowPersistence: typeof import("./artifacts.ts")["createWorkflowPersistence"] =
+  (...args) => getArtifacts().createWorkflowPersistence(...args);
+const loadJournal: typeof import("./artifacts.ts")["loadJournal"] = (...args) =>
+  getArtifacts().loadJournal(...args);
+const persistWorkflowAgentResult: typeof import("./artifacts.ts")["persistWorkflowAgentResult"] =
+  (...args) => getArtifacts().persistWorkflowAgentResult(...args);
+const persistWorkflowAgentTiming: typeof import("./artifacts.ts")["persistWorkflowAgentTiming"] =
+  (...args) => getArtifacts().persistWorkflowAgentTiming(...args);
+const persistWorkflowDeliveryState: typeof import("./artifacts.ts")["persistWorkflowDeliveryState"] =
+  (...args) => getArtifacts().persistWorkflowDeliveryState(...args);
+const persistWorkflowJson: typeof import("./artifacts.ts")["persistWorkflowJson"] =
+  (...args) => getArtifacts().persistWorkflowJson(...args);
+const persistWorkflowTerminalState: typeof import("./artifacts.ts")["persistWorkflowTerminalState"] =
+  (...args) => getArtifacts().persistWorkflowTerminalState(...args);
+
+let cachedDashboard: typeof import("./dashboard.ts") | undefined;
+const getDashboard = () =>
+  (cachedDashboard ??= requireWorkflowsLocal(
+    "./dashboard.ts",
+  ) as typeof import("./dashboard.ts"));
+const listPersistedRunIds: typeof import("./dashboard.ts")["listPersistedRunIds"] =
+  (...args) => getDashboard().listPersistedRunIds(...args);
+const readPersistedWorkflowDetails: typeof import("./dashboard.ts")["readPersistedWorkflowDetails"] =
+  (...args) => getDashboard().readPersistedWorkflowDetails(...args);
+const recoverStaleWorkflowDetails: typeof import("./dashboard.ts")["recoverStaleWorkflowDetails"] =
+  (...args) => getDashboard().recoverStaleWorkflowDetails(...args);
+const sessionWorkflowRunIds: typeof import("./dashboard.ts")["sessionWorkflowRunIds"] =
+  (...args) => getDashboard().sessionWorkflowRunIds(...args);
+const showWorkflowDashboard: typeof import("./dashboard.ts")["showWorkflowDashboard"] =
+  (...args) => getDashboard().showWorkflowDashboard(...args);
 import { createWorkflowHandoffRegistry } from "./handoff.ts";
 import {
   classifyInterruptedInvocation,

@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { findScientificMetric } from "../../model-info/output-projection.ts";
+import { createRequire } from "node:module";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   analyzeVerificationExecution,
   classifyVerificationKind,
@@ -7,6 +9,19 @@ import {
   type VerificationOutcome,
 } from "../../model-info/verification-evidence.ts";
 import { classifyVerificationCommand } from "../../model-info/verification-guard.ts";
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const moduleRequire =
+  typeof require === "function" && typeof __filename === "string"
+    ? require
+    : createRequire(import.meta.url);
+let cachedOutputProjection:
+  | typeof import("../../model-info/output-projection.ts")
+  | undefined;
+const getOutputProjection = () =>
+  (cachedOutputProjection ??= moduleRequire(
+    path.resolve(MODULE_DIR, "../../model-info/output-projection.ts"),
+  ) as typeof import("../../model-info/output-projection.ts"));
 
 export const TRIAL_EVIDENCE_ENTRY_TYPE = "openpi-trial-evidence";
 export const MAX_TRIAL_RECORDS = 128;
@@ -218,7 +233,7 @@ export function extractTrialMetricLines(
   const lines = output.replace(ANSI_ESCAPE_RE, "").split(/\r?\n/u);
   for (let i = lines.length - 1; i >= 0 && picked.length < limit; i--) {
     const raw = lines[i]!.trim();
-    const metric = findScientificMetric(raw);
+    const metric = getOutputProjection().findScientificMetric(raw);
     if (!metric) continue;
     const start =
       metric.index + metric[0].length > MAX_TRIAL_METRIC_LINE_CHARS
