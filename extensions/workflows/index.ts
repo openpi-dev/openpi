@@ -109,8 +109,7 @@ import {
   readPersistedWorkflowDetails,
   recoverStaleWorkflowDetails,
   sessionWorkflowRunIds,
-  showWorkflowDashboard,
-} from "./dashboard.ts";
+} from "./persisted-runs.ts";
 import {
   inheritedChildToolAllowlist,
   resolveStandaloneChildProjectTrust,
@@ -1010,11 +1009,20 @@ export default function workflows(
    * it, not the whole session's run history.
    */
   let turnStartedAt = 0;
-  let agentTypes = loadAgentTypes({
-    agentDir: getAgentDir(),
-    cwd: process.cwd(),
-    projectTrusted: false,
-  }).agentTypes;
+  let agentTypes: ReturnType<typeof loadAgentTypes>["agentTypes"] | undefined;
+  let agentTypesKey: string | undefined;
+  const resolveWorkflowAgentTypes = (cwd: string, projectTrusted: boolean) => {
+    const agentDir = getAgentDir();
+    const key = `${agentDir}\0${cwd}\0${projectTrusted ? "1" : "0"}`;
+    if (agentTypes && agentTypesKey === key) return agentTypes;
+    agentTypes = loadAgentTypes({
+      agentDir,
+      cwd,
+      projectTrusted,
+    }).agentTypes;
+    agentTypesKey = key;
+    return agentTypes;
+  };
 
   const newestEntry = (
     entries: Iterable<readonly [string, WorkflowDetails]>,
@@ -1123,6 +1131,7 @@ export default function workflows(
     dashboardOpen = true;
     stripState.focused = false;
     try {
+      const { showWorkflowDashboard } = await import("./dashboard.ts");
       await showWorkflowDashboard(
         ctx,
         dashboardDetails,
@@ -1214,11 +1223,8 @@ export default function workflows(
     });
     syncWorkflowToolFamily();
     if (ctx.hasUI) lastContext = ctx;
-    agentTypes = loadAgentTypes({
-      agentDir: getAgentDir(),
-      cwd: ctx.cwd,
-      projectTrusted: ctx.isProjectTrusted(),
-    }).agentTypes;
+    agentTypes = undefined;
+    agentTypesKey = undefined;
     turnStartedAt = 0;
     completedRuns = 0;
     failedRuns = 0;
@@ -1503,7 +1509,7 @@ export default function workflows(
       // launch turn and are aborted only by workflow_stop/session shutdown.
       const workflowConfig = loadSetupConfig().workflows;
       const projectTrusted = ctx.isProjectTrusted();
-      const runAgentTypes = agentTypes;
+      const runAgentTypes = resolveWorkflowAgentTypes(ctx.cwd, projectTrusted);
       const controller = new RunController(
         undefined,
         workflowConfig.concurrency,

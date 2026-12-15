@@ -568,11 +568,42 @@ function blockedPackageSources(
   return blocked;
 }
 
-function createEphemeralChildSettings(
+const CHILD_SETTINGS_CACHE_MAX = 16;
+const childSettingsContentsCache = new Map<
+  string,
+  { readonly global: string; readonly project: string }
+>();
+
+function fileStatSignature(filePath: string): string {
+  try {
+    const st = statSync(filePath);
+    return `${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  } catch {
+    return "missing";
+  }
+}
+
+function createSettingsManagerFromContents(
+  cached: { readonly global: string; readonly project: string },
+  projectTrusted: boolean,
+) {
+  const contents = {
+    global: cached.global,
+    project: cached.project,
+  };
+  const storage: Parameters<typeof SettingsManager.fromStorage>[0] = {
+    withLock(scope, update) {
+      const next = update(contents[scope]);
+      if (next !== undefined) contents[scope] = next;
+    },
+  };
+  return SettingsManager.fromStorage(storage, { projectTrusted });
+}
+
+function createEphemeralChildSettingsContents(
   sourceSettings: SettingsManager,
   blockedSources: { user: Set<string>; project: Set<string> },
   openPiSources: { user: Set<string>; project: Set<string> },
-  projectTrusted: boolean,
 ) {
   const globalSettings = sourceSettings.getGlobalSettings();
   const projectSettings = sourceSettings.getProjectSettings();
@@ -591,17 +622,10 @@ function createEphemeralChildSettings(
           : source,
       ),
   });
-  const contents = {
+  return {
     global: JSON.stringify(settingsForScope(globalSettings, "user")),
     project: JSON.stringify(settingsForScope(projectSettings, "project")),
   };
-  const storage: Parameters<typeof SettingsManager.fromStorage>[0] = {
-    withLock(scope, update) {
-      const next = update(contents[scope]);
-      if (next !== undefined) contents[scope] = next;
-    },
-  };
-  return SettingsManager.fromStorage(storage, { projectTrusted });
 }
 
 async function createChildSettingsManager(options: {
@@ -609,6 +633,22 @@ async function createChildSettingsManager(options: {
   agentDir: string;
   projectTrusted: boolean;
 }) {
+  const canonicalCwd = path.resolve(options.cwd);
+  const canonicalAgentDir = path.resolve(options.agentDir);
+  const globalSettingsPath = path.join(canonicalAgentDir, "settings.json");
+  const projectSettingsPath = path.join(canonicalCwd, ".pi", "settings.json");
+  const cacheKey = [
+    canonicalCwd,
+    canonicalAgentDir,
+    options.projectTrusted ? "1" : "0",
+    fileStatSignature(globalSettingsPath),
+    fileStatSignature(projectSettingsPath),
+  ].join("\0");
+  const cached = childSettingsContentsCache.get(cacheKey);
+  if (cached) {
+    return createSettingsManagerFromContents(cached, options.projectTrusted);
+  }
+
   const sourceSettings = SettingsManager.create(options.cwd, options.agentDir, {
     projectTrusted: options.projectTrusted,
   });
@@ -627,12 +667,17 @@ async function createChildSettingsManager(options: {
     agentDir: options.agentDir,
   });
 
-  return createEphemeralChildSettings(
+  const computed = createEphemeralChildSettingsContents(
     sourceSettings,
     blockedSources,
     openPiSources,
-    options.projectTrusted,
   );
+  if (childSettingsContentsCache.size >= CHILD_SETTINGS_CACHE_MAX) {
+    const oldest = childSettingsContentsCache.keys().next().value;
+    if (oldest !== undefined) childSettingsContentsCache.delete(oldest);
+  }
+  childSettingsContentsCache.set(cacheKey, computed);
+  return createSettingsManagerFromContents(computed, options.projectTrusted);
 }
 
 /**
