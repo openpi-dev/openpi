@@ -1483,15 +1483,6 @@ export default function modelInfo(pi: ExtensionAPI) {
         ? Math.max(0, externalDeadline.deadlineMonoMs - nowMono)
         : null;
       const deliverySnapshot = staleVerification.getDeliverySnapshot();
-      const singleNonErrorToolKind =
-        event.toolResults.length === 1 && !event.toolResults[0]?.isError
-          ? event.toolResults[0]?.toolName === "read"
-            ? ("read" as const)
-            : event.toolResults[0]?.toolName === "write" ||
-                event.toolResults[0]?.toolName === "edit"
-              ? ("mutation" as const)
-              : null
-          : null;
       const meterLine = resourceMeter.observe({
         contextTokens: adjustedContextTokens,
         contextWindow: state.contextWindow,
@@ -1504,7 +1495,6 @@ export default function modelInfo(pi: ExtensionAPI) {
         deadlineBudgetMs: externalDeadline?.budgetMs ?? null,
         workspaceMutationCount: deliverySnapshot.workspaceMutationCount,
         sawScratchActivity: deliverySnapshot.sawScratchActivity,
-        singleNonErrorToolKind,
       });
 
       const thrashLine = thrashSensor.evaluateAtTurnEnd({
@@ -1810,7 +1800,6 @@ export default function modelInfo(pi: ExtensionAPI) {
     const notice = staleVerification.checkBeforeSettle({
       allowUnexecutedFallback: !isChild,
       allowStaleScopeReminder: !isChild,
-      allowAdequacyChallenge: !isChild,
       remainingMs: remainingMsAtSettle,
       p75TurnMs: pacingAtSettle.p75TurnMs,
     });

@@ -174,12 +174,6 @@ export interface ResourceMeterObservationInput {
   readonly workspaceMutationCount?: number;
   /** True when scratch/tmp writes or executions have been observed in this run. */
   readonly sawScratchActivity?: boolean;
-  /**
-   * When the current turn completed with no errors and issued exactly 1
-   * `read` or `write`/`edit` tool call, identifies that kind for serial
-   * micro-turn detection.
-   */
-  readonly singleNonErrorToolKind?: "read" | "mutation" | null;
 }
 
 export function formatResourceMeterLine(input: {
@@ -194,8 +188,6 @@ export function formatResourceMeterLine(input: {
   readonly estRemainingRounds?: number | null;
   readonly p75TurnMs?: number | null;
   readonly zeroWorkspaceWritesWithScratch?: boolean;
-  readonly zeroWorkspaceWritesSlow?: boolean;
-  readonly serialBatchNote?: string | null;
 }) {
   const parts: string[] = [];
   if (input.estimatedTokens !== null) {
@@ -265,11 +257,6 @@ export function formatResourceMeterLine(input: {
     parts.push(
       "0 non-/tmp workspace writes observed (recent activity used /tmp)",
     );
-  } else if (input.zeroWorkspaceWritesSlow) {
-    parts.push("0 workspace writes observed yet");
-  }
-  if (input.serialBatchNote) {
-    parts.push(input.serialBatchNote);
   }
   return `[resources] ${parts.join(" · ")}`;
 }
@@ -277,9 +264,6 @@ export function formatResourceMeterLine(input: {
 const MAX_TURN_DURATION_SAMPLES = 6;
 const ZERO_DELIVERABLE_ALERT_MIN_TURN_INDEX = 6;
 const ZERO_DELIVERABLE_ALERT_MIN_ELAPSED_MS = 180_000;
-const EARLY_SLOW_TURN_MIN_P75_MS = 25_000;
-const EARLY_SLOW_TURN_MAX_REMAINING_ROUNDS = 8;
-const SERIAL_MICRO_TURN_MIN_PAIR_MS = 30_000;
 const ROUND_RESERVE_MS = 45_000;
 
 export function createResourceMeterTracker() {
@@ -287,14 +271,6 @@ export function createResourceMeterTracker() {
   let crossedTokens = new Set<number>();
   let crossedDeadlineTiers = new Set<number>();
   let emittedZeroDeliverableAlert = false;
-  let emittedEarlySlowPacing = false;
-  let emittedMidBudgetHorizon = false;
-  let emittedSerialBatchNote = false;
-  let lastSingleToolTurn: {
-    readonly kind: "read" | "mutation";
-    readonly turnIndex: number;
-    readonly durationMs: number;
-  } | null = null;
   let recentTurnDurationsMs: number[] = [];
 
   const reset = () => {
@@ -302,26 +278,16 @@ export function createResourceMeterTracker() {
     crossedTokens = new Set();
     crossedDeadlineTiers = new Set();
     emittedZeroDeliverableAlert = false;
-    emittedEarlySlowPacing = false;
-    emittedMidBudgetHorizon = false;
-    emittedSerialBatchNote = false;
-    lastSingleToolTurn = null;
     recentTurnDurationsMs = [];
   };
 
   const resetDeadline = () => {
     crossedDeadlineTiers = new Set();
-    emittedEarlySlowPacing = false;
-    emittedMidBudgetHorizon = false;
   };
 
   /** Reset prompt-scoped pacing samples and latches while preserving session context thresholds. */
   const resetPromptPacing = () => {
     emittedZeroDeliverableAlert = false;
-    emittedEarlySlowPacing = false;
-    emittedMidBudgetHorizon = false;
-    emittedSerialBatchNote = false;
-    lastSingleToolTurn = null;
     recentTurnDurationsMs = [];
   };
 
@@ -402,97 +368,19 @@ export function createResourceMeterTracker() {
       }
     }
 
-    let earlySlowTriggered = false;
-    if (
-      !emittedEarlySlowPacing &&
-      p75TurnMs !== null &&
-      p75TurnMs >= EARLY_SLOW_TURN_MIN_P75_MS &&
-      estRemainingRounds !== null &&
-      estRemainingRounds <= EARLY_SLOW_TURN_MAX_REMAINING_ROUNDS
-    ) {
-      emittedEarlySlowPacing = true;
-      earlySlowTriggered = true;
-      triggered = true;
-    }
-
-    // Mid-budget horizon fact (50% budget elapsed, >=6 turns): gives fast-turn
-    // models (~15s/turn) a single factual pacing anchor before 70% budget is gone.
-    let midBudgetTriggered = false;
-    if (
-      !emittedMidBudgetHorizon &&
-      !emittedEarlySlowPacing &&
-      crossedDeadlineTiers.size === 0 &&
-      !earlySlowTriggered &&
-      !deadlineTriggered &&
-      input.turnIndex >= 6 &&
-      input.deadlineBudgetMs !== null &&
-      input.deadlineBudgetMs !== undefined &&
-      Number.isFinite(input.deadlineBudgetMs) &&
-      input.deadlineBudgetMs >= 180_000 &&
-      input.remainingMs !== null &&
-      input.remainingMs !== undefined &&
-      Number.isFinite(input.remainingMs) &&
-      input.remainingMs <= input.deadlineBudgetMs * 0.5
-    ) {
-      emittedMidBudgetHorizon = true;
-      midBudgetTriggered = true;
-      triggered = true;
-    }
-
     const zeroWorkspaceWritesWithScratch =
       input.workspaceMutationCount === 0 && input.sawScratchActivity === true;
-    const zeroWorkspaceWritesSlow =
-      input.workspaceMutationCount === 0 &&
-      !zeroWorkspaceWritesWithScratch &&
-      p75TurnMs !== null &&
-      p75TurnMs >= EARLY_SLOW_TURN_MIN_P75_MS &&
-      ((estRemainingRounds !== null && estRemainingRounds <= 5) ||
-        (input.elapsedMs !== null &&
-          Number.isFinite(input.elapsedMs) &&
-          input.elapsedMs >= ZERO_DELIVERABLE_ALERT_MIN_ELAPSED_MS));
 
     if (
       !emittedZeroDeliverableAlert &&
-      ((zeroWorkspaceWritesWithScratch &&
-        input.turnIndex >= ZERO_DELIVERABLE_ALERT_MIN_TURN_INDEX &&
-        input.elapsedMs !== null &&
-        Number.isFinite(input.elapsedMs) &&
-        input.elapsedMs >= ZERO_DELIVERABLE_ALERT_MIN_ELAPSED_MS) ||
-        zeroWorkspaceWritesSlow)
+      zeroWorkspaceWritesWithScratch &&
+      input.turnIndex >= ZERO_DELIVERABLE_ALERT_MIN_TURN_INDEX &&
+      input.elapsedMs !== null &&
+      Number.isFinite(input.elapsedMs) &&
+      input.elapsedMs >= ZERO_DELIVERABLE_ALERT_MIN_ELAPSED_MS
     ) {
       emittedZeroDeliverableAlert = true;
       triggered = true;
-    }
-
-    let serialBatchNote: string | null = null;
-    if (
-      !emittedSerialBatchNote &&
-      input.singleNonErrorToolKind &&
-      input.lastTurnMs !== null &&
-      input.lastTurnMs !== undefined &&
-      Number.isFinite(input.lastTurnMs)
-    ) {
-      if (
-        lastSingleToolTurn &&
-        lastSingleToolTurn.kind === input.singleNonErrorToolKind &&
-        lastSingleToolTurn.turnIndex === input.turnIndex - 1 &&
-        lastSingleToolTurn.durationMs + input.lastTurnMs >=
-          SERIAL_MICRO_TURN_MIN_PAIR_MS
-      ) {
-        const pairMs = lastSingleToolTurn.durationMs + input.lastTurnMs;
-        const kindLabel =
-          input.singleNonErrorToolKind === "read" ? "read" : "write/edit";
-        serialBatchNote = `last 2 turns each ran 1 ${kindLabel} call (${formatTurnDuration(pairMs)} total); independent read/edit/write calls in one response run in a single round-trip`;
-        emittedSerialBatchNote = true;
-        triggered = true;
-      }
-      lastSingleToolTurn = {
-        kind: input.singleNonErrorToolKind,
-        turnIndex: input.turnIndex,
-        durationMs: input.lastTurnMs,
-      };
-    } else {
-      lastSingleToolTurn = null;
     }
 
     if (!triggered) return null;
@@ -510,14 +398,7 @@ export function createResourceMeterTracker() {
       p75TurnMs,
       zeroWorkspaceWritesWithScratch:
         zeroWorkspaceWritesWithScratch &&
-        (deadlineTriggered ||
-          earlySlowTriggered ||
-          emittedZeroDeliverableAlert),
-      zeroWorkspaceWritesSlow:
-        input.workspaceMutationCount === 0 &&
-        !zeroWorkspaceWritesWithScratch &&
-        (earlySlowTriggered || midBudgetTriggered || zeroWorkspaceWritesSlow),
-      serialBatchNote,
+        (deadlineTriggered || emittedZeroDeliverableAlert),
     });
   };
 

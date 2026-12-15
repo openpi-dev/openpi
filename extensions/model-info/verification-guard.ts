@@ -25,8 +25,6 @@ const TMP_EXECUTED_DRIVER_RE =
   /(?:^|(?:&&|\|\||[;\n|])\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:(?:python(?:3)?|node|bun|sh|bash|zsh|perl|ruby|env)\s+(?:-\S+\s+)*)?(?:\/(?:private\/)?tmp|\/var\/tmp)\/\S+)/u;
 const TMP_INTERPRETER_ARG_RE =
   /(?:^|(?:&&|\|\||[;\n|])\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:python(?:3)?|node|bun|sh|bash|zsh|perl|ruby)\s+(?:-\S+\s+)*(?:\/(?:private\/)?tmp|\/var\/tmp)\/\S+/u;
-const FILTERED_VERIFICATION_RE =
-  /(?:\s(?:-k|-t|--test-name-pattern|--grep|--exact)(?:\s+|=)\S|\S::[A-Za-z0-9_]+|\bgo\s+test\b[^\n;|&]*\s-run(?:\s+|=)\S)/u;
 
 export function isScratchOnlyShellCommand(
   command: string | undefined,
@@ -37,13 +35,6 @@ export function isScratchOnlyShellCommand(
     TMP_EXECUTED_DRIVER_RE.test(withoutLogRedirects) ||
     TMP_INTERPRETER_ARG_RE.test(withoutLogRedirects)
   );
-}
-
-export function isFilteredVerificationCommand(
-  command: string | undefined,
-): boolean {
-  if (!command) return false;
-  return FILTERED_VERIFICATION_RE.test(command);
 }
 
 /**
@@ -367,55 +358,14 @@ function summarizePaths(paths: readonly string[]) {
   return `${safe.slice(0, 3).join(", ")} (+${safe.length - 3} more)`;
 }
 
-const DATA_ONLY_EXT_RE = /\.(?:csv|tsv|log|jsonl|parquet|sqlite|db)$/iu;
-const TEST_FILE_PATH_RE =
-  /(?:^|[\\/])(?:tests?|__tests__|specs?)[\\/]|(?:\.test\.|\.spec\.|_test\.)|(?:^|[\\/])test_/iu;
-
-function countTextLines(value: unknown): number {
-  if (typeof value !== "string" || value.length === 0) return 0;
-  let lines = 1;
-  for (let i = 0; i < value.length; i++) {
-    if (value.charCodeAt(i) === 10) lines += 1;
-  }
-  return lines;
-}
-
-function estimateMutationLines(
-  toolName: string,
-  record: Record<string, unknown> | undefined,
-): number {
-  if (!record) return 0;
-  if (toolName === "write") return countTextLines(record.content);
-  if (toolName === "edit") {
-    if (typeof record.newText === "string") {
-      return Math.max(
-        countTextLines(record.newText),
-        countTextLines(record.oldText),
-      );
-    }
-    if (Array.isArray(record.edits)) {
-      let total = 0;
-      for (const item of record.edits) {
-        if (item && typeof item === "object") {
-          const e = item as Record<string, unknown>;
-          total += Math.max(
-            countTextLines(e.newText),
-            countTextLines(e.oldText),
-          );
-        }
-      }
-      return total;
-    }
-  }
-  return 0;
-}
+const DATA_ONLY_EXT_RE =
+  /\.(?:csv|tsv|log|jsonl|parquet|sqlite|db|bin|npy|npz|pt|pth|ckpt|safetensors)$/iu;
 
 interface PendingToolInput {
   readonly toolName: string;
   readonly path?: string;
   readonly command?: string;
   readonly mutationSeqAtStart: number;
-  readonly estimatedLines?: number;
 }
 
 function isL1ExecutableCodeOrConfigPath(rawPath: string | undefined): boolean {
@@ -435,7 +385,6 @@ export function createStaleVerificationTracker() {
   let attemptedUpToMutationSeq = 0;
   let lastVerificationCommand: string | null = null;
   let remindedMutationSeq = 0;
-  let lastChallengedMutationSeq = 0;
   let remindersEmitted = 0;
   let unexecutedRemindersEmitted = 0;
   let sawTerminatingStructuredOutput = false;
@@ -451,34 +400,10 @@ export function createStaleVerificationTracker() {
   let staleScopeRemindersEmitted = 0;
   let workspaceMutationCount = 0;
   let sawScratchActivity = false;
-  let executedNonScratchUpToMutationSeq = 0;
-  let lastScratchOnlyCommand: string | null = null;
-  let unfilteredVerificationPassedUpToSeq = 0;
   let lastCallVerification: {
     readonly passed: boolean;
-    readonly unfiltered: boolean;
-    readonly command: string;
     readonly scopeKinds: ReadonlySet<ScopeKind>;
     readonly wildcard: boolean;
-    readonly countedTest: {
-      readonly command: string;
-      readonly passed: number;
-    } | null;
-  } | null = null;
-  let adequacyRemindersEmitted = 0;
-  let shellDeliverableMutationSeq = 0;
-  let shellDeliverablePaths = new Map<string, number>();
-  let productionChangedLines = 0;
-  let testFileMutationCount = 0;
-  let baselineCountedTest: {
-    readonly command: string;
-    readonly passed: number;
-    readonly coveredSeq: number;
-  } | null = null;
-  let latestCountedTest: {
-    readonly command: string;
-    readonly passed: number;
-    readonly coveredSeq: number;
   } | null = null;
 
   const recordScope = (
@@ -513,7 +438,6 @@ export function createStaleVerificationTracker() {
     attemptedUpToMutationSeq = 0;
     lastVerificationCommand = null;
     remindedMutationSeq = 0;
-    lastChallengedMutationSeq = 0;
     remindersEmitted = 0;
     unexecutedRemindersEmitted = 0;
     sawTerminatingStructuredOutput = false;
@@ -524,17 +448,7 @@ export function createStaleVerificationTracker() {
     staleScopeRemindersEmitted = 0;
     workspaceMutationCount = 0;
     sawScratchActivity = false;
-    executedNonScratchUpToMutationSeq = 0;
-    lastScratchOnlyCommand = null;
-    unfilteredVerificationPassedUpToSeq = 0;
     lastCallVerification = null;
-    adequacyRemindersEmitted = 0;
-    shellDeliverableMutationSeq = 0;
-    shellDeliverablePaths = new Map();
-    productionChangedLines = 0;
-    testFileMutationCount = 0;
-    baselineCountedTest = null;
-    latestCountedTest = null;
   };
 
   const observeToolCall = (event: {
@@ -551,12 +465,10 @@ export function createStaleVerificationTracker() {
         ? (event.input as Record<string, unknown>)
         : undefined;
     if (event.toolName === "edit" || event.toolName === "write") {
-      const estimatedLines = estimateMutationLines(event.toolName, record);
       pendingCalls.set(event.toolCallId, {
         toolName: event.toolName,
         ...(typeof record?.path === "string" ? { path: record.path } : {}),
         mutationSeqAtStart: mutationSeq,
-        ...(estimatedLines > 0 ? { estimatedLines } : {}),
       });
       return;
     }
@@ -607,14 +519,6 @@ export function createStaleVerificationTracker() {
         sawScratchActivity = true;
       } else {
         workspaceMutationCount += 1;
-        if (targetPath && TEST_FILE_PATH_RE.test(targetPath.trim())) {
-          testFileMutationCount += 1;
-        } else if (
-          targetPath !== undefined &&
-          isL1ExecutableCodeOrConfigPath(targetPath)
-        ) {
-          productionChangedLines += pending?.estimatedLines ?? 0;
-        }
       }
       if (targetPath !== undefined && !isCodeOrConfigPath(targetPath)) return;
       mutationSeq += 1;
@@ -679,12 +583,6 @@ export function createStaleVerificationTracker() {
             executedUpToMutationSeq,
             mutationSeq,
           );
-          if (!isScratchOnlyShellCommand(details.verifiedTrialCommand)) {
-            executedNonScratchUpToMutationSeq = Math.max(
-              executedNonScratchUpToMutationSeq,
-              mutationSeq,
-            );
-          }
         }
         if (
           typeof details.verifiedTrialCommand === "string" &&
@@ -699,12 +597,6 @@ export function createStaleVerificationTracker() {
             verifiedUpToMutationSeq,
             mutationSeq,
           );
-          if (!isFilteredVerificationCommand(details.verifiedTrialCommand)) {
-            unfilteredVerificationPassedUpToSeq = Math.max(
-              unfilteredVerificationPassedUpToSeq,
-              mutationSeq,
-            );
-          }
           lastVerificationCommand = summarizeCommand(
             details.verifiedTrialCommand,
           );
@@ -727,17 +619,8 @@ export function createStaleVerificationTracker() {
       if (exitCode !== undefined) {
         sawShellExecution = true;
         executedUpToMutationSeq = Math.max(executedUpToMutationSeq, coveredSeq);
-        const scratchOnly = isScratchOnlyShellCommand(command);
-        if (scratchOnly) {
+        if (isScratchOnlyShellCommand(command)) {
           sawScratchActivity = true;
-          if (typeof command === "string") {
-            lastScratchOnlyCommand = summarizeCommand(command);
-          }
-        } else {
-          executedNonScratchUpToMutationSeq = Math.max(
-            executedNonScratchUpToMutationSeq,
-            coveredSeq,
-          );
         }
       }
       const verifClass = classifyVerificationCommand(command);
@@ -765,46 +648,11 @@ export function createStaleVerificationTracker() {
       if (evidence.outcome === "passed") {
         hasPassingVerification = true;
         verifiedUpToMutationSeq = Math.max(verifiedUpToMutationSeq, coveredSeq);
-        const unfiltered = !isFilteredVerificationCommand(command);
         const scopeInfo = scopeKindsOf(command);
-        let countedInThisCall: {
-          readonly command: string;
-          readonly passed: number;
-        } | null = null;
-        if (unfiltered) {
-          unfilteredVerificationPassedUpToSeq = Math.max(
-            unfilteredVerificationPassedUpToSeq,
-            coveredSeq,
-          );
-          const passedCount = evidence.counts?.passed;
-          if (
-            typeof passedCount === "number" &&
-            Number.isFinite(passedCount) &&
-            passedCount > 0 &&
-            (scopeInfo.kinds.has("test") || scopeInfo.wildcard)
-          ) {
-            const obs = {
-              command: summarizeCommand(command),
-              passed: passedCount,
-              coveredSeq,
-            };
-            if (baselineCountedTest === null && coveredSeq === 0) {
-              baselineCountedTest = obs;
-            }
-            latestCountedTest = obs;
-            countedInThisCall = {
-              command: obs.command,
-              passed: obs.passed,
-            };
-          }
-        }
         lastCallVerification = {
           passed: true,
-          unfiltered,
-          command: summarizeCommand(command),
           scopeKinds: scopeInfo.kinds,
           wildcard: scopeInfo.wildcard,
-          countedTest: countedInThisCall,
         };
         lastVerificationCommand = summarizeCommand(command);
         for (const [label, seq] of mutatedPaths) {
@@ -816,10 +664,9 @@ export function createStaleVerificationTracker() {
 
   /**
    * Record workspace files created, modified, or deleted by shell execution
-   * (observed by `WorkspaceMutationProbe`). Only promotes verification
-   * freshness when `withinPassingVerification` is confirmed for THIS exact
-   * shell call (never inheriting earlier unfiltered/counted runs) and never
-   * counts deleted test files as added test coverage.
+   * (observed by `WorkspaceMutationProbe`). Promotes verification freshness
+   * only when `withinPassingVerification` is confirmed for THIS exact shell
+   * call (e.g., `cat > src/a.cc && make test`).
    */
   const observeShellWorkspaceMutations = (
     changedPaths: readonly string[],
@@ -835,9 +682,6 @@ export function createStaleVerificationTracker() {
       if (SCRATCH_REPRO_PATH_RE.test(trimmed)) continue;
       if (DOC_ONLY_PATH_RE.test(trimmed)) continue;
       deliverables.push(trimmed);
-      if (TEST_FILE_PATH_RE.test(trimmed)) {
-        testFileMutationCount += 1;
-      }
     }
     for (const raw of options?.deletedPaths ?? []) {
       const trimmed = raw.trim();
@@ -849,11 +693,9 @@ export function createStaleVerificationTracker() {
     if (deliverables.length === 0) return;
     workspaceMutationCount += deliverables.length;
     mutationSeq += 1;
-    shellDeliverableMutationSeq = mutationSeq;
     for (const rel of deliverables) {
       mutatedPaths.set(rel, mutationSeq);
       pathSeqHistory.set(rel, mutationSeq);
-      shellDeliverablePaths.set(rel, mutationSeq);
       if (isL1ExecutableCodeOrConfigPath(rel)) {
         latestExecutableMutationSeq = mutationSeq;
       }
@@ -873,19 +715,6 @@ export function createStaleVerificationTracker() {
           scope.attemptedSeq = Math.max(scope.attemptedSeq, mutationSeq);
         }
       }
-      if (lastCallVerification.unfiltered) {
-        unfilteredVerificationPassedUpToSeq = Math.max(
-          unfilteredVerificationPassedUpToSeq,
-          mutationSeq,
-        );
-      }
-      if (lastCallVerification.countedTest) {
-        latestCountedTest = {
-          command: lastCallVerification.countedTest.command,
-          passed: lastCallVerification.countedTest.passed,
-          coveredSeq: mutationSeq,
-        };
-      }
       for (const [label, seq] of mutatedPaths) {
         if (seq <= verifiedUpToMutationSeq) mutatedPaths.delete(label);
       }
@@ -895,7 +724,6 @@ export function createStaleVerificationTracker() {
   const checkBeforeSettle = (options?: {
     readonly allowUnexecutedFallback?: boolean;
     readonly allowStaleScopeReminder?: boolean;
-    readonly allowAdequacyChallenge?: boolean;
     readonly remainingMs?: number | null;
     readonly p75TurnMs?: number | null;
   }): string | null => {
@@ -923,10 +751,6 @@ export function createStaleVerificationTracker() {
       remindedMutationSeq < mutationSeq
     ) {
       remindedMutationSeq = mutationSeq;
-      lastChallengedMutationSeq = Math.max(
-        lastChallengedMutationSeq,
-        mutationSeq,
-      );
       remindersEmitted += 1;
       const unverifiedPaths = [...mutatedPaths.entries()]
         .filter(([, seq]) => seq > verifiedUpToMutationSeq)
@@ -948,10 +772,6 @@ export function createStaleVerificationTracker() {
       remindedMutationSeq < unexecutedEditMutationSeq
     ) {
       remindedMutationSeq = unexecutedEditMutationSeq;
-      lastChallengedMutationSeq = Math.max(
-        lastChallengedMutationSeq,
-        mutationSeq,
-      );
       remindersEmitted += 1;
       unexecutedRemindersEmitted += 1;
       const unexecutedPaths = [...mutatedPaths.entries()]
@@ -986,10 +806,6 @@ export function createStaleVerificationTracker() {
       );
       if (stale.length > 0) {
         staleScopeRemindersEmitted = 1;
-        lastChallengedMutationSeq = Math.max(
-          lastChallengedMutationSeq,
-          mutationSeq,
-        );
         remindersEmitted += 1;
         const since = Math.min(...stale.map(([, scope]) => scope.attemptedSeq));
         const paths = [...pathSeqHistory]
@@ -1012,125 +828,6 @@ export function createStaleVerificationTracker() {
         const coveringLabel =
           covering.length > 0 ? covering.join(", ") : "another check";
         return `[verification] ${staleLabels} passed earlier but was not re-run after later edits to ${filesLabel}; only ${coveringLabel} ran after them. Re-run it before finishing if those edits can affect it.`;
-      }
-    }
-    // 4. Wave X.2 / Z.1 evidence-adequacy challenge (at most once per prompt):
-    // catches narrow/filtered verification, scratch-only /tmp execution,
-    // shell-generated deliverables without formal checks, substantial unverified
-    // code without tests, and tiny test suites with 0 new test files observed.
-    if (
-      options?.allowAdequacyChallenge !== false &&
-      adequacyRemindersEmitted < 1 &&
-      (latestExec > 0 || shellDeliverableMutationSeq > 0)
-    ) {
-      const execFiles = [...pathSeqHistory]
-        .filter(([, seq]) => seq > 0)
-        .filter(([label]) => isL1ExecutableCodeOrConfigPath(label))
-        .map(([label]) => label);
-      const filesLabel =
-        execFiles.length > 0 ? summarizePaths(execFiles) : "workspace files";
-
-      if (
-        latestExec > 0 &&
-        hasPassingVerification &&
-        verifiedUpToMutationSeq >= latestExec &&
-        unfilteredVerificationPassedUpToSeq < latestExec
-      ) {
-        adequacyRemindersEmitted = 1;
-        lastChallengedMutationSeq = Math.max(
-          lastChallengedMutationSeq,
-          mutationSeq,
-        );
-        remindersEmitted += 1;
-        const cmdLabel = lastVerificationCommand ?? "filtered check";
-        return `[verification] Only a filtered/narrow check (\`${cmdLabel}\`) passed after modifying ${filesLabel}. Before finishing, verify broader/unfiltered coverage and boundary cases if available.`;
-      }
-      if (
-        latestExec > 0 &&
-        verifiedUpToMutationSeq < latestExec &&
-        executedUpToMutationSeq >= latestExec &&
-        executedNonScratchUpToMutationSeq < latestExec
-      ) {
-        adequacyRemindersEmitted = 1;
-        lastChallengedMutationSeq = Math.max(
-          lastChallengedMutationSeq,
-          mutationSeq,
-        );
-        remindersEmitted += 1;
-        const cmdLabel = lastScratchOnlyCommand ?? "scratch command";
-        return `[verification] Post-edit execution only ran a scratch/tmp command (\`${cmdLabel}\`); modified ${filesLabel} has not been verified directly against workspace targets or real inputs. Verify against the real target/inputs and edge cases before finishing.`;
-      }
-      if (
-        shellDeliverableMutationSeq > 0 &&
-        shellDeliverableMutationSeq > lastChallengedMutationSeq &&
-        !hasPassingVerification &&
-        verifiedUpToMutationSeq < shellDeliverableMutationSeq
-      ) {
-        adequacyRemindersEmitted = 1;
-        lastChallengedMutationSeq = Math.max(
-          lastChallengedMutationSeq,
-          mutationSeq,
-        );
-        remindersEmitted += 1;
-        const shellFiles = [...shellDeliverablePaths.keys()];
-        const shellLabel =
-          shellFiles.length > 0 ? summarizePaths(shellFiles) : filesLabel;
-        return `[verification] Workspace file(s) (${shellLabel}) were created or modified during shell execution with no passing test-suite record. Before finishing, audit every explicit requirement in the user request and run a direct verification check covering all required output artifacts, invariants, and edge cases.`;
-      }
-      if (
-        latestExec > 0 &&
-        latestExec > lastChallengedMutationSeq &&
-        !hasPassingVerification &&
-        unexecutedRemindersEmitted === 0 &&
-        productionChangedLines >= 20
-      ) {
-        adequacyRemindersEmitted = 1;
-        lastChallengedMutationSeq = Math.max(
-          lastChallengedMutationSeq,
-          mutationSeq,
-        );
-        remindersEmitted += 1;
-        return `[verification] Modified/created ${filesLabel} (~${productionChangedLines} lines) with no passing test-suite record. Before finishing, audit every explicit requirement in the user request and test boundary, malformed, and adversarial inputs.`;
-      }
-      const hasSubstantiveProductionChange =
-        productionChangedLines >= 8 || shellDeliverableMutationSeq > 0;
-      const countedTestCoveringCurrent =
-        latestCountedTest !== null && latestCountedTest.coveredSeq >= latestExec
-          ? latestCountedTest
-          : null;
-      const zeroNewTestsObserved =
-        testFileMutationCount === 0 &&
-        (countedTestCoveringCurrent === null ||
-          (baselineCountedTest !== null &&
-            countedTestCoveringCurrent.passed <= baselineCountedTest.passed) ||
-          (baselineCountedTest === null &&
-            countedTestCoveringCurrent.passed <= 12));
-      if (
-        latestExec > 0 &&
-        hasPassingVerification &&
-        verifiedUpToMutationSeq >= latestExec &&
-        hasSubstantiveProductionChange &&
-        zeroNewTestsObserved
-      ) {
-        adequacyRemindersEmitted = 1;
-        lastChallengedMutationSeq = Math.max(
-          lastChallengedMutationSeq,
-          mutationSeq,
-        );
-        remindersEmitted += 1;
-        const linesLabel =
-          productionChangedLines > 0
-            ? ` (~${productionChangedLines} lines)`
-            : "";
-        if (countedTestCoveringCurrent !== null) {
-          const provenanceLabel =
-            baselineCountedTest !== null
-              ? "pre-existing tests"
-              : "a small test suite";
-          return `[verification] Only ${provenanceLabel} (\`${countedTestCoveringCurrent.command}\`, ${countedTestCoveringCurrent.passed} passed) ran after your change in ${filesLabel}${linesLabel}, with 0 new test files observed. Before finishing, check whether any specification requirement, edge case, or state/ordering transition could be missed by the existing suite, and test the strongest counterexample if useful.`;
-        }
-        const cmdLabel = lastVerificationCommand ?? "last check";
-        return `[verification] Modified ${filesLabel}${linesLabel} and ran \`${cmdLabel}\` (exit 0, assertion count unknown) with 0 new/updated test files observed. Before finishing, verify every explicit requirement, ordering/state transition, and edge case not covered by pre-existing checks.`;
       }
     }
     return null;
