@@ -368,7 +368,9 @@ interface PendingToolInput {
   readonly mutationSeqAtStart: number;
 }
 
-function isL1ExecutableCodeOrConfigPath(rawPath: string | undefined): boolean {
+export function isL1ExecutableCodeOrConfigPath(
+  rawPath: string | undefined,
+): boolean {
   if (!rawPath || !isCodeOrConfigPath(rawPath)) return false;
   return !DATA_ONLY_EXT_RE.test(rawPath.trim());
 }
@@ -716,9 +718,9 @@ export function createStaleVerificationTracker() {
     }
     if (
       options?.withinPassingVerification &&
+      options.toolCallId !== undefined &&
       lastCallVerification !== null &&
-      (options.toolCallId === undefined ||
-        lastCallVerification.toolCallId === options.toolCallId) &&
+      lastCallVerification.toolCallId === options.toolCallId &&
       lastCallVerification.mutationSeqAtStart === seqBeforeShell
     ) {
       let promotedKinds = lastCallVerification.scopeKinds;

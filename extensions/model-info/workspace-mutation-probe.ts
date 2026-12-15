@@ -222,13 +222,16 @@ export function isCompoundShellCommand(command: string | undefined): boolean {
 }
 
 /**
- * Extracts the contiguous trailing verification clauses that run AFTER the
- * final potentially mutating clause (and before any trailing strictly
- * read-only clauses). Returns `[]` if any potentially mutating clause runs
- * after the last verification clause.
+ * Extracts the contiguous trailing verification `&&`-segments within the FINAL
+ * exit-determining `;`/`\n` clause that run AFTER the final potentially
+ * mutating segment (and before any trailing strictly read-only segments).
+ * Never crosses `;`/`\n` exit-status boundaries and rejects unquoted `|`/`||`/
+ * background `&` in the final clause.
  *
- * Example: `pytest && python generate.py && tsc --noEmit` returns
- * `["tsc --noEmit"]`, ensuring `pytest` is NOT promoted across `generate.py`.
+ * Examples:
+ * - `pytest && python3 generate.py && tsc --noEmit` -> `["tsc --noEmit"]`
+ * - `python3 generate.py && bun run check; tsc --noEmit` -> `["tsc --noEmit"]`
+ * - `pytest && python3 generate.py` -> `[]`
  */
 export function extractTailVerificationSegments(
   command: string | undefined,
@@ -238,8 +241,9 @@ export function extractTailVerificationSegments(
   if (toolName !== "bash" || typeof command !== "string") return [];
   const trimmed = command.trim();
   if (!trimmed) return [];
-  // Split sequentially on unquoted newlines, `;`, and `&&` (preserving order).
-  const clauses: string[] = [];
+  // 1. Split sequentially on unquoted `;` and `\n` to isolate the FINAL
+  //    exit-determining clause (earlier clauses cannot prove exit 0).
+  const sequentialClauses: string[] = [];
   let cur = "";
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < trimmed.length; i++) {
@@ -258,36 +262,74 @@ export function extractTailVerificationSegments(
       cur += ch;
       continue;
     }
-    if (ch === "\n" || ch === ";") {
-      if (cur.trim()) clauses.push(cur.trim());
-      cur = "";
+    if (ch === "#" && (i === 0 || /\s|;|&/u.test(trimmed[i - 1]!))) {
+      const nl = trimmed.indexOf("\n", i);
+      if (nl < 0) break;
+      i = nl - 1;
       continue;
     }
-    if (ch === "&" && trimmed[i + 1] === "&") {
-      if (cur.trim()) clauses.push(cur.trim());
+    if (ch === "\n" || ch === ";") {
+      if (cur.trim()) sequentialClauses.push(cur.trim());
       cur = "";
-      i += 1;
       continue;
     }
     cur += ch;
   }
   if (quote !== null) return [];
-  if (cur.trim()) clauses.push(cur.trim());
-  if (clauses.length === 0) return [];
+  if (cur.trim()) sequentialClauses.push(cur.trim());
+  const finalClause = sequentialClauses.at(-1);
+  if (!finalClause) return [];
 
-  // Walk backwards: skip trailing strictly read-only clauses, then collect
-  // contiguous verification clauses until the first non-verification clause.
-  let idx = clauses.length - 1;
+  // 2. Split the final exit-determining clause on `&&` (rejecting unquoted `|`, `||`, or background `&`).
+  const andSegments: string[] = [];
+  let seg = "";
+  quote = null;
+  for (let i = 0; i < finalClause.length; i++) {
+    const ch = finalClause[i]!;
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && i + 1 < finalClause.length) {
+        seg += ch + finalClause[++i]!;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      seg += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      seg += ch;
+      continue;
+    }
+    if (ch === "|") return [];
+    if (ch === "&" && finalClause[i + 1] === "&") {
+      if (seg.trim()) andSegments.push(seg.trim());
+      seg = "";
+      i += 1;
+      continue;
+    }
+    if (ch === "&") {
+      const prev = i > 0 ? finalClause[i - 1] : "";
+      if (prev !== ">" && prev !== "<") return [];
+    }
+    seg += ch;
+  }
+  if (quote !== null) return [];
+  if (seg.trim()) andSegments.push(seg.trim());
+  if (andSegments.length === 0) return [];
+
+  // 3. Walk backwards inside the final `&&` chain: skip trailing strictly
+  //    read-only segments, then collect contiguous verification segments.
+  let idx = andSegments.length - 1;
   while (
     idx >= 0 &&
-    !isVerificationSegment(clauses[idx]!) &&
-    !shellCommandMayMutate(clauses[idx]!, toolName)
+    !isVerificationSegment(andSegments[idx]!) &&
+    !shellCommandMayMutate(andSegments[idx]!, toolName)
   ) {
     idx -= 1;
   }
   const tailVerifications: string[] = [];
-  while (idx >= 0 && isVerificationSegment(clauses[idx]!)) {
-    tailVerifications.push(clauses[idx]!);
+  while (idx >= 0 && isVerificationSegment(andSegments[idx]!)) {
+    tailVerifications.push(andSegments[idx]!);
     idx -= 1;
   }
   tailVerifications.reverse();

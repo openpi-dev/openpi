@@ -161,6 +161,7 @@ test("wave AB: factual settle guardrails stay silent on verified work, catch pos
   });
   compound.observeShellWorkspaceMutations(["src/snapshot_context.cc"], {
     withinPassingVerification: true,
+    toolCallId: "b1",
   });
   assert.equal(compound.checkBeforeSettle(), null);
 

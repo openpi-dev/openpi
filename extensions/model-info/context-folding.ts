@@ -776,11 +776,12 @@ export function planTurnEndContextFolding(options: {
   // savings can only reduce occupancy further) or when contextWindow is present
   // with unknown live contextTokens. For stateful WebSocket delta APIs
   // (`openai-codex-responses` / `openai-responses`), preserve `previous_response_id`
-  // incremental continuations all the way up to pre-compaction pressure (0.80).
+  // incremental continuations up to 80% of the compaction ceiling.
+  const WEBSOCKET_DELTA_FREEZE_OCCUPANCY = 0.8;
   const effectiveMinHistoricalFoldOccupancy =
     options.providerApi === "openai-codex-responses" ||
     options.providerApi === "openai-responses"
-      ? PRE_COMPACTION_TRIGGER_RATIO
+      ? WEBSOCKET_DELTA_FREEZE_OCCUPANCY
       : MIN_HISTORICAL_FOLD_OCCUPANCY;
   const preReserveTokens =
     options.reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
@@ -975,8 +976,18 @@ export function planTurnEndContextFolding(options: {
           (original.toolName === "edit" || original.toolName === "write")) ||
         (original.toolName === "codemode" &&
           hasNestedMutation(
-            (original as { nestedCalls?: unknown }).nestedCalls ??
-              original.details,
+            (() => {
+              const nested = (original as { nestedCalls?: unknown })
+                .nestedCalls;
+              if (
+                nested &&
+                typeof nested === "object" &&
+                ("calls" in nested || "complete" in nested)
+              ) {
+                return nested;
+              }
+              return original.details;
+            })(),
           )))
     ) {
       visibleIntactByHash.clear();
@@ -1648,30 +1659,31 @@ export function planTurnEndContextFolding(options: {
 
   // O(1) prefix sums for cached suffix tokens after `earliestIdx` excluding folded candidate
   // indices and current-turn uncached results (avoids O(N^2) suffix rescans in long sessions).
-  // Skip entirely when no historical candidates are eligible (guaranteed/frozen fast-path).
+  // Lazily constructed on first query so frozen paths allocate nothing while Stage 4c
+  // pre-compaction pressure folding still gets exact suffix scores even when Stage 4a/4b is empty.
   let prefixNonCurrentTokens: number[] | null = null;
   let totalNonCurrentTokens = 0;
-  if (eligibleHistoricalCandidates.length > 0) {
-    prefixNonCurrentTokens = new Array<number>(contextEntries.length + 1).fill(
-      0,
-    );
+  const ensurePrefixNonCurrentTokens = () => {
+    if (prefixNonCurrentTokens !== null) return prefixNonCurrentTokens;
+    const arr = new Array<number>(contextEntries.length + 1).fill(0);
     for (let i = 0; i < contextEntries.length; i++) {
       const add = currentTurnToolResultIds.has(
         contextEntries[i]!.sourceEntry.id,
       )
         ? 0
         : entryTokens[i]!;
-      prefixNonCurrentTokens[i + 1] = prefixNonCurrentTokens[i]! + add;
+      arr[i + 1] = arr[i]! + add;
     }
-    totalNonCurrentTokens = prefixNonCurrentTokens[contextEntries.length]!;
-  }
+    prefixNonCurrentTokens = arr;
+    totalNonCurrentTokens = arr[contextEntries.length]!;
+    return arr;
+  };
   const cachedSuffixTokensFrom = (
     earliestIdx: number,
     selectedIndices: ReadonlySet<number>,
   ) => {
-    if (!prefixNonCurrentTokens) return 0;
-    let suffixTokens =
-      totalNonCurrentTokens - prefixNonCurrentTokens[earliestIdx + 1]!;
+    const prefix = ensurePrefixNonCurrentTokens();
+    let suffixTokens = totalNonCurrentTokens - prefix[earliestIdx + 1]!;
     for (const idx of selectedIndices) {
       if (
         idx > earliestIdx &&

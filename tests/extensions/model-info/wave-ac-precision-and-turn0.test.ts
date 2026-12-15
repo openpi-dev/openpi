@@ -30,10 +30,17 @@ test("wave AC-1: compound tail scopes, concurrent attribution, binary/data exclu
   const isVerif = (seg: string) =>
     classifyVerificationCommand(seg).isVerification;
 
-  // AB-01: `pytest && python generate.py && tsc --noEmit` only promotes `tsc --noEmit`, NOT `pytest`.
+  // AB-01 / AC-04: `pytest && python generate.py && tsc --noEmit` and `;` boundary only promote `tsc --noEmit`.
   assert.deepEqual(
     extractTailVerificationSegments(
       "pytest && python3 generate.py && tsc --noEmit",
+      isVerif,
+    ),
+    ["tsc --noEmit"],
+  );
+  assert.deepEqual(
+    extractTailVerificationSegments(
+      "python3 generate.py && bun run check; tsc --noEmit",
       isVerif,
     ),
     ["tsc --noEmit"],
@@ -210,6 +217,9 @@ test("wave AC-2: two-pass priority workspace-map surfaces manifests/src/tests ah
       map.indexOf("src/:") < map.indexOf(".agents/"),
       `src must precede .agents: ${map}`,
     );
+    // AC-10: tiny maxChars on large workspace still returns non-empty bounded content.
+    const tiny = buildWorkspaceMap(dir, { maxChars: 10 });
+    assert.ok(tiny !== null && tiny.length > 0 && tiny.length <= 10);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -549,6 +559,20 @@ test("wave AC-2: Python/Shell syntax regression and batch git check-ignore", () 
   if (process.platform !== "win32") {
     assert.equal(
       classifySourceSyntax("run.sh", "if true; then echo ok; fi\n").kind,
+      "valid",
+    );
+    assert.equal(
+      classifySourceSyntax(
+        "run.sh",
+        "#!/usr/bin/env bash\nitems=(a b c)\necho ${items[0]}\n",
+      ).kind,
+      "valid",
+    );
+    assert.equal(
+      classifySourceSyntax(
+        "script.bash",
+        "items=(one two three)\necho ${#items[@]}\n",
+      ).kind,
       "valid",
     );
     const badSh = classifySourceSyntax("run.sh", "if true; then echo ok\n");

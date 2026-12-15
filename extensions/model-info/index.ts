@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import {
   estimateTokens,
@@ -192,6 +193,9 @@ export default function modelInfo(pi: ExtensionAPI) {
   const thrashSensor = createThrashSensorTracker();
   const verificationDelta = createVerificationDeltaTracker();
   const pendingShellCommands = new Map<string, string>();
+  const pendingShellStartWallMs = new Map<string, number>();
+  const inFlightMutatingShellCallIds = new Set<string>();
+  const overlappingShellCallIds = new Set<string>();
   const turnCallAncestry = new Map<
     string,
     {
@@ -334,6 +338,9 @@ export default function modelInfo(pi: ExtensionAPI) {
     workspaceMutationProbe = undefined;
     verificationDelta.reset();
     pendingShellCommands.clear();
+    pendingShellStartWallMs.clear();
+    inFlightMutatingShellCallIds.clear();
+    overlappingShellCallIds.clear();
     turnCallAncestry.clear();
     turn0ShellObservations.clear();
     turn0FailedEdits.clear();
@@ -512,6 +519,9 @@ export default function modelInfo(pi: ExtensionAPI) {
   pi.on("turn_start", (_event, ctx) => {
     turnStartedAtMono = performance.now();
     pendingShellCommands.clear();
+    pendingShellStartWallMs.clear();
+    inFlightMutatingShellCallIds.clear();
+    overlappingShellCallIds.clear();
     turnCallAncestry.clear();
     turn0ShellObservations.clear();
     turn0FailedEdits.clear();
@@ -670,6 +680,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     ) {
       const cmd = (event.input as { command: string }).command;
       pendingShellCommands.set(event.toolCallId, cmd);
+      pendingShellStartWallMs.set(event.toolCallId, Date.now());
       if (
         ctx?.cwd &&
         !isBoundChildSessionManager(ctx.sessionManager) &&
@@ -678,6 +689,13 @@ export default function modelInfo(pi: ExtensionAPI) {
       ) {
         const probeMod = getWorkspaceMutationProbeModule();
         if (probeMod.shellCommandMayMutate(cmd, event.toolName)) {
+          if (inFlightMutatingShellCallIds.size > 0) {
+            for (const activeId of inFlightMutatingShellCallIds) {
+              overlappingShellCallIds.add(activeId);
+            }
+            overlappingShellCallIds.add(event.toolCallId);
+          }
+          inFlightMutatingShellCallIds.add(event.toolCallId);
           workspaceMutationProbe ??= probeMod.createWorkspaceMutationProbe();
           workspaceMutationProbe.ensureBaseline(ctx.cwd);
         }
@@ -755,6 +773,12 @@ export default function modelInfo(pi: ExtensionAPI) {
     const isNested = event.parentToolCallId !== undefined;
     const shellCmd = pendingShellCommands.get(event.toolCallId);
     pendingShellCommands.delete(event.toolCallId);
+    const shellStartWallMs = pendingShellStartWallMs.get(event.toolCallId);
+    pendingShellStartWallMs.delete(event.toolCallId);
+    const wasOverlappingShell = overlappingShellCallIds.delete(
+      event.toolCallId,
+    );
+    inFlightMutatingShellCallIds.delete(event.toolCallId);
     const editPath = pendingEditPaths.get(event.toolCallId);
     pendingEditPaths.delete(event.toolCallId);
     if (editPath) {
@@ -948,6 +972,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       | undefined;
     let passedPureVerification = false;
     let tailVerificationSegments: string[] = [];
+    let hasTailVerification = false;
     let verificationCoversCompound = false;
     if (
       workspaceMutationProbe &&
@@ -961,17 +986,22 @@ export default function modelInfo(pi: ExtensionAPI) {
       const probeMod = getWorkspaceMutationProbeModule();
       if (probeMod.shellCommandMayMutate(shellCmd, event.toolName)) {
         shellDiff = workspaceMutationProbe.diffAndAdvance(ctx.cwd);
+        tailVerificationSegments = probeMod.extractTailVerificationSegments(
+          shellCmd,
+          (seg) => classifyVerificationCommand(seg).isVerification,
+          event.toolName,
+        );
+        hasTailVerification = tailVerificationSegments.length > 0;
+        // Overlapping mutating shells share one rolling baseline, so never discard
+        // observed diffs or grant compound verification credit across them.
         passedPureVerification =
+          !wasOverlappingShell &&
           verificationEvidence?.outcome === "passed" &&
           !probeMod.isCompoundShellCommand(shellCmd);
-        if (verificationEvidence?.outcome === "passed") {
-          tailVerificationSegments = probeMod.extractTailVerificationSegments(
-            shellCmd,
-            (seg) => classifyVerificationCommand(seg).isVerification,
-            event.toolName,
-          );
-          verificationCoversCompound = tailVerificationSegments.length > 0;
-        }
+        verificationCoversCompound =
+          !wasOverlappingShell &&
+          verificationEvidence?.outcome === "passed" &&
+          hasTailVerification;
       }
     }
     const allShellMutatedPaths =
@@ -982,9 +1012,9 @@ export default function modelInfo(pi: ExtensionAPI) {
       for (const rel of allShellMutatedPaths) {
         sessionMutatedAbsPaths.add(path.resolve(ctx.cwd, rel));
       }
-      if (verificationCoversCompound) {
-        // Reconcile preceding compound edits BEFORE the tail verification pass
-        // so the passing verification clears its own compound churn.
+      if (hasTailVerification && !wasOverlappingShell) {
+        // Reconcile preceding compound edits BEFORE the tail verification result
+        // (whether passed or failed) so thrash-sensor attributes the mutation first.
         thrashSensor.observeShellMutations(allShellMutatedPaths);
         thrashSensor.observeToolResult(event, verificationEvidence);
       } else {
@@ -1032,23 +1062,13 @@ export default function modelInfo(pi: ExtensionAPI) {
         const structured = event.structuredContent as
           | { output?: unknown; truncated?: unknown }
           | undefined;
+        let fromTextFallback = false;
         if (!fullOutputPath && event.isError && event.toolName === "bash") {
           const rawErr = extractToolOutputText(event);
           const m = rawErr ? /\bFull output:\s+(\S+)/u.exec(rawErr) : null;
-          const candidate = m?.[1];
-          if (candidate) {
-            try {
-              const tmpReal = fs.realpathSync.native(os.tmpdir());
-              const candReal = fs.realpathSync.native(candidate);
-              if (
-                candReal.startsWith(`${tmpReal}${path.sep}`) &&
-                path.basename(candReal).startsWith("pi-bash-")
-              ) {
-                fullOutputPath = candReal;
-              }
-            } catch {
-              // Ignore missing or unreadable candidate paths.
-            }
+          if (m?.[1]) {
+            fullOutputPath = m[1];
+            fromTextFallback = true;
           }
         }
         if (
@@ -1070,28 +1090,48 @@ export default function modelInfo(pi: ExtensionAPI) {
           fullOutputPath &&
           (trunc?.truncated === true || Boolean(event.isError))
         ) {
-          // Rescue head 64 KiB from Pi's offloaded `/tmp/pi-bash-*.txt` or codemode
-          // truncation file when structured output wasn't returned (e.g. bash timeout).
+          // Unified trusted-boundary head read for Pi's offloaded `/tmp/pi-bash-*`
+          // or codemode truncation files: enforce tmpdir containment, O_NOFOLLOW,
+          // fstatSync identity, and UTF-8 safe decoding.
           try {
-            const st = fs.lstatSync(fullOutputPath);
-            if (st.isFile() && !st.isSymbolicLink() && st.size > 0) {
-              const fd = fs.openSync(fullOutputPath, "r");
+            const tmpReal = fs.realpathSync.native(os.tmpdir());
+            const candReal = fs.realpathSync.native(fullOutputPath);
+            const inTmpDir = candReal.startsWith(`${tmpReal}${path.sep}`);
+            const base = path.basename(candReal);
+            const allowedName = fromTextFallback
+              ? base.startsWith("pi-bash-")
+              : base.startsWith("pi-") || base.startsWith("openpi-");
+            if (inTmpDir && allowedName) {
+              const openFlags =
+                fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+              const fd = fs.openSync(candReal, openFlags);
               try {
-                const maxRead = Math.min(st.size, 65_536);
-                const buf = Buffer.allocUnsafe(maxRead);
-                const bytesRead = fs.readSync(fd, buf, 0, maxRead, 0);
-                if (bytesRead > 0) {
-                  const headText = buf.subarray(0, bytesRead).toString("utf8");
-                  rescuedHeadBlock =
-                    getOutputProjection().rescueTruncatedShellHead({
-                      fullOutput: headText,
-                      fullTruncated: st.size > bytesRead,
-                      totalLines: trunc?.totalLines,
-                      outputLines: trunc?.outputLines,
-                      lastLinePartial: trunc?.lastLinePartial,
-                      isError: Boolean(event.isError),
-                      fullOutputPath,
-                    }) ?? undefined;
+                const st = fs.fstatSync(fd);
+                const freshForCall =
+                  !fromTextFallback ||
+                  shellStartWallMs === undefined ||
+                  st.mtimeMs >= shellStartWallMs - 1_000;
+                if (st.isFile() && st.size > 0 && freshForCall) {
+                  const maxRead = Math.min(st.size, 65_536);
+                  const buf = Buffer.allocUnsafe(maxRead);
+                  const bytesRead = fs.readSync(fd, buf, 0, maxRead, 0);
+                  if (bytesRead > 0) {
+                    const decoder = new StringDecoder("utf8");
+                    const headText =
+                      st.size > bytesRead
+                        ? decoder.write(buf.subarray(0, bytesRead))
+                        : decoder.end(buf.subarray(0, bytesRead));
+                    rescuedHeadBlock =
+                      getOutputProjection().rescueTruncatedShellHead({
+                        fullOutput: headText,
+                        fullTruncated: true,
+                        totalLines: trunc?.totalLines,
+                        outputLines: trunc?.outputLines,
+                        lastLinePartial: trunc?.lastLinePartial,
+                        isError: Boolean(event.isError),
+                        fullOutputPath: candReal,
+                      }) ?? undefined;
+                  }
                 }
               } finally {
                 fs.closeSync(fd);
@@ -1712,6 +1752,9 @@ export default function modelInfo(pi: ExtensionAPI) {
     workspaceMutationProbe = undefined;
     verificationDelta.reset();
     pendingShellCommands.clear();
+    pendingShellStartWallMs.clear();
+    inFlightMutatingShellCallIds.clear();
+    overlappingShellCallIds.clear();
     turnCallAncestry.clear();
     turn0NestedFailedEditsByRoot.clear();
     turn0NestedVerificationsByRoot.clear();
@@ -1925,6 +1968,9 @@ export default function modelInfo(pi: ExtensionAPI) {
     workspaceMutationProbe = undefined;
     verificationDelta.reset();
     pendingShellCommands.clear();
+    pendingShellStartWallMs.clear();
+    inFlightMutatingShellCallIds.clear();
+    overlappingShellCallIds.clear();
     turnCallAncestry.clear();
     turn0ShellObservations.clear();
     turn0FailedEdits.clear();

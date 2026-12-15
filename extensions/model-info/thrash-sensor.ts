@@ -9,6 +9,7 @@ import {
   extractShellExitCode,
   extractToolOutputText,
   isCodeOrConfigPath,
+  isL1ExecutableCodeOrConfigPath,
   isVerificationCommand,
 } from "./verification-guard.ts";
 import { sanitizeDisplayName } from "./workspace-map.ts";
@@ -392,7 +393,7 @@ export function createThrashSensorTracker() {
   const observeShellMutations = (changedPaths: readonly string[]) => {
     for (const raw of changedPaths) {
       const clean = raw.trim();
-      if (!clean || !isCodeOrConfigPath(clean)) continue;
+      if (!clean || !isL1ExecutableCodeOrConfigPath(clean)) continue;
       if (baselinePreEditFailure) {
         consecutiveFailedVerifications = 0;
         baselinePreEditFailure = false;

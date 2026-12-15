@@ -729,8 +729,26 @@ export function classifySourceSyntax(
     return checkPythonSyntax(text, base || "file.py");
   }
 
-  if (lower.endsWith(".sh") || lower.endsWith(".bash")) {
-    return checkPosixShellSyntax(text);
+  if (lower.endsWith(".bash")) {
+    return checkShellSyntax(text, "bash");
+  }
+  if (lower.endsWith(".sh")) {
+    const firstLine = text.split("\n", 1)[0] ?? "";
+    if (
+      /^#!\s*(?:\/usr\/bin\/env\s+(?:-S\s+)?bash\b|\S+\/bash\b)/u.test(
+        firstLine,
+      )
+    ) {
+      return checkShellSyntax(text, "bash");
+    }
+    if (
+      /^#!\s*(?:\/usr\/bin\/env\s+(?:-S\s+)?(?:zsh|fish|ksh|csh|tcsh)\b|\S+\/(?:zsh|fish|ksh|csh|tcsh)\b)/u.test(
+        firstLine,
+      )
+    ) {
+      return { kind: "unsupported" };
+    }
+    return checkShellSyntax(text, "sh");
   }
 
   return { kind: "unsupported" };
@@ -738,6 +756,7 @@ export function classifySourceSyntax(
 
 let python3Available: boolean | undefined;
 let shAvailable: boolean | undefined;
+let bashAvailable: boolean | undefined;
 
 function checkPythonSyntax(text: string, filename: string): SyntaxCheckResult {
   if (python3Available === false) return { kind: "unsupported" };
@@ -793,18 +812,25 @@ function checkPythonSyntax(text: string, filename: string): SyntaxCheckResult {
   }
 }
 
-function checkPosixShellSyntax(text: string): SyntaxCheckResult {
-  if (shAvailable === false || process.platform === "win32") {
+function checkShellSyntax(
+  text: string,
+  shell: "sh" | "bash",
+): SyntaxCheckResult {
+  if (process.platform === "win32") return { kind: "unsupported" };
+  if (shell === "sh" && shAvailable === false) return { kind: "unsupported" };
+  if (shell === "bash" && bashAvailable === false) {
     return { kind: "unsupported" };
   }
+  const args = shell === "bash" ? ["--noprofile", "--norc", "-n"] : ["-n"];
   try {
-    execFileSync("sh", ["-n"], {
+    execFileSync(shell, args, {
       input: text,
       encoding: "utf8",
       timeout: 80,
       stdio: ["pipe", "ignore", "pipe"],
     });
-    shAvailable = true;
+    if (shell === "bash") bashAvailable = true;
+    else shAvailable = true;
     return { kind: "valid" };
   } catch (err) {
     const execErr = err as {
@@ -813,11 +839,13 @@ function checkPosixShellSyntax(text: string): SyntaxCheckResult {
       stderr?: string | Buffer;
     };
     if (execErr.code === "ENOENT") {
-      shAvailable = false;
+      if (shell === "bash") bashAvailable = false;
+      else shAvailable = false;
       return { kind: "unsupported" };
     }
     if (typeof execErr.status === "number" && execErr.status > 0) {
-      shAvailable = true;
+      if (shell === "bash") bashAvailable = true;
+      else shAvailable = true;
       const stderr = String(execErr.stderr ?? "")
         .trim()
         .split("\n")[0];
@@ -1832,9 +1860,10 @@ export function preloadGitIgnoredTargets(
     }
   } catch (err) {
     const execErr = err as { status?: number | null };
-    // Exit 1 means none of the paths are ignored (valid result -> cache false).
-    // Exit 128 (not a git repo) or timeout -> do not fabricate ignored, cache false only on 1 or 128.
-    if (execErr.status !== 1 && execErr.status !== 128) {
+    // Only exit 1 proves none of the queried paths are ignored.
+    // Exit 128 (repo/pathspec error), timeout, or other failures remain unknown
+    // and must NOT pollute the cache for valid sibling paths.
+    if (execErr.status !== 1) {
       return;
     }
   }
