@@ -22,7 +22,6 @@ import {
   truncateToWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { Cause, Effect, Exit } from "effect";
 import { type Static, Type } from "typebox";
 import {
   PLAN_MODE_CHANNEL,
@@ -1118,6 +1117,7 @@ export default function askUser(pi: ExtensionAPI) {
           return component;
         });
 
+      const { Cause, Effect, Exit } = await import("effect");
       const uiExit = await Effect.runPromiseExit(
         Effect.tryPromise((uiSignal) =>
           ctx.mode === "tui"

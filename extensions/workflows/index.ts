@@ -215,14 +215,11 @@ import {
   projectWorkflowDetails,
   type WorkflowSettledRunRetentionOptions,
 } from "./retention.ts";
-import {
-  createWorkflowResources,
-  runAgent,
-  type ThinkingLevel,
-  type WorkflowAgentSessionFactory,
-  type WorkflowModel,
+import type {
+  ThinkingLevel,
+  WorkflowAgentSessionFactory,
+  WorkflowModel,
 } from "./runner.ts";
-import { runWorkflowSandbox } from "./sandbox.ts";
 import { writeFileAtomic } from "./serialization.ts";
 import { workflowTranscriptDocument } from "./transcript.ts";
 import {
@@ -1495,13 +1492,13 @@ export default function workflows(
       // parent's live trust decision; an isolated child gets its own cwd (its
       // worktree) but keeps that decision, since it is the same project at the
       // same commit.
-      const getResources = (
+      const getResources = async (
         structured: boolean,
         cwd: string,
         agentTypePrompt?: string,
         childProjectTrusted = projectTrusted,
       ) =>
-        createWorkflowResources(
+        (await import("./runner.ts")).createWorkflowResources(
           cwd,
           structured ? "structured" : "plain",
           childProjectTrusted,
@@ -2225,6 +2222,7 @@ export default function workflows(
               }
               const runChild = async (sessionManager?: SessionManager) => {
                 quiescenceError = "child execution did not report settlement";
+                const { runAgent } = await import("./runner.ts");
                 const outcome = await runAgent({
                   prompt,
                   schema: effectiveSchema,
@@ -2503,6 +2501,7 @@ export default function workflows(
       const runScript = async () => {
         let status: WorkflowDetails["status"] = "completed";
         try {
+          const { runWorkflowSandbox } = await import("./sandbox.ts");
           const result = await runWorkflowSandbox({
             source: prepared.source,
             args,
