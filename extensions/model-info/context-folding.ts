@@ -517,21 +517,6 @@ function estimateMessageTokens(message: unknown): number {
   return Math.ceil(chars / 4);
 }
 
-const assistantTurnCallsCache = new WeakMap<
-  readonly unknown[],
-  Map<string, ToolCallSignature | null>
->();
-
-function getCachedAssistantTurnCalls(
-  content: readonly unknown[],
-): Map<string, ToolCallSignature | null> {
-  const cached = assistantTurnCallsCache.get(content);
-  if (cached) return cached;
-  const parsed = extractAssistantTurnCalls(content);
-  assistantTurnCallsCache.set(content, parsed);
-  return parsed;
-}
-
 function isToolResultWorkspaceMutating(
   original:
     | {
@@ -895,7 +880,7 @@ export function planTurnEndContextFolding(options: {
       if (msg.role === "assistant") {
         totalAssistantTurns += 1;
         activeTurnCalls = Array.isArray(msg.content)
-          ? getCachedAssistantTurnCalls(msg.content)
+          ? extractAssistantTurnCalls(msg.content)
           : new Map();
       }
     }
@@ -1038,7 +1023,7 @@ export function planTurnEndContextFolding(options: {
   // Pass 2 can jump straight past them (O(tail) instead of O(full transcript)!).
   const pass2Start =
     guaranteedHistoricalFreeze && lastMutationBeforeCurrent >= 0
-      ? lastMutationBeforeCurrent + 1
+      ? lastMutationBeforeCurrent
       : 0;
   for (let i = pass2Start; i < contextEntries.length; i++) {
     const projected = contextEntries[i]!;
@@ -1279,44 +1264,69 @@ export function planTurnEndContextFolding(options: {
           const filteredNotices = nestedNotices?.filter((n) => {
             if (n.trim().length === 0 || rawText.includes(n)) return false;
             if (n.startsWith("[nested shell fact]")) {
-              if (msg.isError) return false;
-              const codeMatch = /exited (\d+):/u.exec(n);
-              if (codeMatch) {
-                const code = codeMatch[1]!;
-                if (
-                  new RegExp(
-                    `\\b(?:exit(?:ed|_code|\\s+code)?|rc|returncode)\\s*[:=]?\\s*${code}\\b`,
-                    "iu",
-                  ).test(rawText)
-                ) {
+              const match = /exited (\d+):\s*`([^`]+)`/u.exec(n);
+              if (match) {
+                const code = match[1]!;
+                const cmd = match[2]!;
+                const cmdPrefix = cmd.slice(0, 32);
+                const mentionsCmd =
+                  cmdPrefix.length > 0 && rawText.includes(cmdPrefix);
+                const mentionsCode = new RegExp(
+                  `\\b(?:exit(?:ed|_code|\\s+code)?|rc|returncode)\\s*[:=]?\\s*${code}\\b`,
+                  "iu",
+                ).test(rawText);
+                if (mentionsCmd && mentionsCode) {
                   return false;
                 }
               }
             }
             return true;
           });
+          const MAX_NESTED_NOTICES = 4;
+          const MAX_NESTED_NOTICE_CHARS = 1_600;
           const cappedNotice =
             filteredNotices && filteredNotices.length > 0
               ? (() => {
                   const kept: string[] = [];
                   let used = 0;
+                  const reserveForOmission = (remaining: number) =>
+                    remaining > 0
+                      ? `\n[+${remaining} additional nested notice(s) omitted]`
+                          .length
+                      : 0;
                   for (let idx = 0; idx < filteredNotices.length; idx++) {
                     const notice = filteredNotices[idx]!;
                     const sep = kept.length > 0 ? 1 : 0;
-                    if (kept.length > 0 && used + sep + notice.length > 1_600) {
-                      const omitted = filteredNotices.length - idx;
+                    const remainingAfterThis =
+                      filteredNotices.length - (idx + 1);
+                    const remainingFromHere = filteredNotices.length - idx;
+                    if (kept.length >= MAX_NESTED_NOTICES) {
                       kept.push(
-                        `[+${omitted} additional nested notice(s) omitted]`,
+                        `[+${remainingFromHere} additional nested notice(s) omitted]`,
                       );
                       break;
                     }
-                    if (kept.length === 0 && notice.length > 1_600) {
-                      const omitted = filteredNotices.length - 1;
+                    const needed =
+                      used +
+                      sep +
+                      notice.length +
+                      reserveForOmission(remainingAfterThis);
+                    if (kept.length > 0 && needed > MAX_NESTED_NOTICE_CHARS) {
                       kept.push(
-                        omitted > 0
-                          ? `${notice.slice(0, 1_550)}...\n[+${omitted} additional nested notice(s) omitted]`
-                          : `${notice.slice(0, 1_597)}...`,
+                        `[+${remainingFromHere} additional nested notice(s) omitted]`,
                       );
+                      break;
+                    }
+                    if (kept.length === 0 && needed > MAX_NESTED_NOTICE_CHARS) {
+                      const tailNote =
+                        remainingAfterThis > 0
+                          ? `\n[+${remainingAfterThis} additional nested notice(s) omitted]`
+                          : "";
+                      const maxHead = Math.max(
+                        16,
+                        MAX_NESTED_NOTICE_CHARS - tailNote.length - 3,
+                      );
+                      kept.push(`${notice.slice(0, maxHead)}...${tailNote}`);
                       break;
                     }
                     kept.push(notice);
@@ -1374,7 +1384,7 @@ export function planTurnEndContextFolding(options: {
               observation: cmObs,
             });
             if (stage1Probe) {
-              const isLosslessGrouping = stage1Probe.groupedLineCount === 0;
+              const isLosslessGrouping = stage1Probe.lossless === true;
               if (isLosslessGrouping) {
                 projectedBody = stage1Probe.projectedText;
               } else if (offloadRootDir) {

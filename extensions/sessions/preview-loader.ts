@@ -135,7 +135,7 @@ async function* readLinesReverse(
       // Accumulate multi-chunk line fragments in O(1) without quadratic Buffer.concat per chunk.
       pendingChunks.push(Buffer.from(chunk));
       pendingBytes += chunk.length;
-      if (pendingBytes > PREVIEW_MAX_LINE_BYTES) {
+      if (pendingBytes > PREVIEW_MAX_LINE_BYTES + 1) {
         throw previewFormatError(path, start, "line exceeds 8388608 bytes");
       }
       position = start;
@@ -146,7 +146,7 @@ async function* readLinesReverse(
     // Complete the line crossing the chunk boundary (suffix of chunk + accumulated pendingChunks).
     const trailingAfterLastNl = chunk.subarray(lastNl + 1);
     const boundaryLen = trailingAfterLastNl.length + pendingBytes;
-    if (boundaryLen > PREVIEW_MAX_LINE_BYTES) {
+    if (boundaryLen > PREVIEW_MAX_LINE_BYTES + 1) {
       throw previewFormatError(
         path,
         start + lastNl + 1,
@@ -184,7 +184,7 @@ async function* readLinesReverse(
     if (lineEnd > 0) {
       pendingChunks.push(Buffer.from(chunk.subarray(0, lineEnd)));
       pendingBytes = lineEnd;
-      if (pendingBytes > PREVIEW_MAX_LINE_BYTES) {
+      if (pendingBytes > PREVIEW_MAX_LINE_BYTES + 1) {
         throw previewFormatError(path, start, "line exceeds 8388608 bytes");
       }
     }
@@ -233,7 +233,7 @@ async function* readLinesForward(
       // Accumulate multi-chunk line fragments in O(1) without quadratic Buffer.concat per chunk.
       pendingChunks.push(Buffer.from(chunk));
       pendingBytes += chunk.length;
-      if (pendingBytes > PREVIEW_MAX_LINE_BYTES) {
+      if (pendingBytes > PREVIEW_MAX_LINE_BYTES + 1) {
         throw previewFormatError(
           path,
           pendingOffset,
@@ -248,7 +248,7 @@ async function* readLinesForward(
     // Complete the line crossing the chunk boundary (accumulated pendingChunks + prefix of chunk).
     const prefixBeforeFirstNl = chunk.subarray(0, firstNl);
     const boundaryLen = pendingBytes + prefixBeforeFirstNl.length;
-    if (boundaryLen > PREVIEW_MAX_LINE_BYTES) {
+    if (boundaryLen > PREVIEW_MAX_LINE_BYTES + 1) {
       throw previewFormatError(
         path,
         pendingOffset,
@@ -279,7 +279,7 @@ async function* readLinesForward(
       pendingChunks.push(Buffer.from(chunk.subarray(lineStart)));
       pendingBytes = chunk.length - lineStart;
       pendingOffset = position + lineStart;
-      if (pendingBytes > PREVIEW_MAX_LINE_BYTES) {
+      if (pendingBytes > PREVIEW_MAX_LINE_BYTES + 1) {
         throw previewFormatError(
           path,
           pendingOffset,

@@ -5,10 +5,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { onSetupApply } from "../shared/setup-apply.ts";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const localRequire =
-  typeof require === "function" && typeof __filename === "string"
-    ? require
-    : createRequire(import.meta.url);
+const IN_JITI = typeof require === "function" && typeof __filename === "string";
+const localRequire = IN_JITI ? require : createRequire(import.meta.url);
 
 type UiRuntime = ReturnType<
   typeof import("./runtime.ts").createUiCustomizationRuntime
@@ -16,6 +14,7 @@ type UiRuntime = ReturnType<
 
 export default function uiCustomization(pi: ExtensionAPI) {
   let runtime: UiRuntime | undefined;
+  let runtimePromise: Promise<UiRuntime> | undefined;
   const ensureRuntime = (): UiRuntime => {
     if (!runtime) {
       const mod = localRequire(
@@ -24,6 +23,14 @@ export default function uiCustomization(pi: ExtensionAPI) {
       runtime = mod.createUiCustomizationRuntime(pi);
     }
     return runtime;
+  };
+  const ensureRuntimeAsync = async (): Promise<UiRuntime> => {
+    if (runtime) return runtime;
+    runtimePromise ??= import("./runtime.ts").then((mod) => {
+      runtime ??= mod.createUiCustomizationRuntime(pi);
+      return runtime;
+    });
+    return runtimePromise;
   };
 
   // Kept for process lifetime so configure_my_pi_setup still refreshes later sessions.
@@ -35,6 +42,11 @@ export default function uiCustomization(pi: ExtensionAPI) {
     if (ctx.mode !== "tui") {
       runtime?.onSessionShutdown(ctx);
       return;
+    }
+    if (IN_JITI) {
+      return ensureRuntimeAsync().then((rt) => {
+        rt.onSessionStart(ctx);
+      });
     }
     ensureRuntime().onSessionStart(ctx);
   });

@@ -10,16 +10,18 @@ import { createLazyExtensionDelegate } from "../shared/lazy-extension-delegate.t
 import { PLAN_MODE_CHANNEL } from "../shared/plan-mode-state.ts";
 import { onSetupApply, SETUP_APPLY_CHANNEL } from "../shared/setup-apply.ts";
 import {
+  registerWebCapabilityActions,
+  runWebCapabilityAction,
+} from "../shared/web-observer-registry.ts";
+import {
   createAgentToolSurface,
   SUBAGENT_SPAWN_PROMPT_GUIDELINES,
   SUBAGENT_SPAWN_PROMPT_SNIPPET,
 } from "./src/wire-schema.ts";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const localRequire =
-  typeof require === "function" && typeof __filename === "string"
-    ? require
-    : createRequire(import.meta.url);
+const IN_JITI = typeof require === "function" && typeof __filename === "string";
+const localRequire = IN_JITI ? require : createRequire(import.meta.url);
 
 let cachedRuntimeMod: typeof import("./runtime.ts") | undefined;
 let cachedRuntimeModPromise: Promise<typeof import("./runtime.ts")> | undefined;
@@ -67,9 +69,12 @@ export default function (
     | undefined;
   let lastPlanModeState: unknown;
   let sawPlanModeEvent = false;
+  let unregisterLazyWebActions: (() => void) | undefined;
 
   const initBridgeWithModule = (mod: typeof import("./runtime.ts")) => {
     if (!bridge) {
+      unregisterLazyWebActions?.();
+      unregisterLazyWebActions = undefined;
       const next = createLazyExtensionDelegate(pi);
       mod.default(next.delegatePi, options);
       bridge = next;
@@ -117,6 +122,7 @@ export default function (
   const agentTool = defineTool({
     name: "agent",
     label: "Agent",
+    exposure: "model-only",
     description: surface.description,
     promptSnippet: SUBAGENT_SPAWN_PROMPT_SNIPPET,
     promptGuidelines: SUBAGENT_SPAWN_PROMPT_GUIDELINES,
@@ -143,7 +149,31 @@ export default function (
     }
     pi.registerTool(agentTool);
     if (ctx.mode === "tui") {
+      if (IN_JITI) {
+        return ensureRuntimeAsync().then(() => undefined);
+      }
       ensureRuntime();
+      return;
+    }
+    // Preserve Web side-conversation actions on fresh headless/Web sessions without eager runtime load.
+    const scope = ctx.sessionManager;
+    if (scope) {
+      unregisterLazyWebActions?.();
+      unregisterLazyWebActions = registerWebCapabilityActions(scope, {
+        kind: "subagents",
+        run: async (request, signal) => {
+          unregisterLazyWebActions?.();
+          unregisterLazyWebActions = undefined;
+          await ensureRuntimeAsync();
+          const detail = await runWebCapabilityAction(scope, request, signal);
+          if (!detail) {
+            throw new Error(
+              "The active Session changed. Reopen side conversation.",
+            );
+          }
+          return detail;
+        },
+      });
     }
   });
 
@@ -157,6 +187,8 @@ export default function (
 
   pi.on("session_shutdown", async (event, ctx) => {
     lastSessionStart = undefined;
+    unregisterLazyWebActions?.();
+    unregisterLazyWebActions = undefined;
     if (!bridge) return;
     await bridge.invokeHooksAsync("session_shutdown", event, ctx);
   });

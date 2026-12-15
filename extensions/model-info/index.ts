@@ -729,11 +729,19 @@ export default function modelInfo(pi: ExtensionAPI) {
               for (let idx = 0; idx < raw.length; idx++) {
                 if (raw.charCodeAt(idx) === 10) lineCount += 1;
               }
-              // Lazy pre-edit capture: defer syntax subprocesses & module-contract scans
-              // until turn_end actually observes a syntax error or import/export change.
+              // Keep syntax checking 100% lazy (operates purely on captured preRawContent
+              // only if post-edit syntax fails), while sampling pre-edit module contracts
+              // up front for JS/TS files so cross-file dependency changes remain accurate.
+              const editDiag = getEditDiagnostics();
               sampled = {
                 preRawContent: raw,
                 preLineCount: lineCount,
+                ...editDiag.samplePreEditModuleContract(
+                  rawPath,
+                  absPath,
+                  raw,
+                  ctx.cwd,
+                ),
               };
             } else {
               sampled = { preSyntax: "unsupported", preLineCount: null };
@@ -1555,13 +1563,13 @@ export default function modelInfo(pi: ExtensionAPI) {
           readonly notice: string;
           readonly usesManifestFacts?: boolean;
         }> = [
-          ...b.nonZeroShell.map((notice) => ({ notice })),
           ...b.syntax.map((notice) => ({ notice })),
           ...b.failedEdit.map((notice) => ({ notice })),
+          ...b.nonZeroShell.map((notice) => ({ notice })),
           ...b.verification.map((notice) => ({ notice })),
           ...b.shellEnv,
           ...b.otherEdit.map((notice) => ({ notice })),
-        ].slice(0, 4);
+        ].slice(0, 6);
         const prioritized: string[] = [];
         for (const item of prioritizedEntries) {
           if (item.usesManifestFacts) {

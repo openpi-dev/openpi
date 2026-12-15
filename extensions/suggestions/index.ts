@@ -5,10 +5,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const SETUP_CONFIG_CHANGED_CHANNEL = "my-pi-setup:config-changed";
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const localRequire =
-  typeof require === "function" && typeof __filename === "string"
-    ? require
-    : createRequire(import.meta.url);
+const IN_JITI = typeof require === "function" && typeof __filename === "string";
+const localRequire = IN_JITI ? require : createRequire(import.meta.url);
 
 type SuggestionsRuntime = ReturnType<
   typeof import("./runtime.ts").createSuggestionsRuntime
@@ -16,6 +14,7 @@ type SuggestionsRuntime = ReturnType<
 
 export default function (pi: ExtensionAPI) {
   let runtime: SuggestionsRuntime | undefined;
+  let runtimePromise: Promise<SuggestionsRuntime> | undefined;
   const ensureRuntime = (): SuggestionsRuntime => {
     if (!runtime) {
       const mod = localRequire(
@@ -25,11 +24,24 @@ export default function (pi: ExtensionAPI) {
     }
     return runtime;
   };
+  const ensureRuntimeAsync = async (): Promise<SuggestionsRuntime> => {
+    if (runtime) return runtime;
+    runtimePromise ??= import("./runtime.ts").then((mod) => {
+      runtime ??= mod.createSuggestionsRuntime(pi);
+      return runtime;
+    });
+    return runtimePromise;
+  };
 
   pi.on("session_start", (_event, ctx) => {
     if (ctx.mode !== "tui") {
       runtime?.cancelPrediction();
       return;
+    }
+    if (IN_JITI) {
+      return ensureRuntimeAsync().then((rt) => {
+        rt.onSessionStart(ctx);
+      });
     }
     ensureRuntime().onSessionStart(ctx);
   });

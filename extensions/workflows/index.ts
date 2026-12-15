@@ -32,10 +32,8 @@ export type {
 } from "./runtime.ts";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const localRequire =
-  typeof require === "function" && typeof __filename === "string"
-    ? require
-    : createRequire(import.meta.url);
+const IN_JITI = typeof require === "function" && typeof __filename === "string";
+const localRequire = IN_JITI ? require : createRequire(import.meta.url);
 
 let cachedRuntimeMod: typeof import("./runtime.ts") | undefined;
 let cachedRuntimeModPromise: Promise<typeof import("./runtime.ts")> | undefined;
@@ -188,6 +186,9 @@ export default function workflows(
       isWorkflowsEnabledFast(options) ||
       hasPersistedWorkflowRunsFast()
     ) {
+      if (IN_JITI) {
+        return ensureRuntimeAsync().then(() => undefined);
+      }
       ensureRuntime();
       return;
     }

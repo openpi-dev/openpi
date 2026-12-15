@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { VerificationOutcome } from "./verification-evidence.ts";
@@ -84,12 +84,16 @@ export function persistOffloadedToolOutputDetailed(options: {
     const safeEntry = options.entryId
       .replace(/[^A-Za-z0-9_-]+/g, "")
       .slice(0, 24);
-    const target = path.join(
-      dir,
-      `${safeScope || "s"}-${safeEntry || "e"}.log`,
-    );
     const sourceBuf = Buffer.from(options.rawText, "utf8");
     const sourceBytes = sourceBuf.length;
+    const digest8 = createHash("sha256")
+      .update(sourceBuf)
+      .digest("hex")
+      .slice(0, 8);
+    const target = path.join(
+      dir,
+      `${safeScope || "s"}-${safeEntry || "e"}-${digest8}.log`,
+    );
     const payloadBuf =
       sourceBytes <= MAX_OFFLOADED_LOG_BYTES
         ? sourceBuf
@@ -599,6 +603,7 @@ export interface Turn0ProjectionResult {
   readonly projectedText: string;
   readonly savedChars: number;
   readonly groupedLineCount: number;
+  readonly lossless?: boolean;
 }
 
 /**
@@ -883,6 +888,7 @@ export function projectTurn0ShellOutput(options: {
       projectedText,
       savedChars: originalRawText.length - projectedText.length,
       groupedLineCount: 0,
+      lossless: false,
     };
   };
 
@@ -1033,6 +1039,7 @@ export function projectTurn0ShellOutput(options: {
           projectedText: lossless,
           savedChars,
           groupedLineCount: 0,
+          lossless: true,
         };
       }
     }

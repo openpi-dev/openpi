@@ -82,20 +82,26 @@ test("Wave AD-1: read-only shell inspection never clears unexecuted-edit verific
     /No command execution was observed after the latest edit/,
   );
 
-  // Expanded verification commands recognized cleanly
+  // Expanded verification commands recognized cleanly (non-executing & arbitrary test scripts excluded)
   assert.equal(
     classifyVerificationCommand("ctest --output-on-failure").isVerification,
     true,
   );
+  assert.equal(classifyVerificationCommand("ctest -N").isVerification, false);
   assert.equal(
-    classifyVerificationCommand("python3 verify_plan.py").isVerification,
-    true,
+    classifyVerificationCommand("node tests/generate-fixtures.js")
+      .isVerification,
+    false,
   );
   assert.equal(
     classifyVerificationCommand("zig build test").isVerification,
     true,
   );
   assert.equal(classifyVerificationCommand("dotnet test").isVerification, true);
+  assert.equal(
+    classifyVerificationCommand("dotnet test --list-tests").isVerification,
+    false,
+  );
 });
 
 test("Wave AD-1: oversized offloads accurately report retained bytes and Turn-0 preserves domain anomaly lines", async () => {

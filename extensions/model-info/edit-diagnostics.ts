@@ -1595,24 +1595,6 @@ export function samplePreEditModuleContract(
   };
 }
 
-const MODULE_BOUNDARY_LINE_RE = /\b(?:import|export|from)\b/u;
-
-function extractModuleBoundarySignature(src: string): string {
-  const out: string[] = [];
-  let start = 0;
-  while (start <= src.length) {
-    let end = src.indexOf("\n", start);
-    if (end === -1) end = src.length;
-    const line = src.slice(start, end);
-    if (MODULE_BOUNDARY_LINE_RE.test(line)) {
-      out.push(line.trim());
-    }
-    if (end === src.length) break;
-    start = end + 1;
-  }
-  return out.join("\n");
-}
-
 function diagnoseModuleContractBreakage(
   obs: Turn0SuccessfulMutationObservation,
   relDisplay: string,
@@ -1620,30 +1602,11 @@ function diagnoseModuleContractBreakage(
   cwd: string,
 ): string | null {
   if (!isStaticJsTsModulePath(relDisplay)) return null;
-  let effectiveObs = obs;
-  if (obs.preExports === undefined && obs.preRawContent !== undefined) {
-    // Fast-path: if no line mentioning import/export/from changed, skip AST blanking and workspace consumer scan completely.
-    if (
-      extractModuleBoundarySignature(obs.preRawContent) ===
-      extractModuleBoundarySignature(rawText)
-    ) {
-      return null;
-    }
-    effectiveObs = {
-      ...obs,
-      ...samplePreEditModuleContract(
-        relDisplay,
-        obs.absPath,
-        obs.preRawContent,
-        cwd,
-      ),
-    };
-  }
   let realCwd: string;
   let realTarget: string;
   try {
     realCwd = fs.realpathSync.native(cwd);
-    realTarget = fs.realpathSync.native(effectiveObs.absPath);
+    realTarget = fs.realpathSync.native(obs.absPath);
   } catch {
     return null;
   }
@@ -1658,7 +1621,7 @@ function diagnoseModuleContractBreakage(
       realCwd,
     );
     if (!resolved) {
-      if (!effectiveObs.preUnresolvedSpecifiers?.has(imp.specifier)) {
+      if (!obs.preUnresolvedSpecifiers?.has(imp.specifier)) {
         return `${POST_EDIT_CONTRACT_MARKER} in ${relDisplay} at L${imp.line} — relative import "${imp.specifier}" does not resolve on disk]`;
       }
       continue;
@@ -1670,7 +1633,7 @@ function diagnoseModuleContractBreakage(
           const key = `${imp.specifier}::${sym}`;
           if (
             !targetExports.exports.has(sym) &&
-            !effectiveObs.preMissingImportedSymbols?.has(key)
+            !obs.preMissingImportedSymbols?.has(key)
           ) {
             const avail = [...targetExports.exports].sort().slice(0, 8);
             const availNote =
@@ -1685,7 +1648,6 @@ function diagnoseModuleContractBreakage(
   }
 
   // Check B: Removed direct exports still imported by another workspace file at turn end.
-  obs = effectiveObs;
   if (
     !obs.preExports ||
     !obs.preCompleteStaticExports ||

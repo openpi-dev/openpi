@@ -454,16 +454,29 @@ function scanWorkspaceManifest(
     "scripts",
   ]);
 
-  const walkQueue: Array<{
+  type QueueItem = {
     readonly dir: string;
     readonly relPrefix: string;
     readonly depth: number;
-  }> = [{ dir: rootDir, relPrefix: "", depth: 0 }];
-  let queueHead = 0;
+    readonly priority: boolean;
+  };
+  const priorityQueue: QueueItem[] = [
+    { dir: rootDir, relPrefix: "", depth: 0, priority: false },
+  ];
+  const normalQueue: QueueItem[] = [];
+  let priorityHead = 0;
+  let normalHead = 0;
 
-  while (queueHead < walkQueue.length) {
+  while (
+    priorityHead < priorityQueue.length ||
+    normalHead < normalQueue.length
+  ) {
     if (isOverBudget()) break;
-    const { dir, relPrefix, depth } = walkQueue[queueHead++]!;
+    const item =
+      priorityHead < priorityQueue.length
+        ? priorityQueue[priorityHead++]!
+        : normalQueue[normalHead++]!;
+    const { dir, relPrefix, depth, priority } = item;
     if (depth > maxDepth) {
       skippedSubtrees = true;
       continue;
@@ -476,14 +489,7 @@ function scanWorkspaceManifest(
       continue;
     }
 
-    const prioritySubdirs: Array<{
-      readonly full: string;
-      readonly rel: string;
-    }> = [];
-    const normalSubdirs: Array<{
-      readonly full: string;
-      readonly rel: string;
-    }> = [];
+    const childDirs: QueueItem[] = [];
     let dirEntriesComplete = true;
 
     for (let i = 0; i < dirents.length; i++) {
@@ -497,11 +503,14 @@ function scanWorkspaceManifest(
       if (entry.isDirectory()) {
         if (IGNORED_DIRS.has(entry.name)) continue;
         seenDirs.add(rel);
-        const target =
-          depth === 0 && PRIORITY_SOURCE_DIRS.has(entry.name)
-            ? prioritySubdirs
-            : normalSubdirs;
-        target.push({ full: path.join(dir, entry.name), rel });
+        const childPriority =
+          priority || (depth === 0 && PRIORITY_SOURCE_DIRS.has(entry.name));
+        childDirs.push({
+          dir: path.join(dir, entry.name),
+          relPrefix: rel,
+          depth: depth + 1,
+          priority: childPriority,
+        });
         continue;
       }
       if (!entry.isFile()) continue;
@@ -529,11 +538,12 @@ function scanWorkspaceManifest(
       coveredDirs.add(relPrefix);
     }
 
-    for (const sub of prioritySubdirs) {
-      walkQueue.push({ dir: sub.full, relPrefix: sub.rel, depth: depth + 1 });
-    }
-    for (const sub of normalSubdirs) {
-      walkQueue.push({ dir: sub.full, relPrefix: sub.rel, depth: depth + 1 });
+    for (const sub of childDirs) {
+      if (sub.priority) {
+        priorityQueue.push(sub);
+      } else {
+        normalQueue.push(sub);
+      }
     }
   }
   return {
