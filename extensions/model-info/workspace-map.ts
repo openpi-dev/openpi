@@ -26,10 +26,14 @@ const IGNORED_NAMES = new Set([
 ]);
 
 const MAX_LINE_COUNT_FILE_BYTES = 128 * 1024;
-const DEFAULT_MAX_CHARS = 900;
+const DEFAULT_MAX_CHARS = 1_100;
+const SMALL_REPO_FILE_CAP = 45;
 const MAX_TOP_ENTRIES = 28;
 const MAX_SUB_ENTRIES = 6;
 const MAX_EXPANDED_DIRS = 8;
+
+const HEADER_LINE =
+  "# Initial partial workspace listing (not exhaustive; +N or (N entries) means omitted items):";
 
 function formatCompactSize(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
@@ -47,8 +51,9 @@ function sanitizeEntryName(name: string): string {
 function describeFile(fullPath: string, name: string): string {
   const safeName = sanitizeEntryName(name);
   try {
-    const st = fs.statSync(fullPath);
-    if (!st.isFile()) return safeName;
+    // Use lstatSync and reject symlinks so untrusted links can never escape cwd.
+    const st = fs.lstatSync(fullPath);
+    if (st.isSymbolicLink() || !st.isFile()) return safeName;
     if (st.size === 0) return `${safeName} (0B)`;
     if (st.size <= MAX_LINE_COUNT_FILE_BYTES) {
       const buf = fs.readFileSync(fullPath);
@@ -77,10 +82,43 @@ function describeFile(fullPath: string, name: string): string {
   }
 }
 
+function listVisibleEntries(dirPath: string): fs.Dirent[] {
+  try {
+    return fs
+      .readdirSync(dirPath, { withFileTypes: true })
+      .filter(
+        (entry) => !IGNORED_NAMES.has(entry.name) && !entry.isSymbolicLink(),
+      )
+      .sort((a, b) => {
+        const aDir = a.isDirectory() ? 0 : 1;
+        const bDir = b.isDirectory() ? 0 : 1;
+        if (aDir !== bDir) return aDir - bDir;
+        return a.name.localeCompare(b.name);
+      });
+  } catch {
+    return [];
+  }
+}
+
+function describeChildEntry(parentDir: string, child: fs.Dirent): string {
+  const fullPath = path.join(parentDir, child.name);
+  if (child.isDirectory()) {
+    const safeName = sanitizeEntryName(child.name);
+    const grandChildren = listVisibleEntries(fullPath);
+    return grandChildren.length === 0
+      ? `${safeName}/ (0)`
+      : `${safeName}/ (${grandChildren.length} entries)`;
+  }
+  return describeFile(fullPath, child.name);
+}
+
 /**
  * Builds a deterministic, strictly bounded depth-2 workspace map using pure
- * `fs.readdirSync` (no subprocesses). Intended to be generated once at session
- * start and frozen across turns so the system prompt prefix stays 100% KV-cache safe.
+ * `fs.readdirSync` / `fs.lstatSync` (no subprocesses, no symlink following).
+ * Small workspaces (<= 45 depth-2 entries) avoid A-Z child censoring; larger
+ * workspaces explicitly distinguish empty `(0)` vs non-empty `(N entries)` dirs.
+ * Intended to be generated once at session start and frozen across turns so the
+ * system prompt prefix stays 100% KV-cache safe.
  */
 export function buildWorkspaceMap(
   cwd: string,
@@ -88,82 +126,72 @@ export function buildWorkspaceMap(
 ): string | null {
   if (!cwd) return null;
   const maxChars = options?.maxChars ?? DEFAULT_MAX_CHARS;
-  let dirents: fs.Dirent[];
-  try {
-    dirents = fs.readdirSync(cwd, { withFileTypes: true });
-  } catch {
-    return null;
-  }
-
-  const visible = dirents
-    .filter((entry) => !IGNORED_NAMES.has(entry.name))
-    .sort((a, b) => {
-      const aDir = a.isDirectory() ? 0 : 1;
-      const bDir = b.isDirectory() ? 0 : 1;
-      if (aDir !== bDir) return aDir - bDir;
-      return a.name.localeCompare(b.name);
-    });
-
+  const visible = listVisibleEntries(cwd);
   if (visible.length === 0) return null;
+
+  // Pre-scan depth-2 children to determine whether the entire depth-2 tree is small
+  // enough to list without A-Z truncation (eliminating w*/z* filename censoring).
+  const dirChildren = new Map<string, fs.Dirent[]>();
+  let totalDepth2Entries = 0;
+  for (const entry of visible) {
+    if (entry.isDirectory()) {
+      const children = listVisibleEntries(path.join(cwd, entry.name));
+      dirChildren.set(entry.name, children);
+      totalDepth2Entries += Math.max(1, children.length);
+    } else {
+      totalDepth2Entries += 1;
+    }
+  }
+  const smallWorkspace = totalDepth2Entries <= SMALL_REPO_FILE_CAP;
+  const subCap = smallWorkspace ? SMALL_REPO_FILE_CAP : MAX_SUB_ENTRIES;
+  const dirExpandCap = smallWorkspace ? visible.length : MAX_EXPANDED_DIRS;
 
   const lines: string[] = [];
   let charBudget = 0;
+  if (maxChars >= HEADER_LINE.length + 48) {
+    lines.push(HEADER_LINE);
+    charBudget = HEADER_LINE.length;
+  }
   let expandedDirs = 0;
   let shownTop = 0;
 
   for (const entry of visible) {
-    if (shownTop >= MAX_TOP_ENTRIES) break;
+    if (!smallWorkspace && shownTop >= MAX_TOP_ENTRIES) break;
     const fullPath = path.join(cwd, entry.name);
     const safeDirName = sanitizeEntryName(entry.name);
     let line: string;
 
     if (entry.isDirectory()) {
-      if (expandedDirs < MAX_EXPANDED_DIRS) {
+      const children = dirChildren.get(entry.name) ?? [];
+      if (children.length === 0) {
+        line = `${safeDirName}/ (0)`;
+      } else if (expandedDirs < dirExpandCap) {
         expandedDirs += 1;
-        let children: fs.Dirent[] = [];
-        try {
-          children = fs
-            .readdirSync(fullPath, { withFileTypes: true })
-            .filter((child) => !IGNORED_NAMES.has(child.name))
-            .sort((a, b) => {
-              const aDir = a.isDirectory() ? 0 : 1;
-              const bDir = b.isDirectory() ? 0 : 1;
-              if (aDir !== bDir) return aDir - bDir;
-              return a.name.localeCompare(b.name);
-            });
-        } catch {
-          children = [];
-        }
-        if (children.length === 0) {
-          line = `${safeDirName}/`;
-        } else {
-          const shownChildren = children
-            .slice(0, MAX_SUB_ENTRIES)
-            .map((child) =>
-              child.isDirectory()
-                ? `${sanitizeEntryName(child.name)}/`
-                : describeFile(path.join(fullPath, child.name), child.name),
-            );
-          const extra =
-            children.length > MAX_SUB_ENTRIES
-              ? `, +${children.length - MAX_SUB_ENTRIES} more`
-              : "";
-          line = `${safeDirName}/: ${shownChildren.join(", ")}${extra}`;
-        }
+        const shownChildren = children
+          .slice(0, subCap)
+          .map((child) => describeChildEntry(fullPath, child));
+        const extra =
+          children.length > subCap ? `, +${children.length - subCap} more` : "";
+        line = `${safeDirName}/: ${shownChildren.join(", ")}${extra}`;
       } else {
-        line = `${safeDirName}/`;
+        line = `${safeDirName}/ (${children.length} entries)`;
       }
     } else {
       line = describeFile(fullPath, entry.name);
     }
 
     const footerReserve = 38;
-    const availableForFirst = Math.max(24, maxChars - footerReserve);
-    if (lines.length === 0 && line.length > availableForFirst) {
+    const firstContentLine =
+      lines.length === 0 || (lines.length === 1 && lines[0] === HEADER_LINE);
+    const availableForFirst = Math.max(
+      24,
+      maxChars - charBudget - (lines.length > 0 ? 1 : 0) - footerReserve,
+    );
+    if (firstContentLine && line.length > availableForFirst) {
       line = `${line.slice(0, Math.max(1, availableForFirst - 1))}…`;
     }
     const nextCost = charBudget + line.length + (lines.length > 0 ? 1 : 0);
-    if (nextCost > maxChars - footerReserve && lines.length > 0) {
+    if (nextCost > maxChars - footerReserve && !firstContentLine) {
       break;
     }
     lines.push(line);

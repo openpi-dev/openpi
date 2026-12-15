@@ -88,6 +88,14 @@ const getOutputProjection = () =>
     "./output-projection.ts",
   ) as typeof import("./output-projection.ts"));
 
+let cachedWorkspaceMutationProbeModule:
+  | typeof import("./workspace-mutation-probe.ts")
+  | undefined;
+const getWorkspaceMutationProbeModule = () =>
+  (cachedWorkspaceMutationProbeModule ??= syncRequire(
+    "./workspace-mutation-probe.ts",
+  ) as typeof import("./workspace-mutation-probe.ts"));
+
 const CHARS_PER_ESTIMATED_TOKEN = 4;
 const LIVE_UPDATE_INTERVAL_MS = 200;
 
@@ -240,6 +248,11 @@ export default function modelInfo(pi: ExtensionAPI) {
   const cachedBranchLessons = new Map<string, string>();
   let runStartedAt: number | null = null;
   let externalDeadline: ExternalDeadline | null = null;
+  let workspaceMutationProbe:
+    | ReturnType<
+        typeof import("./workspace-mutation-probe.ts").createWorkspaceMutationProbe
+      >
+    | undefined;
   let frozenWorkspaceMap:
     | { readonly cwd: string; readonly value: string | null }
     | undefined;
@@ -301,6 +314,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     resourceMeter.reset();
     staleVerification.reset();
     thrashSensor.reset();
+    workspaceMutationProbe?.reset();
     verificationDelta.reset();
     pendingShellCommands.clear();
     turnCallAncestry.clear();
@@ -320,6 +334,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0LatestMutationByPath.clear();
     pendingBranchLessons = undefined;
     frozenWorkspaceMap = undefined;
+    workspaceMutationProbe?.reset();
     cachedBranchLessons.clear();
     runStartedAt = null;
     externalDeadline = null;
@@ -362,6 +377,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     staleVerification.reset();
     thrashSensor.reset();
+    workspaceMutationProbe?.reset();
     if (
       event.systemPromptOptions &&
       !event.systemPromptOptions.customPrompt &&
@@ -449,6 +465,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       if (
         !isChildPrompt &&
         isProjectTrusted &&
+        process.env.OPENPI_DISABLE_WORKSPACE_MAP !== "1" &&
         ctx?.cwd &&
         event.systemPromptOptions.sections &&
         event.systemPromptOptions.sections.workspace_map === undefined
@@ -634,10 +651,19 @@ export default function modelInfo(pi: ExtensionAPI) {
       typeof event.input === "object" &&
       typeof (event.input as { command?: unknown }).command === "string"
     ) {
-      pendingShellCommands.set(
-        event.toolCallId,
-        (event.input as { command: string }).command,
-      );
+      const cmd = (event.input as { command: string }).command;
+      pendingShellCommands.set(event.toolCallId, cmd);
+      if (
+        event.parentToolCallId === undefined &&
+        ctx?.cwd &&
+        !isBoundChildSessionManager(ctx.sessionManager) &&
+        typeof ctx.isProjectTrusted === "function" &&
+        ctx.isProjectTrusted() === true
+      ) {
+        workspaceMutationProbe ??=
+          getWorkspaceMutationProbeModule().createWorkspaceMutationProbe();
+        workspaceMutationProbe.ensureBaseline(ctx.cwd);
+      }
     } else if (
       (event.toolName === "edit" || event.toolName === "write") &&
       ctx?.cwd &&
@@ -796,6 +822,9 @@ export default function modelInfo(pi: ExtensionAPI) {
             };
       fileDriftByAbsPath.set(editPath.absPath, nextDrift);
       sessionMutatedAbsPaths.add(editPath.absPath);
+      if (ctx?.cwd) {
+        workspaceMutationProbe?.syncKnownPath(ctx.cwd, editPath.rawPath);
+      }
       const nextTurnCount =
         (turnEditCountByPath.get(editPath.absPath) ?? 0) + 1;
       turnEditCountByPath.set(editPath.absPath, nextTurnCount);
@@ -892,6 +921,18 @@ export default function modelInfo(pi: ExtensionAPI) {
 
     staleVerification.observeToolResult(event, verificationEvidence);
     thrashSensor.observeToolResult(event, verificationEvidence);
+    if (
+      workspaceMutationProbe &&
+      ctx?.cwd &&
+      event.parentToolCallId === undefined &&
+      (event.toolName === "bash" || event.toolName === "powershell") &&
+      !verificationEvidence
+    ) {
+      const diff = workspaceMutationProbe.diffAndAdvance(ctx.cwd);
+      if (diff.changedPaths.length > 0) {
+        staleVerification.observeShellWorkspaceMutations(diff.changedPaths);
+      }
+    }
     // Observe shell/codemode and failed-edit metadata read-only; never mutate tool_result directly
     // so structuredContent (e.g. codemode), TUI renderers/edit.js deduplication, and raw JSONL remain intact.
     if (
@@ -1378,6 +1419,15 @@ export default function modelInfo(pi: ExtensionAPI) {
         ? Math.max(0, externalDeadline.deadlineMonoMs - nowMono)
         : null;
       const deliverySnapshot = staleVerification.getDeliverySnapshot();
+      const singleNonErrorToolKind =
+        event.toolResults.length === 1 && !event.toolResults[0]?.isError
+          ? event.toolResults[0]?.toolName === "read"
+            ? ("read" as const)
+            : event.toolResults[0]?.toolName === "write" ||
+                event.toolResults[0]?.toolName === "edit"
+              ? ("mutation" as const)
+              : null
+          : null;
       const meterLine = resourceMeter.observe({
         contextTokens: adjustedContextTokens,
         contextWindow: state.contextWindow,
@@ -1390,6 +1440,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         deadlineBudgetMs: externalDeadline?.budgetMs ?? null,
         workspaceMutationCount: deliverySnapshot.workspaceMutationCount,
         sawScratchActivity: deliverySnapshot.sawScratchActivity,
+        singleNonErrorToolKind,
       });
 
       const thrashLine = thrashSensor.evaluateAtTurnEnd({
@@ -1475,6 +1526,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   pi.on("session_before_tree", (event, ctx) => {
     pendingBranchLessons = undefined;
     frozenWorkspaceMap = undefined;
+    workspaceMutationProbe?.reset();
     const prep = event?.preparation;
     if (
       !prep?.userWantsSummary ||
@@ -1519,7 +1571,6 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("session_tree", (event, ctx) => {
-    frozenWorkspaceMap = undefined;
     const pending = pendingBranchLessons;
     pendingBranchLessons = undefined;
     frozenWorkspaceMap = undefined;
@@ -1527,6 +1578,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     resourceMeter.reset();
     staleVerification.reset();
     thrashSensor.reset();
+    workspaceMutationProbe?.reset();
     verificationDelta.reset();
     pendingShellCommands.clear();
     turnCallAncestry.clear();
@@ -1685,10 +1737,16 @@ export default function modelInfo(pi: ExtensionAPI) {
       return undefined;
     }
     const isChild = isBoundChildSessionManager(ctx.sessionManager);
+    const remainingMsAtSettle = externalDeadline
+      ? Math.max(0, externalDeadline.deadlineMonoMs - performance.now())
+      : null;
+    const pacingAtSettle = resourceMeter.getPacingSnapshot();
     const notice = staleVerification.checkBeforeSettle({
       allowUnexecutedFallback: !isChild,
       allowStaleScopeReminder: !isChild,
       allowAdequacyChallenge: !isChild,
+      remainingMs: remainingMsAtSettle,
+      p75TurnMs: pacingAtSettle.p75TurnMs,
     });
     if (!notice) return undefined;
     return {
@@ -1717,6 +1775,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     }
     staleVerification.reset();
     thrashSensor.reset();
+    workspaceMutationProbe?.reset();
     state = { ...state, generating: false };
     refresh(ctx);
   });
@@ -1731,6 +1790,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     resourceMeter.reset();
     staleVerification.reset();
     thrashSensor.reset();
+    workspaceMutationProbe?.reset();
     verificationDelta.reset();
     pendingShellCommands.clear();
     turnCallAncestry.clear();
@@ -1750,6 +1810,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0LatestMutationByPath.clear();
     pendingBranchLessons = undefined;
     frozenWorkspaceMap = undefined;
+    workspaceMutationProbe?.reset();
     cachedBranchLessons.clear();
     runStartedAt = null;
     externalDeadline = null;
