@@ -1,32 +1,15 @@
 import { createHash } from "node:crypto";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, Text, truncateToWidth } from "@earendil-works/pi-tui";
-import { UsageCache } from "./cache.ts";
 import { publishWebCommandFeedback } from "../shared/web-command-feedback.ts";
+import { parseUsageArgs, USAGE_HELP } from "./args.ts";
+import type { UsageCache } from "./cache.ts";
 import { redactIdentifier, renderUsageReport } from "./formatters.ts";
 import { DEFAULT_ADAPTERS } from "./providers/registry.ts";
 import { safeUsageError, waitForUsage } from "./providers/utils.ts";
 import type { ProviderUsageReport } from "./types.ts";
 
-const USAGE_HELP = "Usage: /usage [--refresh|-f] [--redact|-r] [--json|-j]";
-
-export function parseUsageArgs(args: string) {
-  const tokens = args.split(/\s+/).filter(Boolean);
-  const allowed = new Set([
-    "-f",
-    "--refresh",
-    "-r",
-    "--redact",
-    "-j",
-    "--json",
-  ]);
-  if (tokens.some((token) => !allowed.has(token))) throw new Error(USAGE_HELP);
-  return {
-    refresh: tokens.some((token) => token === "-f" || token === "--refresh"),
-    redact: tokens.some((token) => token === "-r" || token === "--redact"),
-    json: tokens.some((token) => token === "-j" || token === "--json"),
-  };
-}
+export { parseUsageArgs };
 
 export async function collectUsageReports(options: {
   modelRegistry: Pick<

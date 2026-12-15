@@ -312,6 +312,15 @@ export function createResourceMeterTracker() {
     emittedEarlySlowPacing = false;
   };
 
+  /** Reset prompt-scoped pacing samples and latches while preserving session context thresholds. */
+  const resetPromptPacing = () => {
+    emittedZeroDeliverableAlert = false;
+    emittedEarlySlowPacing = false;
+    emittedSerialBatchNote = false;
+    lastSingleToolTurn = null;
+    recentTurnDurationsMs = [];
+  };
+
   const getPacingSnapshot = () => ({
     p75TurnMs: computeP75(recentTurnDurationsMs),
   });
@@ -484,5 +493,11 @@ export function createResourceMeterTracker() {
     });
   };
 
-  return { observe, reset, resetDeadline, getPacingSnapshot };
+  return {
+    observe,
+    reset,
+    resetDeadline,
+    resetPromptPacing,
+    getPacingSnapshot,
+  };
 }

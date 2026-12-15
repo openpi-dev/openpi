@@ -1,45 +1,35 @@
 import { createRequire } from "node:module";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
+import { parseUsageArgs } from "./args.ts";
 import type { UsageCache } from "./cache.ts";
 import type { ProviderUsageReport } from "./types.ts";
 
-const USAGE_HELP = "Usage: /usage [--refresh|-f] [--redact|-r] [--json|-j]";
+export { parseUsageArgs };
 
-const syncRequire =
-  typeof require === "function" ? require : createRequire(import.meta.url);
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const moduleRequire =
+  typeof require === "function" && typeof __filename === "string"
+    ? require
+    : createRequire(import.meta.url);
+const requireLocal = (relPath: string) =>
+  moduleRequire(path.resolve(MODULE_DIR, relPath));
 
 let cachedCommandModule: typeof import("./command.ts") | undefined;
 const getCommandModule = () =>
-  (cachedCommandModule ??= syncRequire(
+  (cachedCommandModule ??= requireLocal(
     "./command.ts",
   ) as typeof import("./command.ts"));
 
 let cachedCacheModule: typeof import("./cache.ts") | undefined;
 const getCacheModule = () =>
-  (cachedCacheModule ??= syncRequire(
+  (cachedCacheModule ??= requireLocal(
     "./cache.ts",
   ) as typeof import("./cache.ts"));
-
-export function parseUsageArgs(args: string) {
-  const tokens = args.split(/\s+/).filter(Boolean);
-  const allowed = new Set([
-    "-f",
-    "--refresh",
-    "-r",
-    "--redact",
-    "-j",
-    "--json",
-  ]);
-  if (tokens.some((token) => !allowed.has(token))) throw new Error(USAGE_HELP);
-  return {
-    refresh: tokens.some((token) => token === "-f" || token === "--refresh"),
-    redact: tokens.some((token) => token === "-r" || token === "--redact"),
-    json: tokens.some((token) => token === "-j" || token === "--json"),
-  };
-}
 
 export async function collectUsageReports(options: {
   modelRegistry: Pick<

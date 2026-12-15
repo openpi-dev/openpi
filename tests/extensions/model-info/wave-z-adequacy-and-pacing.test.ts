@@ -179,7 +179,7 @@ test("wave Z.1b: adequacy gate catches shell deliverables, substantial unverifie
   });
   assert.match(
     smokeTracker.checkBeforeSettle() ?? "",
-    /Only pre-existing tests.*3 passed.*0 new test cases/,
+    /Only a small test suite \(`pytest`, 3 passed\).*0 new test files/,
   );
   assert.equal(smokeTracker.checkBeforeSettle(), null);
 
@@ -320,4 +320,241 @@ test("wave Z.2: early slow-turn pacing fires at turn 2 for slow models and seria
     }),
     null,
   );
+});
+
+test("wave Z audit regressions: partial-scan soundness, sibling depth resilience, centralized deadline breaker, no mixed double-nag, and prompt-scoped pacing reset", () => {
+  // 1. Over-depth subtree must NOT prevent scanning unrelated siblings, and partial
+  //    baseline scans must NOT fabricate creations for previously unseen unchanged files.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-wavez-audit-"));
+  try {
+    fs.mkdirSync(path.join(dir, "a", "b", "c", "d", "e", "f"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(dir, "a", "b", "c", "d", "e", "f", "deep.txt"),
+      "x\n",
+    );
+    fs.mkdirSync(path.join(dir, "z_output"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "..config.py"), "X = 1\n");
+
+    const siblingProbe = createWorkspaceMutationProbe({ maxDepth: 2 });
+    siblingProbe.ensureBaseline(dir);
+    // Sync ..config.py (leading double dot is a valid filename inside workspace).
+    fs.writeFileSync(path.join(dir, "..config.py"), "X = 2\n");
+    siblingProbe.syncKnownPath(dir, "@..config.py");
+    fs.writeFileSync(path.join(dir, "z_output", "result.sql"), "SELECT 1;\n");
+    const siblingDiff = siblingProbe.diffAndAdvance(dir);
+    assert.deepEqual(siblingDiff.changedPaths, ["z_output/result.sql"]);
+    assert.equal(siblingDiff.coverage, "partial");
+
+    // Partial baseline (maxFiles: 1) followed by full scan must NOT manufacture
+    // mutations for unchanged files that were simply omitted by the tight cap.
+    fs.mkdirSync(path.join(dir, "bulk"), { recursive: true });
+    for (let i = 0; i < 6; i++) {
+      fs.writeFileSync(path.join(dir, "bulk", `f${i}.txt`), `v${i}\n`);
+    }
+    const partialProbe = createWorkspaceMutationProbe({ maxFiles: 1 });
+    partialProbe.ensureBaseline(dir);
+    // Re-running with zero file changes must yield 0 manufactured mutations.
+    assert.deepEqual(partialProbe.diffAndAdvance(dir).changedPaths, []);
+
+    // Newly created nested directory inside a covered root IS detected.
+    const nestedDirProbe = createWorkspaceMutationProbe();
+    nestedDirProbe.ensureBaseline(dir);
+    fs.mkdirSync(path.join(dir, "fresh_dir", "sub"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "fresh_dir", "sub", "plan.sql"),
+      "INSERT INTO t VALUES (1);\n",
+    );
+    assert.deepEqual(nestedDirProbe.diffAndAdvance(dir).changedPaths, [
+      "fresh_dir/sub/plan.sql",
+    ]);
+
+    // Tiny maxChars (1) and bidi/line-separator chars are bounded and sanitized.
+    const tiny = buildWorkspaceMap(dir, { maxChars: 1 });
+    assert.ok(tiny !== null && tiny.length <= 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 2. Shell-generated executable code followed by filtered pytest triggers filtered adequacy.
+  const shellFiltered = createStaleVerificationTracker();
+  shellFiltered.observeShellWorkspaceMutations(["src/gen.py"]);
+  shellFiltered.observeToolCall({
+    toolCallId: "f1",
+    toolName: "bash",
+    input: { command: "pytest -k gen" },
+  });
+  shellFiltered.observeToolResult({
+    toolCallId: "f1",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+    content: [{ type: "text", text: "2 passed in 0.05s" }],
+  });
+  assert.match(
+    shellFiltered.checkBeforeSettle() ?? "",
+    /filtered\/narrow check.*src\/gen\.py/,
+  );
+
+  // 3. Deadline circuit breaker protects ALL continuations (including stale-verification).
+  const staleUnderBudget = createStaleVerificationTracker();
+  staleUnderBudget.observeToolCall({
+    toolCallId: "t0",
+    toolName: "bash",
+    input: { command: "pytest" },
+  });
+  staleUnderBudget.observeToolResult({
+    toolCallId: "t0",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+    content: [{ type: "text", text: "20 passed in 0.2s" }],
+  });
+  staleUnderBudget.observeShellWorkspaceMutations(["src/post.py"]);
+  assert.equal(
+    staleUnderBudget.checkBeforeSettle({ remainingMs: 0, p75TurnMs: 25_000 }),
+    null,
+  );
+
+  // 4. Mixed shell + direct edit produces at most ONE settle challenge (no consecutive double-nag).
+  const mixed = createStaleVerificationTracker();
+  mixed.observeToolCall({
+    toolCallId: "b1",
+    toolName: "bash",
+    input: { command: "python3 /tmp/gen.py" },
+  });
+  mixed.observeToolResult({
+    toolCallId: "b1",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+  });
+  mixed.observeShellWorkspaceMutations(["output/out.sql"]);
+  mixed.observeToolCall({
+    toolCallId: "w1",
+    toolName: "write",
+    input: { path: "src/x.py", content: "x = 1\n" },
+  });
+  mixed.observeToolResult({
+    toolCallId: "w1",
+    toolName: "write",
+    isError: false,
+  });
+  assert.ok(mixed.checkBeforeSettle());
+  assert.equal(mixed.checkBeforeSettle(), null);
+
+  // 5. Smoke-suite evidence keeps command atomic (`pytest` + `npm run lint` reports `pytest`, not lint)
+  //    and nested `src/test_parser.py` counts as a test file.
+  const atomic = createStaleVerificationTracker();
+  atomic.observeToolCall({
+    toolCallId: "base",
+    toolName: "bash",
+    input: { command: "pytest" },
+  });
+  atomic.observeToolResult({
+    toolCallId: "base",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+    content: [{ type: "text", text: "3 passed in 0.1s" }],
+  });
+  atomic.observeToolCall({
+    toolCallId: "e1",
+    toolName: "edit",
+    input: {
+      path: "src/core.py",
+      oldText: "pass",
+      newText: Array.from({ length: 10 }, (_, i) => `v_${i} = ${i}`).join("\n"),
+    },
+  });
+  atomic.observeToolResult({
+    toolCallId: "e1",
+    toolName: "edit",
+    isError: false,
+  });
+  atomic.observeToolCall({
+    toolCallId: "t2",
+    toolName: "bash",
+    input: { command: "pytest" },
+  });
+  atomic.observeToolResult({
+    toolCallId: "t2",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+    content: [{ type: "text", text: "3 passed in 0.1s" }],
+  });
+  atomic.observeToolCall({
+    toolCallId: "lint",
+    toolName: "bash",
+    input: { command: "npm run lint" },
+  });
+  atomic.observeToolResult({
+    toolCallId: "lint",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+    content: [{ type: "text", text: "ok" }],
+  });
+  const atomicNotice = atomic.checkBeforeSettle() ?? "";
+  assert.match(atomicNotice, /Only pre-existing tests \(`pytest`, 3 passed\)/);
+  assert.ok(!atomicNotice.includes("npm run lint"));
+
+  const nestedPyTest = createStaleVerificationTracker();
+  nestedPyTest.observeToolCall({
+    toolCallId: "w_test",
+    toolName: "write",
+    input: {
+      path: "src/test_parser.py",
+      content: Array.from(
+        { length: 30 },
+        (_, i) => `def test_${i}(): pass`,
+      ).join("\n"),
+    },
+  });
+  nestedPyTest.observeToolResult({
+    toolCallId: "w_test",
+    toolName: "write",
+    isError: false,
+  });
+  nestedPyTest.observeToolCall({
+    toolCallId: "run_p",
+    toolName: "bash",
+    input: { command: "pytest" },
+  });
+  nestedPyTest.observeToolResult({
+    toolCallId: "run_p",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+    content: [{ type: "text", text: "5 passed in 0.1s" }],
+  });
+  assert.equal(nestedPyTest.checkBeforeSettle(), null);
+
+  // 6. resetPromptPacing clears slow-turn history & serial latches across prompts.
+  const meter = createResourceMeterTracker();
+  meter.observe({
+    contextTokens: 10_000,
+    contextWindow: 272_000,
+    turnIndex: 0,
+    cachePercent: 90,
+    cost: 0,
+    elapsedMs: 55_000,
+    lastTurnMs: 55_000,
+    singleNonErrorToolKind: "read",
+  });
+  meter.observe({
+    contextTokens: 12_000,
+    contextWindow: 272_000,
+    turnIndex: 1,
+    cachePercent: 90,
+    cost: 0,
+    elapsedMs: 110_000,
+    lastTurnMs: 55_000,
+    singleNonErrorToolKind: "read",
+  });
+  assert.equal(meter.getPacingSnapshot().p75TurnMs, 55_000);
+  meter.resetPromptPacing();
+  assert.equal(meter.getPacingSnapshot().p75TurnMs, null);
 });

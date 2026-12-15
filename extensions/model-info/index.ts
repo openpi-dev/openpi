@@ -1,7 +1,9 @@
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
+  estimateTokens,
   type ExtensionAPI,
   type ExtensionContext,
   getAgentDir,
@@ -61,30 +63,43 @@ import {
 } from "./verification-guard.ts";
 import { buildWorkspaceMap } from "./workspace-map.ts";
 
-const syncRequire =
-  typeof require === "function" ? require : createRequire(import.meta.url);
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const moduleRequire =
+  typeof require === "function" && typeof __filename === "string"
+    ? require
+    : createRequire(import.meta.url);
+const requireLocal = (relPath: string) =>
+  moduleRequire(path.resolve(MODULE_DIR, relPath));
 
 let cachedCompactionLedger: typeof import("./compaction-ledger.ts") | undefined;
 const getCompactionLedger = () =>
-  (cachedCompactionLedger ??= syncRequire(
+  (cachedCompactionLedger ??= requireLocal(
     "./compaction-ledger.ts",
   ) as typeof import("./compaction-ledger.ts"));
 
 let cachedContextFolding: typeof import("./context-folding.ts") | undefined;
-const getContextFolding = () =>
-  (cachedContextFolding ??= syncRequire(
-    "./context-folding.ts",
-  ) as typeof import("./context-folding.ts"));
+const getContextFolding = () => {
+  if (!cachedContextFolding) {
+    const mod = requireLocal(
+      "./context-folding.ts",
+    ) as typeof import("./context-folding.ts");
+    mod.setContextFoldingTokenEstimator((message) =>
+      estimateTokens(message as Parameters<typeof estimateTokens>[0]),
+    );
+    cachedContextFolding = mod;
+  }
+  return cachedContextFolding;
+};
 
 let cachedEditDiagnostics: typeof import("./edit-diagnostics.ts") | undefined;
 const getEditDiagnostics = () =>
-  (cachedEditDiagnostics ??= syncRequire(
+  (cachedEditDiagnostics ??= requireLocal(
     "./edit-diagnostics.ts",
   ) as typeof import("./edit-diagnostics.ts"));
 
 let cachedOutputProjection: typeof import("./output-projection.ts") | undefined;
 const getOutputProjection = () =>
-  (cachedOutputProjection ??= syncRequire(
+  (cachedOutputProjection ??= requireLocal(
     "./output-projection.ts",
   ) as typeof import("./output-projection.ts"));
 
@@ -92,7 +107,7 @@ let cachedWorkspaceMutationProbeModule:
   | typeof import("./workspace-mutation-probe.ts")
   | undefined;
 const getWorkspaceMutationProbeModule = () =>
-  (cachedWorkspaceMutationProbeModule ??= syncRequire(
+  (cachedWorkspaceMutationProbeModule ??= requireLocal(
     "./workspace-mutation-probe.ts",
   ) as typeof import("./workspace-mutation-probe.ts"));
 
@@ -377,6 +392,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     staleVerification.reset();
     thrashSensor.reset();
+    resourceMeter.resetPromptPacing();
     workspaceMutationProbe?.reset();
     if (
       event.systemPromptOptions &&
@@ -465,7 +481,6 @@ export default function modelInfo(pi: ExtensionAPI) {
       if (
         !isChildPrompt &&
         isProjectTrusted &&
-        process.env.OPENPI_DISABLE_WORKSPACE_MAP !== "1" &&
         ctx?.cwd &&
         event.systemPromptOptions.sections &&
         event.systemPromptOptions.sections.workspace_map === undefined
@@ -654,7 +669,6 @@ export default function modelInfo(pi: ExtensionAPI) {
       const cmd = (event.input as { command: string }).command;
       pendingShellCommands.set(event.toolCallId, cmd);
       if (
-        event.parentToolCallId === undefined &&
         ctx?.cwd &&
         !isBoundChildSessionManager(ctx.sessionManager) &&
         typeof ctx.isProjectTrusted === "function" &&
@@ -924,12 +938,13 @@ export default function modelInfo(pi: ExtensionAPI) {
     if (
       workspaceMutationProbe &&
       ctx?.cwd &&
-      event.parentToolCallId === undefined &&
-      (event.toolName === "bash" || event.toolName === "powershell") &&
-      !verificationEvidence
+      (event.toolName === "bash" || event.toolName === "powershell")
     ) {
+      // Always advance the baseline on every observed shell call (including
+      // nested codemode `tools.bash()` and verification commands) so fixtures
+      // created by `pytest` are never misattributed to a later `pwd`.
       const diff = workspaceMutationProbe.diffAndAdvance(ctx.cwd);
-      if (diff.changedPaths.length > 0) {
+      if (diff.changedPaths.length > 0 && !verificationEvidence) {
         staleVerification.observeShellWorkspaceMutations(diff.changedPaths);
       }
     }

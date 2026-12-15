@@ -1,9 +1,8 @@
 import { createHash } from "node:crypto";
-import {
-  type ContextEditEntryDraft,
-  type CustomEntryDraft,
-  estimateTokens,
-  type ProjectedSessionEntry,
+import type {
+  ContextEditEntryDraft,
+  CustomEntryDraft,
+  ProjectedSessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import {
   diagnoseFailedEdit,
@@ -440,6 +439,81 @@ function extractAssistantTurnCalls(
   return calls;
 }
 
+let configuredEstimateTokens: ((message: unknown) => number) | null = null;
+
+/**
+ * Injects Pi's runtime `estimateTokens` from the statically loaded extension
+ * entry point so `context-folding.ts` stays free of runtime imports from
+ * `@earendil-works/pi-coding-agent` when lazy-loaded via `require()`.
+ */
+export function setContextFoldingTokenEstimator(
+  fn: (message: unknown) => number,
+) {
+  configuredEstimateTokens = fn;
+}
+
+function estimateContentCharsFallback(content: unknown): number {
+  if (typeof content === "string") return content.length;
+  if (!Array.isArray(content)) return 0;
+  let chars = 0;
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    const block = part as {
+      type?: unknown;
+      text?: unknown;
+      thinking?: unknown;
+      name?: unknown;
+      arguments?: unknown;
+    };
+    if (block.type === "text" && typeof block.text === "string") {
+      chars += block.text.length;
+    } else if (
+      block.type === "thinking" &&
+      typeof block.thinking === "string"
+    ) {
+      chars += block.thinking.length;
+    } else if (block.type === "toolCall") {
+      if (typeof block.name === "string") chars += block.name.length;
+      if (block.arguments !== undefined) {
+        try {
+          chars += JSON.stringify(block.arguments).length;
+        } catch {
+          // Ignore non-serializable toolCall arguments.
+        }
+      }
+    } else if (block.type === "image") {
+      chars += 4_800;
+    }
+  }
+  return chars;
+}
+
+function estimateMessageTokens(message: unknown): number {
+  if (configuredEstimateTokens) {
+    return configuredEstimateTokens(message);
+  }
+  if (!message || typeof message !== "object") return 0;
+  const msg = message as {
+    content?: unknown;
+    sections?: Record<string, string | undefined>;
+    toolsAdded?: unknown;
+  };
+  let chars = estimateContentCharsFallback(msg.content);
+  if (msg.sections) {
+    for (const section of Object.values(msg.sections)) {
+      if (typeof section === "string") chars += section.length;
+    }
+  }
+  if (msg.toolsAdded !== undefined) {
+    try {
+      chars += JSON.stringify(msg.toolsAdded).length;
+    } catch {
+      // Ignore non-serializable tool lists.
+    }
+  }
+  return Math.ceil(chars / 4);
+}
+
 export function estimateProjectedEntryTokens(
   messages: ProjectedSessionEntry["messages"],
 ) {
@@ -452,11 +526,11 @@ export function estimateProjectedEntryTokens(
         tokens += cached.tokens;
         continue;
       }
-      const estimated = estimateTokens(msg);
+      const estimated = estimateMessageTokens(msg);
       singleMessageTokenCache.set(msg, { content, tokens: estimated });
       tokens += estimated;
     } else {
-      tokens += estimateTokens(msg);
+      tokens += estimateMessageTokens(msg);
     }
   }
   return tokens;
