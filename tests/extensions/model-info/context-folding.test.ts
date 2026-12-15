@@ -12,8 +12,6 @@ import {
   planTurnEndContextFolding,
 } from "../../../extensions/model-info/context-folding.ts";
 import {
-  DIAGNOSTIC_SOURCE_FRAME_MARKER,
-  extractDiagnosticSourceFrames,
   GROUPED_LINES_MARKER,
   PROJECTED_OUTPUT_MARKER,
 } from "../../../extensions/model-info/output-projection.ts";
@@ -1000,141 +998,134 @@ test("printed fold markers preserve raw codemode blocks and both nested notices"
   }
 });
 
-test("Turn-0 codemode projects proven shell floods (including Script failed) while preserving deliberate source reads verbatim", () => {
-  const floodBody = Array.from(
-    { length: 220 },
-    (_, i) =>
-      `2026-12-15T00:00:${String(i % 60).padStart(2, "0")} INFO worker=${i} status=200 processed item ${i}`,
-  ).join("\n");
-  const failedHeader = "Script failed\nWall time 1.2 seconds\nOutput:\n";
-
-  // 1. Proven shell-only codemode flood compresses cleanly while preserving Script failed header.
-  const shellPlan = planTurnEndContextFolding({
-    contextEntries: [
-      toolResultEntry(
-        "cm-shell",
-        "c1",
-        "codemode",
-        [failedHeader, floodBody],
-        false,
-        true,
-        { calls: [{ name: "bash", arguments: { command: "run-sim" } }] },
-        {
-          complete: true,
-          calls: [
-            {
-              id: "n1",
-              name: "bash",
-              arguments: { command: "run-sim" },
-              status: "error",
-            },
-          ],
-        },
-      ),
-    ],
-    currentTurnToolResultIds: new Set(["cm-shell"]),
-  });
-  assert.equal(shellPlan.edits.length, 1);
-  const shellBlocks = shellPlan.edits[0]?.replacement?.content as Array<{
-    text: string;
-  }>;
-  assert.equal(shellBlocks[0]?.text, failedHeader);
-  assert.match(shellBlocks[1]?.text ?? "", /\[projected codemode output/);
-
-  // 2. Deliberate source read (or incomplete/missing nestedCalls) stays 100% verbatim even with long lines.
-  const longConst = `const TABLE = "${"x".repeat(6_000)}";\n`;
-  for (const nestedCalls of [
-    {
-      complete: true,
-      calls: [
-        {
-          id: "n1",
-          name: "read",
-          arguments: { path: "table.ts" },
-          status: "ok" as const,
-        },
-      ],
-    },
-    {
-      complete: true,
-      calls: [
-        { id: "n1", name: "read", arguments: {}, status: "ok" as const },
-        { id: "n2", name: "bash", arguments: {}, status: "ok" as const },
-      ],
-    },
-    {
-      complete: false,
-      calls: [{ id: "n1", name: "bash", arguments: {}, status: "ok" as const }],
-    },
-    undefined,
-  ]) {
-    const plan = planTurnEndContextFolding({
-      contextEntries: [
-        toolResultEntry(
-          "cm-read",
-          "c2",
-          "codemode",
-          [scriptHeader, `${longConst}${floodBody}`],
-          false,
-          false,
-          { calls: [{ name: "bash" }] },
-          nestedCalls,
-        ),
-      ],
-      currentTurnToolResultIds: new Set(["cm-read"]),
-    });
-    assert.deepEqual(plan.edits, []);
-  }
-});
-
-test("Turn-0 diagnostic source frame pins failing workspace lines, skips already-read files, and refuses workspace escapes", async () => {
+test("Turn-0 codemode projects proven shell floods (including Script failed) only with lossless offload and preserves deliberate source reads verbatim", async () => {
   const fs = await import("node:fs/promises");
   const os = await import("node:os");
   const path = await import("node:path");
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "openpi-diag-frame-"));
-  const outside = await fs.mkdtemp(path.join(os.tmpdir(), "openpi-outside-"));
+  const offloadRootDir = await fs.mkdtemp(
+    path.join(os.tmpdir(), "openpi-cm-offload-"),
+  );
   try {
-    const srcPath = path.join(root, "solver.cpp");
-    const lines = Array.from(
-      { length: 20 },
-      (_, i) => `int x${i + 1} = ${i + 1};`,
-    );
-    lines[11] = "int broken = missing_var;";
-    await fs.writeFile(srcPath, `${lines.join("\n")}\n`, "utf8");
-    const outsideFile = path.join(outside, "secret.py");
-    await fs.writeFile(outsideFile, "SECRET = 1\n", "utf8");
+    const floodBody = Array.from(
+      { length: 220 },
+      (_, i) =>
+        `2026-12-15T00:00:${String(i % 60).padStart(2, "0")} INFO worker=${i} status=200 processed item ${i}`,
+    ).join("\n");
+    const failedHeader = "Script failed\nWall time 1.2 seconds\nOutput:\n";
 
-    // 1. Failing bash C++ error pins L7..L17 with marker on L12.
-    const framed = extractDiagnosticSourceFrames({
-      rawText:
-        "solver.cpp:12:14: error: 'missing_var' was not declared in this scope",
-      cwd: root,
+    // 1. Without offloadRootDir, lossy codemode flood projection stays verbatim (fail-closed recovery).
+    const noOffloadPlan = planTurnEndContextFolding({
+      contextEntries: [
+        toolResultEntry(
+          "cm-shell-no-offload",
+          "c0",
+          "codemode",
+          [failedHeader, floodBody],
+          false,
+          true,
+          { calls: [{ name: "bash", arguments: { command: "run-sim" } }] },
+          {
+            complete: true,
+            calls: [
+              {
+                id: "n0",
+                name: "bash",
+                arguments: { command: "run-sim" },
+                status: "error",
+              },
+            ],
+          },
+        ),
+      ],
+      currentTurnToolResultIds: new Set(["cm-shell-no-offload"]),
     });
-    assert.ok(framed);
-    assert.ok(framed.startsWith(DIAGNOSTIC_SOURCE_FRAME_MARKER));
-    assert.match(framed, /--- solver\.cpp \(L7\.\.L17\) ---/);
-    assert.match(framed, /> L12: int broken = missing_var;/);
+    assert.deepEqual(noOffloadPlan.edits, []);
 
-    // 2. Already-read file in the same turn is skipped (no redundant echo).
-    assert.equal(
-      extractDiagnosticSourceFrames({
-        rawText: "solver.cpp:12:14: error: undeclared",
-        cwd: root,
-        alreadyReadAbsPaths: new Set([srcPath]),
-      }),
-      null,
-    );
+    // 2. With offloadRootDir, proven shell-only codemode flood compresses cleanly with recovery path.
+    const shellPlan = planTurnEndContextFolding({
+      contextEntries: [
+        toolResultEntry(
+          "cm-shell",
+          "c1",
+          "codemode",
+          [failedHeader, floodBody],
+          false,
+          true,
+          { calls: [{ name: "bash", arguments: { command: "run-sim" } }] },
+          {
+            complete: true,
+            calls: [
+              {
+                id: "n1",
+                name: "bash",
+                arguments: { command: "run-sim" },
+                status: "error",
+              },
+            ],
+          },
+        ),
+      ],
+      currentTurnToolResultIds: new Set(["cm-shell"]),
+      offloadRootDir,
+      sessionScope: "sess-cm",
+    });
+    assert.equal(shellPlan.edits.length, 1);
+    const shellBlocks = shellPlan.edits[0]?.replacement?.content as Array<{
+      text: string;
+    }>;
+    assert.equal(shellBlocks[0]?.text, failedHeader);
+    assert.match(shellBlocks[1]?.text ?? "", /\[projected codemode output/);
+    assert.ok(shellBlocks[1]?.text.includes(offloadRootDir));
 
-    // 3. Outside-workspace file path is rejected fail-closed.
-    assert.equal(
-      extractDiagnosticSourceFrames({
-        rawText: `File "${outsideFile}", line 1, in <module>`,
-        cwd: root,
-      }),
-      null,
-    );
+    // 3. Deliberate source read (or incomplete/missing nestedCalls) stays 100% verbatim even with long lines.
+    const longConst = `const TABLE = "${"x".repeat(6_000)}";\n`;
+    for (const nestedCalls of [
+      {
+        complete: true,
+        calls: [
+          {
+            id: "n1",
+            name: "read",
+            arguments: { path: "table.ts" },
+            status: "ok" as const,
+          },
+        ],
+      },
+      {
+        complete: true,
+        calls: [
+          { id: "n1", name: "read", arguments: {}, status: "ok" as const },
+          { id: "n2", name: "bash", arguments: {}, status: "ok" as const },
+        ],
+      },
+      {
+        complete: false,
+        calls: [
+          { id: "n1", name: "bash", arguments: {}, status: "ok" as const },
+        ],
+      },
+      undefined,
+    ]) {
+      const plan = planTurnEndContextFolding({
+        contextEntries: [
+          toolResultEntry(
+            "cm-read",
+            "c2",
+            "codemode",
+            [scriptHeader, `${longConst}${floodBody}`],
+            false,
+            false,
+            { calls: [{ name: "bash" }] },
+            nestedCalls,
+          ),
+        ],
+        currentTurnToolResultIds: new Set(["cm-read"]),
+        offloadRootDir,
+        sessionScope: "sess-cm",
+      });
+      assert.deepEqual(plan.edits, []);
+    }
   } finally {
-    await fs.rm(root, { recursive: true, force: true });
-    await fs.rm(outside, { recursive: true, force: true });
+    await fs.rm(offloadRootDir, { recursive: true, force: true });
   }
 });

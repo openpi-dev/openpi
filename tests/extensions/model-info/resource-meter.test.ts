@@ -223,6 +223,18 @@ test("deadline-aware resource meter fires sparsely at remaining thresholds even 
     budgetMs: 600_000,
   });
 
+  // Expired absolute deadlines (>60s past) remain authoritative and never fall back to relative budget.
+  const expiredEpoch = resolveExternalDeadline(
+    { OPENPI_DEADLINE_AT_MS: "800000", OPENPI_TIME_BUDGET_SEC: "600" },
+    1_000_000,
+    500,
+  );
+  assert.deepEqual(expiredEpoch, {
+    kind: "absolute",
+    deadlineMonoMs: -199_500,
+    budgetMs: null,
+  });
+
   const tracker = createResourceMeterTracker();
   // Plenty of time left (400s > 180s): silent.
   assert.equal(

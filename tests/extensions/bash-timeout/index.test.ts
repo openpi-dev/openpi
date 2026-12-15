@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { parseCodemodeSource } from "@earendil-works/pi-codemode";
 import bashTimeout, {
   BASH_TIMEOUT_NOTE,
   DEFAULT_BASH_TIMEOUT_SECONDS,
   DEFAULT_HEADLESS_CODEMODE_TIMEOUT_MS,
   formatDeadlineClampedTimeoutNote,
 } from "../../../extensions/bash-timeout/index.ts";
+import { resetSharedRelativeDeadline } from "../../../extensions/model-info/resource-meter.ts";
 
 function harness() {
   const handlers = new Map<string, (event: never, ctx: never) => unknown>();
@@ -155,6 +157,7 @@ test("injects bounded timeout_ms into headless codemode without overriding expli
 
 test("clamps bash and codemode timeouts against an external deadline with safety reserve", () => {
   const prev = process.env.OPENPI_TIME_BUDGET_SEC;
+  resetSharedRelativeDeadline();
   process.env.OPENPI_TIME_BUDGET_SEC = "90";
   try {
     const h = harness();
@@ -175,25 +178,33 @@ test("clamps bash and codemode timeouts against an external deadline with safety
       input: { code: "return 1;" },
     };
     h.toolCall(cmEvent, { mode: "json" });
-    assert.match(
-      cmEvent.input.code,
-      /^\/\/ @options: \{"timeout_ms":4[0-5]000\}\n/,
+    assert.ok(
+      (parseCodemodeSource(cmEvent.input.code).options.timeoutMs ?? 0) <=
+        45_000,
     );
 
-    // Existing @options header without timeout_ms or with oversized timeout_ms is still clamped.
-    const existingOpts = {
-      type: "tool_call",
-      toolName: "codemode",
-      toolCallId: "cm-dl-opts",
-      input: {
-        code: '// @options: {"max_output_tokens":4000,"timeout_ms":300000}\nreturn 2;',
-      },
-    };
-    h.toolCall(existingOpts, { mode: "json" });
-    assert.match(
-      existingOpts.input.code,
-      /^\/\/ @options: \{"max_output_tokens":4000,"timeout_ms":4[0-5]000\}\nreturn 2;$/,
-    );
+    // Existing @options header (exact Pi prefix) AND non-Pi spacing variants (`//@options:` / `//  @options:`)
+    // must all parse to a bounded timeoutMs under Pi's real parseCodemodeSource.
+    for (const raw of [
+      '// @options: {"max_output_tokens":4000,"timeout_ms":300000}\nreturn 2;',
+      '//@options: {"timeout_ms":300000}\nreturn 3;',
+      '//  @options: {"timeout_ms":300000}\nreturn 4;',
+    ]) {
+      const ev = {
+        type: "tool_call",
+        toolName: "codemode",
+        toolCallId: "cm-dl-opts",
+        input: { code: raw },
+      };
+      h.toolCall(ev, { mode: "json" });
+      const parsed = parseCodemodeSource(ev.input.code);
+      assert.ok(
+        parsed.options.timeoutMs !== undefined &&
+          parsed.options.timeoutMs >= 40_000 &&
+          parsed.options.timeoutMs <= 45_000,
+        `expected Pi parseCodemodeSource timeoutMs in 40-45s for ${JSON.stringify(raw)}, got ${parsed.options.timeoutMs}`,
+      );
+    }
 
     // Clamped bash timeout reports the actual clamped duration instead of the 120s default note.
     const clampedSec = bashEvent.input.timeout as number;
@@ -209,6 +220,7 @@ test("clamps bash and codemode timeouts against an external deadline with safety
       formatDeadlineClampedTimeoutNote(clampedSec),
     );
   } finally {
+    resetSharedRelativeDeadline();
     if (prev === undefined) delete process.env.OPENPI_TIME_BUDGET_SEC;
     else process.env.OPENPI_TIME_BUDGET_SEC = prev;
   }

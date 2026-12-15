@@ -18,35 +18,73 @@ export interface ExternalDeadline {
   readonly budgetMs: number | null;
 }
 
+const SHARED_RELATIVE_DEADLINE_KEY = Symbol.for(
+  "openpi.sharedRelativeDeadline",
+);
+
+interface SharedRelativeDeadlineEntry {
+  readonly rawBudgetSec: string;
+  readonly deadline: ExternalDeadline;
+}
+
+function sharedRelativeSlot(): { current?: SharedRelativeDeadlineEntry } {
+  const host = globalThis as Record<
+    symbol,
+    { current?: SharedRelativeDeadlineEntry } | undefined
+  >;
+  host[SHARED_RELATIVE_DEADLINE_KEY] ??= {};
+  return host[SHARED_RELATIVE_DEADLINE_KEY]!;
+}
+
+/** Reset the process-shared relative deadline anchor when the parent run settles. */
+export function resetSharedRelativeDeadline() {
+  sharedRelativeSlot().current = undefined;
+}
+
 /**
  * Resolves an optional authoritative external execution deadline from standard
  * environment variables (`OPENPI_DEADLINE_AT_MS` absolute epoch ms or
- * `OPENPI_TIME_BUDGET_SEC` seconds from run start). Returns `null` for ordinary
- * interactive sessions without an external wall-clock budget.
+ * `OPENPI_TIME_BUDGET_SEC` seconds from parent run start). Preserves expired
+ * absolute deadlines fail-closed and shares the parent's relative anchor with
+ * in-process child sessions so children never restart the run budget.
  */
 export function resolveExternalDeadline(
   env: Readonly<Record<string, string | undefined>> = process.env,
   nowWallMs = Date.now(),
   nowMonoMs = performance.now(),
+  options?: { readonly useSharedRelativeAnchor?: boolean },
 ): ExternalDeadline | null {
   const rawDeadlineAt = env.OPENPI_DEADLINE_AT_MS?.trim();
   if (rawDeadlineAt) {
     const parsed = Number(rawDeadlineAt);
     if (Number.isFinite(parsed) && parsed > 0) {
       const remaining = parsed - nowWallMs;
-      if (remaining > -60_000) {
-        return {
-          kind: "absolute",
-          deadlineMonoMs: nowMonoMs + remaining,
-          budgetMs: remaining > 0 ? remaining : null,
-        };
-      }
+      return {
+        kind: "absolute",
+        deadlineMonoMs: nowMonoMs + remaining,
+        budgetMs: remaining > 0 ? remaining : null,
+      };
     }
   }
   const rawBudgetSec = env.OPENPI_TIME_BUDGET_SEC?.trim();
   if (rawBudgetSec) {
     const parsed = Number(rawBudgetSec);
     if (Number.isFinite(parsed) && parsed >= 10) {
+      const useShared = options?.useSharedRelativeAnchor ?? env === process.env;
+      if (useShared) {
+        const slot = sharedRelativeSlot();
+        if (slot.current?.rawBudgetSec === rawBudgetSec) {
+          return slot.current.deadline;
+        }
+        const budgetMs = Math.round(parsed * 1_000);
+        const deadline: ExternalDeadline = {
+          kind: "relative",
+          deadlineMonoMs: nowMonoMs + budgetMs,
+          budgetMs,
+        };
+        slot.current = { rawBudgetSec, deadline };
+        return deadline;
+      }
       const budgetMs = Math.round(parsed * 1_000);
       return {
         kind: "relative",

@@ -11,16 +11,19 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   type ExternalDeadline,
+  resetSharedRelativeDeadline,
   resolveExternalDeadline,
 } from "../model-info/resource-meter.ts";
+import { isBoundChildSessionManager } from "../shared/child-session.ts";
 
 export const DEFAULT_BASH_TIMEOUT_SECONDS = 120;
 export const DEFAULT_HEADLESS_CODEMODE_TIMEOUT_MS = 180_000;
 export const DEADLINE_SAFETY_RESERVE_SECONDS = 45;
 export const MIN_DEADLINE_CLAMP_SECONDS = 10;
 
+// Must match Pi's exact CODEMODE_OPTIONS_PREFIX (`// @options:`) after leading whitespace.
 const CODEMODE_LEADING_OPTIONS_LINE_RE =
-  /^([ \t]*\/\/[ \t]*@options:[ \t]*)([^\r\n]*)(\r?\n|$)/u;
+  /^([ \t]*\/\/ @options:)([^\r\n]*)(\r?\n|$)/u;
 
 export const BASH_TIMEOUT_NOTE = `OpenPI applied its default ${DEFAULT_BASH_TIMEOUT_SECONDS}-second limit because this non-interactive run called bash without a timeout. If the command legitimately needs longer, run it again with a larger timeout (in seconds, up to 1800 in child sessions); start long-running services in the background with nohup … &.`;
 
@@ -94,8 +97,14 @@ export default function (pi: ExtensionAPI) {
     return externalDeadline;
   };
 
-  const resetAll = () => {
+  const resetAll = (_event: unknown, ctx?: { sessionManager?: unknown }) => {
     injected.clear();
+    if (
+      externalDeadline?.kind === "relative" &&
+      !isBoundChildSessionManager(ctx?.sessionManager)
+    ) {
+      resetSharedRelativeDeadline();
+    }
     externalDeadline = null;
     deadlineInitialized = false;
   };
@@ -105,8 +114,11 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_start", () => {
     ensureDeadline();
   });
-  pi.on("agent_settled", () => {
+  pi.on("agent_settled", (_event, ctx) => {
     if (externalDeadline?.kind === "relative") {
+      if (!isBoundChildSessionManager(ctx?.sessionManager)) {
+        resetSharedRelativeDeadline();
+      }
       externalDeadline = null;
       deadlineInitialized = false;
     }

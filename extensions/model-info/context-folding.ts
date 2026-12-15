@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import * as path from "node:path";
 import {
   type ContextEditEntryDraft,
   type CustomEntryDraft,
@@ -17,9 +16,7 @@ import {
   type Turn0SuccessfulMutationObservation,
 } from "./edit-diagnostics.ts";
 import {
-  DIAGNOSTIC_SOURCE_FRAME_MARKER,
   EDIT_ATTRIBUTION_MARKER,
-  extractDiagnosticSourceFrames,
   MIN_TURN0_LOSSLESS_GREP_CHARS,
   PROJECTED_OUTPUT_MARKER,
   persistOffloadedToolOutput,
@@ -658,7 +655,6 @@ export function planTurnEndContextFolding(options: {
   readonly currentTurnToolResultIds: ReadonlySet<string>;
   readonly alreadyEditedTargetIds?: ReadonlySet<string>;
   readonly canReadWorkspaceFiles?: boolean;
-  readonly hasVerifiedReadAuthority?: boolean;
   readonly turn0ShellObservations?: ReadonlyMap<string, Turn0ShellObservation>;
   readonly turn0FailedEdits?: ReadonlyMap<string, Turn0EditFailureObservation>;
   readonly turn0PostEditMutations?: ReadonlyMap<
@@ -681,7 +677,6 @@ export function planTurnEndContextFolding(options: {
     currentTurnToolResultIds,
     alreadyEditedTargetIds,
     canReadWorkspaceFiles = true,
-    hasVerifiedReadAuthority = false,
     turn0ShellObservations,
     turn0FailedEdits,
     turn0PostEditMutations,
@@ -754,7 +749,6 @@ export function planTurnEndContextFolding(options: {
   const pinnedHistoricalIds = new Set<string>();
   const currentSuccessKeys = new Set<string>();
   const currentErrorShellKeys = new Set<string>();
-  const currentTurnReadAbsPaths = new Set<string>();
   for (let i = 0; i < contextEntries.length; i++) {
     const projected = contextEntries[i]!;
     const entryId = projected.sourceEntry.id;
@@ -768,28 +762,6 @@ export function planTurnEndContextFolding(options: {
     if (msg.role !== "toolResult") continue;
     const sig = entryCallSignatures[i];
     if (!currentTurnToolResultIds.has(entryId)) continue;
-    if (cwd) {
-      if (sig?.toolName === "read" && sig.dedupKey?.startsWith("read:")) {
-        const readRel = sig.dedupKey.slice(5, sig.dedupKey.lastIndexOf("@"));
-        if (readRel) currentTurnReadAbsPaths.add(path.resolve(cwd, readRel));
-      } else if (msg.toolName === "codemode") {
-        const nested = (
-          msg as unknown as {
-            nestedCalls?: {
-              calls?: ReadonlyArray<{
-                name?: unknown;
-                arguments?: Record<string, unknown>;
-              }>;
-            };
-          }
-        ).nestedCalls;
-        for (const c of nested?.calls ?? []) {
-          if (c?.name === "read" && typeof c.arguments?.path === "string") {
-            currentTurnReadAbsPaths.add(path.resolve(cwd, c.arguments.path));
-          }
-        }
-      }
-    }
     if (!sig?.key) continue;
 
     if (!msg.isError) {
@@ -1150,10 +1122,7 @@ export function planTurnEndContextFolding(options: {
                   original as unknown as {
                     nestedCalls?: {
                       complete?: unknown;
-                      calls?: ReadonlyArray<{
-                        name?: unknown;
-                        status?: unknown;
-                      }>;
+                      calls?: ReadonlyArray<{ name?: unknown }>;
                     };
                   }
                 ).nestedCalls
@@ -1168,33 +1137,6 @@ export function planTurnEndContextFolding(options: {
                 call?.name === "powershell" ||
                 call?.name === "grep",
             );
-          const nestedShellErrored = Boolean(
-            originalNestedCalls?.calls?.some(
-              (call) =>
-                call?.status === "error" &&
-                (call.name === "bash" || call.name === "powershell"),
-            ),
-          );
-          const cmDiagnosticFrame =
-            (msg.isError || nestedShellErrored) &&
-            cwd &&
-            hasVerifiedReadAuthority &&
-            !hasMarker &&
-            !rawText.includes(DIAGNOSTIC_SOURCE_FRAME_MARKER) &&
-            original?.role === "toolResult" &&
-            extractPureText(original.content) === rawText
-              ? extractDiagnosticSourceFrames({
-                  rawText,
-                  cwd,
-                  alreadyReadAbsPaths: currentTurnReadAbsPaths,
-                })
-              : null;
-          const trailingNotices = [
-            ...(cappedNotice ? [cappedNotice] : []),
-            ...(cmDiagnosticFrame ? [cmDiagnosticFrame] : []),
-          ];
-          const combinedTrailingNotice =
-            trailingNotices.length > 0 ? trailingNotices.join("\n") : undefined;
           const canProjectCodemode =
             isProvenShellOrGrepOnlyCodemode &&
             !hasMarker &&
@@ -1221,24 +1163,29 @@ export function planTurnEndContextFolding(options: {
               observation: cmObs,
             });
             if (stage1Probe) {
-              const offloadPath = offloadRootDir
-                ? persistOffloadedToolOutput({
-                    rootDir: offloadRootDir,
-                    sessionScope,
-                    entryId,
-                    rawText: cmSplit.body,
-                  })
-                : undefined;
-              const stage1Final = offloadPath
-                ? (projectTurn0ShellOutput({
+              const isLosslessGrouping = stage1Probe.groupedLineCount === 0;
+              if (isLosslessGrouping) {
+                projectedBody = stage1Probe.projectedText;
+              } else if (offloadRootDir) {
+                const offloadPath = persistOffloadedToolOutput({
+                  rootDir: offloadRootDir,
+                  sessionScope,
+                  entryId,
+                  rawText: cmSplit.body,
+                });
+                if (offloadPath) {
+                  const stage1Final = projectTurn0ShellOutput({
                     rawText: cmSplit.body,
                     toolName: "codemode",
                     entryId,
                     observation: cmObs,
                     fullOutputPath: offloadPath,
-                  }) ?? stage1Probe)
-                : stage1Probe;
-              projectedBody = stage1Final.projectedText;
+                  });
+                  if (stage1Final?.projectedText.includes(offloadPath)) {
+                    projectedBody = stage1Final.projectedText;
+                  }
+                }
+              }
             }
           }
 
@@ -1247,7 +1194,7 @@ export function planTurnEndContextFolding(options: {
             const blocks = cmSplit.separate
               ? [cmSplit.header, projectedBody]
               : [cmSplit.header + projectedBody];
-            if (combinedTrailingNotice) blocks.push(combinedTrailingNotice);
+            if (cappedNotice) blocks.push(cappedNotice);
             const replacementText = blocks.join("\n");
             const savedChars = rawText.length - replacementText.length;
             turn0Candidates.push({
@@ -1264,7 +1211,7 @@ export function planTurnEndContextFolding(options: {
               savedTokens: Math.trunc(savedChars / CHARS_PER_ESTIMATED_TOKEN),
               superseded: true,
             });
-          } else if (combinedTrailingNotice) {
+          } else if (cappedNotice) {
             currentEntryRewritten = true;
             const existingBlocks = Array.isArray(msg.content)
               ? msg.content
@@ -1273,11 +1220,11 @@ export function planTurnEndContextFolding(options: {
                 : [];
             const appendedContent = [
               ...existingBlocks,
-              { type: "text" as const, text: combinedTrailingNotice },
+              { type: "text" as const, text: cappedNotice },
             ];
             const replacementText = rawText
-              ? `${rawText}\n${combinedTrailingNotice}`
-              : combinedTrailingNotice;
+              ? `${rawText}\n${cappedNotice}`
+              : cappedNotice;
             const savedChars = rawText.length - replacementText.length;
             turn0Candidates.push({
               index: i,
@@ -1334,24 +1281,7 @@ export function planTurnEndContextFolding(options: {
             !rawText.includes(observation.verificationNotice)
               ? observation.verificationNotice
               : undefined;
-          const diagnosticFrame =
-            (toolName === "bash" || toolName === "powershell") &&
-            msg.isError &&
-            cwd &&
-            hasVerifiedReadAuthority &&
-            !rawText.includes(DIAGNOSTIC_SOURCE_FRAME_MARKER)
-              ? extractDiagnosticSourceFrames({
-                  rawText,
-                  cwd,
-                  alreadyReadAbsPaths: currentTurnReadAbsPaths,
-                })
-              : null;
-          if (
-            projectedTurn0 ||
-            rescued ||
-            verificationNotice ||
-            diagnosticFrame
-          ) {
+          if (projectedTurn0 || rescued || verificationNotice) {
             currentEntryRewritten = true;
             const tailBody = projectedTurn0
               ? projectedTurn0.projectedText
@@ -1359,12 +1289,9 @@ export function planTurnEndContextFolding(options: {
             const withRescue = rescued
               ? `${rescued}${RESCUED_HEAD_SEPARATOR}${tailBody}`
               : tailBody;
-            const withVerif = verificationNotice
+            const combinedText = verificationNotice
               ? `${withRescue}\n${verificationNotice}`
               : withRescue;
-            const combinedText = diagnosticFrame
-              ? `${withVerif}\n${diagnosticFrame}`
-              : withVerif;
             const savedChars = rawText.length - combinedText.length;
             turn0Candidates.push({
               index: i,

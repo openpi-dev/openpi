@@ -64,6 +64,7 @@ import {
   createResourceMeterTracker,
   type ExternalDeadline,
   RESOURCE_METER_CUSTOM_TYPE,
+  resetSharedRelativeDeadline,
   resolveExternalDeadline,
 } from "./resource-meter.ts";
 import { createSessionMetricsTracker } from "./session-metrics.ts";
@@ -1150,7 +1151,6 @@ export default function modelInfo(pi: ExtensionAPI) {
           : ["read"];
       const canReadWorkspaceFiles =
         activeTools.includes("read") || activeTools.includes("codemode");
-      const hasVerifiedReadAuthority = activeTools.includes("read");
       const piCodemodeMode =
         typeof pi.getSettings === "function"
           ? (pi.getSettings() as { codemode?: { mode?: unknown } } | undefined)
@@ -1284,7 +1284,6 @@ export default function modelInfo(pi: ExtensionAPI) {
               currentTurnToolResultIds: new Set(event.toolResultEntryIds),
               alreadyEditedTargetIds: editedIds,
               canReadWorkspaceFiles,
-              hasVerifiedReadAuthority,
               turn0ShellObservations,
               turn0FailedEdits,
               turn0PostEditMutations,
@@ -1652,6 +1651,9 @@ export default function modelInfo(pi: ExtensionAPI) {
     runStartedAt = null;
     turnStartedAtMono = null;
     if (externalDeadline?.kind === "relative") {
+      if (!isBoundChildSessionManager(ctx?.sessionManager)) {
+        resetSharedRelativeDeadline();
+      }
       externalDeadline = null;
       resourceMeter.resetDeadline();
     }
