@@ -2,15 +2,28 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
+import { fileURLToPath } from "node:url";
 import { probeDeliverableInvariants } from "../../../extensions/model-info/deliverable-probe.ts";
-import modelInfoExtension from "../../../extensions/model-info/index.ts";
 import { createStaleVerificationTracker } from "../../../extensions/model-info/verification-guard.ts";
 import { buildWorkspaceMap } from "../../../extensions/model-info/workspace-map.ts";
 import {
-  applyResponsePreferencesToPayload,
-  createChildResponsePreferencesExtension,
-} from "../../../extensions/shared/response-preferences.ts";
+  boundChildSessionManagers,
+  releaseBoundChildSessionManager,
+} from "../../../extensions/shared/child-identity.ts";
+import { applyResponsePreferencesToPayload } from "../../../extensions/shared/response-preferences.ts";
+
+const isolatedAgentDir = fs.mkdtempSync(
+  path.join(os.tmpdir(), "openpi-wave-ah-agent-"),
+);
+process.env.PI_CODING_AGENT_DIR = isolatedAgentDir;
+const { DEFAULT_SETUP_CONFIG, saveSetupConfig } = await import(
+  "../../../extensions/shared/setup-config.ts"
+);
+const { default: modelInfoExtension } = await import(
+  "../../../extensions/model-info/index.ts"
+);
+after(() => fs.rmSync(isolatedAgentDir, { recursive: true, force: true }));
 
 test("Wave AH-2: Turn-0 # Env: reports exact pure-FS Python version without truncated package whitelists and skips pure JS repos", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-ah-env-"));
@@ -113,7 +126,7 @@ test("Wave AH-2: Turn-0 # Env: reports exact pure-FS Python version without trun
   }
 });
 
-test("Wave AH-2: child response-preferences extension propagates reasoningSummary:none and verbosity while preserving default", () => {
+test("Wave AH-2: model-info child before_provider_request propagates saved response preferences while leaving parent untouched", async () => {
   const model = {
     api: "openai-codex-responses",
     id: "gpt-6.3-astra",
@@ -133,25 +146,51 @@ test("Wave AH-2: child response-preferences extension propagates reasoningSummar
     undefined,
   );
 
-  let handler:
-    | ((event: { payload: unknown }, ctx: { model: typeof model }) => unknown)
-    | undefined;
+  await saveSetupConfig({
+    ...DEFAULT_SETUP_CONFIG,
+    response: { verbosity: "medium", reasoningSummary: "none" },
+  });
+
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
   const fakePi = {
-    on(name: string, fn: typeof handler) {
-      if (name === "before_provider_request") handler = fn;
+    on(name: string, fn: (...args: unknown[]) => unknown) {
+      handlers.set(name, fn);
     },
+    events: { on() {}, emit() {} },
+    registerMessageRenderer() {},
+    registerCommand() {},
+    getActiveTools: () => ["codemode"],
+    getSettings: () => ({ codemode: { mode: "only" } }),
+    appendEntry() {},
+    sendMessage() {},
   };
-  createChildResponsePreferencesExtension(() => ({
-    verbosity: "medium",
-    reasoningSummary: "none",
-  }))(fakePi as never);
-  assert.ok(handler, "expected before_provider_request handler");
-  const rewritten = handler({ payload: basePayload }, { model }) as Record<
-    string,
-    unknown
-  >;
-  assert.deepEqual(rewritten.reasoning, { effort: "medium" });
-  assert.deepEqual(rewritten.text, { verbosity: "medium" });
+  modelInfoExtension(fakePi as never);
+  const beforeReq = handlers.get("before_provider_request");
+  assert.ok(beforeReq, "expected before_provider_request handler");
+
+  // Unbound parent session must remain untouched in model-info (setup owns parent)
+  const parentSessionManager = {};
+  assert.equal(
+    beforeReq(
+      { payload: basePayload },
+      { sessionManager: parentSessionManager, model },
+    ),
+    undefined,
+  );
+
+  // Bound child session applies persisted reasoningSummary: "none" and verbosity
+  const childSessionManager = {};
+  boundChildSessionManagers().add(childSessionManager);
+  try {
+    const rewritten = beforeReq(
+      { payload: basePayload },
+      { sessionManager: childSessionManager, model },
+    ) as Record<string, unknown>;
+    assert.deepEqual(rewritten.reasoning, { effort: "medium" });
+    assert.deepEqual(rewritten.text, { verbosity: "medium" });
+  } finally {
+    releaseBoundChildSessionManager(childSessionManager);
+  }
 });
 
 test("Wave AH-2: model-info omits bundled subagents skill when agent tool is excluded", () => {
@@ -176,7 +215,7 @@ test("Wave AH-2: model-info omits bundled subagents skill when agent tool is exc
   assert.ok(beforeStart, "expected before_agent_start handler");
 
   const repoRoot = path.resolve(
-    path.dirname(new URL(import.meta.url).pathname),
+    path.dirname(fileURLToPath(import.meta.url)),
     "../../..",
   );
   const skills = [
@@ -211,28 +250,6 @@ test("Wave AH-2: model-info omits bundled subagents skill when agent tool is exc
     renderedSkills.includes("semantic-navigation") &&
       !renderedSkills.includes("subagents"),
     `expected semantic-navigation without subagents in compacted skills section:\n${renderedSkills}`,
-  );
-  // Also verify parent-session before_provider_request is a no-op in model-info (only bound children run it)
-  const beforeReq = handlers.get("before_provider_request");
-  assert.ok(beforeReq, "expected child before_provider_request handler");
-  assert.equal(
-    beforeReq(
-      {
-        payload: {
-          model: "gpt-6.3-astra",
-          reasoning: { effort: "medium", summary: "auto" },
-        },
-      },
-      {
-        sessionManager: {},
-        model: {
-          api: "openai-codex-responses",
-          id: "gpt-6.3-astra",
-          reasoning: true,
-        },
-      },
-    ),
-    undefined,
   );
 });
 

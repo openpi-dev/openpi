@@ -1,5 +1,4 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { loadSetupConfig, type MyPiSetupConfig } from "./setup-config.ts";
+import type { MyPiSetupConfig } from "./setup-config.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -52,23 +51,4 @@ export function applyResponsePreferencesToPayload(
     result = { ...result, reasoning };
   }
   return result === payload ? undefined : result;
-}
-
-/**
- * Propagates saved response preferences into in-process child sessions, which
- * exclude the parent-only `setup` extension.
- */
-export function createChildResponsePreferencesExtension(
-  getResponse: () => MyPiSetupConfig["response"] = () =>
-    loadSetupConfig().response,
-) {
-  return (pi: ExtensionAPI) => {
-    pi.on("before_provider_request", (event, ctx) =>
-      applyResponsePreferencesToPayload(
-        event.payload,
-        ctx.model,
-        getResponse(),
-      ),
-    );
-  };
 }
