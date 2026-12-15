@@ -371,20 +371,33 @@ function visibleDedupAnchor(
     return match[1];
 }
 
+const pureTextArrayCache = new WeakMap<
+  readonly unknown[],
+  { readonly length: number; readonly text: string | null }
+>();
+
 function extractPureText(content: unknown): string | null {
   if (typeof content === "string") return content;
   if (!Array.isArray(content) || content.length === 0) return null;
+  const cached = pureTextArrayCache.get(content);
+  if (cached && cached.length === content.length) return cached.text;
   const chunks: string[] = [];
   for (const part of content) {
-    if (!part || typeof part !== "object") return null;
+    if (!part || typeof part !== "object") {
+      pureTextArrayCache.set(content, { length: content.length, text: null });
+      return null;
+    }
     const typed = part as { type?: unknown; text?: unknown };
     if (typed.type !== "text" || typeof typed.text !== "string") {
       // Never fold tool results carrying images or non-text blocks.
+      pureTextArrayCache.set(content, { length: content.length, text: null });
       return null;
     }
     chunks.push(typed.text);
   }
-  return chunks.join("\n");
+  const joined = chunks.join("\n");
+  pureTextArrayCache.set(content, { length: content.length, text: joined });
+  return joined;
 }
 
 const singleMessageTokenCache = new WeakMap<
@@ -770,6 +783,19 @@ export function planTurnEndContextFolding(options: {
     };
   }
 
+  // Provably guaranteed historical freeze when occupancy is already <50% before
+  // Turn-0 savings (since positive Turn-0 savings can only reduce occupancy further)
+  // or when contextWindow is present with unknown live contextTokens.
+  const preReserveTokens =
+    options.reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
+  const preCompactionCeiling = (options.contextWindow ?? 0) - preReserveTokens;
+  const guaranteedHistoricalFreeze =
+    (options.contextWindow != null && options.contextTokens == null) ||
+    (options.contextTokens != null &&
+      preCompactionCeiling > 4_096 &&
+      options.contextTokens / preCompactionCeiling <
+        MIN_HISTORICAL_FOLD_OCCUPANCY);
+
   // 1. Bind toolResult entries to their originating assistant turn in transcript order
   // (never overwriting earlier signatures when a later turn reuses a toolCallId), and measure tokens via Pi.
   const entryCallSignatures = new Array<ToolCallSignature | null>(
@@ -801,7 +827,9 @@ export function planTurnEndContextFolding(options: {
         provenanceByTarget.set(data.targetId, digests);
       }
     }
-    entryTokens[i] = estimateProjectedEntryTokens(projected.messages);
+    if (!guaranteedHistoricalFreeze) {
+      entryTokens[i] = estimateProjectedEntryTokens(projected.messages);
+    }
     for (const msg of projected.messages) {
       if (msg.role === "assistant") {
         totalAssistantTurns += 1;
@@ -823,57 +851,59 @@ export function planTurnEndContextFolding(options: {
   const pinnedHistoricalIds = new Set<string>();
   const currentSuccessKeys = new Set<string>();
   const currentErrorShellKeys = new Set<string>();
-  for (let i = 0; i < contextEntries.length; i++) {
-    const projected = contextEntries[i]!;
-    const entryId = projected.sourceEntry.id;
-    const anchorId = visibleDedupAnchor(
-      projected,
-      provenanceByTarget.get(entryId),
-    );
-    if (anchorId) pinnedHistoricalIds.add(anchorId);
-    if (projected.messages.length !== 1) continue;
-    const msg = projected.messages[0]!;
-    if (msg.role !== "toolResult") continue;
-    const sig = entryCallSignatures[i];
-    if (!currentTurnToolResultIds.has(entryId)) continue;
-    if (!sig?.key) continue;
+  if (!guaranteedHistoricalFreeze) {
+    for (let i = 0; i < contextEntries.length; i++) {
+      const projected = contextEntries[i]!;
+      const entryId = projected.sourceEntry.id;
+      const anchorId = visibleDedupAnchor(
+        projected,
+        provenanceByTarget.get(entryId),
+      );
+      if (anchorId) pinnedHistoricalIds.add(anchorId);
+      if (projected.messages.length !== 1) continue;
+      const msg = projected.messages[0]!;
+      if (msg.role !== "toolResult") continue;
+      const sig = entryCallSignatures[i];
+      if (!currentTurnToolResultIds.has(entryId)) continue;
+      if (!sig?.key) continue;
 
-    if (!msg.isError) {
-      if (
-        (sig.toolName === "bash" || sig.toolName === "powershell") &&
-        sig.rawCommand
-      ) {
-        const verifClass = classifyVerificationCommand(sig.rawCommand);
-        if (verifClass.isVerification) {
-          const obs = turn0ShellObservations?.get(msg.toolCallId);
-          const outcome =
-            obs?.verificationOutcome ??
-            analyzeVerificationExecution({
-              command: sig.rawCommand,
-              scopeKey: sig.key,
-              isError: false,
-              exitCode: obs?.exitCode,
-              rawOutput:
-                extractPureText(
-                  (msg as unknown as { content?: unknown }).content,
-                ) ?? undefined,
-              exitCodeReliable: verifClass.exitCodeReliable,
-            }).outcome;
-          if (outcome === "passed") {
+      if (!msg.isError) {
+        if (
+          (sig.toolName === "bash" || sig.toolName === "powershell") &&
+          sig.rawCommand
+        ) {
+          const verifClass = classifyVerificationCommand(sig.rawCommand);
+          if (verifClass.isVerification) {
+            const obs = turn0ShellObservations?.get(msg.toolCallId);
+            const outcome =
+              obs?.verificationOutcome ??
+              analyzeVerificationExecution({
+                command: sig.rawCommand,
+                scopeKey: sig.key,
+                isError: false,
+                exitCode: obs?.exitCode,
+                rawOutput:
+                  extractPureText(
+                    (msg as unknown as { content?: unknown }).content,
+                  ) ?? undefined,
+                exitCodeReliable: verifClass.exitCodeReliable,
+              }).outcome;
+            if (outcome === "passed") {
+              currentSuccessKeys.add(sig.key);
+            }
+          } else {
             currentSuccessKeys.add(sig.key);
           }
         } else {
           currentSuccessKeys.add(sig.key);
         }
-      } else {
-        currentSuccessKeys.add(sig.key);
+      } else if (
+        sig.toolName === "bash" ||
+        sig.toolName === "powershell" ||
+        sig.toolName === "codemode"
+      ) {
+        currentErrorShellKeys.add(sig.key);
       }
-    } else if (
-      sig.toolName === "bash" ||
-      sig.toolName === "powershell" ||
-      sig.toolName === "codemode"
-    ) {
-      currentErrorShellKeys.add(sig.key);
     }
   }
 
@@ -882,31 +912,33 @@ export function planTurnEndContextFolding(options: {
   const entrySubagentIdentities = new Array<VerifiedSubagentIdentity[] | null>(
     contextEntries.length,
   ).fill(null);
-  for (let i = 0; i < contextEntries.length; i++) {
-    const projected = contextEntries[i]!;
-    if (projected.messages.length !== 1) continue;
-    const rawText = extractPureText(
-      (projected.messages[0] as unknown as { content?: unknown }).content,
-    );
-    const originalSourceText = extractSourceEntryPureText(
-      projected.sourceEntry,
-    );
-    // Reject any entry whose projected content was modified by an earlier context_edit or truncated!
-    if (
-      !rawText ||
-      originalSourceText !== rawText ||
-      rawText.includes(FOLDED_OUTPUT_MARKER) ||
-      rawText.includes("[Output truncated:") ||
-      rawText.includes("[wait output truncated") ||
-      rawText.includes("[Automatic subagent result batch truncated")
-    ) {
-      continue;
-    }
-    const ids = extractVerifiedSubagentIdentities(projected);
-    if (!ids) continue;
-    entrySubagentIdentities[i] = ids;
-    for (const item of ids) {
-      latestSubagentKeyIndex.set(item.key, i);
+  if (!guaranteedHistoricalFreeze) {
+    for (let i = 0; i < contextEntries.length; i++) {
+      const projected = contextEntries[i]!;
+      if (projected.messages.length !== 1) continue;
+      const rawText = extractPureText(
+        (projected.messages[0] as unknown as { content?: unknown }).content,
+      );
+      const originalSourceText = extractSourceEntryPureText(
+        projected.sourceEntry,
+      );
+      // Reject any entry whose projected content was modified by an earlier context_edit or truncated!
+      if (
+        !rawText ||
+        originalSourceText !== rawText ||
+        rawText.includes(FOLDED_OUTPUT_MARKER) ||
+        rawText.includes("[Output truncated:") ||
+        rawText.includes("[wait output truncated") ||
+        rawText.includes("[Automatic subagent result batch truncated")
+      ) {
+        continue;
+      }
+      const ids = extractVerifiedSubagentIdentities(projected);
+      if (!ids) continue;
+      entrySubagentIdentities[i] = ids;
+      for (const item of ids) {
+        latestSubagentKeyIndex.set(item.key, i);
+      }
     }
   }
 

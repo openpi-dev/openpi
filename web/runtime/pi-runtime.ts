@@ -2897,38 +2897,90 @@ export class PiWebRuntime implements WebRuntimeController {
       case "message_end":
         this.withLiveMessageKey(session, event, (key) => {
           const sessionPath = session.sessionManager.getSessionFile();
-          const message = projectMessage(event.message, (path) => resolve(this.cwd, path));
-          if (webTraceEnabled && promptTrace && event.type === "message_update")
-            traceWeb("agent_event", {
-              commandId: promptTrace.commandId,
-              sessionId: promptTrace.sessionId,
-              type: event.type,
-              elapsedMs: elapsed(promptTrace.startedAt),
-              contentChars: message.content.length,
-            });
-          this.emit(event.type, {
+          const detail: Record<string, unknown> = {
             sessionId: session.sessionManager.getSessionId(),
             ...(sessionPath ? { sessionPath } : {}),
-            message,
             ...(key ? { messageKey: key } : {}),
-          });
+          };
+          if (event.type === "message_update" && !(webTraceEnabled && promptTrace)) {
+            // Defer projectMessage until a consumer actually reads `detail.message`
+            // (WebHost coalesces 95%+ of 16ms frame updates without touching it).
+            const rawMessage = event.message;
+            const cwdAtEvent = this.cwd;
+            let projected: ReturnType<typeof projectMessage> | undefined;
+            Object.defineProperty(detail, "message", {
+              enumerable: true,
+              configurable: true,
+              get() {
+                projected ??= projectMessage(rawMessage, (p) =>
+                  resolve(cwdAtEvent, p),
+                );
+                return projected;
+              },
+            });
+          } else {
+            const message = projectMessage(event.message, (p) =>
+              resolve(this.cwd, p),
+            );
+            if (webTraceEnabled && promptTrace && event.type === "message_update")
+              traceWeb("agent_event", {
+                commandId: promptTrace.commandId,
+                sessionId: promptTrace.sessionId,
+                type: event.type,
+                elapsedMs: elapsed(promptTrace.startedAt),
+                contentChars: message.content.length,
+              });
+            detail.message = message;
+          }
+          this.emit(event.type, detail);
         });
         break;
       case "tool_execution_start":
       case "tool_execution_update":
-      case "tool_execution_end":
-        this.emit(event.type, {
+      case "tool_execution_end": {
+        const detail: Record<string, unknown> = {
           sessionId: session.sessionManager.getSessionId(),
           toolName: event.toolName,
           toolCallId: event.toolCallId,
           ...("parentToolCallId" in event && typeof event.parentToolCallId === "string"
             ? { parentToolCallId: event.parentToolCallId } : {}),
-          ...(event.type === "tool_execution_end"
-            ? { isError: event.isError, result: projectMessage({ ...event.result, role: "toolResult", toolName: event.toolName, toolCallId: event.toolCallId, isError: event.isError }) }
-            : { call: projectMessage({ content: [{ type: "toolCall", id: event.toolCallId, name: event.toolName, arguments: event.args }] }).parts?.[0],
-                ...(event.type === "tool_execution_update" ? { result: projectMessage({ ...event.partialResult, role: "toolResult", toolName: event.toolName, toolCallId: event.toolCallId }) } : {}) }),
-        });
+        };
+        if (event.type === "tool_execution_end") {
+          detail.isError = event.isError;
+          detail.result = projectMessage({ ...event.result, role: "toolResult", toolName: event.toolName, toolCallId: event.toolCallId, isError: event.isError });
+        } else if (event.type === "tool_execution_update") {
+          const rawArgs = event.args;
+          const rawPartial = event.partialResult;
+          const toolName = event.toolName;
+          const toolCallId = event.toolCallId;
+          let projectedCall: unknown;
+          let hasCall = false;
+          let projectedResult: ReturnType<typeof projectMessage> | undefined;
+          Object.defineProperty(detail, "call", {
+            enumerable: true,
+            configurable: true,
+            get() {
+              if (!hasCall) {
+                projectedCall = projectMessage({ content: [{ type: "toolCall", id: toolCallId, name: toolName, arguments: rawArgs }] }).parts?.[0];
+                hasCall = true;
+              }
+              return projectedCall;
+            },
+          });
+          Object.defineProperty(detail, "result", {
+            enumerable: true,
+            configurable: true,
+            get() {
+              projectedResult ??= projectMessage({ ...rawPartial, role: "toolResult", toolName, toolCallId });
+              return projectedResult;
+            },
+          });
+        } else {
+          detail.call = projectMessage({ content: [{ type: "toolCall", id: event.toolCallId, name: event.toolName, arguments: event.args }] }).parts?.[0];
+        }
+        this.emit(event.type, detail);
         break;
+      }
     }
   }
 

@@ -742,12 +742,20 @@ test("streaming message updates project their content once during a traced promp
       },
     },
   });
-  assert.equal(contentReads, 1);
+  // Lazy projection avoids reading growing streaming messages until a consumer
+  // materializes `detail.message` (e.g. after WebHost 16ms coalescing), and then
+  // memoizes so repeated reads project content only once.
+  assert.equal(contentReads, 0);
   assert.equal(events[0]?.type, "message_update");
   assert.equal(
     (events[0]?.detail?.message as { content?: string }).content,
     "streamed answer",
   );
+  assert.equal(
+    (events[0]?.detail?.message as { content?: string }).content,
+    "streamed answer",
+  );
+  assert.equal(contentReads, 1);
 });
 
 test("compaction and admission failure retain queued text until explicit retry or clear", async () => {

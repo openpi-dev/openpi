@@ -347,6 +347,45 @@ test("WebHost coalesces rapid message_update bursts while preserving ordering be
       { type: "message_update", content: "v1" },
       { type: "message_update", content: "v3-newest" },
     ]);
+
+    // Rapid tool_execution_update bursts coalesce within 16ms without evaluating
+    // lazy `result` getters on dropped frames, and supersede cleanly on tool_execution_end.
+    emitted.length = 0;
+    let lazyResultReads = 0;
+    const makeLazyToolUpdate = (text: string) => {
+      const detail: Record<string, unknown> = {
+        sessionId: "s-coalesce",
+        toolName: "bash",
+        toolCallId: "tc-1",
+      };
+      Object.defineProperty(detail, "result", {
+        enumerable: true,
+        configurable: true,
+        get() {
+          lazyResultReads += 1;
+          return { role: "toolResult", content: text };
+        },
+      });
+      return detail;
+    };
+    host.publish("tool_execution_update", makeLazyToolUpdate("chunk-1"));
+    for (let i = 2; i <= 50; i++) {
+      host.publish("tool_execution_update", makeLazyToolUpdate(`chunk-${i}`));
+    }
+    host.publish("tool_execution_end", {
+      sessionId: "s-coalesce",
+      toolName: "bash",
+      toolCallId: "tc-1",
+      isError: false,
+      result: { role: "toolResult", content: "final-output" },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    // Leading frame (chunk-1) evaluated once; 49 dropped intermediate frames evaluated 0 times!
+    assert.equal(lazyResultReads, 1);
+    assert.deepEqual(
+      emitted.map((e) => e.type),
+      ["tool_execution_update", "tool_execution_end"],
+    );
   } finally {
     await host.stop();
   }

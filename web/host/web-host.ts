@@ -515,12 +515,28 @@ export class WebHost {
   private lastMessageUpdateKey?: string;
   private lastMessageUpdateAt = 0;
 
+  private pendingToolUpdate?: {
+    key: string;
+    detail?: Record<string, unknown>;
+  };
+  private pendingToolUpdateTimer?: ReturnType<typeof setTimeout>;
+  private lastToolUpdateKey?: string;
+  private lastToolUpdateAt = 0;
+
   private messageUpdateCoalesceKey(detail?: Record<string, unknown>) {
     const sessionId =
       typeof detail?.sessionId === "string" ? detail.sessionId : "";
     const messageKey =
       typeof detail?.messageKey === "string" ? detail.messageKey : "";
     return messageKey ? `${sessionId}\0${messageKey}` : undefined;
+  }
+
+  private toolUpdateCoalesceKey(detail?: Record<string, unknown>) {
+    const sessionId =
+      typeof detail?.sessionId === "string" ? detail.sessionId : "";
+    const toolCallId =
+      typeof detail?.toolCallId === "string" ? detail.toolCallId : "";
+    return toolCallId ? `${sessionId}\0${toolCallId}` : undefined;
   }
 
   private flushPendingMessageUpdate(drop = false) {
@@ -537,8 +553,25 @@ export class WebHost {
     }
   }
 
+  private flushPendingToolUpdate(drop = false) {
+    if (this.pendingToolUpdateTimer) {
+      clearTimeout(this.pendingToolUpdateTimer);
+      this.pendingToolUpdateTimer = undefined;
+    }
+    const pending = this.pendingToolUpdate;
+    this.pendingToolUpdate = undefined;
+    if (!drop && pending) {
+      this.lastToolUpdateKey = pending.key;
+      this.lastToolUpdateAt = Date.now();
+      this.emitPublished("tool_execution_update", pending.detail);
+    }
+  }
+
   publish(type: string, detail?: Record<string, unknown>) {
     if (type === "message_update") {
+      if (this.pendingToolUpdate) {
+        this.flushPendingToolUpdate();
+      }
       const coalesceKey = this.messageUpdateCoalesceKey(detail);
       if (coalesceKey) {
         if (
@@ -572,6 +605,43 @@ export class WebHost {
       this.emitPublished(type, detail);
       return;
     }
+    if (type === "tool_execution_update") {
+      if (this.pendingMessageUpdate) {
+        this.flushPendingMessageUpdate();
+      }
+      const coalesceKey = this.toolUpdateCoalesceKey(detail);
+      if (coalesceKey) {
+        if (
+          this.pendingToolUpdate &&
+          this.pendingToolUpdate.key !== coalesceKey
+        ) {
+          this.flushPendingToolUpdate();
+        }
+        const now = Date.now();
+        const elapsed =
+          this.lastToolUpdateKey === coalesceKey
+            ? now - this.lastToolUpdateAt
+            : 16;
+        if (elapsed < 16) {
+          this.pendingToolUpdate = { key: coalesceKey, detail };
+          if (!this.pendingToolUpdateTimer) {
+            this.pendingToolUpdateTimer = setTimeout(() => {
+              this.pendingToolUpdateTimer = undefined;
+              this.flushPendingToolUpdate();
+            }, 16 - elapsed);
+            this.pendingToolUpdateTimer.unref?.();
+          }
+          return;
+        }
+        if (this.pendingToolUpdate?.key === coalesceKey) {
+          this.flushPendingToolUpdate(true);
+        }
+        this.lastToolUpdateKey = coalesceKey;
+        this.lastToolUpdateAt = now;
+      }
+      this.emitPublished(type, detail);
+      return;
+    }
     if (this.pendingMessageUpdate) {
       const dropSuperseded =
         type === "message_end" &&
@@ -579,15 +649,27 @@ export class WebHost {
           this.pendingMessageUpdate.key;
       this.flushPendingMessageUpdate(dropSuperseded);
     }
+    if (this.pendingToolUpdate) {
+      const dropSuperseded =
+        type === "tool_execution_end" &&
+        this.toolUpdateCoalesceKey(detail) === this.pendingToolUpdate.key;
+      this.flushPendingToolUpdate(dropSuperseded);
+    }
     if (type === "message_end") {
       this.lastMessageUpdateKey = undefined;
       this.lastMessageUpdateAt = 0;
+    }
+    if (type === "tool_execution_end") {
+      this.lastToolUpdateKey = undefined;
+      this.lastToolUpdateAt = 0;
     }
     this.emitPublished(type, detail);
   }
 
   private emitPublished(type: string, detail?: Record<string, unknown>) {
-    if (type !== "message_update") {
+    if (type === "tool_execution_update") {
+      this.liveTools = reduceLiveTools(this.liveTools, type, detail ?? {});
+    } else if (type !== "message_update") {
       this.syncQuestionBridge();
       this.questions.reconcile();
       this.browser.reconcile();
@@ -691,6 +773,7 @@ export class WebHost {
     if (this.stopPromise) return this.stopPromise;
     this.stopping = true;
     this.flushPendingMessageUpdate(true);
+    this.flushPendingToolUpdate(true);
     this.stopPromise = (async () => {
       this.syncQuestionBridge();
       this.unsubscribeCapabilities();
@@ -2829,18 +2912,43 @@ export class WebHost {
       }
       let body = JSON.stringify(snapshot);
       let finalBytes = Buffer.byteLength(body);
-      while (finalBytes > WEB_MAX_SNAPSHOT_BYTES && snapshot.runtime.liveTools?.length) {
-        snapshot.runtime.liveTools = snapshot.runtime.liveTools.slice(1);
+      if (finalBytes > WEB_MAX_SNAPSHOT_BYTES && snapshot.runtime.liveTools?.length) {
+        let drop = 0;
+        let freed = 0;
+        const needed = finalBytes - WEB_MAX_SNAPSHOT_BYTES;
+        while (drop < snapshot.runtime.liveTools.length && freed < needed) {
+          freed += jsonByteLength(snapshot.runtime.liveTools[drop]) + 1;
+          drop += 1;
+        }
+        snapshot.runtime.liveTools = snapshot.runtime.liveTools.slice(drop);
         snapshot.truncation.truncated = true;
         body = JSON.stringify(snapshot);
         finalBytes = Buffer.byteLength(body);
+        while (finalBytes > WEB_MAX_SNAPSHOT_BYTES && snapshot.runtime.liveTools.length) {
+          snapshot.runtime.liveTools = snapshot.runtime.liveTools.slice(1);
+          body = JSON.stringify(snapshot);
+          finalBytes = Buffer.byteLength(body);
+        }
       }
-      while (finalBytes > WEB_MAX_SNAPSHOT_BYTES && snapshot.selectedExecution?.liveTools.length) {
-        snapshot.selectedExecution.liveTools = snapshot.selectedExecution.liveTools.slice(1);
-        snapshot.selectedExecution.liveToolsOmitted++;
+      if (finalBytes > WEB_MAX_SNAPSHOT_BYTES && snapshot.selectedExecution?.liveTools.length) {
+        let drop = 0;
+        let freed = 0;
+        const needed = finalBytes - WEB_MAX_SNAPSHOT_BYTES;
+        while (drop < snapshot.selectedExecution.liveTools.length && freed < needed) {
+          freed += jsonByteLength(snapshot.selectedExecution.liveTools[drop]) + 1;
+          drop += 1;
+        }
+        snapshot.selectedExecution.liveTools = snapshot.selectedExecution.liveTools.slice(drop);
+        snapshot.selectedExecution.liveToolsOmitted += drop;
         snapshot.truncation.truncated = true;
         body = JSON.stringify(snapshot);
         finalBytes = Buffer.byteLength(body);
+        while (finalBytes > WEB_MAX_SNAPSHOT_BYTES && snapshot.selectedExecution.liveTools.length) {
+          snapshot.selectedExecution.liveTools = snapshot.selectedExecution.liveTools.slice(1);
+          snapshot.selectedExecution.liveToolsOmitted++;
+          body = JSON.stringify(snapshot);
+          finalBytes = Buffer.byteLength(body);
+        }
       }
       while (snapshot.truncation.bytes !== finalBytes) {
         snapshot.truncation.bytes = finalBytes;

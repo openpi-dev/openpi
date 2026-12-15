@@ -735,6 +735,11 @@ export default function planMode(pi: ExtensionAPI) {
     });
   };
 
+  const cleanBranchScanMemo = new WeakMap<
+    object,
+    { readonly leafId: string | null; readonly length: number }
+  >();
+
   // Project one reminder per persisted state entry, anchored at the entry's
   // position in the branch instead of appended at the tail: a tail message is
   // displaced by every new message, so request k is never a prefix of request
@@ -742,11 +747,40 @@ export default function planMode(pi: ExtensionAPI) {
   // from the entry itself, so history already sent never changes.
   pi.on("context", (event, ctx) => {
     const branch = ctx.sessionManager.getBranch();
+    const memo = cleanBranchScanMemo.get(ctx.sessionManager);
+    const tailId = branch.length > 0 ? branch[branch.length - 1]!.id : null;
+    if (memo && memo.length <= branch.length) {
+      const prefixMatches =
+        memo.length === 0 || branch[memo.length - 1]?.id === memo.leafId;
+      if (prefixMatches) {
+        let foundInSuffix = false;
+        for (let i = branch.length - 1; i >= memo.length; i--) {
+          if (readPlanModeStateEntry(branch[i])) {
+            foundInSuffix = true;
+            break;
+          }
+        }
+        if (!foundInSuffix) {
+          cleanBranchScanMemo.set(ctx.sessionManager, {
+            leafId: tailId,
+            length: branch.length,
+          });
+          return;
+        }
+      }
+    }
     let stateEnd = branch.length;
     while (stateEnd > 0 && !readPlanModeStateEntry(branch[stateEnd - 1])) {
       stateEnd--;
     }
-    if (stateEnd === 0) return;
+    if (stateEnd === 0) {
+      cleanBranchScanMemo.set(ctx.sessionManager, {
+        leafId: tailId,
+        length: branch.length,
+      });
+      return;
+    }
+    cleanBranchScanMemo.delete(ctx.sessionManager);
     const base = event.messages.filter(
       (message) =>
         message.role !== "custom" ||

@@ -35,6 +35,19 @@ const TAP_CLEAN_YAML_INTERIOR_RE =
 
 const MAX_OFFLOADED_LOG_FILES = 64;
 const MAX_OFFLOADED_LOG_BYTES = 2 * 1024 * 1024;
+const OFFLOAD_PRUNE_INTERVAL = 16;
+const offloadWritesSincePruneByDir = new Map<string, number>();
+
+function clampUtf8Bytes(text: string, maxBytes: number): Buffer {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return buf;
+  // Walk back past any UTF-8 continuation bytes (10xxxxxx) so we never split a code point.
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end);
+}
 
 export function persistOffloadedToolOutput(options: {
   readonly rootDir: string;
@@ -56,39 +69,47 @@ export function persistOffloadedToolOutput(options: {
       `${safeScope || "s"}-${safeEntry || "e"}.log`,
     );
     if (!fs.existsSync(target)) {
-      const payload =
-        Buffer.byteLength(options.rawText, "utf8") > MAX_OFFLOADED_LOG_BYTES
-          ? options.rawText.slice(0, MAX_OFFLOADED_LOG_BYTES)
-          : options.rawText;
+      const payloadBuf = clampUtf8Bytes(
+        options.rawText,
+        MAX_OFFLOADED_LOG_BYTES,
+      );
       const tmp = `${target}.tmp-${randomBytes(4).toString("hex")}`;
-      fs.writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600 });
+      fs.writeFileSync(tmp, payloadBuf, { mode: 0o600 });
       fs.renameSync(tmp, target);
 
-      const entries = fs
-        .readdirSync(dir)
-        .filter((f) => f.endsWith(".log") && !f.includes(".tmp-"));
-      if (entries.length > MAX_OFFLOADED_LOG_FILES) {
-        const withMtime = entries
-          .map((name) => {
-            const full = path.join(dir, name);
+      // Amortize directory pruning so saturated offload caches do not perform
+      // 65 synchronous statSync calls on every single offload write.
+      const writes = (offloadWritesSincePruneByDir.get(dir) ?? 0) + 1;
+      if (writes >= OFFLOAD_PRUNE_INTERVAL) {
+        offloadWritesSincePruneByDir.set(dir, 0);
+        const entries = fs
+          .readdirSync(dir)
+          .filter((f) => f.endsWith(".log") && !f.includes(".tmp-"));
+        if (entries.length > MAX_OFFLOADED_LOG_FILES) {
+          const withMtime = entries
+            .map((name) => {
+              const full = path.join(dir, name);
+              try {
+                return { full, mtimeMs: fs.statSync(full).mtimeMs };
+              } catch {
+                return { full, mtimeMs: 0 };
+              }
+            })
+            .sort((a, b) => a.mtimeMs - b.mtimeMs);
+          const toDelete = withMtime.slice(
+            0,
+            entries.length - MAX_OFFLOADED_LOG_FILES,
+          );
+          for (const item of toDelete) {
             try {
-              return { full, mtimeMs: fs.statSync(full).mtimeMs };
+              fs.rmSync(item.full, { force: true });
             } catch {
-              return { full, mtimeMs: 0 };
+              // Best-effort cache eviction
             }
-          })
-          .sort((a, b) => a.mtimeMs - b.mtimeMs);
-        const toDelete = withMtime.slice(
-          0,
-          entries.length - MAX_OFFLOADED_LOG_FILES,
-        );
-        for (const item of toDelete) {
-          try {
-            fs.rmSync(item.full, { force: true });
-          } catch {
-            // Best-effort cache eviction
           }
         }
+      } else {
+        offloadWritesSincePruneByDir.set(dir, writes);
       }
     }
     return target;

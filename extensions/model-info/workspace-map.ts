@@ -25,7 +25,6 @@ const IGNORED_NAMES = new Set([
   ".vscode",
 ]);
 
-const MAX_LINE_COUNT_FILE_BYTES = 128 * 1024;
 const DEFAULT_MAX_CHARS = 1_100;
 const SMALL_REPO_FILE_CAP = 45;
 const MAX_TOP_ENTRIES = 28;
@@ -53,59 +52,13 @@ function formatCompactSize(bytes: number): string {
 
 function describeFile(fullPath: string, name: string): string {
   const safeName = sanitizeDisplayName(name);
-  let fd: number | undefined;
   try {
-    const noFollow =
-      typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
-    if (noFollow === 0) {
-      const lst = fs.lstatSync(fullPath);
-      if (lst.isSymbolicLink() || !lst.isFile()) return safeName;
-    }
-    fd = fs.openSync(fullPath, fs.constants.O_RDONLY | noFollow);
-    const st = fs.fstatSync(fd);
-    if (!st.isFile()) return safeName;
-    if (st.size === 0) return `${safeName} (0B)`;
-    if (st.size <= MAX_LINE_COUNT_FILE_BYTES) {
-      const buf = Buffer.allocUnsafe(st.size);
-      let offset = 0;
-      while (offset < st.size) {
-        const read = fs.readSync(fd, buf, offset, st.size - offset, null);
-        if (read <= 0) break;
-        offset += read;
-      }
-      const slice = offset === buf.length ? buf : buf.subarray(0, offset);
-      const probeLen = Math.min(slice.length, 512);
-      let binary = false;
-      for (let i = 0; i < probeLen; i++) {
-        if (slice[i] === 0) {
-          binary = true;
-          break;
-        }
-      }
-      if (!binary) {
-        let lines = 1;
-        for (let i = 0; i < slice.length; i++) {
-          if (slice[i] === 10) lines += 1;
-        }
-        if (slice.length > 0 && slice[slice.length - 1] === 10) {
-          lines = Math.max(1, lines - 1);
-        }
-        return st.size >= 16 * 1024
-          ? `${safeName} (${lines}L, ${formatCompactSize(st.size)})`
-          : `${safeName} (${lines}L)`;
-      }
-    }
+    // Pure lstatSync metadata only (zero file reads at Turn 0, never follows symlinks).
+    const st = fs.lstatSync(fullPath);
+    if (st.isSymbolicLink() || !st.isFile()) return safeName;
     return `${safeName} (${formatCompactSize(st.size)})`;
   } catch {
     return safeName;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // Ignore close errors on read-only descriptors.
-      }
-    }
   }
 }
 

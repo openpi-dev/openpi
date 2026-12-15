@@ -41,8 +41,8 @@ test("wave Z.0: workspace-map eliminates A-Z censoring on small repos, distingui
     assert.ok(map);
     assert.ok(map.startsWith("# Initial partial workspace listing"));
     assert.ok(
-      map.includes("wip_continuation.sql (1L)") &&
-        map.includes("z_final.sql (1L)"),
+      map.includes("wip_continuation.sql (10B)") &&
+        map.includes("z_final.sql (10B)"),
       `small repo must not A-Z truncate late files: ${map}`,
     );
     assert.ok(map.includes("empty/ (0)"));
@@ -60,7 +60,7 @@ test("wave Z.1a: WorkspaceMutationProbe detects shell-created deliverables while
     fs.mkdirSync(path.join(dir, "output"), { recursive: true });
     fs.writeFileSync(path.join(dir, "README.md"), "# demo\n");
 
-    const probe = createWorkspaceMutationProbe();
+    const probe = createWorkspaceMutationProbe({ maxScanMs: 500 });
     probe.ensureBaseline(dir);
 
     // Explicit edit synced in O(1) should NOT appear in shell diff.
@@ -590,7 +590,7 @@ test("wave AA-1: read-only shell skip, compound write+test tracking, count-free 
   try {
     fs.writeFileSync(path.join(dir, "keep.py"), "a = 1\n");
     fs.writeFileSync(path.join(dir, "drop.py"), "b = 2\n");
-    const probe = createWorkspaceMutationProbe();
+    const probe = createWorkspaceMutationProbe({ maxScanMs: 500 });
     probe.ensureBaseline(dir);
     fs.unlinkSync(path.join(dir, "drop.py"));
     fs.writeFileSync(

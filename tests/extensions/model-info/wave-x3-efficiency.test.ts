@@ -37,9 +37,9 @@ test("wave X.3: buildWorkspaceMap produces bounded depth-2 summary ignoring nois
 
     const map = buildWorkspaceMap(dir);
     assert.ok(map);
-    assert.ok(map.includes("src/: solver.cpp (3L)"));
-    assert.ok(map.includes("tests/: test_solver.py (2L)"));
-    assert.ok(map.includes("Makefile (2L)"));
+    assert.ok(map.includes("src/: solver.cpp (27B)"));
+    assert.ok(map.includes("tests/: test_solver.py (31B)"));
+    assert.match(map, /Makefile \(\d+B\)/);
     assert.ok(!map.includes("node_modules"));
     assert.ok(!map.includes(".git"));
     assert.ok(map.length <= 900);
