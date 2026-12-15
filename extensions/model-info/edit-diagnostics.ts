@@ -1852,7 +1852,7 @@ export function preloadGitIgnoredTargets(
       cwd,
       input: `${uncached.map((u) => u.rel).join("\0")}\0`,
       encoding: "utf8",
-      timeout: 150,
+      timeout: 400,
       stdio: ["pipe", "pipe", "ignore"],
     });
     for (const entry of stdout.split("\0")) {
@@ -1896,7 +1896,7 @@ function isGitIgnoredTarget(absPath: string, cwd: string): boolean {
     execFileSync("git", ["check-ignore", "-q", "--", rel], {
       cwd,
       stdio: "ignore",
-      timeout: 150,
+      timeout: 400,
     });
     ignored = true;
   } catch {
