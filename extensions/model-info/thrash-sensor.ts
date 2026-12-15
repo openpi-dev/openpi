@@ -64,6 +64,10 @@ export function createThrashSensorTracker() {
   const failedVerificationCountedForRootScope = new Set<string>();
   let nudgesEmitted = 0;
   let lastNudgeTurnIndex = -999;
+  const evalStagnationByScope = new Map<
+    string,
+    { readonly command: string; readonly runs: number }
+  >();
 
   const reset = () => {
     pendingCalls.clear();
@@ -83,6 +87,7 @@ export function createThrashSensorTracker() {
     failedVerificationCountedForRootScope.clear();
     nudgesEmitted = 0;
     lastNudgeTurnIndex = -999;
+    evalStagnationByScope.clear();
   };
 
   const observeToolCall = (
@@ -304,16 +309,31 @@ export function createThrashSensorTracker() {
     }
   };
 
+  const observeEvaluationStagnation = (options: {
+    readonly scopeKey: string;
+    readonly command: string;
+    readonly stagnantPostEditRuns: number;
+    readonly comparable: boolean;
+  }) => {
+    if (!options.comparable || options.stagnantPostEditRuns < 3) {
+      evalStagnationByScope.delete(options.scopeKey);
+      return;
+    }
+    evalStagnationByScope.set(options.scopeKey, {
+      command: shortCommand(options.command),
+      runs: options.stagnantPostEditRuns,
+    });
+  };
+
   const evaluateAtTurnEnd = (options: {
     readonly turnIndex: number;
-    readonly canUseAgentTool: boolean;
+    readonly canUseAgentTool?: boolean;
     readonly codemodeOnly?: boolean;
     readonly currentModelKey?: string;
     readonly roleModels?: SubagentRoleModels;
     readonly getRoleModels?: () => SubagentRoleModels | undefined;
   }): string | null => {
     if (
-      !options.canUseAgentTool ||
       nudgesEmitted >= MAX_THRASH_NUDGES_PER_RUN ||
       options.turnIndex - lastNudgeTurnIndex < THRASH_COOLDOWN_TURNS
     ) {
@@ -337,6 +357,22 @@ export function createThrashSensorTracker() {
       }
     }
 
+    let evalStagnationHotspot:
+      | { scopeKey: string; command: string; runs: number }
+      | undefined;
+    for (const [scopeKey, entry] of evalStagnationByScope) {
+      if (
+        entry.runs >= 3 &&
+        (!evalStagnationHotspot || entry.runs > evalStagnationHotspot.runs)
+      ) {
+        evalStagnationHotspot = {
+          scopeKey,
+          command: entry.command,
+          runs: entry.runs,
+        };
+      }
+    }
+
     const triggeredByRepeatedTestFail =
       consecutiveFailedVerifications >= 2 && !madeProgressOnLatestFail;
     const triggeredByFileChurn =
@@ -344,11 +380,13 @@ export function createThrashSensorTracker() {
       !madeProgressOnLatestFail &&
       churnHotspot !== undefined;
     const triggeredByFailedEdits = failedEditHotspot !== undefined;
+    const triggeredByEvalStagnation = evalStagnationHotspot !== undefined;
 
     if (
       !triggeredByRepeatedTestFail &&
       !triggeredByFileChurn &&
-      !triggeredByFailedEdits
+      !triggeredByFailedEdits &&
+      !triggeredByEvalStagnation
     ) {
       return null;
     }
@@ -363,6 +401,16 @@ export function createThrashSensorTracker() {
       !triggeredByFileChurn
     ) {
       return `[thrash-sensor] Observed ${failedEditHotspot.count} consecutive failed edits on \`${sanitizeDisplayName(failedEditHotspot.path)}\`.`;
+    }
+
+    if (
+      triggeredByEvalStagnation &&
+      evalStagnationHotspot &&
+      !triggeredByRepeatedTestFail &&
+      !triggeredByFileChurn
+    ) {
+      evalStagnationByScope.delete(evalStagnationHotspot.scopeKey);
+      return `[thrash-sensor] Observed ${evalStagnationHotspot.runs} consecutive post-edit runs of \`${evalStagnationHotspot.command}\` with no new metric extremum.`;
     }
 
     const unchangedNote =
@@ -399,6 +447,7 @@ export function createThrashSensorTracker() {
     observeToolCall,
     observeToolResult,
     observeShellMutations,
+    observeEvaluationStagnation,
     evaluateAtTurnEnd,
   };
 }

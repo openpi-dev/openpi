@@ -56,28 +56,86 @@ function diceSimilarity(a: Set<string>, b: Set<string>): number {
   return (2 * shared) / (a.size + b.size);
 }
 
-function formatLineBlock(
+interface FormattedLineBlockResult {
+  readonly text: string;
+  readonly clippedLines: ReadonlyArray<{
+    readonly line: number;
+    readonly shown: number;
+    readonly total: number;
+  }>;
+}
+
+function sliceCodePointsSafe(text: string, maxUnits: number): string {
+  if (text.length <= maxUnits) return text;
+  let end = maxUnits;
+  if (end > 0) {
+    const lastCode = text.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return text.slice(0, end);
+}
+
+function formatLineBlockDetailed(
   fileLines: readonly string[],
   startZeroIdx: number,
   endZeroIdxInclusive: number,
   maxChars: number,
-): string {
+): FormattedLineBlockResult {
   const start = Math.max(0, startZeroIdx);
   const end = Math.min(fileLines.length - 1, endZeroIdxInclusive);
   const rendered: string[] = [];
+  const clippedLines: Array<{ line: number; shown: number; total: number }> =
+    [];
   let used = 0;
   for (let i = start; i <= end; i++) {
     const raw = fileLines[i] ?? "";
-    const clipped = raw.length > 220 ? `${raw.slice(0, 219)}…` : raw;
+    const isClipped = raw.length > 220;
+    const prefix = isClipped ? sliceCodePointsSafe(raw, 219) : raw;
+    const clipped = isClipped ? `${prefix}…` : raw;
     const row = `L${i + 1}: ${clipped}`;
     if (used + row.length + 1 > maxChars && rendered.length > 0) {
       rendered.push(`... (${end - i + 1} more line(s) truncated)`);
       break;
     }
     rendered.push(row);
+    if (isClipped) {
+      clippedLines.push({
+        line: i + 1,
+        shown: prefix.length,
+        total: raw.length,
+      });
+    }
     used += row.length + 1;
   }
-  return rendered.join("\n");
+  return { text: rendered.join("\n"), clippedLines };
+}
+
+function formatLineBlock(
+  fileLines: readonly string[],
+  startZeroIdx: number,
+  endZeroIdxInclusive: number,
+  maxChars: number,
+): string {
+  return formatLineBlockDetailed(
+    fileLines,
+    startZeroIdx,
+    endZeroIdxInclusive,
+    maxChars,
+  ).text;
+}
+
+function formatClippedLinesNote(
+  clipped: ReadonlyArray<{ line: number; shown: number; total: number }>,
+): string {
+  if (clipped.length === 0) return "";
+  const items = clipped
+    .slice(0, 3)
+    .map((c) => `L${c.line} (${c.shown}/${c.total} chars)`)
+    .join(", ");
+  const extra = clipped.length > 3 ? ` (+${clipped.length - 3} more)` : "";
+  return `\n[note: clipped line(s): ${items}${extra}; read that range before editing]`;
 }
 
 function normalizePiToolPath(rawPath: string): string {
@@ -216,15 +274,18 @@ export function diagnoseFailedEdit(options: {
     if (hitStarts.length === 0) return null;
 
     const previewHits = hitStarts.slice(0, 3);
+    const allClipped: Array<{ line: number; shown: number; total: number }> =
+      [];
     const sections = previewHits.map((startIdx, idx) => {
       const endIdx = startIdx + qLen - 1;
-      const snippet = formatLineBlock(
+      const formatted = formatLineBlockDetailed(
         fileLines,
         startIdx - 1,
         endIdx + 1,
         Math.floor(MAX_DIAGNOSTIC_OUTPUT_CHARS / previewHits.length),
       );
-      return `Match ${idx + 1} (lines ${startIdx + 1}-${endIdx + 1}):\n${snippet}`;
+      allClipped.push(...formatted.clippedLines);
+      return `Match ${idx + 1} (lines ${startIdx + 1}-${endIdx + 1}):\n${formatted.text}`;
     });
     const extra =
       hitStarts.length > previewHits.length
@@ -233,7 +294,7 @@ export function diagnoseFailedEdit(options: {
             .map((s) => s + 1)
             .join(", ")})`
         : "";
-    return `${EDIT_DIAGNOSTIC_MARKER}: include surrounding lines to disambiguate ${target.filePath}]\n${sections.join("\n---\n")}${extra}`;
+    return `${EDIT_DIAGNOSTIC_MARKER}: include surrounding lines to disambiguate ${target.filePath}]\n${sections.join("\n---\n")}${extra}${formatClippedLinesNote(allClipped)}`;
   }
 
   // Case B: Exact/fuzzy match not found -> locate closest anchor window in O(N).
@@ -356,18 +417,24 @@ export function diagnoseFailedEdit(options: {
     .slice(haloStart, haloEnd + 1)
     .some((l) => l.startsWith("\t"));
   const queryUsesSpaces = queryLines.some((l) => /^ {2,}\S/u.test(l));
+  const fileUsesSpaces = fileLines
+    .slice(haloStart, haloEnd + 1)
+    .some((l) => /^ {2,}\S/u.test(l));
+  const queryUsesTabs = queryLines.some((l) => l.startsWith("\t"));
   const indentHint =
     fileUsesTabs && queryUsesSpaces
       ? " · indentation hint: file uses tabs (\\t), oldText used spaces"
-      : "";
+      : fileUsesSpaces && queryUsesTabs && !fileUsesTabs
+        ? " · indentation hint: file uses spaces, oldText used tabs (\\t)"
+        : "";
 
-  const block = formatLineBlock(
+  const formatted = formatLineBlockDetailed(
     fileLines,
     haloStart,
     haloEnd,
     MAX_DIAGNOSTIC_OUTPUT_CHARS - 160,
   );
-  return `${EDIT_DIAGNOSTIC_MARKER}: closest current block in ${target.filePath} (lines ${haloStart + 1}-${haloEnd + 1})${indentHint}]\n${block}`;
+  return `${EDIT_DIAGNOSTIC_MARKER}: closest current block in ${target.filePath} (lines ${haloStart + 1}-${haloEnd + 1})${indentHint}]\n${formatted.text}${formatClippedLinesNote(formatted.clippedLines)}`;
 }
 
 export type SyntaxCheckResult =
@@ -752,7 +819,280 @@ export function classifySourceSyntax(
     return checkShellSyntax(text, "sh");
   }
 
+  const ext = path.extname(filePath).toLowerCase();
+  if (
+    ext === ".c" ||
+    ext === ".cc" ||
+    ext === ".cpp" ||
+    ext === ".cxx" ||
+    ext === ".h" ||
+    ext === ".hpp" ||
+    ext === ".hh" ||
+    ext === ".hxx"
+  ) {
+    return checkCppDelimiterBalance(text);
+  }
+
   return { kind: "unsupported" };
+}
+
+/**
+ * Fast in-process (<1 ms, zero subprocess spawn) C/C++ structural regression check:
+ * validates `{}`/`()` balance and `#if`/`#endif` nesting while skipping comments,
+ * string/char literals, C++14 digit separators (`1'000`), and C++11 raw strings
+ * (`R"(...)"`, `u8R"(...)"`, `LR"(...)"`, `uR"(...)"`, `UR"(...)"`). Conservatively
+ * skips brace/paren checks inside or across `#if`/`#ifdef`/`#ifndef` conditional
+ * blocks so disabled `#if 0` or `#if/#else` regions never trigger false positives.
+ */
+function checkCppDelimiterBalance(text: string): SyntaxCheckResult {
+  const n = text.length;
+  const delimStack: Array<{ ch: "{" | "("; line: number }> = [];
+  const ppStack: number[] = [];
+  let sawConditionalRegion = false;
+  let line = 1;
+  let atLineStart = true;
+
+  for (let i = 0; i < n; i++) {
+    const ch = text[i]!;
+    if (ch === "\n") {
+      line += 1;
+      atLineStart = true;
+      continue;
+    }
+    if (atLineStart && (ch === " " || ch === "\t" || ch === "\r")) {
+      continue;
+    }
+
+    // Line comment (respecting trailing backslash line continuations)
+    if (ch === "/" && text[i + 1] === "/") {
+      i += 2;
+      while (i < n) {
+        if (
+          text[i] === "\\" &&
+          (text[i + 1] === "\n" ||
+            (text[i + 1] === "\r" && text[i + 2] === "\n"))
+        ) {
+          i += text[i + 1] === "\r" ? 3 : 2;
+          line += 1;
+          continue;
+        }
+        if (text[i] === "\n") {
+          line += 1;
+          atLineStart = true;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    // Block comment (acts as whitespace, so preserves `atLineStart` before `#if`)
+    if (ch === "/" && text[i + 1] === "*") {
+      const startLine = line;
+      i += 2;
+      let closed = false;
+      while (i < n) {
+        if (text[i] === "*" && text[i + 1] === "/") {
+          closed = true;
+          i += 1;
+          break;
+        }
+        if (text[i] === "\n") line += 1;
+        i += 1;
+      }
+      if (!closed) {
+        return {
+          kind: "syntax_error",
+          line: startLine,
+          message: "Unterminated block comment `/*`",
+        };
+      }
+      continue;
+    }
+
+    // Preprocessor directive at logical line start
+    if (atLineStart && ch === "#") {
+      let j = i + 1;
+      while (j < n && (text[j] === " " || text[j] === "\t")) j++;
+      let kwEnd = j;
+      while (kwEnd < n && /[a-z]/u.test(text[kwEnd]!)) kwEnd++;
+      const kw = text.slice(j, kwEnd);
+      if (kw === "if" || kw === "ifdef" || kw === "ifndef") {
+        ppStack.push(line);
+        sawConditionalRegion = true;
+      } else if (kw === "else" || kw === "elif") {
+        sawConditionalRegion = true;
+      } else if (kw === "endif") {
+        if (ppStack.length === 0) {
+          return {
+            kind: "syntax_error",
+            line,
+            message: "Unmatched `#endif` without matching `#if`/`#ifdef`",
+          };
+        }
+        ppStack.pop();
+      }
+      // Advance to end of logical preprocessor line (handling trailing `\` continuations)
+      let k = kwEnd;
+      while (k < n) {
+        if (
+          text[k] === "\\" &&
+          (text[k + 1] === "\n" ||
+            (text[k + 1] === "\r" && text[k + 2] === "\n"))
+        ) {
+          k += text[k + 1] === "\r" ? 3 : 2;
+          line += 1;
+          continue;
+        }
+        if (text[k] === "\n") {
+          line += 1;
+          atLineStart = true;
+          break;
+        }
+        k++;
+      }
+      i = k;
+      continue;
+    }
+
+    atLineStart = false;
+
+    // C++11 raw string literal (including optional encoding prefix: u8R", uR", UR", LR")
+    if (ch === "R" && text[i + 1] === '"') {
+      const prev1 = i > 0 ? text[i - 1]! : "";
+      const prev2 = i > 1 ? text[i - 2]! : "";
+      const prev3 = i > 2 ? text[i - 3]! : "";
+      const isRawStart =
+        i === 0 ||
+        !/[A-Za-z0-9_]/u.test(prev1) ||
+        ((prev1 === "u" || prev1 === "U" || prev1 === "L") &&
+          (i === 1 || !/[A-Za-z0-9_]/u.test(prev2))) ||
+        (prev1 === "8" &&
+          prev2 === "u" &&
+          (i === 2 || !/[A-Za-z0-9_]/u.test(prev3)));
+      if (isRawStart) {
+        let dEnd = i + 2;
+        while (
+          dEnd < n &&
+          dEnd - (i + 2) <= 16 &&
+          text[dEnd] !== "(" &&
+          text[dEnd] !== "\n" &&
+          text[dEnd] !== " " &&
+          text[dEnd] !== "\t"
+        ) {
+          dEnd++;
+        }
+        if (dEnd < n && text[dEnd] === "(") {
+          const closing = `)${text.slice(i + 2, dEnd)}"`;
+          let k = dEnd + 1;
+          let found = false;
+          while (k < n) {
+            if (text.startsWith(closing, k)) {
+              i = k + closing.length - 1;
+              found = true;
+              break;
+            }
+            if (text[k] === "\n") line += 1;
+            k++;
+          }
+          if (found) continue;
+          return {
+            kind: "syntax_error",
+            line,
+            message: "Unterminated C++ raw string literal",
+          };
+        }
+      }
+    }
+
+    // C++14 numeric digit separator (e.g. `1'000`, `0xFF'FF`) — NOT a char literal!
+    if (
+      ch === "'" &&
+      i > 0 &&
+      i + 1 < n &&
+      /[0-9A-Za-z_]/u.test(text[i - 1]!) &&
+      /[0-9A-Za-z_]/u.test(text[i + 1]!)
+    ) {
+      continue;
+    }
+
+    // Normal string or character literal
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      const startLine = line;
+      i += 1;
+      let closed = false;
+      while (i < n) {
+        const c = text[i]!;
+        if (c === "\\") {
+          if (text[i + 1] === "\r" && text[i + 2] === "\n") {
+            line += 1;
+            i += 3;
+            continue;
+          }
+          if (text[i + 1] === "\n") line += 1;
+          i += 2;
+          continue;
+        }
+        if (c === quote) {
+          closed = true;
+          break;
+        }
+        if (c === "\n") {
+          line += 1;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed && !sawConditionalRegion) {
+        return {
+          kind: "syntax_error",
+          line: startLine,
+          message:
+            quote === '"'
+              ? "Unterminated string literal"
+              : "Unterminated character literal",
+        };
+      }
+      continue;
+    }
+
+    if (ppStack.length === 0) {
+      if (ch === "{" || ch === "(") {
+        delimStack.push({ ch, line });
+      } else if (ch === "}" || ch === ")") {
+        const expected = ch === "}" ? "{" : "(";
+        const top = delimStack.at(-1);
+        if (!top || top.ch !== expected) {
+          if (!sawConditionalRegion) {
+            return {
+              kind: "syntax_error",
+              line,
+              message: `Unmatched \`${ch}\``,
+            };
+          }
+        } else {
+          delimStack.pop();
+        }
+      }
+    }
+  }
+
+  if (ppStack.length > 0) {
+    return {
+      kind: "syntax_error",
+      line: ppStack.at(-1)!,
+      message: "Unclosed `#if`/`#ifdef` directive (missing `#endif`)",
+    };
+  }
+  if (!sawConditionalRegion && delimStack.length > 0) {
+    const unclosed = delimStack.at(-1)!;
+    return {
+      kind: "syntax_error",
+      line: unclosed.line,
+      message: `Unclosed \`${unclosed.ch}\``,
+    };
+  }
+  return { kind: "valid" };
 }
 
 let python3Available: boolean | undefined;

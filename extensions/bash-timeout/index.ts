@@ -31,29 +31,34 @@ export function formatDeadlineClampedTimeoutNote(appliedSec: number) {
   return `OpenPI clamped this bash timeout to ${appliedSec} seconds to preserve remaining external run time before the deadline.`;
 }
 
-function computeDeadlineCapSeconds(deadline: ExternalDeadline): number {
+export function computeDeadlineCapSeconds(
+  deadline: ExternalDeadline,
+  nowMonoMs = performance.now(),
+): number {
   const remainingSec = Math.floor(
-    (deadline.deadlineMonoMs - performance.now()) / 1_000,
+    (deadline.deadlineMonoMs - nowMonoMs) / 1_000,
   );
   if (remainingSec <= 1) return 1;
-  if (remainingSec <= DEADLINE_SAFETY_RESERVE_SECONDS) {
-    return Math.max(1, Math.min(MIN_DEADLINE_CLAMP_SECONDS, remainingSec - 1));
-  }
-  return remainingSec - DEADLINE_SAFETY_RESERVE_SECONDS;
+  const reserveBound = remainingSec - DEADLINE_SAFETY_RESERVE_SECONDS;
+  const floorBound = Math.min(MIN_DEADLINE_CLAMP_SECONDS, remainingSec - 1);
+  return Math.max(1, Math.max(floorBound, reserveBound));
 }
 
 function enforceCodemodeTimeoutOption(
   code: string,
   defaultTimeoutMs: number,
   deadlineCapMs: number | null,
-): string {
+): { readonly code: string; readonly appliedTimeoutMs: number } {
   const match = CODEMODE_LEADING_OPTIONS_LINE_RE.exec(code);
   const maxAllowedMs =
     deadlineCapMs !== null
       ? Math.min(defaultTimeoutMs, deadlineCapMs)
       : defaultTimeoutMs;
   if (!match) {
-    return `// @options: {"timeout_ms":${maxAllowedMs}}\n${code}`;
+    return {
+      code: `// @options: {"timeout_ms":${maxAllowedMs}}\n${code}`,
+      appliedTimeoutMs: maxAllowedMs,
+    };
   }
   const [fullMatch, prefix, rawJson, newline] = match;
   try {
@@ -70,15 +75,21 @@ function enforceCodemodeTimeoutOption(
       } else if (deadlineCapMs !== null && existing > deadlineCapMs) {
         record.timeout_ms = deadlineCapMs;
       } else {
-        return code;
+        return { code, appliedTimeoutMs: existing };
       }
       const sep = newline || "\n";
-      return `${prefix}${JSON.stringify(record)}${sep}${code.slice(fullMatch.length)}`;
+      return {
+        code: `${prefix}${JSON.stringify(record)}${sep}${code.slice(fullMatch.length)}`,
+        appliedTimeoutMs: record.timeout_ms as number,
+      };
     }
   } catch {
     // Fall through to fail-closed directive prepend when header JSON is invalid.
   }
-  return `// @options: {"timeout_ms":${maxAllowedMs}}\n${code}`;
+  return {
+    code: `// @options: {"timeout_ms":${maxAllowedMs}}\n${code}`,
+    appliedTimeoutMs: maxAllowedMs,
+  };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -86,6 +97,10 @@ export default function (pi: ExtensionAPI) {
     string,
     { readonly timeoutSec: number; readonly deadlineClamped: boolean }
   >();
+  // Track proven bounded parent `codemode` tool calls by toolCallId so nested
+  // `tools.bash` waives the 120s default ONLY when a bounded outer codemode
+  // parent is genuinely active (fail-closed for non-codemode nested callers).
+  const boundedCodemodeParents = new Map<string, number>();
   let externalDeadline: ExternalDeadline | null = null;
   let deadlineInitialized = false;
 
@@ -99,6 +114,7 @@ export default function (pi: ExtensionAPI) {
 
   const resetAll = (_event: unknown, ctx?: { sessionManager?: unknown }) => {
     injected.clear();
+    boundedCodemodeParents.clear();
     if (
       externalDeadline?.kind === "relative" &&
       !isBoundChildSessionManager(ctx?.sessionManager)
@@ -132,7 +148,27 @@ export default function (pi: ExtensionAPI) {
       : null;
 
     if (event.toolName === "bash") {
+      const parentCodemodeTimeoutSec =
+        event.parentToolCallId !== undefined
+          ? boundedCodemodeParents.get(event.parentToolCallId)
+          : undefined;
       if (event.input.timeout === undefined) {
+        if (parentCodemodeTimeoutSec !== undefined) {
+          // Proven bounded outer codemode parent already enforces its timeout_ms.
+          // Do not silently inject a tighter 120s default without attribution;
+          // only clamp if an external deadline is tighter than the outer bound.
+          if (
+            deadlineCapSec !== null &&
+            deadlineCapSec < parentCodemodeTimeoutSec
+          ) {
+            event.input.timeout = deadlineCapSec;
+            injected.set(event.toolCallId, {
+              timeoutSec: deadlineCapSec,
+              deadlineClamped: true,
+            });
+          }
+          return;
+        }
         const deadlineClamped =
           deadlineCapSec !== null &&
           deadlineCapSec < DEFAULT_BASH_TIMEOUT_SECONDS;
@@ -164,15 +200,23 @@ export default function (pi: ExtensionAPI) {
       // a runaway loop fails fast instead of hanging until container kill.
       // Mutating event.input in tool_call updates runtime execution only (not the
       // persisted assistant message), keeping KV-cache prefix stability at 100%.
-      event.input.code = enforceCodemodeTimeoutOption(
+      const enforced = enforceCodemodeTimeoutOption(
         event.input.code,
         DEFAULT_HEADLESS_CODEMODE_TIMEOUT_MS,
         deadlineCapSec !== null ? deadlineCapSec * 1_000 : null,
+      );
+      event.input.code = enforced.code;
+      boundedCodemodeParents.set(
+        event.toolCallId,
+        Math.ceil(enforced.appliedTimeoutMs / 1_000),
       );
     }
   });
 
   pi.on("tool_result", (event) => {
+    if (event.toolName === "codemode") {
+      boundedCodemodeParents.delete(event.toolCallId);
+    }
     const applied = injected.get(event.toolCallId);
     if (applied === undefined) return;
     injected.delete(event.toolCallId);

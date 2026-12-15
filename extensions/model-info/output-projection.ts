@@ -8,6 +8,8 @@ export const PROJECTED_OUTPUT_MARKER = "[projected ";
 export const GROUPED_LINES_MARKER = "[... grouped ";
 export const RESCUED_HEAD_MARKER =
   "[rescued first root-cause diagnostic(s) from omitted lines";
+export const RESCUED_MIDDLE_MARKER =
+  "[rescued diagnostic(s) from omitted middle";
 export const EDIT_ATTRIBUTION_MARKER = "[edit attribution]";
 export const MIN_TURN0_PROJECTION_CHARS = 12_288; // 12 KiB
 export const MIN_TURN0_SAVED_CHARS = 6_144; // 6 KiB minimum savings
@@ -381,6 +383,128 @@ export function rescueTruncatedShellHead(options: {
       : "";
   const pathHint = fullOutputPath ? `; full log: ${fullOutputPath}` : "";
   return `${RESCUED_HEAD_MARKER} 1-${omittedEndLine} before 50.0KB tail truncation${moreHint}${pathHint}:]\n${rendered.join("\n")}`;
+}
+
+function sliceCodePointsSafe(text: string, maxUnits: number): string {
+  if (text.length <= maxUnits) return text;
+  let end = maxUnits;
+  if (end > 0) {
+    const lastCode = text.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return text.slice(0, end);
+}
+
+const MAX_RESCUED_MIDDLE_CHARS = 900;
+
+/**
+ * Extracts up to 2 high-signal diagnostic clusters from the omitted middle region
+ * of a middle-truncated `codemode` output (`head…N tokens truncated…tail`).
+ * Never duplicates lines already visible in head/tail; returns null when the
+ * omitted middle contains no high-signal errors or anomalies.
+ */
+export function rescueMiddleTruncatedOutput(options: {
+  readonly omittedMiddle: string;
+  readonly startLineOffset?: number;
+  readonly fullOutputPath?: string;
+}): string | null {
+  const { omittedMiddle, startLineOffset = 1, fullOutputPath } = options;
+  if (!omittedMiddle) return null;
+  const midLines = omittedMiddle.split("\n");
+  const clusters: Array<{ start: number; end: number; triggerIdx: number }> =
+    [];
+
+  for (let i = 0; i < midLines.length; i++) {
+    if (!isHighSignalDiagnosticLine(midLines[i]!)) continue;
+    const cStart = Math.max(0, i - 2);
+    const cEnd = Math.min(midLines.length - 1, i + 4);
+    const prev = clusters.at(-1);
+    if (prev && cStart <= prev.end + 3) {
+      prev.end = Math.max(prev.end, cEnd);
+    } else {
+      clusters.push({ start: cStart, end: cEnd, triggerIdx: i });
+    }
+  }
+  if (clusters.length === 0) return null;
+
+  const picked = clusters.slice(0, 2);
+  const perClusterCharBudget = Math.floor(
+    MAX_RESCUED_MIDDLE_CHARS / picked.length,
+  );
+  const rendered: string[] = [];
+  let charsUsed = 0;
+  let linesUsed = 0;
+  const formatDiagnosticLine = (rawLine: string, isTrigger: boolean) => {
+    const raw = rawLine.replace(/\r$/u, "");
+    if (raw.length <= 220) return raw;
+    if (isTrigger) {
+      const m = MONSTER_LINE_DIAGNOSTIC_RE.exec(raw);
+      if (m && m.index !== undefined && m.index > 160) {
+        let start = Math.max(0, m.index - 40);
+        if (
+          start > 0 &&
+          raw.charCodeAt(start) >= 0xdc00 &&
+          raw.charCodeAt(start) <= 0xdfff
+        ) {
+          start += 1;
+        }
+        return `…${sliceCodePointsSafe(raw.slice(start), 217)}…`;
+      }
+    }
+    return `${sliceCodePointsSafe(raw, 219)}…`;
+  };
+  for (let ci = 0; ci < picked.length; ci++) {
+    const cluster = picked[ci]!;
+    if (ci > 0) {
+      rendered.push("  ...");
+      charsUsed += 6;
+      linesUsed += 1;
+    }
+    let clusterChars = 0;
+    // Always guarantee the trigger line is rendered first if context would crowd it out.
+    const lineOrder: number[] = [];
+    for (let i = cluster.start; i <= cluster.end; i++) {
+      lineOrder.push(i);
+    }
+    for (const i of lineOrder) {
+      if (
+        linesUsed >= MAX_RESCUED_LINES ||
+        charsUsed >= MAX_RESCUED_MIDDLE_CHARS
+      ) {
+        break;
+      }
+      const isTrigger = i === cluster.triggerIdx;
+      const clipped = formatDiagnosticLine(midLines[i]!, isTrigger);
+      const row = `L${startLineOffset + i}: ${clipped}`;
+      if (
+        !isTrigger &&
+        clusterChars + row.length + 1 > perClusterCharBudget &&
+        clusterChars > 0
+      ) {
+        continue;
+      }
+      if (
+        charsUsed + row.length + 1 > MAX_RESCUED_MIDDLE_CHARS &&
+        rendered.length > 0
+      ) {
+        break;
+      }
+      rendered.push(row);
+      charsUsed += row.length + 1;
+      clusterChars += row.length + 1;
+      linesUsed += 1;
+    }
+  }
+  if (rendered.length === 0) return null;
+  const remaining = Math.max(0, clusters.length - picked.length);
+  const moreHint =
+    remaining > 0
+      ? ` (+${remaining} later diagnostic cluster(s) in omitted middle)`
+      : "";
+  const pathHint = fullOutputPath ? `; full log: ${fullOutputPath}` : "";
+  return `${RESCUED_MIDDLE_MARKER} (lines ${startLineOffset}-${startLineOffset + midLines.length - 1})${moreHint}${pathHint}:]\n${rendered.join("\n")}`;
 }
 
 const METRIC_NAME =
@@ -1717,7 +1841,7 @@ function collectRepoManifestFacts(cwd: string): string | null {
 
 const PY_FRAME_RE = /File\s+"([^"\n]+)",\s+line\s+(\d+)/gu;
 const GENERIC_FRAME_RE =
-  /(?:^|[\s("'`])([A-Za-z0-9_./@-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|rs|go)):(\d+)(?::\d+)?\b/gu;
+  /(?:^|[\s("'`])([A-Za-z0-9_./@-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|rs|go|c|cc|cpp|cxx|C|h|hh|hpp|hxx)):(\d+)(?::\d+)?\b/gu;
 const DIFF_NEW_RANGE_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gmu;
 
 function attributeFailureFramesToEditedLines(
@@ -1753,7 +1877,9 @@ function attributeFailureFramesToEditedLines(
         .join("/");
       matchedRel = relByNorm.get(relFromCwd);
     }
-    if (!matchedRel) {
+    const isAbsInput =
+      normalized.startsWith("/") || /^[A-Za-z]:\//u.test(normalized);
+    if (!matchedRel && !isAbsInput) {
       for (const rel of relByNorm.values()) {
         if (normalized.endsWith(`/${rel}`)) {
           matchedRel = rel;

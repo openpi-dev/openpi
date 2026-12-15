@@ -23,10 +23,12 @@ import {
   persistOffloadedToolOutputDetailed,
   projectTurn0ShellOutput,
   RESCUED_HEAD_MARKER,
+  RESCUED_MIDDLE_MARKER,
   type Turn0ShellObservation,
 } from "./output-projection.ts";
 import { analyzeVerificationExecution } from "./verification-evidence.ts";
 import { classifyVerificationCommand } from "./verification-guard.ts";
+import { shellCommandMayMutate } from "./workspace-mutation-probe.ts";
 
 export const FOLDED_OUTPUT_MARKER = "[... folded ";
 export const DEDUPED_OUTPUT_MARKER = "[deduped ";
@@ -247,7 +249,10 @@ function extractToolCallSignature(
       toolName,
       key,
       dedupKey: key,
-      mayMutate: shellMayMutate(record.command),
+      mayMutate: shellCommandMayMutate(
+        typeof record.command === "string" ? record.command : undefined,
+        toolName,
+      ),
       ...(typeof record.command === "string"
         ? { rawCommand: record.command }
         : {}),
@@ -308,17 +313,6 @@ function isParentApply(args: unknown) {
   );
 }
 
-// Only simple inspection commands can safely carry anchors across a shell call.
-// Redirects, substitutions, compound commands and unknown programs are barriers.
-function shellMayMutate(command: unknown) {
-  return (
-    typeof command !== "string" ||
-    !/^(?:cat|head|tail|ls|pwd|wc|grep|echo|printf)(?:[ \t]+[\w./:@%+=,-]+)*$/u.test(
-      command.trim(),
-    )
-  );
-}
-
 function hasNestedMutation(details: unknown) {
   if (!details || typeof details !== "object") return false;
   if ("complete" in details && details.complete === false) return true;
@@ -326,8 +320,14 @@ function hasNestedMutation(details: unknown) {
     "calls" in details &&
     Array.isArray(details.calls) &&
     details.calls.some((call) => {
-      if (call?.name === "bash" || call?.name === "powershell")
-        return shellMayMutate(call.arguments?.command);
+      if (call?.name === "bash" || call?.name === "powershell") {
+        return shellCommandMayMutate(
+          typeof call.arguments?.command === "string"
+            ? call.arguments.command
+            : undefined,
+          call.name,
+        );
+      }
       if (call?.status !== "ok" && call?.status !== "unfinished") return false;
       return (
         call.name === "edit" ||
@@ -786,6 +786,7 @@ export function planTurnEndContextFolding(options: {
   readonly compactionEnabled?: boolean;
   readonly cacheReadCostRatio?: number;
   readonly providerApi?: string;
+  readonly estimatedRemainingTurns?: number;
 }): ContextFoldingPlan {
   const {
     contextEntries,
@@ -1260,28 +1261,45 @@ export function planTurnEndContextFolding(options: {
           // or lossless grep blocks via Stage 1 before they enter the provider KV-cache
           // prefix (with lossless disk offload), and append at most one bounded trailing
           // factual notice block from nested calls.
+          const cmShellObs = turn0ShellObservations?.get(msg.toolCallId);
+          const rescuedMiddle =
+            cmShellObs?.rescuedHeadBlock &&
+            !rawText.includes(RESCUED_MIDDLE_MARKER) &&
+            !rawText.includes(RESCUED_HEAD_MARKER)
+              ? cmShellObs.rescuedHeadBlock
+              : undefined;
           const nestedNotices = turn0NestedNoticesByRoot?.get(msg.toolCallId);
-          const filteredNotices = nestedNotices?.filter((n) => {
-            if (n.trim().length === 0 || rawText.includes(n)) return false;
-            if (n.startsWith("[nested shell fact]")) {
-              const match = /exited (\d+):\s*`([^`]+)`/u.exec(n);
-              if (match) {
-                const code = match[1]!;
-                const cmd = match[2]!;
-                const cmdPrefix = cmd.slice(0, 32);
-                const mentionsCmd =
-                  cmdPrefix.length > 0 && rawText.includes(cmdPrefix);
-                const mentionsCode = new RegExp(
-                  `\\b(?:exit(?:ed|_code|\\s+code)?|rc|returncode)\\s*[:=]?\\s*${code}\\b`,
-                  "iu",
-                ).test(rawText);
-                if (mentionsCmd && mentionsCode) {
-                  return false;
-                }
-              }
-            }
-            return true;
-          });
+          // Place higher-priority exact nested failures/edits FIRST so rescued
+          // middle diagnostics can never evict terminal failure facts from the budget.
+          const combinedNotices = [
+            ...(nestedNotices ?? []),
+            ...(rescuedMiddle ? [rescuedMiddle] : []),
+          ];
+          const filteredNotices =
+            combinedNotices.length > 0
+              ? combinedNotices.filter((n) => {
+                  if (n.trim().length === 0 || rawText.includes(n))
+                    return false;
+                  if (n.startsWith("[nested shell fact]")) {
+                    const match = /exited (\d+):\s*`([^`]+)`/u.exec(n);
+                    if (match) {
+                      const code = match[1]!;
+                      const cmd = match[2]!;
+                      const cmdPrefix = cmd.slice(0, 32);
+                      const mentionsCmd =
+                        cmdPrefix.length > 0 && rawText.includes(cmdPrefix);
+                      const mentionsCode = new RegExp(
+                        `\\b(?:exit(?:ed|_code|\\s+code)?|rc|returncode)\\s*[:=]?\\s*${code}\\b`,
+                        "iu",
+                      ).test(rawText);
+                      if (mentionsCmd && mentionsCode) {
+                        return false;
+                      }
+                    }
+                  }
+                  return true;
+                })
+              : undefined;
           const MAX_NESTED_NOTICES = 4;
           const MAX_NESTED_NOTICE_CHARS = 1_600;
           const cappedNotice =
@@ -1802,6 +1820,14 @@ export function planTurnEndContextFolding(options: {
     return suffixTokens;
   };
 
+  const calibratedDefaultFutureRequests =
+    typeof options.estimatedRemainingTurns === "number" &&
+    Number.isFinite(options.estimatedRemainingTurns)
+      ? options.estimatedRemainingTurns <= 0
+        ? 0
+        : Math.max(1, Math.min(8, Math.floor(options.estimatedRemainingTurns)))
+      : 8;
+
   // Exact KV-cache break-even check (`D > ((1-r)/(N*r)) * (B + S)`).
   // When model cacheRead pricing is unavailable, fall back to a conservative
   // provider prefix-cache discount (r = 0.15) rather than busting the cached suffix.
@@ -1809,8 +1835,12 @@ export function planTurnEndContextFolding(options: {
     batch: readonly Candidate[],
     suffixTokens: number,
     _fallbackRatio: number,
-    expectedFutureRequests = 8,
+    expectedFutureRequests = calibratedDefaultFutureRequests,
   ) => {
+    const boundedFutureRequests = Math.min(
+      expectedFutureRequests,
+      calibratedDefaultFutureRequests,
+    );
     const savedTokens = batch.reduce((sum, c) => sum + c.savedTokens, 0);
     const effectiveCacheRatio =
       typeof cacheReadCostRatio === "number" &&
@@ -1830,7 +1860,7 @@ export function planTurnEndContextFolding(options: {
     );
     const extraUncached = replacementTokens + suffixTokens;
     return (
-      expectedFutureRequests * effectiveCacheRatio * savedTokens >=
+      boundedFutureRequests * effectiveCacheRatio * savedTokens >=
       (1 - effectiveCacheRatio) * extraUncached
     );
   };

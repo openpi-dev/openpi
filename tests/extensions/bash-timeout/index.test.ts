@@ -3,6 +3,7 @@ import test from "node:test";
 import { parseCodemodeSource } from "@earendil-works/pi-codemode";
 import bashTimeout, {
   BASH_TIMEOUT_NOTE,
+  computeDeadlineCapSeconds,
   DEFAULT_BASH_TIMEOUT_SECONDS,
   DEFAULT_HEADLESS_CODEMODE_TIMEOUT_MS,
   formatDeadlineClampedTimeoutNote,
@@ -116,15 +117,78 @@ test("a successful injected call returns nothing", () => {
   assert.equal(result, undefined);
 });
 
-test("nested bash calls (codemode) do not append prose to timed-out results", () => {
+test("nested bash waives 120s default ONLY when proven under a bounded codemode parent", () => {
   const h = harness();
-  const call = { ...bashCall("tc-cm/1"), parentToolCallId: "tc-cm" };
-  h.toolCall(call, { mode: "json" });
-  const result = h.toolResult({
-    ...bashResult("tc-cm/1", `partial\n${TIMED_OUT}`, true),
-    parentToolCallId: "tc-cm",
+  // 1. Unknown/non-codemode nested caller keeps fail-closed 120s default.
+  const unknownParentCall = {
+    ...bashCall("tc-ext/1"),
+    parentToolCallId: "ext-1",
+  };
+  h.toolCall(unknownParentCall, { mode: "json" });
+  assert.equal(unknownParentCall.input.timeout, DEFAULT_BASH_TIMEOUT_SECONDS);
+  assert.equal(
+    h.toolResult({
+      ...bashResult("tc-ext/1", `partial\n${TIMED_OUT}`, true),
+      parentToolCallId: "ext-1",
+    }),
+    undefined,
+  );
+
+  // 2. Proven bounded codemode parent waives silent 120s default.
+  const cmCall = {
+    type: "tool_call",
+    toolName: "codemode",
+    toolCallId: "tc-cm",
+    input: { code: "await tools.bash({ command: 'sleep 5' });" },
+  };
+  h.toolCall(cmCall, { mode: "json" });
+  const nestedCall = { ...bashCall("tc-cm/1"), parentToolCallId: "tc-cm" };
+  h.toolCall(nestedCall, { mode: "json" });
+  assert.equal(nestedCall.input.timeout, undefined);
+  h.toolResult({
+    type: "tool_result",
+    toolName: "codemode",
+    toolCallId: "tc-cm",
+    input: {},
+    content: [{ type: "text", text: "Script completed" }],
+    isError: false,
   });
-  assert.equal(result, undefined);
+});
+
+test("computeDeadlineCapSeconds is strictly monotonically non-decreasing across all remaining budgets", () => {
+  const now = 100_000;
+  let prev = 0;
+  for (const remSec of [
+    0, 1, 2, 5, 10, 11, 20, 44, 45, 46, 47, 50, 55, 56, 60, 120, 300,
+  ]) {
+    const cap = computeDeadlineCapSeconds(
+      {
+        kind: "absolute",
+        deadlineMonoMs: now + remSec * 1_000,
+        budgetMs: 600_000,
+      },
+      now,
+    );
+    assert.ok(
+      cap >= prev,
+      `cap dropped at remainingSec=${remSec}: ${cap} < ${prev}`,
+    );
+    prev = cap;
+  }
+  assert.equal(
+    computeDeadlineCapSeconds(
+      { kind: "absolute", deadlineMonoMs: now + 46_000, budgetMs: 600_000 },
+      now,
+    ),
+    10,
+  );
+  assert.equal(
+    computeDeadlineCapSeconds(
+      { kind: "absolute", deadlineMonoMs: now + 60_000, budgetMs: 600_000 },
+      now,
+    ),
+    15,
+  );
 });
 
 test("injects bounded timeout_ms into headless codemode without overriding explicit @options", () => {

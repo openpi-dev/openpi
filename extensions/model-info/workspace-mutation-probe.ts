@@ -93,10 +93,6 @@ const READ_ONLY_GIT_SUBCOMMANDS = new Set([
 ]);
 
 const MUTATING_SHELL_SYNTAX_RE = /(?:>>?|\$\(|`|\btee\b)/u;
-const MUTATING_FIND_FLAGS_RE =
-  /-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)\b/u;
-const GIT_OUTPUT_FLAG_RE = /(?:^|\s)(?:--output(?:=|\s|$)|-o(?:\s|$))/u;
-const RG_EXEC_FLAG_RE = /(?:^|\s)--pre(?:=|\s|$)/u;
 const ENV_PREFIX_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/u;
 
 /** Split a single-line POSIX shell command on `&&`, `||`, `;`, `|` outside quotes. Returns `null` on unclosed quotes or background `&`. */
@@ -145,17 +141,133 @@ function splitShellSegments(trimmed: string): string[] | null {
   return segments;
 }
 
+function tokenizeShellWords(seg: string): string[] | null {
+  const words: string[] = [];
+  let cur = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i]!;
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      inToken = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        if (i + 1 >= seg.length) return null;
+        cur += seg[i + 1]!;
+        i += 1;
+        inToken = true;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      inToken = true;
+      continue;
+    }
+    if (ch === "\\") {
+      if (i + 1 >= seg.length) return null;
+      cur += seg[i + 1]!;
+      i += 1;
+      inToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      if (inToken) {
+        words.push(cur);
+        cur = "";
+        inToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    inToken = true;
+  }
+  if (quote !== null) return null;
+  if (inToken) words.push(cur);
+  return words;
+}
+
+const FIND_MUTATING_WORDS = new Set([
+  "-exec",
+  "-execdir",
+  "-ok",
+  "-okdir",
+  "-delete",
+  "-fls",
+  "-fprint",
+  "-fprint0",
+  "-fprintf",
+]);
+
 function isReadOnlySegment(rawSeg: string): boolean {
-  const seg = rawSeg.replace(ENV_PREFIX_RE, "").trim();
+  const seg = rawSeg.trim();
   if (!seg) return true;
   if (MUTATING_SHELL_SYNTAX_RE.test(seg)) return false;
-  const tokens = seg.split(/\s+/u);
+  // Reject leading env assignments (e.g. GIT_EXTERNAL_DIFF=... or LD_PRELOAD=...)
+  // since they can invoke arbitrary external helpers even on read-only verbs.
+  if (ENV_PREFIX_RE.test(seg)) return false;
+  const tokens = tokenizeShellWords(seg);
+  if (!tokens || tokens.length === 0) return false;
   const verb = tokens[0]!;
   if (verb === "cd") return true;
-  if (verb === "rg" && RG_EXEC_FLAG_RE.test(seg)) return false;
+  if (verb === "rg") {
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (
+        tok === "--pre" ||
+        tok.startsWith("--pre=") ||
+        tok === "--pre-glob" ||
+        tok.startsWith("--pre-glob=")
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (verb === "tree") {
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (
+        tok === "-o" ||
+        tok.startsWith("-o") ||
+        tok === "--output" ||
+        tok.startsWith("--output=")
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
   if (READ_ONLY_SINGLE_VERBS.has(verb)) return true;
   if (verb === "git") {
-    if (GIT_OUTPUT_FLAG_RE.test(seg)) return false;
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (
+        tok === "-c" ||
+        tok.startsWith("-c") ||
+        tok === "--config-env" ||
+        tok.startsWith("--config-env=") ||
+        tok === "--output" ||
+        tok.startsWith("--output=") ||
+        tok === "--ext-diff"
+      ) {
+        return false;
+      }
+    }
     let idx = 1;
     while (idx < tokens.length) {
       const tok = tokens[idx]!;
@@ -173,7 +285,7 @@ function isReadOnlySegment(rawSeg: string): boolean {
     return Boolean(sub && READ_ONLY_GIT_SUBCOMMANDS.has(sub));
   }
   if (verb === "find") {
-    return !MUTATING_FIND_FLAGS_RE.test(seg);
+    return !tokens.some((tok) => FIND_MUTATING_WORDS.has(tok));
   }
   return false;
 }

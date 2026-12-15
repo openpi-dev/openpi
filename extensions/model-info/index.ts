@@ -53,6 +53,7 @@ import {
 } from "./thrash-sensor.ts";
 import {
   analyzeVerificationExecution,
+  createEvaluationMetricTracker,
   createVerificationDeltaTracker,
   type VerificationEvidence,
 } from "./verification-evidence.ts";
@@ -64,6 +65,145 @@ import {
   STALE_VERIFICATION_CUSTOM_TYPE,
 } from "./verification-guard.ts";
 import { buildWorkspaceMap } from "./workspace-map.ts";
+
+const STANDALONE_BOOLEAN_PROBE_BINS = new Set([
+  "rg",
+  "grep",
+  "egrep",
+  "fgrep",
+  "diff",
+  "cmp",
+  "test",
+]);
+const SHELL_COMPOUND_OR_META_RE = /[;&|<>`$\r\n]/u;
+const PROBE_STDERR_ERROR_RE =
+  /(?:permission denied|no such file|invalid option|unrecognized option|syntax error|fatal:|error:|usage:)/iu;
+
+function isBenignBooleanProbeExit1(
+  command: string | undefined,
+  toolName: string,
+  exitCode: number | undefined,
+  rawOutput: string,
+): boolean {
+  if (toolName !== "bash" || exitCode !== 1 || !command) return false;
+  const trimmed = command.trim();
+  if (!trimmed || SHELL_COMPOUND_OR_META_RE.test(trimmed)) {
+    return false;
+  }
+  const tokens = trimmed.split(/\s+/u);
+  const bin = tokens[0];
+  if (!bin) return false;
+  let isProbe = false;
+  if (STANDALONE_BOOLEAN_PROBE_BINS.has(bin)) {
+    isProbe = true;
+  } else if (bin === "[" && tokens.at(-1) === "]") {
+    isProbe = true;
+  } else if (bin === "git") {
+    const sub = tokens[1];
+    if (
+      sub === "grep" &&
+      !tokens.some((t) => t === "-c" || t.startsWith("--output"))
+    ) {
+      isProbe = true;
+    } else if (
+      sub === "diff" &&
+      tokens.includes("--quiet") &&
+      !tokens.some((t) => t === "-c" || t.startsWith("--output"))
+    ) {
+      isProbe = true;
+    }
+  }
+  if (!isProbe) return false;
+  return !PROBE_STDERR_ERROR_RE.test(rawOutput);
+}
+
+const CODEMODE_TRUNC_PREAMBLE_RE =
+  /^Warning: truncated output \(original token count: \d+\)\nTotal output lines: \d+\n\n/u;
+const CODEMODE_MIDDLE_TRUNC_GLOBAL_RE = /…(\d+)\s+tokens truncated…/gu;
+const TERMINAL_BASH_TIMEOUT_RE =
+  /(?:^|\n)Command timed out after (\d+(?:\.\d+)?) seconds\s*$/u;
+
+function computeCodemodeOmittedMiddleWindow(
+  content: readonly { readonly type?: unknown; readonly text?: unknown }[],
+  fileSizeBytes: number,
+): {
+  offsetBytes: number;
+  lengthBytes: number;
+  startLineOffset: number;
+  headEndedWithNewline: boolean;
+} | null {
+  let truncBlock: string | undefined;
+  for (const part of content) {
+    if (
+      part &&
+      part.type === "text" &&
+      typeof part.text === "string" &&
+      CODEMODE_TRUNC_PREAMBLE_RE.test(part.text)
+    ) {
+      truncBlock = part.text;
+      break;
+    }
+  }
+  if (!truncBlock) return null;
+  const preambleMatch = CODEMODE_TRUNC_PREAMBLE_RE.exec(truncBlock);
+  if (!preambleMatch) return null;
+  let body = truncBlock.slice(preambleMatch[0].length);
+  const fullOutIdx = body.lastIndexOf("\n\n[Full output:");
+  if (fullOutIdx >= 0) {
+    body = body.slice(0, fullOutIdx);
+  } else {
+    const failedSpillIdx = body.lastIndexOf(
+      "\n\n[Could not save the full output:",
+    );
+    if (failedSpillIdx >= 0) body = body.slice(0, failedSpillIdx);
+  }
+
+  let chosen: { head: string; tail: string } | null = null;
+  for (const m of body.matchAll(CODEMODE_MIDDLE_TRUNC_GLOBAL_RE)) {
+    const idx = m.index;
+    if (idx === undefined) continue;
+    const head = body.slice(0, idx);
+    const tail = body.slice(idx + m[0].length);
+    if (Math.abs(head.length - tail.length) <= 4) {
+      if (chosen !== null) {
+        return null;
+      }
+      chosen = { head, tail };
+    }
+  }
+  if (!chosen) return null;
+
+  let safeHead = chosen.head;
+  if (safeHead.length > 0) {
+    const lastCode = safeHead.charCodeAt(safeHead.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      safeHead = safeHead.slice(0, -1);
+    }
+  }
+  let safeTail = chosen.tail;
+  if (safeTail.length > 0) {
+    const firstCode = safeTail.charCodeAt(0);
+    if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
+      safeTail = safeTail.slice(1);
+    }
+  }
+
+  const headBytes = Buffer.byteLength(safeHead, "utf8");
+  const tailBytes = Buffer.byteLength(safeTail, "utf8");
+  const omittedBytes = fileSizeBytes - headBytes - tailBytes;
+  if (omittedBytes < 256) return null;
+
+  let startLineOffset = 1;
+  for (let i = 0; i < safeHead.length; i++) {
+    if (safeHead.charCodeAt(i) === 10) startLineOffset += 1;
+  }
+  return {
+    offsetBytes: headBytes,
+    lengthBytes: Math.min(omittedBytes, 131_072),
+    startLineOffset,
+    headEndedWithNewline: safeHead.length === 0 || safeHead.endsWith("\n"),
+  };
+}
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const moduleRequire =
@@ -192,8 +332,14 @@ export default function modelInfo(pi: ExtensionAPI) {
   const staleVerification = createStaleVerificationTracker();
   const thrashSensor = createThrashSensorTracker();
   const verificationDelta = createVerificationDeltaTracker();
+  const evalMetrics = createEvaluationMetricTracker();
+  let currentTurnIndex = 0;
+  let observedTurnMsEma: number | null = null;
   const pendingShellCommands = new Map<string, string>();
   const pendingShellStartWallMs = new Map<string, number>();
+  const pendingShellStartMutationSeq = new Map<string, number>();
+  const activeNestedShellByRoot = new Map<string, Map<string, string>>();
+  const turn0NestedTimeoutsByRoot = new Map<string, Map<string, string>>();
   const inFlightMutatingShellCallIds = new Set<string>();
   const overlappingShellCallIds = new Set<string>();
   const turnCallAncestry = new Map<
@@ -339,8 +485,14 @@ export default function modelInfo(pi: ExtensionAPI) {
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
     verificationDelta.reset();
+    evalMetrics.reset();
+    currentTurnIndex = 0;
+    observedTurnMsEma = null;
     pendingShellCommands.clear();
     pendingShellStartWallMs.clear();
+    pendingShellStartMutationSeq.clear();
+    activeNestedShellByRoot.clear();
+    turn0NestedTimeoutsByRoot.clear();
     inFlightMutatingShellCallIds.clear();
     overlappingShellCallIds.clear();
     turnCallAncestry.clear();
@@ -403,6 +555,9 @@ export default function modelInfo(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     staleVerification.reset();
     thrashSensor.reset();
+    evalMetrics.reset();
+    currentTurnIndex = 0;
+    observedTurnMsEma = null;
     resourceMeter.resetPromptPacing();
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
@@ -518,10 +673,17 @@ export default function modelInfo(pi: ExtensionAPI) {
     };
   });
 
-  pi.on("turn_start", (_event, ctx) => {
+  pi.on("turn_start", (event, ctx) => {
     turnStartedAtMono = performance.now();
+    currentTurnIndex =
+      typeof event.turnIndex === "number"
+        ? event.turnIndex
+        : currentTurnIndex + 1;
     pendingShellCommands.clear();
     pendingShellStartWallMs.clear();
+    pendingShellStartMutationSeq.clear();
+    activeNestedShellByRoot.clear();
+    turn0NestedTimeoutsByRoot.clear();
     inFlightMutatingShellCallIds.clear();
     overlappingShellCallIds.clear();
     turnCallAncestry.clear();
@@ -684,6 +846,18 @@ export default function modelInfo(pi: ExtensionAPI) {
       const cmd = (event.input as { command: string }).command;
       pendingShellCommands.set(event.toolCallId, cmd);
       pendingShellStartWallMs.set(event.toolCallId, Date.now());
+      pendingShellStartMutationSeq.set(
+        event.toolCallId,
+        staleVerification.getDeliverySnapshot().workspaceMutationCount,
+      );
+      if (event.parentToolCallId !== undefined) {
+        let active = activeNestedShellByRoot.get(rootToolCallId);
+        if (!active) {
+          active = new Map();
+          activeNestedShellByRoot.set(rootToolCallId, active);
+        }
+        active.set(event.toolCallId, cmd);
+      }
       if (
         ctx?.cwd &&
         !isBoundChildSessionManager(ctx.sessionManager) &&
@@ -1095,11 +1269,15 @@ export default function modelInfo(pi: ExtensionAPI) {
             }) ?? undefined;
         } else if (
           fullOutputPath &&
-          (trunc?.truncated === true || Boolean(event.isError))
+          (trunc?.truncated === true ||
+            Boolean(event.isError) ||
+            event.toolName === "codemode")
         ) {
-          // Unified trusted-boundary head read for Pi's offloaded `/tmp/pi-bash-*`
+          // Unified trusted-boundary read for Pi's offloaded `/tmp/pi-bash-*`
           // or codemode truncation files: enforce tmpdir containment, O_NOFOLLOW,
           // fstatSync identity, and UTF-8 safe decoding.
+          // For `codemode`, Pi uses middle truncation (`head…N tokens truncated…tail`),
+          // so seek directly to the omitted middle window instead of re-reading visible head lines.
           try {
             const tmpReal = fs.realpathSync.native(os.tmpdir());
             const candReal = fs.realpathSync.native(fullOutputPath);
@@ -1119,25 +1297,63 @@ export default function modelInfo(pi: ExtensionAPI) {
                   shellStartWallMs === undefined ||
                   st.mtimeMs >= shellStartWallMs - 1_000;
                 if (st.isFile() && st.size > 0 && freshForCall) {
-                  const maxRead = Math.min(st.size, 65_536);
-                  const buf = Buffer.allocUnsafe(maxRead);
-                  const bytesRead = fs.readSync(fd, buf, 0, maxRead, 0);
-                  if (bytesRead > 0) {
-                    const decoder = new StringDecoder("utf8");
-                    const headText =
-                      st.size > bytesRead
-                        ? decoder.write(buf.subarray(0, bytesRead))
-                        : decoder.end(buf.subarray(0, bytesRead));
-                    rescuedHeadBlock =
-                      getOutputProjection().rescueTruncatedShellHead({
-                        fullOutput: headText,
-                        fullTruncated: true,
-                        totalLines: trunc?.totalLines,
-                        outputLines: trunc?.outputLines,
-                        lastLinePartial: trunc?.lastLinePartial,
-                        isError: Boolean(event.isError),
-                        fullOutputPath: candReal,
-                      }) ?? undefined;
+                  if (event.toolName === "codemode") {
+                    const midWin = computeCodemodeOmittedMiddleWindow(
+                      Array.isArray(event.content) ? event.content : [],
+                      st.size,
+                    );
+                    if (midWin && midWin.lengthBytes > 0) {
+                      const buf = Buffer.allocUnsafe(midWin.lengthBytes);
+                      const bytesRead = fs.readSync(
+                        fd,
+                        buf,
+                        0,
+                        midWin.lengthBytes,
+                        midWin.offsetBytes,
+                      );
+                      if (bytesRead > 0) {
+                        const decoder = new StringDecoder("utf8");
+                        let midText =
+                          midWin.offsetBytes + bytesRead < st.size
+                            ? decoder.write(buf.subarray(0, bytesRead))
+                            : decoder.end(buf.subarray(0, bytesRead));
+                        let lineStart = midWin.startLineOffset;
+                        if (!midWin.headEndedWithNewline) {
+                          const firstNl = midText.indexOf("\n");
+                          if (firstNl >= 0) {
+                            midText = midText.slice(firstNl + 1);
+                            lineStart += 1;
+                          }
+                        }
+                        rescuedHeadBlock =
+                          getOutputProjection().rescueMiddleTruncatedOutput({
+                            omittedMiddle: midText,
+                            startLineOffset: lineStart,
+                            fullOutputPath: candReal,
+                          }) ?? undefined;
+                      }
+                    }
+                  } else {
+                    const maxRead = Math.min(st.size, 65_536);
+                    const buf = Buffer.allocUnsafe(maxRead);
+                    const bytesRead = fs.readSync(fd, buf, 0, maxRead, 0);
+                    if (bytesRead > 0) {
+                      const decoder = new StringDecoder("utf8");
+                      const headText =
+                        st.size > bytesRead
+                          ? decoder.write(buf.subarray(0, bytesRead))
+                          : decoder.end(buf.subarray(0, bytesRead));
+                      rescuedHeadBlock =
+                        getOutputProjection().rescueTruncatedShellHead({
+                          fullOutput: headText,
+                          fullTruncated: true,
+                          totalLines: trunc?.totalLines,
+                          outputLines: trunc?.outputLines,
+                          lastLinePartial: trunc?.lastLinePartial,
+                          isError: Boolean(event.isError),
+                          fullOutputPath: candReal,
+                        }) ?? undefined;
+                    }
                   }
                 }
               } finally {
@@ -1146,6 +1362,72 @@ export default function modelInfo(pi: ExtensionAPI) {
             }
           } catch {
             // Best-effort read of temporary offloaded output.
+          }
+        }
+        if (event.toolName === "codemode") {
+          const unfinished = activeNestedShellByRoot.get(event.toolCallId);
+          activeNestedShellByRoot.delete(event.toolCallId);
+          if (unfinished && unfinished.size > 0 && event.isError) {
+            const rawCm = extractToolOutputText(event) ?? "";
+            if (/timed out/iu.test(rawCm)) {
+              let byScope = turn0NestedTimeoutsByRoot.get(event.toolCallId);
+              if (!byScope) {
+                byScope = new Map();
+                turn0NestedTimeoutsByRoot.set(event.toolCallId, byScope);
+              }
+              for (const [childId, unfinishedCmd] of unfinished) {
+                const compactCmd = unfinishedCmd
+                  .replace(/\s+/gu, " ")
+                  .trim()
+                  .slice(0, 100);
+                byScope.set(
+                  childId,
+                  `[nested shell fact] outer codemode timed out while running: \`${compactCmd}\``,
+                );
+              }
+            }
+          }
+        }
+        let evalDeltaNotice: string | undefined;
+        const startMutationSeq = pendingShellStartMutationSeq.get(
+          event.toolCallId,
+        );
+        pendingShellStartMutationSeq.delete(event.toolCallId);
+        if (
+          (event.toolName === "bash" || event.toolName === "powershell") &&
+          shellCmd &&
+          getWorkspaceMutationProbeModule().shellCommandMayMutate(
+            shellCmd,
+            event.toolName,
+          )
+        ) {
+          const endMutationSeq =
+            staleVerification.getDeliverySnapshot().workspaceMutationCount;
+          const hadOverlappingMutation =
+            startMutationSeq !== undefined &&
+            endMutationSeq !== startMutationSeq;
+          if (!hadOverlappingMutation) {
+            const scopeKey =
+              getContextFolding().normalizeCommandKey(
+                shellCmd,
+                event.toolName,
+              ) ?? shellCmd.trim();
+            const evalRes = evalMetrics.observe({
+              scopeKey,
+              command: shellCmd,
+              turnIndex: currentTurnIndex,
+              mutationSeq: startMutationSeq ?? endMutationSeq,
+              isError: Boolean(event.isError),
+              exitCode,
+              rawOutput: extractToolOutputText(event) ?? "",
+            });
+            evalDeltaNotice = evalRes.notice;
+            thrashSensor.observeEvaluationStagnation({
+              scopeKey,
+              command: shellCmd,
+              stagnantPostEditRuns: evalRes.stagnantPostEditRuns,
+              comparable: evalRes.comparable,
+            });
           }
         }
         let shellFailureNotice: string | undefined;
@@ -1169,7 +1451,11 @@ export default function modelInfo(pi: ExtensionAPI) {
           }
           shellFailureNotice = envDiag.notice;
         }
-        const combinedNotice = [verificationNotice, shellFailureNotice]
+        const combinedNotice = [
+          verificationNotice,
+          evalDeltaNotice,
+          shellFailureNotice,
+        ]
           .filter(Boolean)
           .join("\n");
         turn0ShellObservations.set(event.toolCallId, {
@@ -1186,24 +1472,77 @@ export default function modelInfo(pi: ExtensionAPI) {
         ctx?.cwd &&
         (event.toolName === "bash" || event.toolName === "powershell")
       ) {
+        activeNestedShellByRoot.get(rootToolCallId)?.delete(event.toolCallId);
+        const startMutationSeq = pendingShellStartMutationSeq.get(
+          event.toolCallId,
+        );
+        pendingShellStartMutationSeq.delete(event.toolCallId);
         const shellScopeKey =
           (shellCmd
             ? getContextFolding().normalizeCommandKey(shellCmd, event.toolName)
             : null) ??
           shellCmd?.trim() ??
           event.toolCallId;
+        if (
+          shellCmd &&
+          getWorkspaceMutationProbeModule().shellCommandMayMutate(
+            shellCmd,
+            event.toolName,
+          )
+        ) {
+          const endMutationSeq =
+            staleVerification.getDeliverySnapshot().workspaceMutationCount;
+          const hadOverlappingMutation =
+            startMutationSeq !== undefined &&
+            endMutationSeq !== startMutationSeq;
+          if (!hadOverlappingMutation) {
+            const evalRes = evalMetrics.observe({
+              scopeKey: shellScopeKey,
+              command: shellCmd,
+              turnIndex: currentTurnIndex,
+              mutationSeq: startMutationSeq ?? endMutationSeq,
+              isError: Boolean(event.isError),
+              exitCode,
+              rawOutput: extractToolOutputText(event) ?? "",
+            });
+            if (evalRes.notice) {
+              let byScope = turn0NestedVerificationsByRoot.get(rootToolCallId);
+              if (!byScope) {
+                byScope = new Map();
+                turn0NestedVerificationsByRoot.set(rootToolCallId, byScope);
+              }
+              byScope.set(`eval:${shellScopeKey}`, evalRes.notice);
+            }
+            thrashSensor.observeEvaluationStagnation({
+              scopeKey: shellScopeKey,
+              command: shellCmd,
+              stagnantPostEditRuns: evalRes.stagnantPostEditRuns,
+              comparable: evalRes.comparable,
+            });
+          }
+        }
         if (!event.isError && exitCode === 0) {
           // Recovered retry inside the same codemode script clears earlier env & non-zero shell facts for this command.
           turn0NestedShellEnvByRoot.get(rootToolCallId)?.delete(shellScopeKey);
           turn0NestedNonZeroShellByRoot
             .get(rootToolCallId)
             ?.delete(shellScopeKey);
+          turn0NestedTimeoutsByRoot.get(rootToolCallId)?.delete(shellScopeKey);
         } else if (
           event.isError ||
           (exitCode !== undefined && exitCode !== 0)
         ) {
-          if (exitCode !== undefined && exitCode !== 0) {
-            const rawOut = extractToolOutputText(event) ?? "";
+          const rawOut = extractToolOutputText(event) ?? "";
+          if (
+            exitCode !== undefined &&
+            exitCode !== 0 &&
+            !isBenignBooleanProbeExit1(
+              shellCmd,
+              event.toolName,
+              exitCode,
+              rawOut,
+            )
+          ) {
             const firstDiagLine = rawOut
               .split("\n")
               .map((l) => l.trim())
@@ -1224,6 +1563,23 @@ export default function modelInfo(pi: ExtensionAPI) {
               shellScopeKey,
               `[nested shell fact] tools.${event.toolName} exited ${exitCode}: \`${compactCmd}\`${summary}`,
             );
+          } else if (event.isError && exitCode === undefined) {
+            const timeoutMatch = TERMINAL_BASH_TIMEOUT_RE.exec(rawOut);
+            if (timeoutMatch) {
+              const compactCmd = (shellCmd ?? event.toolName)
+                .replace(/\s+/gu, " ")
+                .trim()
+                .slice(0, 100);
+              let byScope = turn0NestedTimeoutsByRoot.get(rootToolCallId);
+              if (!byScope) {
+                byScope = new Map();
+                turn0NestedTimeoutsByRoot.set(rootToolCallId, byScope);
+              }
+              byScope.set(
+                shellScopeKey,
+                `[nested shell fact] tools.${event.toolName} timed out after ${timeoutMatch[1]}s: \`${compactCmd}\``,
+              );
+            }
           }
           const probeCount =
             turn0NestedShellEnvProbeCountByRoot.get(rootToolCallId) ?? 0;
@@ -1543,6 +1899,11 @@ export default function modelInfo(pi: ExtensionAPI) {
           }
         }
       }
+      for (const [rootId, byScope] of turn0NestedTimeoutsByRoot) {
+        for (const notice of byScope.values()) {
+          ensureBucket(rootId).failedEdit.push(notice);
+        }
+      }
       for (const [rootId, byScope] of turn0NestedVerificationsByRoot) {
         for (const notice of byScope.values()) {
           ensureBucket(rootId).verification.push(notice);
@@ -1565,10 +1926,10 @@ export default function modelInfo(pi: ExtensionAPI) {
         }> = [
           ...b.syntax.map((notice) => ({ notice })),
           ...b.failedEdit.map((notice) => ({ notice })),
-          ...b.nonZeroShell.map((notice) => ({ notice })),
           ...b.verification.map((notice) => ({ notice })),
-          ...b.shellEnv,
           ...b.otherEdit.map((notice) => ({ notice })),
+          ...b.shellEnv,
+          ...b.nonZeroShell.map((notice) => ({ notice })),
         ].slice(0, 6);
         const prioritized: string[] = [];
         for (const item of prioritizedEntries) {
@@ -1582,6 +1943,28 @@ export default function modelInfo(pi: ExtensionAPI) {
           turn0NestedNoticesByRoot.set(rootId, prioritized);
         }
       }
+
+      const nowMono = performance.now();
+      const lastTurnMs =
+        turnStartedAtMono === null
+          ? null
+          : Math.max(0, nowMono - turnStartedAtMono);
+      if (lastTurnMs !== null && lastTurnMs > 0) {
+        const clampedSample = Math.max(3_000, lastTurnMs);
+        observedTurnMsEma =
+          observedTurnMsEma === null
+            ? clampedSample
+            : observedTurnMsEma * 0.65 + clampedSample * 0.35;
+      }
+      const remainingMs = externalDeadline
+        ? Math.max(0, externalDeadline.deadlineMonoMs - nowMono)
+        : null;
+      const estimatedRemainingTurns =
+        remainingMs !== null &&
+        observedTurnMsEma !== null &&
+        observedTurnMsEma > 0
+          ? remainingMs / observedTurnMsEma
+          : undefined;
 
       const folding =
         Array.isArray(event.context?.contextEntries) &&
@@ -1607,6 +1990,9 @@ export default function modelInfo(pi: ExtensionAPI) {
                 ? { cacheReadCostRatio }
                 : {}),
               ...(ctx.model?.api ? { providerApi: ctx.model.api } : {}),
+              ...(estimatedRemainingTurns !== undefined
+                ? { estimatedRemainingTurns }
+                : {}),
             })
           : {
               edits: [],
@@ -1620,6 +2006,9 @@ export default function modelInfo(pi: ExtensionAPI) {
       turn0NestedVerificationsByRoot.clear();
       turn0NestedShellEnvByRoot.clear();
       turn0NestedNonZeroShellByRoot.clear();
+      turn0NestedTimeoutsByRoot.clear();
+      activeNestedShellByRoot.clear();
+      pendingShellStartMutationSeq.clear();
       turn0NestedShellEnvProbeCountByRoot.clear();
       turnCallAncestry.clear();
       turnEditBaselines.clear();
@@ -1631,14 +2020,6 @@ export default function modelInfo(pi: ExtensionAPI) {
           ? null
           : Math.max(0, baselineContextTokens - folding.savedTokensEstimate);
 
-      const nowMono = performance.now();
-      const lastTurnMs =
-        turnStartedAtMono === null
-          ? null
-          : Math.max(0, nowMono - turnStartedAtMono);
-      const remainingMs = externalDeadline
-        ? Math.max(0, externalDeadline.deadlineMonoMs - nowMono)
-        : null;
       const deliverySnapshot = staleVerification.getDeliverySnapshot();
       const meterLine = resourceMeter.observe({
         contextTokens: adjustedContextTokens,
@@ -1793,8 +2174,14 @@ export default function modelInfo(pi: ExtensionAPI) {
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
     verificationDelta.reset();
+    evalMetrics.reset();
+    currentTurnIndex = 0;
+    observedTurnMsEma = null;
     pendingShellCommands.clear();
     pendingShellStartWallMs.clear();
+    pendingShellStartMutationSeq.clear();
+    activeNestedShellByRoot.clear();
+    turn0NestedTimeoutsByRoot.clear();
     inFlightMutatingShellCallIds.clear();
     overlappingShellCallIds.clear();
     turnCallAncestry.clear();
@@ -2010,8 +2397,14 @@ export default function modelInfo(pi: ExtensionAPI) {
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
     verificationDelta.reset();
+    evalMetrics.reset();
+    currentTurnIndex = 0;
+    observedTurnMsEma = null;
     pendingShellCommands.clear();
     pendingShellStartWallMs.clear();
+    pendingShellStartMutationSeq.clear();
+    activeNestedShellByRoot.clear();
+    turn0NestedTimeoutsByRoot.clear();
     inFlightMutatingShellCallIds.clear();
     overlappingShellCallIds.clear();
     turnCallAncestry.clear();

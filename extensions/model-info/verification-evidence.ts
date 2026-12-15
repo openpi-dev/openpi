@@ -1105,3 +1105,302 @@ export function createVerificationDeltaTracker() {
     observe,
   };
 }
+
+export const EVAL_DELTA_MARKER = "[eval delta]";
+const MAX_EVAL_METRIC_SCOPES = 8;
+
+export interface ExtractedNumericMetric {
+  readonly key: string;
+  readonly seriesKey: string;
+  readonly value: number;
+  readonly raw: string;
+  readonly unit?: string;
+}
+
+const EVAL_METRIC_NUMBER = /[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/u;
+const EVAL_METRIC_NAME =
+  /(?:(?:rel(?:ative)?|abs(?:olute)?|max|min|mean|avg|val|train|test)[_-]?)?(?:p50|p90|p95|p99(?:\.9)?|throughput|rps|qps|ops\/s|req\/s|speedup|accuracy|pass@1|f1|precision|recall|auc|iou|r2|relmse|rmse|mse|mae|loss|residual|latency|objective|profit|penalty|score|energy|solve(?:[_-]?time)?|elapsed|wall(?:[_-]?time)?)(?:[_-]?(?:ms|us|ns|s|sec|norm|pct))?/iu;
+const EVAL_METRIC_PAIR_RE = new RegExp(
+  String.raw`(?:^|[\s,;|(\[{"'])("${EVAL_METRIC_NAME.source}"|${EVAL_METRIC_NAME.source})\s*(?::|=)\s*(${EVAL_METRIC_NUMBER.source})(?!,\d{3})(?:\s?(x|%|ms|us|ns|s|sec))?(?=$|[\s,;)\]}"'])`,
+  "giu",
+);
+const EVAL_METRIC_SPACE_RE = new RegExp(
+  String.raw`(?:^|[\s,;|(\[])(${EVAL_METRIC_NAME.source})\s+(${EVAL_METRIC_NUMBER.source})(?!,\d{3})(?:\s?(x|%|ms|us|ns|s|sec))?(?=$|[\s,;)\]])`,
+  "giu",
+);
+const CODE_OR_LINENO_LINE_RE =
+  /^(?:L?\d+:|\s*(?:const|let|var|export|import|int|long|double|float|auto|def|class|struct|return|if|for|while)\b)/u;
+
+function normalizeMetricUnit(
+  key: string,
+  value: number,
+  unit: string | undefined,
+): { readonly seriesKey: string; readonly normalizedValue: number } {
+  if (unit === "ns") {
+    return { seriesKey: `${key}\0time`, normalizedValue: value * 1e-9 };
+  }
+  if (unit === "us") {
+    return { seriesKey: `${key}\0time`, normalizedValue: value * 1e-6 };
+  }
+  if (unit === "ms") {
+    return { seriesKey: `${key}\0time`, normalizedValue: value * 1e-3 };
+  }
+  if (unit === "s" || unit === "sec") {
+    return { seriesKey: `${key}\0time`, normalizedValue: value };
+  }
+  if (unit === "%" || unit === "x") {
+    return { seriesKey: `${key}\0${unit}`, normalizedValue: value };
+  }
+  return { seriesKey: `${key}\0plain`, normalizedValue: value };
+}
+
+/**
+ * Extracts bounded numeric evaluation metrics from command output (last observed
+ * value per normalized series wins, matching summary-at-bottom benchmark scripts).
+ */
+export function extractNumericMetrics(
+  rawText: string,
+  maxMetrics = 6,
+): readonly ExtractedNumericMetric[] {
+  if (!rawText || rawText.length < 4) return [];
+  const scanText = rawText.length > 24_576 ? rawText.slice(-24_576) : rawText;
+  const clean = scanText.includes("\x1b[") ? stripAnsi(scanText) : scanText;
+  const bySeries = new Map<string, ExtractedNumericMetric>();
+  const lines = clean.split("\n");
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.length > 400 || CODE_OR_LINENO_LINE_RE.test(line)) {
+      continue;
+    }
+    const lineMatches: Array<{
+      index: number;
+      key: string;
+      rawVal: string;
+      unit?: string;
+    }> = [];
+    for (const m of line.matchAll(EVAL_METRIC_PAIR_RE)) {
+      lineMatches.push({
+        index: m.index ?? 0,
+        key: (m[1] ?? "").replace(/^"|"$/gu, "").toLowerCase(),
+        rawVal: m[2] ?? "",
+        unit: m[3] ? m[3].toLowerCase() : undefined,
+      });
+    }
+    for (const m of line.matchAll(EVAL_METRIC_SPACE_RE)) {
+      lineMatches.push({
+        index: m.index ?? 0,
+        key: (m[1] ?? "").toLowerCase(),
+        rawVal: m[2] ?? "",
+        unit: m[3] ? m[3].toLowerCase() : undefined,
+      });
+    }
+    lineMatches.sort((a, b) => a.index - b.index);
+    for (const item of lineMatches) {
+      const num = Number(item.rawVal);
+      if (!item.key || !Number.isFinite(num)) continue;
+      const { seriesKey, normalizedValue } = normalizeMetricUnit(
+        item.key,
+        num,
+        item.unit,
+      );
+      bySeries.delete(seriesKey);
+      bySeries.set(seriesKey, {
+        key: item.key,
+        seriesKey,
+        value: normalizedValue,
+        raw: item.unit ? `${item.rawVal}${item.unit}` : item.rawVal,
+        ...(item.unit ? { unit: item.unit } : {}),
+      });
+    }
+  }
+  if (bySeries.size === 0) return [];
+  const entries = [...bySeries.values()];
+  return entries.slice(-maxMetrics);
+}
+
+interface MetricExtrema {
+  min: number;
+  minRaw: string;
+  minTurn: number;
+  max: number;
+  maxRaw: string;
+  maxTurn: number;
+}
+
+interface EvalScopeRecord {
+  command: string;
+  runCount: number;
+  lastComparableMutationSeq: number;
+  lastComparableTurnIndex: number;
+  lastComparableMetrics: Map<string, ExtractedNumericMetric>;
+  extrema: Map<string, MetricExtrema>;
+  stagnantPostEditRuns: number;
+}
+
+export interface EvaluationMetricObservationResult {
+  readonly notice?: string;
+  readonly stagnantPostEditRuns: number;
+  readonly comparable: boolean;
+}
+
+/**
+ * Bounded direction-neutral longitudinal experiment ledger for behavioral
+ * evaluation commands (benchmarks, solvers, custom evaluators).
+ *
+ * Emits 0 chars on first run, failed runs, or non-metric commands. Only
+ * comparable successful runs advance extrema and delta baselines.
+ */
+export function createEvaluationMetricTracker() {
+  const scopes = new Map<string, EvalScopeRecord>();
+
+  const reset = () => {
+    scopes.clear();
+  };
+
+  const observe = (options: {
+    readonly scopeKey: string;
+    readonly command: string;
+    readonly turnIndex: number;
+    readonly mutationSeq: number;
+    readonly isError: boolean;
+    readonly exitCode?: number;
+    readonly rawOutput: string;
+  }): EvaluationMetricObservationResult => {
+    const failed =
+      options.isError ||
+      (options.exitCode !== undefined && options.exitCode !== 0);
+    if (failed) {
+      return { stagnantPostEditRuns: 0, comparable: false };
+    }
+    const metrics = extractNumericMetrics(options.rawOutput);
+    if (metrics.length === 0) {
+      return { stagnantPostEditRuns: 0, comparable: false };
+    }
+
+    const existing = scopes.get(options.scopeKey);
+    const shortCmd = options.command.replace(/\s+/gu, " ").trim().slice(0, 64);
+
+    if (!existing) {
+      const lastComparableMetrics = new Map<string, ExtractedNumericMetric>();
+      const extrema = new Map<string, MetricExtrema>();
+      for (const m of metrics) {
+        lastComparableMetrics.set(m.seriesKey, m);
+        extrema.set(m.seriesKey, {
+          min: m.value,
+          minRaw: m.raw,
+          minTurn: options.turnIndex,
+          max: m.value,
+          maxRaw: m.raw,
+          maxTurn: options.turnIndex,
+        });
+      }
+      scopes.set(options.scopeKey, {
+        command: shortCmd,
+        runCount: 1,
+        lastComparableMutationSeq: options.mutationSeq,
+        lastComparableTurnIndex: options.turnIndex,
+        lastComparableMetrics,
+        extrema,
+        stagnantPostEditRuns: 0,
+      });
+      if (scopes.size > MAX_EVAL_METRIC_SCOPES) {
+        const oldest = scopes.keys().next().value;
+        if (oldest !== undefined) scopes.delete(oldest);
+      }
+      return { stagnantPostEditRuns: 0, comparable: true };
+    }
+
+    // Refresh LRU order
+    scopes.delete(options.scopeKey);
+    scopes.set(options.scopeKey, existing);
+
+    const mutatedSincePrev =
+      options.mutationSeq > existing.lastComparableMutationSeq;
+    const prevTurn = existing.lastComparableTurnIndex;
+    const prevMetrics = existing.lastComparableMetrics;
+
+    let anyExtremumMoved = false;
+    const nextMetrics = new Map<string, ExtractedNumericMetric>();
+    for (const m of metrics) {
+      nextMetrics.set(m.seriesKey, m);
+      const ex = existing.extrema.get(m.seriesKey);
+      if (!ex) {
+        existing.extrema.set(m.seriesKey, {
+          min: m.value,
+          minRaw: m.raw,
+          minTurn: options.turnIndex,
+          max: m.value,
+          maxRaw: m.raw,
+          maxTurn: options.turnIndex,
+        });
+        anyExtremumMoved = true;
+      } else {
+        if (m.value < ex.min) {
+          ex.min = m.value;
+          ex.minRaw = m.raw;
+          ex.minTurn = options.turnIndex;
+          anyExtremumMoved = true;
+        }
+        if (m.value > ex.max) {
+          ex.max = m.value;
+          ex.maxRaw = m.raw;
+          ex.maxTurn = options.turnIndex;
+          anyExtremumMoved = true;
+        }
+      }
+    }
+
+    existing.runCount += 1;
+    existing.command = shortCmd;
+
+    if (mutatedSincePrev) {
+      if (!anyExtremumMoved) {
+        existing.stagnantPostEditRuns += 1;
+      } else {
+        existing.stagnantPostEditRuns = 0;
+      }
+    }
+
+    let notice: string | undefined;
+    if (mutatedSincePrev && prevMetrics.size > 0) {
+      const common = metrics
+        .filter((m) => prevMetrics.has(m.seriesKey))
+        .slice(0, 3);
+      if (common.length > 0) {
+        const prevPart = common
+          .map((m) => `${m.key}=${prevMetrics.get(m.seriesKey)!.raw}`)
+          .join(", ");
+        const currPart = common.map((m) => `${m.key}=${m.raw}`).join(", ");
+        const extremaParts: string[] = [];
+        for (const m of common.slice(0, 2)) {
+          const ex = existing.extrema.get(m.seriesKey);
+          if (ex && ex.min !== ex.max) {
+            extremaParts.push(
+              `${m.key} [min=${ex.minRaw}@t${ex.minTurn}, max=${ex.maxRaw}@t${ex.maxTurn}]`,
+            );
+          }
+        }
+        const extSuffix =
+          extremaParts.length > 0
+            ? ` · extrema: ${extremaParts.join("; ")}`
+            : "";
+        notice = `${EVAL_DELTA_MARKER} prev(t${prevTurn}): ${prevPart} -> now(t${options.turnIndex}): ${currPart}${extSuffix}`;
+      }
+    }
+
+    existing.lastComparableMutationSeq = options.mutationSeq;
+    existing.lastComparableTurnIndex = options.turnIndex;
+    existing.lastComparableMetrics = nextMetrics;
+
+    return {
+      ...(notice ? { notice } : {}),
+      stagnantPostEditRuns: existing.stagnantPostEditRuns,
+      comparable: true,
+    };
+  };
+
+  return {
+    reset,
+    observe,
+  };
+}
