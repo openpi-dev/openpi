@@ -13,6 +13,7 @@ import {
   createResourceMeterTracker,
   estimateToolResultsTokens,
   RESOURCE_METER_CUSTOM_TYPE,
+  resolveExternalDeadline,
 } from "../../../extensions/model-info/resource-meter.ts";
 
 function textToolResult(chars: number): ToolResultMessage {
@@ -195,4 +196,110 @@ test("model-info turn_end does not double-count trailing toolResult tokens alrea
   assert.equal(crossed?.entries?.length, 1);
   assert.equal(crossed?.entries?.[0]?.customType, RESOURCE_METER_CUSTOM_TYPE);
   assert.match(crossed?.entries?.[0]?.content ?? "", /context ~33k\/128k/);
+});
+
+test("deadline-aware resource meter fires sparsely at remaining thresholds even without contextTokens", () => {
+  assert.equal(resolveExternalDeadline({}, 1_000_000, 100), null);
+
+  const byBudget = resolveExternalDeadline(
+    { OPENPI_TIME_BUDGET_SEC: "600" },
+    1_000_000,
+    500,
+  );
+  assert.deepEqual(byBudget, {
+    kind: "relative",
+    deadlineMonoMs: 600_500,
+    budgetMs: 600_000,
+  });
+
+  const byEpoch = resolveExternalDeadline(
+    { OPENPI_DEADLINE_AT_MS: "1600000" },
+    1_000_000,
+    500,
+  );
+  assert.deepEqual(byEpoch, {
+    kind: "absolute",
+    deadlineMonoMs: 600_500,
+    budgetMs: 600_000,
+  });
+
+  const tracker = createResourceMeterTracker();
+  // Plenty of time left (400s > 180s): silent.
+  assert.equal(
+    tracker.observe({
+      contextTokens: 20_000,
+      contextWindow: 400_000,
+      turnIndex: 4,
+      cachePercent: 95,
+      cost: 0.1,
+      elapsedMs: 200_000,
+      remainingMs: 400_000,
+      lastTurnMs: 30_000,
+      deadlineBudgetMs: 600_000,
+    }),
+    null,
+  );
+
+  // Crosses first threshold (180s remaining) even when contextTokens is null.
+  const firstAlert = tracker.observe({
+    contextTokens: null,
+    contextWindow: 400_000,
+    turnIndex: 11,
+    cachePercent: 98,
+    cost: 0.25,
+    elapsedMs: 427_000,
+    remainingMs: 173_000,
+    lastTurnMs: 46_000,
+    deadlineBudgetMs: 600_000,
+  });
+  assert.equal(
+    firstAlert,
+    "[resources] turn 12 · cached 98% · branch ~$0.25 · elapsed 7m07s · remaining 2m53s · last turn 46s",
+  );
+
+  // Subsequent turn still above 75s stays silent (no repeat spam).
+  assert.equal(
+    tracker.observe({
+      contextTokens: null,
+      contextWindow: 400_000,
+      turnIndex: 12,
+      cachePercent: 98,
+      cost: 0.27,
+      elapsedMs: 460_000,
+      remainingMs: 140_000,
+      lastTurnMs: 33_000,
+      deadlineBudgetMs: 600_000,
+    }),
+    null,
+  );
+
+  // Crosses final threshold (75s remaining) once.
+  const finalAlert = tracker.observe({
+    contextTokens: 42_000,
+    contextWindow: 400_000,
+    turnIndex: 14,
+    cachePercent: 98,
+    cost: 0.31,
+    elapsedMs: 532_000,
+    remainingMs: 68_000,
+    lastTurnMs: 39_000,
+    deadlineBudgetMs: 600_000,
+  });
+  assert.ok(finalAlert?.includes("remaining 1m08s"));
+  assert.ok(finalAlert?.includes("last turn 39s"));
+
+  // resetDeadline clears deadline alerts for a new run without re-firing context thresholds.
+  tracker.resetDeadline();
+  const nextRunAlert = tracker.observe({
+    contextTokens: 42_000,
+    contextWindow: 400_000,
+    turnIndex: 15,
+    cachePercent: 98,
+    cost: 0.32,
+    elapsedMs: 430_000,
+    remainingMs: 170_000,
+    lastTurnMs: 20_000,
+    deadlineBudgetMs: 600_000,
+  });
+  assert.ok(nextRunAlert?.includes("remaining 2m50s"));
 });

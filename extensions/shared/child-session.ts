@@ -282,6 +282,21 @@ export const CHILD_DISABLED_OPENPI_EXTENSIONS = [
   "-extensions/ask-user/index.ts",
   "-extensions/setup/index.ts",
   "-extensions/browser/index.ts",
+  "-extensions/plan-mode/index.ts",
+  "-extensions/clear-context/index.ts",
+  "-extensions/codemode-display/index.ts",
+  "-extensions/copy-all/index.ts",
+  "-extensions/cron/index.ts",
+  "-extensions/file-mutation-display/index.ts",
+  "-extensions/image-paste/index.ts",
+  "-extensions/sessions/index.ts",
+  "-extensions/suggestions/index.ts",
+  "-extensions/turn-time/index.ts",
+  "-extensions/ui-customization/index.ts",
+  "-extensions/usage/index.ts",
+  "-extensions/user-input-fold/index.ts",
+  "-extensions/web/index.ts",
+  "-extensions/windows-terminal-compat/index.ts",
 ] as const;
 
 /**

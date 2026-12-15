@@ -126,19 +126,36 @@ function savedChanges(turn: PendingTurn, id: string): WebTurnChangesDetail {
     deletions: files.reduce((n, file) => n + file.deletions, 0),
   };
   // Preview limits do not erase confirmed file identities or known line counts.
-  for (const file of [...files].reverse()) {
-    if (jsonByteLength(record) <= WEB_MAX_TURN_CHANGE_RECORD_BYTES) break;
-    file.diff = "";
-    file.diffTruncated = true;
-    record.state = "partial";
-  }
-  while (
-    jsonByteLength(record) > WEB_MAX_TURN_CHANGE_RECORD_BYTES &&
-    files.length
-  ) {
-    files.pop();
-    record.fileCount = null;
-    record.state = "partial";
+  // Track serialized bytes incrementally so large multi-file turns avoid O(N^2) JSON.stringify.
+  let estimatedBytes = jsonByteLength(record);
+  if (estimatedBytes > WEB_MAX_TURN_CHANGE_RECORD_BYTES) {
+    for (let i = files.length - 1; i >= 0; i--) {
+      const file = files[i]!;
+      if (estimatedBytes <= WEB_MAX_TURN_CHANGE_RECORD_BYTES) {
+        estimatedBytes = jsonByteLength(record);
+        if (estimatedBytes <= WEB_MAX_TURN_CHANGE_RECORD_BYTES) break;
+      }
+      if (file.diff.length > 0) {
+        const saved = Buffer.byteLength(JSON.stringify(file.diff), "utf8") - 2;
+        file.diff = "";
+        file.diffTruncated = true;
+        record.state = "partial";
+        estimatedBytes -= Math.max(0, saved);
+      }
+    }
+    estimatedBytes = jsonByteLength(record);
+    while (
+      estimatedBytes > WEB_MAX_TURN_CHANGE_RECORD_BYTES &&
+      files.length > 0
+    ) {
+      const removed = files.pop()!;
+      record.fileCount = null;
+      record.state = "partial";
+      estimatedBytes -= jsonByteLength(removed) + 1;
+      if (estimatedBytes <= WEB_MAX_TURN_CHANGE_RECORD_BYTES) {
+        estimatedBytes = jsonByteLength(record);
+      }
+    }
   }
   record.additions = files.reduce((n, file) => n + file.additions, 0);
   record.deletions = files.reduce((n, file) => n + file.deletions, 0);

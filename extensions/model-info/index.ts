@@ -62,7 +62,9 @@ import {
 } from "./output-projection.ts";
 import {
   createResourceMeterTracker,
+  type ExternalDeadline,
   RESOURCE_METER_CUSTOM_TYPE,
+  resolveExternalDeadline,
 } from "./resource-meter.ts";
 import { createSessionMetricsTracker } from "./session-metrics.ts";
 import {
@@ -233,6 +235,8 @@ export default function modelInfo(pi: ExtensionAPI) {
   let pendingBranchLessons: PendingBranchLessons | undefined;
   const cachedBranchLessons = new Map<string, string>();
   let runStartedAt: number | null = null;
+  let externalDeadline: ExternalDeadline | null = null;
+  let turnStartedAtMono: number | null = null;
   let cacheIdentity: CacheTurnIdentity | undefined;
   let cachedLedger:
     | {
@@ -310,6 +314,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     pendingBranchLessons = undefined;
     cachedBranchLessons.clear();
     runStartedAt = null;
+    externalDeadline = null;
+    turnStartedAtMono = null;
     cacheIdentity = undefined;
     cachedLedger = undefined;
     syncSessionMetrics(ctx);
@@ -337,6 +343,7 @@ export default function modelInfo(pi: ExtensionAPI) {
 
   pi.on("agent_start", (_event, ctx) => {
     runStartedAt ??= Date.now();
+    externalDeadline ??= resolveExternalDeadline();
     runContentTokens = 0;
     runContentStreamMs = 0;
     resetMessageTracking();
@@ -374,9 +381,36 @@ export default function modelInfo(pi: ExtensionAPI) {
           { cwd: ctx.cwd, prompt: triggerPrompt },
         );
       }
+      // Omit OpenPI's bundled `workflows` skill when the `workflow` tool is inactive
+      // (default `workflows.enabled: false`) so Turn 1 stays lean and models do not
+      // spend turns reading an unusable skill.
+      const selectedToolsForSkills = event.systemPromptOptions.selectedTools;
+      if (
+        OPENPI_BUNDLED_SKILLS_ROOT &&
+        Array.isArray(selectedToolsForSkills) &&
+        !selectedToolsForSkills.includes("workflow") &&
+        Array.isArray(event.systemPromptOptions.skills) &&
+        event.systemPromptOptions.skills.length > 0
+      ) {
+        const bundledWorkflowsSkill = path.join(
+          OPENPI_BUNDLED_SKILLS_ROOT,
+          "workflows",
+          "SKILL.md",
+        );
+        event.systemPromptOptions.skills =
+          event.systemPromptOptions.skills.filter((skill) => {
+            if (skill.name !== "workflows" || !skill.filePath) return true;
+            try {
+              return (
+                fs.realpathSync.native(skill.filePath) !== bundledWorkflowsSkill
+              );
+            } catch {
+              return true;
+            }
+          });
+      }
       // Compact pure OpenPI bundled skills into a single root-anchored directory
       // (saves ~150 tokens/turn while falling back to native Pi XML if any third-party/project skill is present).
-      const selectedToolsForSkills = event.systemPromptOptions.selectedTools;
       const hasSkillReader =
         !Array.isArray(selectedToolsForSkills) ||
         selectedToolsForSkills.includes("read") ||
@@ -409,6 +443,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("turn_start", (_event, ctx) => {
+    turnStartedAtMono = performance.now();
     pendingShellCommands.clear();
     turnCallAncestry.clear();
     turn0ShellObservations.clear();
@@ -1286,6 +1321,14 @@ export default function modelInfo(pi: ExtensionAPI) {
           ? null
           : Math.max(0, baselineContextTokens - folding.savedTokensEstimate);
 
+      const nowMono = performance.now();
+      const lastTurnMs =
+        turnStartedAtMono === null
+          ? null
+          : Math.max(0, nowMono - turnStartedAtMono);
+      const remainingMs = externalDeadline
+        ? Math.max(0, externalDeadline.deadlineMonoMs - nowMono)
+        : null;
       const meterLine = resourceMeter.observe({
         contextTokens: adjustedContextTokens,
         contextWindow: state.contextWindow,
@@ -1293,6 +1336,9 @@ export default function modelInfo(pi: ExtensionAPI) {
         cachePercent: state.cachePercent,
         cost: state.cost,
         elapsedMs: runStartedAt === null ? null : Date.now() - runStartedAt,
+        remainingMs,
+        lastTurnMs,
+        deadlineBudgetMs: externalDeadline?.budgetMs ?? null,
       });
 
       const thrashLine = thrashSensor.evaluateAtTurnEnd({
@@ -1602,6 +1648,11 @@ export default function modelInfo(pi: ExtensionAPI) {
 
   pi.on("agent_settled", (_event, ctx) => {
     runStartedAt = null;
+    turnStartedAtMono = null;
+    if (externalDeadline?.kind === "relative") {
+      externalDeadline = null;
+      resourceMeter.resetDeadline();
+    }
     staleVerification.reset();
     thrashSensor.reset();
     state = { ...state, generating: false };
@@ -1637,6 +1688,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     pendingBranchLessons = undefined;
     cachedBranchLessons.clear();
     runStartedAt = null;
+    externalDeadline = null;
+    turnStartedAtMono = null;
     cacheIdentity = undefined;
     cachedLedger = undefined;
   });

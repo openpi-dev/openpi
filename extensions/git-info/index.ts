@@ -25,6 +25,26 @@ const POLL_INTERVAL_MS = 5_000;
 const GIT_TIMEOUT_MS = 3_000;
 const GH_TIMEOUT_MS = 10_000;
 
+/** Tools that cannot mutate the Git worktree, so ending them skips spawning `git`. */
+const READ_ONLY_GIT_TOOLS = new Set([
+  "read",
+  "grep",
+  "find",
+  "ls",
+  "git_show",
+  "git_diff",
+  "git_log",
+  "web_search",
+  "source_check",
+  "fetch_content",
+  "get_search_content",
+  "ask_user",
+  "human_handoff",
+  "plan_ready",
+  "workflow_status",
+  "configure_my_pi_setup",
+]);
+
 function countChangedFiles(status: string) {
   if (!status.trim()) return 0;
   return status.split("\n").filter(Boolean).length;
@@ -109,10 +129,9 @@ export default function gitInfo(pi: ExtensionAPI, options?: GitInfoOptions) {
           return;
         }
 
-        const [branchResult, headResult, statusResult] = yield* Effect.all(
+        const [branchResult, statusResult] = yield* Effect.all(
           [
             run("git", ["branch", "--show-current"], cwd, GIT_TIMEOUT_MS),
-            run("git", ["rev-parse", "--short", "HEAD"], cwd, GIT_TIMEOUT_MS),
             run(
               "git",
               ["status", "--porcelain=v1", "--untracked-files=all"],
@@ -125,7 +144,17 @@ export default function gitInfo(pi: ExtensionAPI, options?: GitInfoOptions) {
         if (refreshGeneration !== generation) return;
 
         const branchName = branchResult.stdout.trim();
-        const shortHead = headResult.stdout.trim();
+        let shortHead = "";
+        if (!branchName) {
+          const headResult = yield* run(
+            "git",
+            ["rev-parse", "--short", "HEAD"],
+            cwd,
+            GIT_TIMEOUT_MS,
+          );
+          if (refreshGeneration !== generation) return;
+          shortHead = headResult.stdout.trim();
+        }
         const branch =
           branchName || (shortHead ? `detached@${shortHead}` : "detached");
         const branchChanged = branchName !== queriedPrBranch;
@@ -233,8 +262,15 @@ export default function gitInfo(pi: ExtensionAPI, options?: GitInfoOptions) {
     return { action: "continue" };
   });
 
-  pi.on("tool_execution_end", (_event, ctx) => {
-    if (ctx.mode === "tui") refreshInBackground(ctx);
+  pi.on("tool_execution_end", (event, ctx) => {
+    if (ctx.mode !== "tui") return;
+    if (
+      typeof event.toolName === "string" &&
+      READ_ONLY_GIT_TOOLS.has(event.toolName)
+    ) {
+      return;
+    }
+    refreshInBackground(ctx);
   });
 
   pi.on("session_shutdown", async () => {

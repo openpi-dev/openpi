@@ -507,22 +507,103 @@ export class WebHost {
     return `${this.origin}/#token=${this.token.toString("hex")}`;
   }
 
-  publish(type: string, detail?: Record<string, unknown>) {
-    this.syncQuestionBridge();
-    this.questions.reconcile();
-    this.browser.reconcile();
-    if (["session_start", "session_switched", "session_created", "session_archived", "workspace_removed"].includes(type)) {
-      this.artifacts.revoke();
-      if (this.runtime.workspaceSelected) {
-        this.interactiveTerminals.retain(
-          this.runtime.sessionManager.getSessionId(),
-          this.runtime.cwd,
-        );
-      } else {
-        this.interactiveTerminals.dispose();
-      }
+  private pendingMessageUpdate?: {
+    key: string;
+    detail?: Record<string, unknown>;
+  };
+  private pendingMessageUpdateTimer?: ReturnType<typeof setTimeout>;
+  private lastMessageUpdateKey?: string;
+  private lastMessageUpdateAt = 0;
+
+  private messageUpdateCoalesceKey(detail?: Record<string, unknown>) {
+    const sessionId =
+      typeof detail?.sessionId === "string" ? detail.sessionId : "";
+    const messageKey =
+      typeof detail?.messageKey === "string" ? detail.messageKey : "";
+    return messageKey ? `${sessionId}\0${messageKey}` : undefined;
+  }
+
+  private flushPendingMessageUpdate(drop = false) {
+    if (this.pendingMessageUpdateTimer) {
+      clearTimeout(this.pendingMessageUpdateTimer);
+      this.pendingMessageUpdateTimer = undefined;
     }
-    this.liveTools = reduceLiveTools(this.liveTools, type, detail ?? {});
+    const pending = this.pendingMessageUpdate;
+    this.pendingMessageUpdate = undefined;
+    if (!drop && pending) {
+      this.lastMessageUpdateKey = pending.key;
+      this.lastMessageUpdateAt = Date.now();
+      this.emitPublished("message_update", pending.detail);
+    }
+  }
+
+  publish(type: string, detail?: Record<string, unknown>) {
+    if (type === "message_update") {
+      const coalesceKey = this.messageUpdateCoalesceKey(detail);
+      if (coalesceKey) {
+        if (
+          this.pendingMessageUpdate &&
+          this.pendingMessageUpdate.key !== coalesceKey
+        ) {
+          this.flushPendingMessageUpdate();
+        }
+        const now = Date.now();
+        const elapsed =
+          this.lastMessageUpdateKey === coalesceKey
+            ? now - this.lastMessageUpdateAt
+            : 16;
+        if (elapsed < 16) {
+          this.pendingMessageUpdate = { key: coalesceKey, detail };
+          if (!this.pendingMessageUpdateTimer) {
+            this.pendingMessageUpdateTimer = setTimeout(() => {
+              this.pendingMessageUpdateTimer = undefined;
+              this.flushPendingMessageUpdate();
+            }, 16 - elapsed);
+            this.pendingMessageUpdateTimer.unref?.();
+          }
+          return;
+        }
+        if (this.pendingMessageUpdate?.key === coalesceKey) {
+          this.flushPendingMessageUpdate(true);
+        }
+        this.lastMessageUpdateKey = coalesceKey;
+        this.lastMessageUpdateAt = now;
+      }
+      this.emitPublished(type, detail);
+      return;
+    }
+    if (this.pendingMessageUpdate) {
+      const dropSuperseded =
+        type === "message_end" &&
+        this.messageUpdateCoalesceKey(detail) ===
+          this.pendingMessageUpdate.key;
+      this.flushPendingMessageUpdate(dropSuperseded);
+    }
+    if (type === "message_end") {
+      this.lastMessageUpdateKey = undefined;
+      this.lastMessageUpdateAt = 0;
+    }
+    this.emitPublished(type, detail);
+  }
+
+  private emitPublished(type: string, detail?: Record<string, unknown>) {
+    if (type !== "message_update") {
+      this.syncQuestionBridge();
+      this.questions.reconcile();
+      this.browser.reconcile();
+      if (["session_start", "session_switched", "session_created", "session_archived", "workspace_removed"].includes(type)) {
+        this.artifacts.revoke();
+        if (this.runtime.workspaceSelected) {
+          this.interactiveTerminals.retain(
+            this.runtime.sessionManager.getSessionId(),
+            this.runtime.cwd,
+          );
+        } else {
+          this.interactiveTerminals.dispose();
+        }
+      }
+      this.liveTools = reduceLiveTools(this.liveTools, type, detail ?? {});
+    }
     let event: WebEvent = {
       protocolVersion: WEB_PROTOCOL_VERSION,
       sequence: ++this.sequence,
@@ -609,6 +690,7 @@ export class WebHost {
   stop() {
     if (this.stopPromise) return this.stopPromise;
     this.stopping = true;
+    this.flushPendingMessageUpdate(true);
     this.stopPromise = (async () => {
       this.syncQuestionBridge();
       this.unsubscribeCapabilities();

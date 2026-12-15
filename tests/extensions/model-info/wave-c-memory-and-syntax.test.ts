@@ -1966,6 +1966,17 @@ test("wave K: codemode-only skill compaction, nested sensor rollup preserving id
       promptGuidelines: [] as string[],
       skills: [
         {
+          name: "subagents",
+          description: "Fresh-context subagent delegation skill.",
+          filePath: path.join(process.cwd(), "skills/subagents/SKILL.md"),
+          baseDir: path.join(process.cwd(), "skills/subagents"),
+          sourceInfo: {
+            path: path.join(process.cwd(), "skills/subagents/SKILL.md"),
+            source: "openpi",
+          },
+          disableModelInvocation: false,
+        },
+        {
           name: "workflows",
           description: "Multi-phase workflow skill.",
           filePath: path.join(process.cwd(), "skills/workflows/SKILL.md"),
@@ -1987,6 +1998,12 @@ test("wave K: codemode-only skill compaction, nested sensor rollup preserving id
       "codemode-only must compact pure bundled OpenPI skills",
     );
     assert.equal(typeof sysOpts.sections.skills, "string");
+    assert.match(sysOpts.sections.skills as string, /subagents/);
+    assert.doesNotMatch(
+      sysOpts.sections.skills as string,
+      /workflows/,
+      "inactive workflow tool must omit bundled workflows skill",
+    );
     assert.equal(
       sysOpts.promptGuidelines.length,
       0,

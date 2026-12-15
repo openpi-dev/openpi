@@ -11,26 +11,115 @@
  * google-gemini-cli provider (shared google-gemini-cli/google-antigravity).
  */
 
-import { createProvider, type ProviderStreams } from "@earendil-works/pi-ai";
+import {
+  createAssistantMessageEventStream,
+  createProvider,
+  type ProviderStreams,
+} from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { encodeApiKey } from "./antigravity/credentials.ts";
-import { fetchAntigravityModels } from "./antigravity/discovery.ts";
 import {
   ANTIGRAVITY_API_URL,
   ANTIGRAVITY_MODELS,
 } from "./antigravity/models.ts";
-import {
-  loginAntigravity,
-  refreshAntigravityToken,
-} from "./antigravity/oauth.ts";
-import { streamAntigravity } from "./antigravity/provider.ts";
-import { getCursorApiKey } from "./cursor/credentials.ts";
-import { fetchCursorModels } from "./cursor/discovery.ts";
-import { transformCursorImageInput } from "./cursor/input-images.ts";
 import { CURSOR_MODELS } from "./cursor/models.ts";
-import { loginCursor, refreshCursorToken } from "./cursor/oauth.ts";
-import { streamCursor } from "./cursor/provider.ts";
 import { createOAuthAuth } from "./oauth-adapter.ts";
+
+let antigravityCredsPromise:
+  | Promise<typeof import("./antigravity/credentials.ts")>
+  | undefined;
+let antigravityDiscoveryPromise:
+  | Promise<typeof import("./antigravity/discovery.ts")>
+  | undefined;
+let antigravityOAuthPromise:
+  | Promise<typeof import("./antigravity/oauth.ts")>
+  | undefined;
+let antigravityProviderPromise:
+  | Promise<typeof import("./antigravity/provider.ts")>
+  | undefined;
+
+let cursorCredsPromise:
+  | Promise<typeof import("./cursor/credentials.ts")>
+  | undefined;
+let cursorDiscoveryPromise:
+  | Promise<typeof import("./cursor/discovery.ts")>
+  | undefined;
+let cursorInputImagesPromise:
+  | Promise<typeof import("./cursor/input-images.ts")>
+  | undefined;
+let cursorOAuthPromise: Promise<typeof import("./cursor/oauth.ts")> | undefined;
+let cursorProviderPromise:
+  | Promise<typeof import("./cursor/provider.ts")>
+  | undefined;
+
+const loadAntigravityCreds = () =>
+  (antigravityCredsPromise ??= import("./antigravity/credentials.ts"));
+const loadAntigravityDiscovery = () =>
+  (antigravityDiscoveryPromise ??= import("./antigravity/discovery.ts"));
+const loadAntigravityOAuth = () =>
+  (antigravityOAuthPromise ??= import("./antigravity/oauth.ts"));
+const loadAntigravityProvider = () =>
+  (antigravityProviderPromise ??= import("./antigravity/provider.ts"));
+
+const loadCursorCreds = () =>
+  (cursorCredsPromise ??= import("./cursor/credentials.ts"));
+const loadCursorDiscovery = () =>
+  (cursorDiscoveryPromise ??= import("./cursor/discovery.ts"));
+const loadCursorInputImages = () =>
+  (cursorInputImagesPromise ??= import("./cursor/input-images.ts"));
+const loadCursorOAuth = () =>
+  (cursorOAuthPromise ??= import("./cursor/oauth.ts"));
+const loadCursorProvider = () =>
+  (cursorProviderPromise ??= import("./cursor/provider.ts"));
+
+function lazyStreamSimple(
+  load: () => Promise<ProviderStreams["streamSimple"]>,
+): ProviderStreams["streamSimple"] {
+  return (model, context, options) => {
+    const proxy = createAssistantMessageEventStream();
+    void (async () => {
+      try {
+        const impl = await load();
+        const inner = impl(model, context, options);
+        for await (const event of inner) {
+          proxy.push(event);
+        }
+        proxy.end();
+      } catch (error) {
+        proxy.push({
+          type: "error",
+          reason: options?.signal?.aborted ? "aborted" : "error",
+          error: {
+            role: "assistant",
+            content: [],
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            usage: {
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 0,
+              cost: {
+                input: 0,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                total: 0,
+              },
+            },
+            stopReason: options?.signal?.aborted ? "aborted" : "error",
+            errorMessage:
+              error instanceof Error ? error.message : String(error),
+            timestamp: Date.now(),
+          },
+        });
+        proxy.end();
+      }
+    })();
+    return proxy;
+  };
+}
 
 function providerStreams(
   streamSimple: ProviderStreams["streamSimple"],
@@ -42,25 +131,46 @@ function providerStreams(
 }
 
 export default function authProviders(pi: ExtensionAPI) {
-  pi.on("input", transformCursorImageInput);
+  pi.on("input", async (event, ctx) => {
+    if (
+      event.source !== "interactive" ||
+      ctx.model?.provider !== "cursor" ||
+      (event.images?.length ?? 0) > 0
+    ) {
+      return { action: "continue" as const };
+    }
+    const { transformCursorImageInput } = await loadCursorInputImages();
+    return transformCursorImageInput(event, ctx);
+  });
 
   pi.registerProvider(
     createProvider({
       id: "google-antigravity",
       name: "Google Antigravity",
       baseUrl: ANTIGRAVITY_API_URL,
-      api: providerStreams(streamAntigravity),
+      api: providerStreams(
+        lazyStreamSimple(
+          async () => (await loadAntigravityProvider()).streamAntigravity,
+        ),
+      ),
       auth: {
         oauth: createOAuthAuth({
           name: "Google (Antigravity)",
           isSubscription: true,
-          login: loginAntigravity,
-          refreshToken: refreshAntigravityToken,
-          getApiKey: encodeApiKey,
+          login: async (callbacks) =>
+            (await loadAntigravityOAuth()).loginAntigravity(callbacks),
+          refreshToken: async (creds, signal) =>
+            (await loadAntigravityOAuth()).refreshAntigravityToken(
+              creds,
+              signal,
+            ),
+          getApiKey: async (creds) =>
+            (await loadAntigravityCreds()).encodeApiKey(creds),
         }),
       },
       models: ANTIGRAVITY_MODELS,
-      fetchModels: fetchAntigravityModels,
+      fetchModels: async (auth) =>
+        (await loadAntigravityDiscovery()).fetchAntigravityModels(auth),
     }),
   );
 
@@ -69,18 +179,24 @@ export default function authProviders(pi: ExtensionAPI) {
       id: "cursor",
       name: "Cursor",
       baseUrl: "https://api2.cursor.sh",
-      api: providerStreams(streamCursor),
+      api: providerStreams(
+        lazyStreamSimple(async () => (await loadCursorProvider()).streamCursor),
+      ),
       auth: {
         oauth: createOAuthAuth({
           name: "Cursor",
           isSubscription: true,
-          login: loginCursor,
-          refreshToken: refreshCursorToken,
-          getApiKey: getCursorApiKey,
+          login: async (callbacks) =>
+            (await loadCursorOAuth()).loginCursor(callbacks),
+          refreshToken: async (creds, signal) =>
+            (await loadCursorOAuth()).refreshCursorToken(creds, signal),
+          getApiKey: async (creds) =>
+            (await loadCursorCreds()).getCursorApiKey(creds),
         }),
       },
       models: CURSOR_MODELS,
-      fetchModels: fetchCursorModels,
+      fetchModels: async (auth) =>
+        (await loadCursorDiscovery()).fetchCursorModels(auth),
     }),
   );
 }

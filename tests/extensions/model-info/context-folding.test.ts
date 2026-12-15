@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { JsonValue } from "@earendil-works/pi-ai";
+import type { JsonValue, ToolResultMessage } from "@earendil-works/pi-ai";
 import {
   buildSessionProjection,
   type ProjectedSessionEntry,
@@ -66,6 +66,7 @@ function toolResultEntry(
   extraImage = false,
   isError = false,
   details?: JsonValue,
+  nestedCalls?: ToolResultMessage["nestedCalls"],
 ): ProjectedSessionEntry {
   const blocks = (typeof text === "string" ? [text] : text).map((text) => ({
     type: "text" as const,
@@ -84,6 +85,7 @@ function toolResultEntry(
     content,
     isError,
     ...(details ? { details } : {}),
+    ...(nestedCalls ? { nestedCalls } : {}),
     timestamp: 0,
   };
   return {
@@ -993,5 +995,92 @@ test("printed fold markers preserve raw codemode blocks and both nested notices"
         text,
       })),
     );
+  }
+});
+
+test("Turn-0 codemode projects proven shell floods (including Script failed) while preserving deliberate source reads verbatim", () => {
+  const floodBody = Array.from(
+    { length: 220 },
+    (_, i) =>
+      `2026-12-15T00:00:${String(i % 60).padStart(2, "0")} INFO worker=${i} status=200 processed item ${i}`,
+  ).join("\n");
+  const failedHeader = "Script failed\nWall time 1.2 seconds\nOutput:\n";
+
+  // 1. Proven shell-only codemode flood compresses cleanly while preserving Script failed header.
+  const shellPlan = planTurnEndContextFolding({
+    contextEntries: [
+      toolResultEntry(
+        "cm-shell",
+        "c1",
+        "codemode",
+        [failedHeader, floodBody],
+        false,
+        true,
+        { calls: [{ name: "bash", arguments: { command: "run-sim" } }] },
+        {
+          complete: true,
+          calls: [
+            {
+              id: "n1",
+              name: "bash",
+              arguments: { command: "run-sim" },
+              status: "error",
+            },
+          ],
+        },
+      ),
+    ],
+    currentTurnToolResultIds: new Set(["cm-shell"]),
+  });
+  assert.equal(shellPlan.edits.length, 1);
+  const shellBlocks = shellPlan.edits[0]?.replacement?.content as Array<{
+    text: string;
+  }>;
+  assert.equal(shellBlocks[0]?.text, failedHeader);
+  assert.match(shellBlocks[1]?.text ?? "", /\[projected codemode output/);
+
+  // 2. Deliberate source read (or incomplete/missing nestedCalls) stays 100% verbatim even with long lines.
+  const longConst = `const TABLE = "${"x".repeat(6_000)}";\n`;
+  for (const nestedCalls of [
+    {
+      complete: true,
+      calls: [
+        {
+          id: "n1",
+          name: "read",
+          arguments: { path: "table.ts" },
+          status: "ok" as const,
+        },
+      ],
+    },
+    {
+      complete: true,
+      calls: [
+        { id: "n1", name: "read", arguments: {}, status: "ok" as const },
+        { id: "n2", name: "bash", arguments: {}, status: "ok" as const },
+      ],
+    },
+    {
+      complete: false,
+      calls: [{ id: "n1", name: "bash", arguments: {}, status: "ok" as const }],
+    },
+    undefined,
+  ]) {
+    const plan = planTurnEndContextFolding({
+      contextEntries: [
+        toolResultEntry(
+          "cm-read",
+          "c2",
+          "codemode",
+          [scriptHeader, `${longConst}${floodBody}`],
+          false,
+          false,
+          { calls: [{ name: "bash" }] },
+          nestedCalls,
+        ),
+      ],
+      currentTurnToolResultIds: new Set(["cm-read"]),
+    });
+    assert.deepEqual(plan.edits, []);
   }
 });

@@ -17,6 +17,7 @@ import {
 } from "./edit-diagnostics.ts";
 import {
   EDIT_ATTRIBUTION_MARKER,
+  MIN_TURN0_LOSSLESS_GREP_CHARS,
   PROJECTED_OUTPUT_MARKER,
   persistOffloadedToolOutput,
   projectTurn0ShellOutput,
@@ -279,7 +280,7 @@ function extractToolCallSignature(
 }
 
 const CODEMODE_HEADER_RE =
-  /^Script completed\nWall time \d+(?:\.\d+)? seconds\nOutput:\n/u;
+  /^Script (?:completed|failed)\nWall time \d+(?:\.\d+)? seconds\nOutput:\n/u;
 
 function splitCodemodeHeader(text: string, content: unknown) {
   const header = CODEMODE_HEADER_RE.exec(text)?.[0];
@@ -387,12 +388,76 @@ function extractPureText(content: unknown): string | null {
   return chunks.join("\n");
 }
 
-function estimateProjectedEntryTokens(
+const singleMessageTokenCache = new WeakMap<
+  object,
+  { readonly content: unknown; readonly tokens: number }
+>();
+const assistantCallsCache = new WeakMap<
+  object,
+  Map<string, ToolCallSignature | null>
+>();
+const messageDigestCache = new WeakMap<
+  object,
+  { readonly payload: string; readonly digest: string }
+>();
+
+function cachedSha256ForMessage(msg: object, payload: string): string {
+  const cached = messageDigestCache.get(msg);
+  if (cached && cached.payload === payload) return cached.digest;
+  const digest = sha256Text(payload);
+  messageDigestCache.set(msg, { payload, digest });
+  return digest;
+}
+
+function extractAssistantTurnCalls(
+  content: readonly unknown[],
+): Map<string, ToolCallSignature | null> {
+  const cached = assistantCallsCache.get(content);
+  if (cached) return cached;
+  const calls = new Map<string, ToolCallSignature | null>();
+  for (const block of content) {
+    if (
+      block &&
+      typeof block === "object" &&
+      (block as { type?: unknown }).type === "toolCall"
+    ) {
+      const call = block as {
+        id?: unknown;
+        name?: unknown;
+        arguments?: unknown;
+      };
+      if (typeof call.id === "string" && typeof call.name === "string") {
+        calls.set(
+          call.id,
+          calls.has(call.id)
+            ? null
+            : extractToolCallSignature(call.name, call.arguments),
+        );
+      }
+    }
+  }
+  assistantCallsCache.set(content, calls);
+  return calls;
+}
+
+export function estimateProjectedEntryTokens(
   messages: ProjectedSessionEntry["messages"],
 ) {
   let tokens = 0;
   for (const msg of messages) {
-    tokens += estimateTokens(msg);
+    if (msg && typeof msg === "object") {
+      const content = (msg as { content?: unknown }).content;
+      const cached = singleMessageTokenCache.get(msg);
+      if (cached && cached.content === content) {
+        tokens += cached.tokens;
+        continue;
+      }
+      const estimated = estimateTokens(msg);
+      singleMessageTokenCache.set(msg, { content, tokens: estimated });
+      tokens += estimated;
+    } else {
+      tokens += estimateTokens(msg);
+    }
   }
   return tokens;
 }
@@ -666,33 +731,9 @@ export function planTurnEndContextFolding(options: {
     for (const msg of projected.messages) {
       if (msg.role === "assistant") {
         totalAssistantTurns += 1;
-        activeTurnCalls = new Map();
-        if (Array.isArray(msg.content)) {
-          for (const block of msg.content) {
-            if (
-              block &&
-              typeof block === "object" &&
-              (block as { type?: unknown }).type === "toolCall"
-            ) {
-              const call = block as {
-                id?: unknown;
-                name?: unknown;
-                arguments?: unknown;
-              };
-              if (
-                typeof call.id === "string" &&
-                typeof call.name === "string"
-              ) {
-                activeTurnCalls.set(
-                  call.id,
-                  activeTurnCalls.has(call.id)
-                    ? null
-                    : extractToolCallSignature(call.name, call.arguments),
-                );
-              }
-            }
-          }
-        }
+        activeTurnCalls = Array.isArray(msg.content)
+          ? extractAssistantTurnCalls(msg.content)
+          : new Map();
       }
     }
     // An omitted result can still have changed the workspace.
@@ -964,7 +1005,7 @@ export function planTurnEndContextFolding(options: {
         !shellObs?.rescuedHeadBlock &&
         payload.length >= MIN_TURN0_DEDUP_CHARS
       ) {
-        const digest = sha256Text(payload);
+        const digest = cachedSha256ForMessage(msg, payload);
         const key = sig?.dedupKey ? `${sig.dedupKey}::${digest}` : null;
         const readKey = toolName === "read" ? sig?.dedupKey : null;
         const normReadPath = readKey?.startsWith("read:")
@@ -1055,18 +1096,118 @@ export function planTurnEndContextFolding(options: {
     if (current) {
       if (msg.role === "toolResult") {
         if (toolName === "codemode") {
-          // Identity projection for codemode output by default: the script already selected
-          // what to return. Preserve all original content blocks and append at most one bounded
-          // trailing factual notice block rolled up from nested leaf calls.
+          // Turn-0 cache-safe codemode projection: preserve deliberate source reads and
+          // mixed-media script outputs verbatim; compress only repetitive template floods
+          // or lossless grep blocks via Stage 1 before they enter the provider KV-cache
+          // prefix (with lossless disk offload), and append at most one bounded trailing
+          // factual notice block from nested calls.
           const nestedNotices = turn0NestedNoticesByRoot?.get(msg.toolCallId);
           const filteredNotices = nestedNotices?.filter(
             (n) => n.trim().length > 0 && !rawText.includes(n),
           );
-          if (filteredNotices && filteredNotices.length > 0) {
+          const cappedNotice =
+            filteredNotices && filteredNotices.length > 0
+              ? (() => {
+                  const joined = filteredNotices.join("\n");
+                  return joined.length > 1_600
+                    ? `${joined.slice(0, 1_597)}...`
+                    : joined;
+                })()
+              : undefined;
+
+          let projectedBody: string | undefined;
+          const originalNestedCalls =
+            original?.role === "toolResult"
+              ? (
+                  original as unknown as {
+                    nestedCalls?: {
+                      complete?: unknown;
+                      calls?: ReadonlyArray<{ name?: unknown }>;
+                    };
+                  }
+                ).nestedCalls
+              : undefined;
+          const isProvenShellOrGrepOnlyCodemode =
+            originalNestedCalls?.complete === true &&
+            Array.isArray(originalNestedCalls.calls) &&
+            originalNestedCalls.calls.length > 0 &&
+            originalNestedCalls.calls.every(
+              (call) =>
+                call?.name === "bash" ||
+                call?.name === "powershell" ||
+                call?.name === "grep",
+            );
+          const canProjectCodemode =
+            isProvenShellOrGrepOnlyCodemode &&
+            !hasMarker &&
+            !rawText.includes(PROJECTED_OUTPUT_MARKER) &&
+            original?.role === "toolResult" &&
+            extractPureText(original.content) === rawText;
+          const cmSplit = canProjectCodemode
+            ? splitCodemodeHeader(rawText, msg.content)
+            : null;
+          if (
+            cmSplit &&
+            original?.role === "toolResult" &&
+            splitCodemodeHeader(rawText, original.content)?.body ===
+              cmSplit.body &&
+            cmSplit.body.length >= MIN_TURN0_LOSSLESS_GREP_CHARS
+          ) {
+            const cmObs: Turn0ShellObservation = {
+              isError: Boolean(msg.isError),
+            };
+            const stage1Probe = projectTurn0ShellOutput({
+              rawText: cmSplit.body,
+              toolName: "codemode",
+              entryId,
+              observation: cmObs,
+            });
+            if (stage1Probe) {
+              const offloadPath = offloadRootDir
+                ? persistOffloadedToolOutput({
+                    rootDir: offloadRootDir,
+                    sessionScope,
+                    entryId,
+                    rawText: cmSplit.body,
+                  })
+                : undefined;
+              const stage1Final = offloadPath
+                ? (projectTurn0ShellOutput({
+                    rawText: cmSplit.body,
+                    toolName: "codemode",
+                    entryId,
+                    observation: cmObs,
+                    fullOutputPath: offloadPath,
+                  }) ?? stage1Probe)
+                : stage1Probe;
+              projectedBody = stage1Final.projectedText;
+            }
+          }
+
+          if (projectedBody !== undefined && cmSplit) {
             currentEntryRewritten = true;
-            const joined = filteredNotices.join("\n");
-            const capped =
-              joined.length > 1_600 ? `${joined.slice(0, 1_597)}...` : joined;
+            const blocks = cmSplit.separate
+              ? [cmSplit.header, projectedBody]
+              : [cmSplit.header + projectedBody];
+            if (cappedNotice) blocks.push(cappedNotice);
+            const replacementText = blocks.join("\n");
+            const savedChars = rawText.length - replacementText.length;
+            turn0Candidates.push({
+              index: i,
+              entryId,
+              foldedContent: {
+                content: blocks.map((text) => ({
+                  type: "text" as const,
+                  text,
+                })),
+              },
+              replacementText,
+              savedChars,
+              savedTokens: Math.trunc(savedChars / CHARS_PER_ESTIMATED_TOKEN),
+              superseded: true,
+            });
+          } else if (cappedNotice) {
+            currentEntryRewritten = true;
             const existingBlocks = Array.isArray(msg.content)
               ? msg.content
               : rawText
@@ -1074,9 +1215,11 @@ export function planTurnEndContextFolding(options: {
                 : [];
             const appendedContent = [
               ...existingBlocks,
-              { type: "text" as const, text: capped },
+              { type: "text" as const, text: cappedNotice },
             ];
-            const replacementText = rawText ? `${rawText}\n${capped}` : capped;
+            const replacementText = rawText
+              ? `${rawText}\n${cappedNotice}`
+              : cappedNotice;
             const savedChars = rawText.length - replacementText.length;
             turn0Candidates.push({
               index: i,
@@ -1390,17 +1533,32 @@ export function planTurnEndContextFolding(options: {
     ? []
     : candidates.filter((c) => !pinnedHistoricalIds.has(c.entryId));
 
-  // Helper: cached suffix tokens after `earliestIdx` excluding folded candidate indices and current-turn uncached results.
+  // O(1) prefix sums for cached suffix tokens after `earliestIdx` excluding folded candidate
+  // indices and current-turn uncached results (avoids O(N^2) suffix rescans in long sessions).
+  const prefixNonCurrentTokens = new Array<number>(
+    contextEntries.length + 1,
+  ).fill(0);
+  for (let i = 0; i < contextEntries.length; i++) {
+    const add = currentTurnToolResultIds.has(contextEntries[i]!.sourceEntry.id)
+      ? 0
+      : entryTokens[i]!;
+    prefixNonCurrentTokens[i + 1] = prefixNonCurrentTokens[i]! + add;
+  }
+  const totalNonCurrentTokens = prefixNonCurrentTokens[contextEntries.length]!;
   const cachedSuffixTokensFrom = (
     earliestIdx: number,
     selectedIndices: ReadonlySet<number>,
   ) => {
-    let suffixTokens = 0;
-    for (let i = earliestIdx + 1; i < contextEntries.length; i++) {
-      const entryId = contextEntries[i]!.sourceEntry.id;
-      if (currentTurnToolResultIds.has(entryId)) continue;
-      if (selectedIndices.has(i)) continue;
-      suffixTokens += entryTokens[i]!;
+    let suffixTokens =
+      totalNonCurrentTokens - prefixNonCurrentTokens[earliestIdx + 1]!;
+    for (const idx of selectedIndices) {
+      if (
+        idx > earliestIdx &&
+        idx < contextEntries.length &&
+        !currentTurnToolResultIds.has(contextEntries[idx]!.sourceEntry.id)
+      ) {
+        suffixTokens -= entryTokens[idx]!;
+      }
     }
     return suffixTokens;
   };
