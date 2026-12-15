@@ -84,6 +84,7 @@ import {
   extractToolOutputText,
   STALE_VERIFICATION_CUSTOM_TYPE,
 } from "./verification-guard.ts";
+import { buildWorkspaceMap } from "./workspace-map.ts";
 
 const CHARS_PER_ESTIMATED_TOKEN = 4;
 const LIVE_UPDATE_INTERVAL_MS = 200;
@@ -237,6 +238,9 @@ export default function modelInfo(pi: ExtensionAPI) {
   const cachedBranchLessons = new Map<string, string>();
   let runStartedAt: number | null = null;
   let externalDeadline: ExternalDeadline | null = null;
+  let frozenWorkspaceMap:
+    | { readonly cwd: string; readonly value: string | null }
+    | undefined;
   let turnStartedAtMono: number | null = null;
   let cacheIdentity: CacheTurnIdentity | undefined;
   let cachedLedger:
@@ -313,6 +317,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     turnEditCountByPath.clear();
     turn0LatestMutationByPath.clear();
     pendingBranchLessons = undefined;
+    frozenWorkspaceMap = undefined;
     cachedBranchLessons.clear();
     runStartedAt = null;
     externalDeadline = null;
@@ -430,6 +435,26 @@ export default function modelInfo(pi: ExtensionAPI) {
         if (compactSkills) {
           event.systemPromptOptions.skills = [];
           event.systemPromptOptions.sections.skills = compactSkills;
+        }
+      }
+      // Wave X.3: Freeze a compact depth-2 workspace map once per session (100% KV-cache safe)
+      // to eliminate blind first-turn recon without injecting speculative promptGuidelines.
+      const isChildPrompt = isBoundChildSessionManager(ctx.sessionManager);
+      if (
+        !isChildPrompt &&
+        ctx?.cwd &&
+        event.systemPromptOptions.sections &&
+        event.systemPromptOptions.sections.workspace_map === undefined
+      ) {
+        if (!frozenWorkspaceMap || frozenWorkspaceMap.cwd !== ctx.cwd) {
+          frozenWorkspaceMap = {
+            cwd: ctx.cwd,
+            value: buildWorkspaceMap(ctx.cwd),
+          };
+        }
+        if (frozenWorkspaceMap.value) {
+          event.systemPromptOptions.sections.workspace_map =
+            frozenWorkspaceMap.value;
         }
       }
     }
@@ -1429,6 +1454,7 @@ export default function modelInfo(pi: ExtensionAPI) {
 
   pi.on("session_before_tree", (event, ctx) => {
     pendingBranchLessons = undefined;
+    frozenWorkspaceMap = undefined;
     const prep = event?.preparation;
     if (
       !prep?.userWantsSummary ||
@@ -1460,19 +1486,23 @@ export default function modelInfo(pi: ExtensionAPI) {
           "abort",
           () => {
             pendingBranchLessons = undefined;
+            frozenWorkspaceMap = undefined;
           },
           { once: true },
         );
       }
     } catch {
       pendingBranchLessons = undefined;
+      frozenWorkspaceMap = undefined;
     }
     return undefined;
   });
 
   pi.on("session_tree", (event, ctx) => {
+    frozenWorkspaceMap = undefined;
     const pending = pendingBranchLessons;
     pendingBranchLessons = undefined;
+    frozenWorkspaceMap = undefined;
     cacheDiagnostics.mark("branch-change");
     resourceMeter.reset();
     staleVerification.reset();
@@ -1671,6 +1701,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
+    frozenWorkspaceMap = undefined;
     releaseBoundChildSessionManager(ctx?.sessionManager);
     stopRefreshListener();
     currentContext = undefined;
@@ -1697,6 +1728,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     turnEditCountByPath.clear();
     turn0LatestMutationByPath.clear();
     pendingBranchLessons = undefined;
+    frozenWorkspaceMap = undefined;
     cachedBranchLessons.clear();
     runStartedAt = null;
     externalDeadline = null;

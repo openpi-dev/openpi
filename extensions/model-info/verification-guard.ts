@@ -582,6 +582,12 @@ export function createStaleVerificationTracker() {
             executedUpToMutationSeq,
             mutationSeq,
           );
+          if (!isScratchOnlyShellCommand(details.verifiedTrialCommand)) {
+            executedNonScratchUpToMutationSeq = Math.max(
+              executedNonScratchUpToMutationSeq,
+              mutationSeq,
+            );
+          }
         }
         if (
           typeof details.verifiedTrialCommand === "string" &&
@@ -596,6 +602,12 @@ export function createStaleVerificationTracker() {
             verifiedUpToMutationSeq,
             mutationSeq,
           );
+          if (!isFilteredVerificationCommand(details.verifiedTrialCommand)) {
+            unfilteredVerificationPassedUpToSeq = Math.max(
+              unfilteredVerificationPassedUpToSeq,
+              mutationSeq,
+            );
+          }
           lastVerificationCommand = summarizeCommand(
             details.verifiedTrialCommand,
           );

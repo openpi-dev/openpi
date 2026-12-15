@@ -717,6 +717,42 @@ function detectCanonicalPassingTestUnits(
   return units;
 }
 
+const MIN_CARRIAGE_RETURN_COLLAPSE_CHARS = 1_024;
+const MIN_CARRIAGE_RETURN_SAVED_CHARS = 512;
+
+/**
+ * Collapses terminal carriage-return (`\r`) progress overwrites (tqdm, cargo,
+ * cmake, pip) keeping the final visible segment on each line. Returns null when
+ * no significant progress spam is present.
+ */
+export function collapseCarriageReturnProgress(rawText: string): {
+  readonly text: string;
+  readonly savedChars: number;
+} | null {
+  if (
+    rawText.length < MIN_CARRIAGE_RETURN_COLLAPSE_CHARS ||
+    !rawText.includes("\r")
+  ) {
+    return null;
+  }
+  const normalized = rawText.replace(/\r\n/gu, "\n");
+  if (!normalized.includes("\r")) return null;
+  const collapsed = normalized
+    .split("\n")
+    .map((line) => {
+      if (!line.includes("\r")) return line;
+      const parts = line.split("\r");
+      for (let i = parts.length - 1; i >= 0; i--) {
+        if (parts[i]!.trim().length > 0) return parts[i]!;
+      }
+      return "";
+    })
+    .join("\n");
+  const savedChars = rawText.length - collapsed.length;
+  if (savedChars < MIN_CARRIAGE_RETURN_SAVED_CHARS) return null;
+  return { text: collapsed, savedChars };
+}
+
 export function projectTurn0ShellOutput(options: {
   readonly rawText: string;
   readonly toolName: "bash" | "powershell" | "codemode" | "grep";
@@ -724,13 +760,43 @@ export function projectTurn0ShellOutput(options: {
   readonly observation?: Turn0ShellObservation;
   readonly fullOutputPath?: string;
 }): Turn0ProjectionResult | null {
-  const { rawText, toolName, entryId, observation } = options;
+  const { rawText: originalRawText, toolName, entryId, observation } = options;
   if (
-    rawText.length < MIN_TURN0_LOSSLESS_GREP_CHARS ||
-    rawText.includes(PROJECTED_OUTPUT_MARKER) ||
-    rawText.includes("[... folded ")
+    originalRawText.length < MIN_CARRIAGE_RETURN_COLLAPSE_CHARS ||
+    originalRawText.includes(PROJECTED_OUTPUT_MARKER) ||
+    originalRawText.includes("[... folded ")
   ) {
     return null;
+  }
+
+  // Stage -1: Collapse terminal `\r` progress overwrites losslessly before further sizing/projection.
+  const crCollapsed =
+    toolName === "grep"
+      ? null
+      : collapseCarriageReturnProgress(originalRawText);
+  const rawText = crCollapsed ? crCollapsed.text : originalRawText;
+
+  const buildCarriageReturnFallback = (): Turn0ProjectionResult | null => {
+    if (!crCollapsed) return null;
+    const statusTag =
+      typeof observation?.exitCode === "number" &&
+      Number.isFinite(observation.exitCode)
+        ? `exit ${observation.exitCode}`
+        : observation?.isError
+          ? "error"
+          : "ok";
+    const header = `${PROJECTED_OUTPUT_MARKER}${toolName} ${statusTag} · collapsed ${crCollapsed.savedChars} chars of \\r progress overwrites]`;
+    const projectedText = `${header}\n${rawText}`;
+    if (projectedText.length >= originalRawText.length) return null;
+    return {
+      projectedText,
+      savedChars: originalRawText.length - projectedText.length,
+      groupedLineCount: 0,
+    };
+  };
+
+  if (rawText.length < MIN_TURN0_LOSSLESS_GREP_CHARS) {
+    return buildCarriageReturnFallback();
   }
 
   const rawLines = rawText.split("\n");
@@ -840,13 +906,13 @@ export function projectTurn0ShellOutput(options: {
           : monsterClipMode && groupedLineCount === 0
             ? MIN_MONSTER_LINE_SAVED_CHARS
             : MIN_TURN0_SAVED_CHARS;
-    const savedChars = rawText.length - projectedText.length;
+    const savedChars = originalRawText.length - projectedText.length;
     if (
       savedChars < minSavedNeeded ||
       projectedText.length >
-        Math.floor(rawText.length * MAX_TURN0_PROJECTED_RATIO)
+        Math.floor(originalRawText.length * MAX_TURN0_PROJECTED_RATIO)
     ) {
-      return null;
+      return buildCarriageReturnFallback();
     }
 
     return {
@@ -914,7 +980,7 @@ export function projectTurn0ShellOutput(options: {
         );
       }
     }
-    return null;
+    return buildCarriageReturnFallback();
   }
 
   const inPassUnit = new Uint8Array(totalLines);
@@ -1140,7 +1206,7 @@ export function projectTurn0ShellOutput(options: {
         0,
       );
     }
-    return null;
+    return buildCarriageReturnFallback();
   }
 
   return buildProjectedResult(
