@@ -3,6 +3,7 @@ import * as path from "node:path";
 import {
   type DeliverableCandidate,
   isApplicableDeliverablePath,
+  isStructuredDataDeliverablePath,
   probeDeliverableInvariants,
 } from "./deliverable-probe.ts";
 import {
@@ -559,6 +560,29 @@ export function createStaleVerificationTracker() {
     readonly wildcard: boolean;
   } | null = null;
 
+  const reserveDeliverableSlot = (rel: string): boolean => {
+    if (
+      sessionDeliverablesByRel.has(rel) ||
+      sessionDeliverablesByRel.size < 32
+    ) {
+      return true;
+    }
+    const incomingStructured = isStructuredDataDeliverablePath(rel);
+    // Prefer evicting non-structured entries (.py/generic) so source edits never starve or evict structured data deliverables.
+    for (const existingRel of sessionDeliverablesByRel.keys()) {
+      if (!isStructuredDataDeliverablePath(existingRel)) {
+        sessionDeliverablesByRel.delete(existingRel);
+        return true;
+      }
+    }
+    if (!incomingStructured) {
+      return false;
+    }
+    const oldest = sessionDeliverablesByRel.keys().next().value;
+    if (oldest !== undefined) sessionDeliverablesByRel.delete(oldest);
+    return true;
+  };
+
   const recordScope = (
     command: string,
     outcome: "passed" | "failed",
@@ -687,7 +711,7 @@ export function createStaleVerificationTracker() {
         isApplicableDeliverablePath(normRel, false)
       ) {
         const prev = sessionDeliverablesByRel.get(normRel);
-        if (prev || sessionDeliverablesByRel.size < 32) {
+        if (reserveDeliverableSlot(normRel)) {
           sessionDeliverablesByRel.set(normRel, {
             created: prev?.created === true,
             ...(prev?.dev !== undefined ? { dev: prev.dev } : {}),
@@ -1077,11 +1101,7 @@ export function createStaleVerificationTracker() {
     const isCreated = options?.created === true;
     if (!isApplicableDeliverablePath(clean, isCreated)) return;
     const prev = sessionDeliverablesByRel.get(clean);
-    if (!prev && sessionDeliverablesByRel.size >= 32) {
-      // Evict oldest entry so recent deliverables are never starved.
-      const oldest = sessionDeliverablesByRel.keys().next().value;
-      if (oldest !== undefined) sessionDeliverablesByRel.delete(oldest);
-    }
+    if (!reserveDeliverableSlot(clean)) return;
     if (options?.cwd) {
       const safe = resolveSafeWorkspaceFile(options.cwd, clean);
       if (!safe) return;

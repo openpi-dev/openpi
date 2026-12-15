@@ -1,6 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { sanitizeDisplayName } from "./workspace-map.ts";
+import {
+  detectWorkspacePythonMinorVersion,
+  sanitizeDisplayName,
+} from "./workspace-map.ts";
 
 // Only unambiguous SQLite extensions (do not assume `.db` is SQLite).
 const SQLITE_EXT_RE = /\.(?:sqlite|sqlite3)$/iu;
@@ -8,6 +11,13 @@ const JSON_EXT_RE = /\.json$/iu;
 const SOURCEMAP_EXT_RE = /\.map$/iu;
 const JSONL_EXT_RE = /\.(?:jsonl|ndjson)$/iu;
 const CSV_EXT_RE = /\.(?:csv|tsv)$/iu;
+const PYTHON_EXT_RE = /\.py$/iu;
+const MAX_PYTHON_PROBE_BYTES = 128 * 1024;
+const PY312_REMOVED_STDLIB_RE =
+  /^[ \t]*(?:from[ \t]+(distutils|imp|asynchat|asyncore|smtpd)\b|import[ \t]+(?:[\w.]+[ \t]*,[ \t]*)*(distutils|imp|asynchat|asyncore|smtpd)\b)/mu;
+const PY_PRIVATE_HTMLPARSER_IMPORT_RE =
+  /^[ \t]*(?:from[ \t]+html\.parser[ \t]+import[^\n]*\b(locatetagend)\b|from[ \t]+(_markupbase)\b|import[ \t]+(?:[\w.]+[ \t]*,[ \t]*)*(_markupbase)\b)/mu;
+const PY_PRIVATE_HTMLPARSER_ATTR_RE = /\bhtml\.parser\.(locatetagend)\b/u;
 // Skip JSONC / comment-permitting configuration dialects.
 const JSONC_DIALECT_PATH_RE =
   /(?:^|\/)(?:(?:ts|js)config(?:\.[^/]+)?|biome|devcontainer|launch|tasks|settings|extensions|keybindings)\.json$|(?:^|\/)\.vscode\/[^/]+\.json$/iu;
@@ -15,7 +25,7 @@ const EMPTY_ALLOWED_BASENAME_RE =
   /^(?:__init__\.py|py\.typed|\.gitkeep|\.keep|\.nojekyll|requirements(?:[^/]*)\.txt|\.env(?:\.[^/]+)?)$/iu;
 const SQLITE_MAGIC = "SQLite format 3\0";
 
-const MAX_PROBE_FILES = 8;
+const MAX_PROBE_FILES = 12;
 const MAX_TEXT_PROBE_BYTES = 2 * 1024 * 1024;
 const MAX_SQLITE_PROBE_BYTES = 100 * 1024 * 1024;
 const MAX_JSONL_LINES = 500;
@@ -27,6 +37,22 @@ export interface DeliverableCandidate {
   readonly ino?: bigint;
 }
 
+export function isStructuredDataDeliverablePath(relPath: string): boolean {
+  const clean = relPath.trim().replace(/\\/gu, "/");
+  if (!clean || JSONC_DIALECT_PATH_RE.test(clean)) return false;
+  return isStructuredDataDeliverableBase(path.posix.basename(clean));
+}
+
+function isStructuredDataDeliverableBase(base: string): boolean {
+  return (
+    SQLITE_EXT_RE.test(base) ||
+    JSON_EXT_RE.test(base) ||
+    SOURCEMAP_EXT_RE.test(base) ||
+    JSONL_EXT_RE.test(base) ||
+    CSV_EXT_RE.test(base)
+  );
+}
+
 export function isApplicableDeliverablePath(
   relPath: string,
   created: boolean,
@@ -36,13 +62,7 @@ export function isApplicableDeliverablePath(
   if (!clean) return false;
   if (JSONC_DIALECT_PATH_RE.test(clean)) return false;
   const base = path.posix.basename(clean);
-  return (
-    SQLITE_EXT_RE.test(base) ||
-    JSON_EXT_RE.test(base) ||
-    SOURCEMAP_EXT_RE.test(base) ||
-    JSONL_EXT_RE.test(base) ||
-    CSV_EXT_RE.test(base)
-  );
+  return isStructuredDataDeliverableBase(base) || PYTHON_EXT_RE.test(base);
 }
 
 interface VerifiedOpenFile {
@@ -378,6 +398,93 @@ function probeCsvFromFd(
 }
 
 /**
+ * O(n) single-pass Python string & comment stripper. Replaces `#` comments and
+ * single/double/triple-quoted string bodies with spaces while preserving
+ * newlines so docstrings and string literals never trigger false import checks.
+ */
+function stripPythonStringsAndComments(source: string): string {
+  const out: string[] = [];
+  const n = source.length;
+  let i = 0;
+  while (i < n) {
+    const ch = source[i]!;
+    if (ch === "#") {
+      while (i < n && source[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const triple = source[i + 1] === ch && source[i + 2] === ch;
+      const delimLen = triple ? 3 : 1;
+      i += delimLen;
+      out.push(" ");
+      while (i < n) {
+        const c = source[i]!;
+        if (c === "\\") {
+          i += 2;
+          continue;
+        }
+        if (c === "\n") {
+          out.push("\n");
+          i += 1;
+          if (!triple) break;
+          continue;
+        }
+        if (
+          c === ch &&
+          (!triple || (source[i + 1] === ch && source[i + 2] === ch))
+        ) {
+          i += delimLen;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return out.join("");
+}
+
+function probePythonStdlibCompatFromFd(
+  file: VerifiedOpenFile,
+  created: boolean,
+  isPy312OrNewer: boolean,
+): string | null {
+  const base = path.posix.basename(file.rel);
+  if (file.size === 0) {
+    return created && !EMPTY_ALLOWED_BASENAME_RE.test(base)
+      ? `${sanitizeDisplayName(file.rel)} was created during this session but is 0 bytes`
+      : null;
+  }
+  const readBytes = Math.min(file.size, MAX_PYTHON_PROBE_BYTES);
+  const buf = readPrefixFromFd(file.fd, readBytes);
+  if (!buf) return null;
+  const codeOnly = stripPythonStringsAndComments(buf.toString("utf8"));
+  const privImport = PY_PRIVATE_HTMLPARSER_IMPORT_RE.exec(codeOnly);
+  const privAttr = privImport
+    ? null
+    : PY_PRIVATE_HTMLPARSER_ATTR_RE.exec(codeOnly);
+  if (privImport || privAttr) {
+    const sym =
+      privImport?.[1] ??
+      privImport?.[2] ??
+      privImport?.[3] ??
+      privAttr?.[1] ??
+      "private internal";
+    return `${sanitizeDisplayName(file.rel)} imports private CPython stdlib internal (${sym}) that breaks across Python 3.12 runtimes`;
+  }
+  if (isPy312OrNewer) {
+    const removed = PY312_REMOVED_STDLIB_RE.exec(codeOnly);
+    if (removed) {
+      const mod = removed[1] ?? removed[2] ?? "removed stdlib";
+      return `${sanitizeDisplayName(file.rel)} imports stdlib module (${mod}) removed in Python 3.12`;
+    }
+  }
+  return null;
+}
+
+/**
  * Deterministic, zero-LLM-cost, zero-subprocess physical invariant probe for
  * session-mutated deliverables. Reads directly from verified O_NOFOLLOW +
  * O_NONBLOCK descriptors with full identity checks, bounded to <= 15ms.
@@ -385,16 +492,40 @@ function probeCsvFromFd(
 export function probeDeliverableInvariants(
   cwd: string,
   deliverables: ReadonlyMap<string, DeliverableCandidate>,
+  options?: {
+    readonly pythonVersion?: { major: number; minor: number } | null;
+  },
 ): string[] {
   if (!cwd || deliverables.size === 0) return [];
   const deadlineMs = performance.now() + 15;
   const findings: string[] = [];
   let applicableProbed = 0;
 
-  // Prioritize structured deliverables and newly created outputs over generic edits.
-  const ordered = [...deliverables.entries()].filter(([rel, meta]) =>
-    isApplicableDeliverablePath(rel, meta.created),
-  );
+  // Prioritize structured data deliverables over Python/generic files so source edits never starve data checks.
+  const ordered = [...deliverables.entries()]
+    .filter(([rel, meta]) => isApplicableDeliverablePath(rel, meta.created))
+    .sort(([relA], [relB]) => {
+      const aStruct = isStructuredDataDeliverableBase(path.posix.basename(relA))
+        ? 0
+        : 1;
+      const bStruct = isStructuredDataDeliverableBase(path.posix.basename(relB))
+        ? 0
+        : 1;
+      return aStruct - bStruct;
+    });
+
+  let cachedPy312: boolean | undefined;
+  const isPy312OrNewer = () => {
+    if (cachedPy312 === undefined) {
+      const ver =
+        options?.pythonVersion !== undefined
+          ? options.pythonVersion
+          : detectWorkspacePythonMinorVersion(cwd);
+      cachedPy312 =
+        ver !== null && (ver.major > 3 || (ver.major === 3 && ver.minor >= 12));
+    }
+    return cachedPy312;
+  };
 
   for (const [rel, meta] of ordered) {
     if (applicableProbed >= MAX_PROBE_FILES || performance.now() >= deadlineMs)
@@ -421,6 +552,13 @@ export function probeDeliverableInvariants(
         if (f) findings.push(f);
       } else if (CSV_EXT_RE.test(base)) {
         const f = probeCsvFromFd(file, meta.created);
+        if (f) findings.push(f);
+      } else if (PYTHON_EXT_RE.test(base)) {
+        const f = probePythonStdlibCompatFromFd(
+          file,
+          meta.created,
+          isPy312OrNewer(),
+        );
         if (f) findings.push(f);
       } else if (
         meta.created &&

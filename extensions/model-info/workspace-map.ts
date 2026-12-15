@@ -370,7 +370,402 @@ function isRunnableLocalBinary(targetPath: string): boolean {
   }
 }
 
-function buildCompactEnvLine(cwd: string): string | null {
+const CURATED_PY_PACKAGES: ReadonlyMap<string, string> = new Map([
+  ["numpy", "numpy"],
+  ["scipy", "scipy"],
+  ["pandas", "pandas"],
+  ["pulp", "pulp"],
+  ["ortools", "ortools"],
+  ["cvxpy", "cvxpy"],
+  ["z3_solver", "z3"],
+  ["sympy", "sympy"],
+  ["networkx", "networkx"],
+  ["rdflib", "rdflib"],
+  ["lxml", "lxml"],
+  ["beautifulsoup4", "bs4"],
+  ["playwright", "playwright"],
+  ["fastapi", "fastapi"],
+  ["flask", "flask"],
+  ["django", "django"],
+  ["sqlalchemy", "sqlalchemy"],
+  ["pytest", "pytest"],
+  ["cryptography", "cryptography"],
+  ["pycryptodome", "pycryptodome"],
+  ["torch", "torch"],
+  ["scikit_learn", "sklearn"],
+  ["pydantic", "pydantic"],
+  ["polars", "polars"],
+  ["duckdb", "duckdb"],
+  ["cython", "cython"],
+  ["numba", "numba"],
+]);
+
+const MAX_DIST_INFO_SCAN = 300;
+const MAX_LIB_SCAN_ENTRIES = 128;
+const PY_PROMPT_HINT_RE =
+  /\b(?:python3?|pytest|fastapi|rdflib|scipy|pulp|ortools|numpy|pandas|playwright|lxml|beautifulsoup)\b|\.py\b/iu;
+
+function isContainedNonSymlinkEnvDir(
+  rootReal: string,
+  candidate: string,
+): boolean {
+  try {
+    const lst = fs.lstatSync(candidate);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) return false;
+    const real = fs.realpathSync(candidate);
+    return real === rootReal || real.startsWith(`${rootReal}${path.sep}`);
+  } catch {
+    return false;
+  }
+}
+
+function parsePythonMinorFromName(raw: string): {
+  readonly major: number;
+  readonly minor: number;
+} | null {
+  const m = /python(3)\.(\d{1,2})\b/u.exec(raw);
+  if (!m) return null;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  if (!Number.isInteger(major) || !Number.isInteger(minor)) return null;
+  return { major, minor };
+}
+
+function resolveBinPythonVersion(
+  binPath: string,
+): { readonly major: number; readonly minor: number } | null {
+  try {
+    const st = fs.lstatSync(binPath);
+    if (st.isSymbolicLink()) {
+      const target = fs.readlinkSync(binPath);
+      const fromLink = parsePythonMinorFromName(path.basename(target));
+      if (fromLink) return fromLink;
+    }
+    const real = fs.realpathSync(binPath);
+    return parsePythonMinorFromName(path.basename(real));
+  } catch {
+    return null;
+  }
+}
+
+function scanPythonLibVersionDir(
+  libDir: string,
+  containedRootReal?: string,
+): {
+  readonly version: { readonly major: number; readonly minor: number };
+  readonly siteDir: string | null;
+} | null {
+  if (
+    containedRootReal !== undefined &&
+    !isContainedNonSymlinkEnvDir(containedRootReal, libDir)
+  ) {
+    return null;
+  }
+  let dir: fs.Dir | undefined;
+  let best: { major: number; minor: number; name: string } | null = null;
+  try {
+    dir = fs.opendirSync(libDir);
+    let scanned = 0;
+    let entry: fs.Dirent | null;
+    while ((entry = dir.readSync()) !== null) {
+      scanned += 1;
+      if (scanned > MAX_LIB_SCAN_ENTRIES) {
+        return null; // Fail closed on oversized directory.
+      }
+      if (containedRootReal !== undefined && entry.isSymbolicLink()) {
+        continue;
+      }
+      const parsed = parsePythonMinorFromName(entry.name);
+      if (!parsed) continue;
+      if (
+        !best ||
+        parsed.major > best.major ||
+        (parsed.major === best.major && parsed.minor > best.minor)
+      ) {
+        best = { ...parsed, name: entry.name };
+      }
+    }
+  } catch {
+    return null;
+  } finally {
+    try {
+      dir?.closeSync();
+    } catch {
+      // Ignore close errors.
+    }
+  }
+  if (!best) return null;
+  const verDir = path.join(libDir, best.name);
+  if (
+    containedRootReal !== undefined &&
+    !isContainedNonSymlinkEnvDir(containedRootReal, verDir)
+  ) {
+    return null;
+  }
+  for (const sub of ["site-packages", "dist-packages"]) {
+    const candidate = path.join(verDir, sub);
+    if (containedRootReal !== undefined) {
+      if (isContainedNonSymlinkEnvDir(containedRootReal, candidate)) {
+        return {
+          version: { major: best.major, minor: best.minor },
+          siteDir: candidate,
+        };
+      }
+    } else {
+      try {
+        if (fs.statSync(candidate).isDirectory()) {
+          return {
+            version: { major: best.major, minor: best.minor },
+            siteDir: candidate,
+          };
+        }
+      } catch {
+        // Check next candidate.
+      }
+    }
+  }
+  return {
+    version: { major: best.major, minor: best.minor },
+    siteDir: null,
+  };
+}
+
+function scanCuratedDistInfoPackages(
+  siteDirs: readonly string[],
+  containedRootReal?: string,
+): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  for (const siteDir of siteDirs) {
+    if (
+      containedRootReal !== undefined &&
+      !isContainedNonSymlinkEnvDir(containedRootReal, siteDir)
+    ) {
+      continue;
+    }
+    let dir: fs.Dir | undefined;
+    try {
+      dir = fs.opendirSync(siteDir);
+      let scanned = 0;
+      let entry: fs.Dirent | null;
+      while ((entry = dir.readSync()) !== null) {
+        scanned += 1;
+        if (scanned > MAX_DIST_INFO_SCAN) break;
+        const name = entry.name;
+        if (!name.endsWith(".dist-info") && !name.endsWith(".egg-info")) {
+          continue;
+        }
+        const rawPkg = name.split("-", 1)[0] ?? "";
+        const normPkg = rawPkg.toLowerCase().replace(/[-_.]+/gu, "_");
+        const label = CURATED_PY_PACKAGES.get(normPkg);
+        if (label && !seen.has(label)) {
+          seen.add(label);
+          found.push(label);
+          if (found.length >= 8) return found;
+        }
+      }
+    } catch {
+      // Ignore unreadable package dirs.
+    } finally {
+      try {
+        dir?.closeSync();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+  return found;
+}
+
+function detectContainedLocalVenvPython(cwd: string): {
+  readonly version: { readonly major: number; readonly minor: number };
+  readonly siteDir: string | null;
+  readonly realCwd: string;
+} | null {
+  let realCwd: string;
+  try {
+    realCwd = fs.realpathSync(cwd);
+  } catch {
+    return null;
+  }
+  for (const venvName of [".venv", "venv"] as const) {
+    const venvDir = path.join(realCwd, venvName);
+    if (!isContainedNonSymlinkEnvDir(realCwd, venvDir)) continue;
+    const libHit = scanPythonLibVersionDir(path.join(venvDir, "lib"), realCwd);
+    if (libHit) {
+      return {
+        version: libHit.version,
+        siteDir: libHit.siteDir,
+        realCwd,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Pure-filesystem, zero-subprocess system Python 3.x minor version probe.
+ * Inspects standard binary symlinks and library directories without spawning.
+ */
+export function detectSystemPythonMinorVersion(options?: {
+  readonly binCandidates?: readonly string[];
+}): { readonly major: number; readonly minor: number } | null {
+  const bins = options?.binCandidates ?? [
+    "/usr/local/bin/python3",
+    "/usr/bin/python3",
+  ];
+  for (const binPath of bins) {
+    const ver = resolveBinPythonVersion(binPath);
+    if (ver) return ver;
+  }
+  for (const libDir of ["/usr/local/lib", "/usr/lib"]) {
+    const found = scanPythonLibVersionDir(libDir);
+    if (found) return found.version;
+  }
+  return null;
+}
+
+/**
+ * Resolves the unambiguous Python 3.x minor version for a workspace.
+ * Prefers a contained local virtualenv; returns null if a local virtualenv
+ * exists alongside a different system version (ambiguous target interpreter).
+ */
+export function detectWorkspacePythonMinorVersion(
+  cwd: string,
+  options?: { readonly binCandidates?: readonly string[] },
+): { readonly major: number; readonly minor: number } | null {
+  const localVenv = detectContainedLocalVenvPython(cwd);
+  const sysVer = detectSystemPythonMinorVersion(options);
+  if (localVenv) {
+    if (
+      sysVer &&
+      (sysVer.major !== localVenv.version.major ||
+        sysVer.minor !== localVenv.version.minor)
+    ) {
+      // Two different interpreters exist; prefer the workspace's explicit venv version.
+      return localVenv.version;
+    }
+    return localVenv.version;
+  }
+  return sysVer;
+}
+
+function isWorkspacePythonRelevant(
+  cwd: string,
+  topEntries: readonly fs.Dirent[],
+  prompt?: string,
+): boolean {
+  if (prompt && PY_PROMPT_HINT_RE.test(prompt)) return true;
+  if (
+    fs.existsSync(path.join(cwd, ".venv")) ||
+    fs.existsSync(path.join(cwd, "venv"))
+  ) {
+    return true;
+  }
+  let hasNonPythonManifest = false;
+  for (const entry of topEntries) {
+    const n = entry.name;
+    if (
+      n === ".venv" ||
+      n === "venv" ||
+      n === "pyproject.toml" ||
+      n === "setup.py" ||
+      n === "Pipfile" ||
+      n === "poetry.lock" ||
+      /^requirements.*\.txt$/iu.test(n) ||
+      n.endsWith(".py")
+    ) {
+      return true;
+    }
+    if (n === "package.json" || n === "Cargo.toml" || n === "go.mod") {
+      hasNonPythonManifest = true;
+    }
+  }
+  // Greenfield / data-only workspaces without JS/Rust/Go manifests often use Python.
+  return !hasNonPythonManifest && fs.existsSync(cwd);
+}
+
+function buildPythonEnvParts(
+  cwd: string,
+  topEntries: readonly fs.Dirent[],
+  prompt?: string,
+  options?: {
+    readonly systemBinCandidates?: readonly string[];
+    readonly systemSiteDirs?: readonly string[];
+  },
+): string[] {
+  if (!isWorkspacePythonRelevant(cwd, topEntries, prompt)) return [];
+  const parts: string[] = [];
+
+  // 1. Check contained local virtualenv first (strict non-symlink descendant validation).
+  const localVenv = detectContainedLocalVenvPython(cwd);
+  const sysVersion = detectSystemPythonMinorVersion(
+    options?.systemBinCandidates
+      ? { binCandidates: options.systemBinCandidates }
+      : undefined,
+  );
+
+  if (localVenv && sysVersion) {
+    const vStr = `${localVenv.version.major}.${localVenv.version.minor}`;
+    const sStr = `${sysVersion.major}.${sysVersion.minor}`;
+    parts.push(vStr === sStr ? `py=${vStr}` : `py=venv:${vStr},sys:${sStr}`);
+  } else if (localVenv) {
+    parts.push(`py=${localVenv.version.major}.${localVenv.version.minor}`);
+  } else if (sysVersion) {
+    parts.push(`py=${sysVersion.major}.${sysVersion.minor}`);
+  }
+
+  // Keep virtualenv and system package inventories strictly separate so isolated
+  // virtualenvs never falsely advertise system-only packages as importable together.
+  if (localVenv) {
+    if (localVenv.siteDir) {
+      const venvPkgs = scanCuratedDistInfoPackages(
+        [localVenv.siteDir],
+        localVenv.realCwd,
+      );
+      if (venvPkgs.length > 0) {
+        parts.push(`venv_pkgs=${venvPkgs.join(",")}`);
+      }
+    }
+    return parts;
+  }
+
+  const sysSiteDirs: string[] = [];
+  if (options?.systemSiteDirs) {
+    sysSiteDirs.push(...options.systemSiteDirs);
+  } else if (sysVersion) {
+    const vTag = `python${sysVersion.major}.${sysVersion.minor}`;
+    for (const candidate of [
+      `/usr/local/lib/${vTag}/site-packages`,
+      `/usr/lib/${vTag}/dist-packages`,
+      "/usr/lib/python3/dist-packages",
+      `/usr/lib/${vTag}/site-packages`,
+    ]) {
+      try {
+        if (fs.statSync(candidate).isDirectory()) sysSiteDirs.push(candidate);
+      } catch {
+        // Not present.
+      }
+    }
+  }
+  if (sysSiteDirs.length > 0) {
+    const pkgs = scanCuratedDistInfoPackages(sysSiteDirs);
+    if (pkgs.length > 0) {
+      parts.push(`py_pkgs=${pkgs.join(",")}`);
+    }
+  }
+  return parts;
+}
+
+function buildCompactEnvLine(
+  cwd: string,
+  topEntries: readonly fs.Dirent[],
+  prompt?: string,
+  envProbeOptions?: {
+    readonly systemBinCandidates?: readonly string[];
+    readonly systemSiteDirs?: readonly string[];
+  },
+): string | null {
   const parts: string[] = [];
   if (hasGitRepositoryMarker(cwd)) {
     parts.push("vcs=git");
@@ -430,9 +825,11 @@ function buildCompactEnvLine(cwd: string): string | null {
     }
   }
 
+  parts.push(...buildPythonEnvParts(cwd, topEntries, prompt, envProbeOptions));
+
   if (parts.length === 0) return null;
   const line = `# Env: ${parts.join(" · ")}`;
-  return line.length <= 160 ? line : `${line.slice(0, 159)}…`;
+  return line.length <= 220 ? line : `${line.slice(0, 219)}…`;
 }
 
 export function buildWorkspaceMap(
@@ -441,6 +838,8 @@ export function buildWorkspaceMap(
     readonly maxChars?: number;
     readonly includeEnvSummary?: boolean;
     readonly prompt?: string;
+    readonly systemBinCandidates?: readonly string[];
+    readonly systemSiteDirs?: readonly string[];
   },
 ): string | null {
   if (!cwd) return null;
@@ -820,7 +1219,14 @@ export function buildWorkspaceMap(
 
   const envLine =
     options?.includeEnvSummary !== false && maxChars >= 240
-      ? buildCompactEnvLine(cwd)
+      ? buildCompactEnvLine(cwd, visible, options?.prompt, {
+          ...(options?.systemBinCandidates
+            ? { systemBinCandidates: options.systemBinCandidates }
+            : {}),
+          ...(options?.systemSiteDirs
+            ? { systemSiteDirs: options.systemSiteDirs }
+            : {}),
+        })
       : null;
   if (envLine && joinedWithEnvFits(lines, envLine, maxChars)) {
     lines.push(envLine);
