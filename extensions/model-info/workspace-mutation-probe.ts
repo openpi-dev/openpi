@@ -60,7 +60,6 @@ const READ_ONLY_SINGLE_VERBS = new Set([
   "grep",
   "egrep",
   "fgrep",
-  "uniq",
   "cut",
   "tr",
   "diff",
@@ -97,6 +96,7 @@ const MUTATING_SHELL_SYNTAX_RE = /(?:>>?|\$\(|`|\btee\b)/u;
 const MUTATING_FIND_FLAGS_RE =
   /-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)\b/u;
 const GIT_OUTPUT_FLAG_RE = /(?:^|\s)(?:--output(?:=|\s|$)|-o(?:\s|$))/u;
+const RG_EXEC_FLAG_RE = /(?:^|\s)--pre(?:=|\s|$)/u;
 const ENV_PREFIX_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/u;
 
 /** Split a single-line POSIX shell command on `&&`, `||`, `;`, `|` outside quotes. Returns `null` on unclosed quotes or background `&`. */
@@ -152,6 +152,7 @@ function isReadOnlySegment(rawSeg: string): boolean {
   const tokens = seg.split(/\s+/u);
   const verb = tokens[0]!;
   if (verb === "cd") return true;
+  if (verb === "rg" && RG_EXEC_FLAG_RE.test(seg)) return false;
   if (READ_ONLY_SINGLE_VERBS.has(verb)) return true;
   if (verb === "git") {
     if (GIT_OUTPUT_FLAG_RE.test(seg)) return false;
@@ -221,18 +222,22 @@ export function isCompoundShellCommand(command: string | undefined): boolean {
 }
 
 /**
- * Returns true iff the command's final sequential clause ends with a recognized
- * verification command (and no potentially mutating segment runs after it),
- * preventing `pytest && python generate.py` from certifying post-test mutations.
+ * Extracts the contiguous trailing verification clauses that run AFTER the
+ * final potentially mutating clause (and before any trailing strictly
+ * read-only clauses). Returns `[]` if any potentially mutating clause runs
+ * after the last verification clause.
+ *
+ * Example: `pytest && python generate.py && tsc --noEmit` returns
+ * `["tsc --noEmit"]`, ensuring `pytest` is NOT promoted across `generate.py`.
  */
-export function isVerificationAtTailOfCompound(
+export function extractTailVerificationSegments(
   command: string | undefined,
   isVerificationSegment: (segment: string) => boolean,
   toolName: "bash" | "powershell" = "bash",
-): boolean {
-  if (toolName !== "bash" || typeof command !== "string") return false;
+): string[] {
+  if (toolName !== "bash" || typeof command !== "string") return [];
   const trimmed = command.trim();
-  if (!trimmed) return false;
+  if (!trimmed) return [];
   // Split sequentially on unquoted newlines, `;`, and `&&` (preserving order).
   const clauses: string[] = [];
   let cur = "";
@@ -266,23 +271,43 @@ export function isVerificationAtTailOfCompound(
     }
     cur += ch;
   }
-  if (quote !== null) return false;
+  if (quote !== null) return [];
   if (cur.trim()) clauses.push(cur.trim());
-  if (clauses.length === 0) return false;
+  if (clauses.length === 0) return [];
 
-  let lastVerifIdx = -1;
-  for (let i = 0; i < clauses.length; i++) {
-    if (isVerificationSegment(clauses[i]!)) {
-      lastVerifIdx = i;
-    }
+  // Walk backwards: skip trailing strictly read-only clauses, then collect
+  // contiguous verification clauses until the first non-verification clause.
+  let idx = clauses.length - 1;
+  while (
+    idx >= 0 &&
+    !isVerificationSegment(clauses[idx]!) &&
+    !shellCommandMayMutate(clauses[idx]!, toolName)
+  ) {
+    idx -= 1;
   }
-  if (lastVerifIdx < 0) return false;
-  for (let i = lastVerifIdx + 1; i < clauses.length; i++) {
-    if (shellCommandMayMutate(clauses[i]!, toolName)) {
-      return false;
-    }
+  const tailVerifications: string[] = [];
+  while (idx >= 0 && isVerificationSegment(clauses[idx]!)) {
+    tailVerifications.push(clauses[idx]!);
+    idx -= 1;
   }
-  return true;
+  tailVerifications.reverse();
+  return tailVerifications;
+}
+
+/**
+ * Returns true iff the command's final sequential clause ends with a recognized
+ * verification command (and no potentially mutating segment runs after it),
+ * preventing `pytest && python generate.py` from certifying post-test mutations.
+ */
+export function isVerificationAtTailOfCompound(
+  command: string | undefined,
+  isVerificationSegment: (segment: string) => boolean,
+  toolName: "bash" | "powershell" = "bash",
+): boolean {
+  return (
+    extractTailVerificationSegments(command, isVerificationSegment, toolName)
+      .length > 0
+  );
 }
 
 interface FileMeta {
@@ -418,6 +443,7 @@ function scanWorkspaceManifest(
         });
       } catch {
         skippedSubtrees = true;
+        dirEntriesComplete = false;
       }
     }
 

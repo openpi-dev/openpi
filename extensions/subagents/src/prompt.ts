@@ -406,7 +406,7 @@ export function buildRoleDirectory(options: {
 
 /** Adds background subagent delegation to the parent model's available-tools prompt. */
 export const SUBAGENT_SPAWN_PROMPT_SNIPPET =
-  "Delegate independent parallel or blind-review work";
+  "Delegate independent parallel or isolated work";
 
 /** Guides the parent model to delegate standalone tasks and avoid unnecessary blocking waits. */
 export const SUBAGENT_SPAWN_PROMPT_GUIDELINES = [

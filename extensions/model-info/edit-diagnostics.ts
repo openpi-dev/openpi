@@ -725,7 +725,112 @@ export function classifySourceSyntax(
     }
   }
 
+  if (lower.endsWith(".py")) {
+    return checkPythonSyntax(text, base || "file.py");
+  }
+
+  if (lower.endsWith(".sh") || lower.endsWith(".bash")) {
+    return checkPosixShellSyntax(text);
+  }
+
   return { kind: "unsupported" };
+}
+
+let python3Available: boolean | undefined;
+let shAvailable: boolean | undefined;
+
+function checkPythonSyntax(text: string, filename: string): SyntaxCheckResult {
+  if (python3Available === false) return { kind: "unsupported" };
+  try {
+    execFileSync(
+      "python3",
+      [
+        "-I",
+        "-c",
+        "import ast,sys\ntry:\n ast.parse(sys.stdin.read(), filename=sys.argv[1])\nexcept SyntaxError as e:\n sys.stderr.write(f'{e.lineno or 0}:{e.offset or 0}:{e.msg}')\n sys.exit(2)",
+        filename,
+      ],
+      {
+        input: text,
+        encoding: "utf8",
+        timeout: 120,
+        stdio: ["pipe", "ignore", "pipe"],
+      },
+    );
+    python3Available = true;
+    return { kind: "valid" };
+  } catch (err) {
+    const execErr = err as {
+      code?: string;
+      status?: number | null;
+      stderr?: string | Buffer;
+    };
+    if (execErr.code === "ENOENT") {
+      python3Available = false;
+      return { kind: "unsupported" };
+    }
+    if (execErr.status === 2) {
+      python3Available = true;
+      const stderr = String(execErr.stderr ?? "").trim();
+      const m = /^(\d+):(\d+):(.*)$/su.exec(stderr);
+      if (m) {
+        const line = Number(m[1]);
+        const col = Number(m[2]);
+        const msg = m[3]!.trim();
+        return {
+          kind: "syntax_error",
+          ...(line > 0 ? { line } : {}),
+          ...(col > 0 ? { column: col } : {}),
+          message: (msg || "Invalid Python syntax").slice(0, 140),
+        };
+      }
+      return {
+        kind: "syntax_error",
+        message: (stderr || "Invalid Python syntax").slice(0, 140),
+      };
+    }
+    return { kind: "unsupported" };
+  }
+}
+
+function checkPosixShellSyntax(text: string): SyntaxCheckResult {
+  if (shAvailable === false || process.platform === "win32") {
+    return { kind: "unsupported" };
+  }
+  try {
+    execFileSync("sh", ["-n"], {
+      input: text,
+      encoding: "utf8",
+      timeout: 80,
+      stdio: ["pipe", "ignore", "pipe"],
+    });
+    shAvailable = true;
+    return { kind: "valid" };
+  } catch (err) {
+    const execErr = err as {
+      code?: string;
+      status?: number | null;
+      stderr?: string | Buffer;
+    };
+    if (execErr.code === "ENOENT") {
+      shAvailable = false;
+      return { kind: "unsupported" };
+    }
+    if (typeof execErr.status === "number" && execErr.status > 0) {
+      shAvailable = true;
+      const stderr = String(execErr.stderr ?? "")
+        .trim()
+        .split("\n")[0];
+      const lineMatch = /\bline\s+(\d+)\b|:(\d+):/iu.exec(stderr ?? "");
+      const line = lineMatch ? Number(lineMatch[1] ?? lineMatch[2]) : undefined;
+      return {
+        kind: "syntax_error",
+        ...(line && line > 0 ? { line } : {}),
+        message: (stderr || "Invalid shell syntax").slice(0, 140),
+      };
+    }
+    return { kind: "unsupported" };
+  }
 }
 
 const UNIFIED_HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gmu;
@@ -1651,22 +1756,102 @@ function diagnoseModuleContractBreakage(
 const GIT_IGNORE_CACHE_MAX = 256;
 const gitIgnoreCache = new Map<string, boolean>();
 
-function isGitIgnoredTarget(absPath: string, cwd: string): boolean {
-  let rel: string;
+function putGitIgnoreCache(cacheKey: string, ignored: boolean) {
+  if (gitIgnoreCache.size >= GIT_IGNORE_CACHE_MAX) {
+    const oldest = gitIgnoreCache.keys().next().value;
+    if (oldest !== undefined) gitIgnoreCache.delete(oldest);
+  }
+  gitIgnoreCache.set(cacheKey, ignored);
+}
+
+function resolveWorkspaceRelPath(
+  absPath: string,
+  realCwd: string,
+): string | null {
   try {
-    const realCwd = fs.realpathSync.native(cwd);
     const realTarget = fs.realpathSync.native(absPath);
     if (
       realTarget === realCwd ||
       !realTarget.startsWith(`${realCwd}${path.sep}`)
     ) {
-      return false;
+      return null;
     }
-    rel = path.relative(realCwd, realTarget).split(path.sep).join("/");
+    const rel = path.relative(realCwd, realTarget).split(path.sep).join("/");
+    if (!rel || rel.startsWith(".git/")) return null;
+    return rel;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Batch-preloads `.gitignore` membership for multiple modified workspace paths
+ * in a single `git check-ignore --stdin -z` subprocess (N -> 1).
+ */
+export function preloadGitIgnoredTargets(
+  absPaths: readonly string[],
+  cwd: string,
+): void {
+  if (absPaths.length <= 1) return;
+  let realCwd: string;
+  try {
+    realCwd = fs.realpathSync.native(cwd);
+  } catch {
+    return;
+  }
+  let gitIgnoreMtime = 0;
+  try {
+    gitIgnoreMtime = fs.statSync(path.join(cwd, ".gitignore")).mtimeMs;
+  } catch {
+    gitIgnoreMtime = 0;
+  }
+  const uncached: Array<{ readonly rel: string; readonly cacheKey: string }> =
+    [];
+  const seenRel = new Set<string>();
+  for (const absPath of absPaths) {
+    const rel = resolveWorkspaceRelPath(absPath, realCwd);
+    if (!rel || seenRel.has(rel)) continue;
+    seenRel.add(rel);
+    const cacheKey = `${cwd}\0${gitIgnoreMtime}\0${rel}`;
+    if (gitIgnoreCache.has(cacheKey)) continue;
+    uncached.push({ rel, cacheKey });
+  }
+  if (uncached.length === 0) return;
+
+  const ignoredRels = new Set<string>();
+  try {
+    const stdout = execFileSync("git", ["check-ignore", "--stdin", "-z"], {
+      cwd,
+      input: `${uncached.map((u) => u.rel).join("\0")}\0`,
+      encoding: "utf8",
+      timeout: 150,
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    for (const entry of stdout.split("\0")) {
+      if (entry) ignoredRels.add(entry);
+    }
+  } catch (err) {
+    const execErr = err as { status?: number | null };
+    // Exit 1 means none of the paths are ignored (valid result -> cache false).
+    // Exit 128 (not a git repo) or timeout -> do not fabricate ignored, cache false only on 1 or 128.
+    if (execErr.status !== 1 && execErr.status !== 128) {
+      return;
+    }
+  }
+  for (const item of uncached) {
+    putGitIgnoreCache(item.cacheKey, ignoredRels.has(item.rel));
+  }
+}
+
+function isGitIgnoredTarget(absPath: string, cwd: string): boolean {
+  let rel: string | null;
+  try {
+    const realCwd = fs.realpathSync.native(cwd);
+    rel = resolveWorkspaceRelPath(absPath, realCwd);
   } catch {
     return false;
   }
-  if (!rel || rel.startsWith(".git/")) return false;
+  if (!rel) return false;
   let gitIgnoreMtime = 0;
   try {
     gitIgnoreMtime = fs.statSync(path.join(cwd, ".gitignore")).mtimeMs;
@@ -1689,10 +1874,6 @@ function isGitIgnoredTarget(absPath: string, cwd: string): boolean {
     // Exit 1 = not ignored; exit 128 = not a git repo; timeout = fail open.
     ignored = false;
   }
-  if (gitIgnoreCache.size >= GIT_IGNORE_CACHE_MAX) {
-    const oldest = gitIgnoreCache.keys().next().value;
-    if (oldest !== undefined) gitIgnoreCache.delete(oldest);
-  }
-  gitIgnoreCache.set(cacheKey, ignored);
+  putGitIgnoreCache(cacheKey, ignored);
   return ignored;
 }

@@ -401,7 +401,8 @@ export function createStaleVerificationTracker() {
   let workspaceMutationCount = 0;
   let sawScratchActivity = false;
   let lastCallVerification: {
-    readonly passed: boolean;
+    readonly toolCallId: string;
+    readonly mutationSeqAtStart: number;
     readonly scopeKinds: ReadonlySet<ScopeKind>;
     readonly wildcard: boolean;
   } | null = null;
@@ -650,7 +651,8 @@ export function createStaleVerificationTracker() {
         verifiedUpToMutationSeq = Math.max(verifiedUpToMutationSeq, coveredSeq);
         const scopeInfo = scopeKindsOf(command);
         lastCallVerification = {
-          passed: true,
+          toolCallId: event.toolCallId,
+          mutationSeqAtStart: coveredSeq,
           scopeKinds: scopeInfo.kinds,
           wildcard: scopeInfo.wildcard,
         };
@@ -664,52 +666,86 @@ export function createStaleVerificationTracker() {
 
   /**
    * Record workspace files created, modified, or deleted by shell execution
-   * (observed by `WorkspaceMutationProbe`). Promotes verification freshness
-   * only when `withinPassingVerification` is confirmed for THIS exact shell
-   * call (e.g., `cat > src/a.cc && make test`).
+   * (observed by `WorkspaceMutationProbe`). Pure data/binary artifacts count
+   * toward `workspaceMutationCount` without invalidating code verification.
+   * Promotes verification freshness ONLY when `withinPassingVerification` is
+   * confirmed for THIS exact shell call, no concurrent mutation interleaved,
+   * and ONLY for the tail verification scopes that actually ran after the edit.
    */
   const observeShellWorkspaceMutations = (
     changedPaths: readonly string[],
     options?: {
       readonly deletedPaths?: readonly string[];
       readonly withinPassingVerification?: boolean;
+      readonly toolCallId?: string;
+      readonly tailVerificationSegments?: readonly string[];
     },
   ) => {
-    const deliverables: string[] = [];
+    const codeDeliverables: string[] = [];
+    let totalWorkspaceChanges = 0;
     for (const raw of changedPaths) {
       const trimmed = raw.trim();
       if (!trimmed) continue;
       if (SCRATCH_REPRO_PATH_RE.test(trimmed)) continue;
+      totalWorkspaceChanges += 1;
       if (DOC_ONLY_PATH_RE.test(trimmed)) continue;
-      deliverables.push(trimmed);
+      if (DATA_ONLY_EXT_RE.test(trimmed)) continue;
+      codeDeliverables.push(trimmed);
     }
     for (const raw of options?.deletedPaths ?? []) {
       const trimmed = raw.trim();
       if (!trimmed) continue;
       if (SCRATCH_REPRO_PATH_RE.test(trimmed)) continue;
+      totalWorkspaceChanges += 1;
       if (DOC_ONLY_PATH_RE.test(trimmed)) continue;
-      deliverables.push(trimmed);
+      if (DATA_ONLY_EXT_RE.test(trimmed)) continue;
+      codeDeliverables.push(trimmed);
     }
-    if (deliverables.length === 0) return;
-    workspaceMutationCount += deliverables.length;
+    if (totalWorkspaceChanges > 0) {
+      workspaceMutationCount += totalWorkspaceChanges;
+    }
+    if (codeDeliverables.length === 0) return;
+    const seqBeforeShell = mutationSeq;
     mutationSeq += 1;
-    for (const rel of deliverables) {
+    for (const rel of codeDeliverables) {
       mutatedPaths.set(rel, mutationSeq);
       pathSeqHistory.set(rel, mutationSeq);
       if (isL1ExecutableCodeOrConfigPath(rel)) {
         latestExecutableMutationSeq = mutationSeq;
       }
     }
-    if (options?.withinPassingVerification && lastCallVerification?.passed) {
+    if (
+      options?.withinPassingVerification &&
+      lastCallVerification !== null &&
+      (options.toolCallId === undefined ||
+        lastCallVerification.toolCallId === options.toolCallId) &&
+      lastCallVerification.mutationSeqAtStart === seqBeforeShell
+    ) {
+      let promotedKinds = lastCallVerification.scopeKinds;
+      let promotedWildcard = lastCallVerification.wildcard;
+      if (
+        options.tailVerificationSegments &&
+        options.tailVerificationSegments.length > 0
+      ) {
+        const tailKinds = new Set<ScopeKind>();
+        let tailWildcard = false;
+        for (const seg of options.tailVerificationSegments) {
+          const info = scopeKindsOf(seg);
+          if (info.wildcard) tailWildcard = true;
+          for (const k of info.kinds) tailKinds.add(k);
+        }
+        promotedKinds = tailKinds;
+        promotedWildcard = tailWildcard;
+      }
       attemptedUpToMutationSeq = Math.max(
         attemptedUpToMutationSeq,
         mutationSeq,
       );
       verifiedUpToMutationSeq = Math.max(verifiedUpToMutationSeq, mutationSeq);
-      if (lastCallVerification.wildcard) {
+      if (promotedWildcard) {
         wildcardAttemptedSeq = Math.max(wildcardAttemptedSeq, mutationSeq);
       }
-      for (const kind of lastCallVerification.scopeKinds) {
+      for (const kind of promotedKinds) {
         const scope = scopes.get(kind);
         if (scope && scope.lastOutcome === "passed") {
           scope.attemptedSeq = Math.max(scope.attemptedSeq, mutationSeq);

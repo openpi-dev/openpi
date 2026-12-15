@@ -281,6 +281,12 @@ export function createResourceMeterTracker() {
     recentTurnDurationsMs = [];
   };
 
+  /** Reset context occupancy thresholds after compaction while preserving prompt pacing and deadline tiers. */
+  const resetContextThresholds = () => {
+    crossedPercent = new Set();
+    crossedTokens = new Set();
+  };
+
   const resetDeadline = () => {
     crossedDeadlineTiers = new Set();
   };
@@ -405,6 +411,7 @@ export function createResourceMeterTracker() {
   return {
     observe,
     reset,
+    resetContextThresholds,
     resetDeadline,
     resetPromptPacing,
     getPacingSnapshot,

@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
+import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -895,6 +896,7 @@ export default function modelInfo(pi: ExtensionAPI) {
             const abs = path.resolve(baseDir, tp);
             fileDriftByAbsPath.delete(abs);
             sessionMutatedAbsPaths.add(abs);
+            workspaceMutationProbe?.syncKnownPath(ctx.cwd, abs);
           }
         }
       }
@@ -945,6 +947,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         >
       | undefined;
     let passedPureVerification = false;
+    let tailVerificationSegments: string[] = [];
     let verificationCoversCompound = false;
     if (
       workspaceMutationProbe &&
@@ -961,13 +964,14 @@ export default function modelInfo(pi: ExtensionAPI) {
         passedPureVerification =
           verificationEvidence?.outcome === "passed" &&
           !probeMod.isCompoundShellCommand(shellCmd);
-        verificationCoversCompound =
-          verificationEvidence?.outcome === "passed" &&
-          probeMod.isVerificationAtTailOfCompound(
+        if (verificationEvidence?.outcome === "passed") {
+          tailVerificationSegments = probeMod.extractTailVerificationSegments(
             shellCmd,
             (seg) => classifyVerificationCommand(seg).isVerification,
             event.toolName,
           );
+          verificationCoversCompound = tailVerificationSegments.length > 0;
+        }
       }
     }
     const allShellMutatedPaths =
@@ -992,6 +996,8 @@ export default function modelInfo(pi: ExtensionAPI) {
         {
           deletedPaths: shellDiff!.deletedPaths,
           withinPassingVerification: verificationCoversCompound,
+          toolCallId: event.toolCallId,
+          tailVerificationSegments,
         },
       );
     } else {
@@ -1006,7 +1012,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     ) {
       const exitCode = extractShellExitCode(event);
       let rescuedHeadBlock: string | undefined;
-      const fullOutputPath = (
+      let fullOutputPath = (
         event.details as { fullOutputPath?: string } | undefined
       )?.fullOutputPath;
       if (event.parentToolCallId === undefined) {
@@ -1026,6 +1032,25 @@ export default function modelInfo(pi: ExtensionAPI) {
         const structured = event.structuredContent as
           | { output?: unknown; truncated?: unknown }
           | undefined;
+        if (!fullOutputPath && event.isError && event.toolName === "bash") {
+          const rawErr = extractToolOutputText(event);
+          const m = rawErr ? /\bFull output:\s+(\S+)/u.exec(rawErr) : null;
+          const candidate = m?.[1];
+          if (candidate) {
+            try {
+              const tmpReal = fs.realpathSync.native(os.tmpdir());
+              const candReal = fs.realpathSync.native(candidate);
+              if (
+                candReal.startsWith(`${tmpReal}${path.sep}`) &&
+                path.basename(candReal).startsWith("pi-bash-")
+              ) {
+                fullOutputPath = candReal;
+              }
+            } catch {
+              // Ignore missing or unreadable candidate paths.
+            }
+          }
+        }
         if (
           trunc?.truncated === true &&
           typeof structured?.output === "string" &&
@@ -1041,6 +1066,40 @@ export default function modelInfo(pi: ExtensionAPI) {
               isError: Boolean(event.isError),
               fullOutputPath,
             }) ?? undefined;
+        } else if (
+          fullOutputPath &&
+          (trunc?.truncated === true || Boolean(event.isError))
+        ) {
+          // Rescue head 64 KiB from Pi's offloaded `/tmp/pi-bash-*.txt` or codemode
+          // truncation file when structured output wasn't returned (e.g. bash timeout).
+          try {
+            const st = fs.lstatSync(fullOutputPath);
+            if (st.isFile() && !st.isSymbolicLink() && st.size > 0) {
+              const fd = fs.openSync(fullOutputPath, "r");
+              try {
+                const maxRead = Math.min(st.size, 65_536);
+                const buf = Buffer.allocUnsafe(maxRead);
+                const bytesRead = fs.readSync(fd, buf, 0, maxRead, 0);
+                if (bytesRead > 0) {
+                  const headText = buf.subarray(0, bytesRead).toString("utf8");
+                  rescuedHeadBlock =
+                    getOutputProjection().rescueTruncatedShellHead({
+                      fullOutput: headText,
+                      fullTruncated: st.size > bytesRead,
+                      totalLines: trunc?.totalLines,
+                      outputLines: trunc?.outputLines,
+                      lastLinePartial: trunc?.lastLinePartial,
+                      isError: Boolean(event.isError),
+                      fullOutputPath,
+                    }) ?? undefined;
+                }
+              } finally {
+                fs.closeSync(fd);
+              }
+            }
+          } catch {
+            // Best-effort read of temporary offloaded output.
+          }
         }
         let shellFailureNotice: string | undefined;
         if (
@@ -1361,6 +1420,21 @@ export default function modelInfo(pi: ExtensionAPI) {
         }
         return b;
       };
+      if (
+        ctx.cwd &&
+        canReadWorkspaceFiles &&
+        turn0LatestMutationByPath.size > 1
+      ) {
+        const batchPaths: string[] = [];
+        for (const obs of turn0LatestMutationByPath.values()) {
+          if (!emittedGitIgnoredPaths.has(obs.absPath)) {
+            batchPaths.push(obs.absPath);
+          }
+        }
+        if (batchPaths.length > 1) {
+          getEditDiagnostics().preloadGitIgnoredTargets(batchPaths, ctx.cwd);
+        }
+      }
       for (const obs of turn0LatestMutationByPath.values()) {
         if (!obs.fromNested) {
           turn0PostEditMutations.set(obs.toolCallId, obs);
@@ -1451,6 +1525,7 @@ export default function modelInfo(pi: ExtensionAPI) {
               ...(cacheReadCostRatio !== undefined
                 ? { cacheReadCostRatio }
                 : {}),
+              ...(ctx.model?.api ? { providerApi: ctx.model.api } : {}),
             })
           : {
               edits: [],
@@ -1545,7 +1620,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   // assistant reply, which is the honest state to show.
   pi.on("session_compact", (event, ctx) => {
     cacheDiagnostics.mark("compaction");
-    resourceMeter.reset();
+    resourceMeter.resetContextThresholds();
     cachedLedger = undefined;
     try {
       const compactionId = event?.compactionEntry?.id;

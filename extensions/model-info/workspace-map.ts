@@ -62,6 +62,102 @@ function describeFile(fullPath: string, name: string): string {
   }
 }
 
+function countVisibleEntries(dirPath: string): number | null {
+  try {
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    let count = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      if (!IGNORED_NAMES.has(entry.name) && !entry.isSymbolicLink()) {
+        count += 1;
+      }
+    }
+    return count;
+  } catch {
+    return null;
+  }
+}
+
+const CORE_SOURCE_DIRS = new Set([
+  "src",
+  "app",
+  "lib",
+  "pkg",
+  "cmd",
+  "internal",
+  "packages",
+  "extensions",
+  "core",
+  "server",
+  "client",
+  "web",
+  "api",
+  "backend",
+  "frontend",
+]);
+const TEST_DIRS = new Set(["tests", "test", "spec", "specs", "__tests__"]);
+const WORKFLOW_DATA_DIRS = new Set([
+  "scripts",
+  "bin",
+  "config",
+  "data",
+  "sql",
+  "migrations",
+  "schemas",
+  "skills",
+  "prompts",
+]);
+const LOW_PRIORITY_DIRS = new Set([
+  "docs",
+  "doc",
+  "assets",
+  "images",
+  "media",
+  "benchmarks",
+  "examples",
+  "fixtures",
+]);
+const ROOT_MANIFEST_NAMES = new Set([
+  "package.json",
+  "pyproject.toml",
+  "cargo.toml",
+  "go.mod",
+  "makefile",
+  "cmakelists.txt",
+  "dockerfile",
+  "docker-compose.yml",
+  "docker-compose.yaml",
+  "requirements.txt",
+  "setup.py",
+  "setup.cfg",
+  "tsconfig.json",
+  "biome.json",
+  "justfile",
+  "readme.md",
+  "agents.md",
+  "claude.md",
+]);
+const ROOT_CODE_EXT_RE =
+  /\.(?:py|ts|tsx|js|jsx|mjs|cjs|go|rs|c|cc|cpp|cxx|h|hpp|sh|sql|rb|java|kt)$/iu;
+
+function dirExpandPriority(name: string): number {
+  if (name.startsWith(".")) return 5;
+  const lower = name.toLowerCase();
+  if (CORE_SOURCE_DIRS.has(lower)) return 0;
+  if (TEST_DIRS.has(lower)) return 1;
+  if (WORKFLOW_DATA_DIRS.has(lower)) return 2;
+  if (LOW_PRIORITY_DIRS.has(lower)) return 4;
+  return 3;
+}
+
+function rootFilePriority(name: string): number {
+  const lower = name.toLowerCase();
+  if (ROOT_MANIFEST_NAMES.has(lower)) return 0;
+  if (ROOT_CODE_EXT_RE.test(lower)) return 1;
+  if (name.startsWith(".")) return 3;
+  return 2;
+}
+
 function listVisibleEntries(dirPath: string): fs.Dirent[] | null {
   try {
     return fs
@@ -84,11 +180,9 @@ function describeChildEntry(parentDir: string, child: fs.Dirent): string {
   const fullPath = path.join(parentDir, child.name);
   if (child.isDirectory()) {
     const safeName = sanitizeDisplayName(child.name);
-    const grandChildren = listVisibleEntries(fullPath);
-    if (grandChildren === null) return `${safeName}/ (unreadable)`;
-    return grandChildren.length === 0
-      ? `${safeName}/ (0)`
-      : `${safeName}/ (${grandChildren.length} entries)`;
+    const count = countVisibleEntries(fullPath);
+    if (count === null) return `${safeName}/ (unreadable)`;
+    return count === 0 ? `${safeName}/ (0)` : `${safeName}/ (${count} entries)`;
   }
   return describeFile(fullPath, child.name);
 }
@@ -180,71 +274,214 @@ export function buildWorkspaceMap(
     lines.push(HEADER_LINE);
     charBudget = HEADER_LINE.length;
   }
-  let expandedDirs = 0;
-  let shownTop = 0;
 
-  for (const entry of visible) {
-    if (!smallWorkspace && shownTop >= MAX_TOP_ENTRIES) break;
-    const fullPath = path.join(cwd, entry.name);
-    const safeDirName = sanitizeDisplayName(entry.name);
-    const footerReserve = 38;
-    const firstContentLine =
-      lines.length === 0 || (lines.length === 1 && lines[0] === HEADER_LINE);
-    const availableForLine = Math.max(
-      1,
-      maxChars -
-        charBudget -
-        (lines.length > 0 ? 1 : 0) -
-        (firstContentLine ? 0 : footerReserve),
-    );
-    let line: string;
+  if (smallWorkspace) {
+    let expandedDirs = 0;
+    let shownTop = 0;
 
-    if (entry.isDirectory()) {
-      const children = dirChildren.has(entry.name)
-        ? (dirChildren.get(entry.name) ?? null)
-        : listVisibleEntries(fullPath);
-      if (children === null) {
-        line = `${safeDirName}/ (unreadable)`;
-      } else if (children.length === 0) {
-        line = `${safeDirName}/ (0)`;
-      } else if (expandedDirs < dirExpandCap) {
-        expandedDirs += 1;
-        const maxLine = firstContentLine
-          ? Math.max(1, maxChars - charBudget - (lines.length > 0 ? 1 : 0))
-          : undefined;
-        line = formatExpandedDirLine(
-          safeDirName,
-          fullPath,
-          children,
-          subCap,
-          maxLine,
-        );
+    for (const entry of visible) {
+      const fullPath = path.join(cwd, entry.name);
+      const safeDirName = sanitizeDisplayName(entry.name);
+      const footerReserve = 38;
+      const firstContentLine =
+        lines.length === 0 || (lines.length === 1 && lines[0] === HEADER_LINE);
+      const availableForLine = Math.max(
+        1,
+        maxChars -
+          charBudget -
+          (lines.length > 0 ? 1 : 0) -
+          (firstContentLine ? 0 : footerReserve),
+      );
+      let line: string;
+
+      if (entry.isDirectory()) {
+        const children = dirChildren.has(entry.name)
+          ? (dirChildren.get(entry.name) ?? null)
+          : listVisibleEntries(fullPath);
+        if (children === null) {
+          line = `${safeDirName}/ (unreadable)`;
+        } else if (children.length === 0) {
+          line = `${safeDirName}/ (0)`;
+        } else if (expandedDirs < dirExpandCap) {
+          expandedDirs += 1;
+          const maxLine = firstContentLine
+            ? Math.max(1, maxChars - charBudget - (lines.length > 0 ? 1 : 0))
+            : undefined;
+          line = formatExpandedDirLine(
+            safeDirName,
+            fullPath,
+            children,
+            subCap,
+            maxLine,
+          );
+        } else {
+          line = `${safeDirName}/ (${children.length} entries)`;
+        }
       } else {
-        line = `${safeDirName}/ (${children.length} entries)`;
+        line = describeFile(fullPath, entry.name);
       }
-    } else {
-      line = describeFile(fullPath, entry.name);
+
+      if (firstContentLine && line.length > availableForLine) {
+        line =
+          availableForLine <= 1
+            ? line.slice(0, availableForLine)
+            : `${line.slice(0, availableForLine - 1)}…`;
+      }
+      const nextCost = charBudget + line.length + (lines.length > 0 ? 1 : 0);
+      if (nextCost > maxChars - footerReserve && !firstContentLine) {
+        break;
+      }
+      lines.push(line);
+      charBudget = nextCost;
+      shownTop += 1;
     }
 
-    if (firstContentLine && line.length > availableForLine) {
-      line =
-        availableForLine <= 1
-          ? line.slice(0, availableForLine)
-          : `${line.slice(0, availableForLine - 1)}…`;
+    if (shownTop < visible.length) {
+      const footer = `... (+${visible.length - shownTop} more top-level entries)`;
+      if (charBudget + 1 + footer.length <= maxChars) {
+        lines.push(footer);
+      }
     }
-    const nextCost = charBudget + line.length + (lines.length > 0 ? 1 : 0);
-    if (nextCost > maxChars - footerReserve && !firstContentLine) {
-      break;
-    }
-    lines.push(line);
-    charBudget = nextCost;
-    shownTop += 1;
-  }
+  } else {
+    // Two-pass priority layout for mid/large workspaces:
+    // Pass 1 guarantees high-signal root manifests/files + ALL top-level dir names/counts.
+    // Pass 2 expands high-priority code/test/script dirs depth-2 with remaining budget so
+    // dot-dirs (.agents, .github) and media dirs (assets) never starve src/tests/manifests.
+    const topDirs = visible
+      .filter((e) => e.isDirectory())
+      .sort((a, b) => {
+        const pa = dirExpandPriority(a.name);
+        const pb = dirExpandPriority(b.name);
+        if (pa !== pb) return pa - pb;
+        return a.name.localeCompare(b.name);
+      });
+    const topFiles = visible
+      .filter((e) => !e.isDirectory())
+      .sort((a, b) => {
+        const pa = rootFilePriority(a.name);
+        const pb = rootFilePriority(b.name);
+        if (pa !== pb) return pa - pb;
+        return a.name.localeCompare(b.name);
+      });
 
-  if (shownTop < visible.length) {
-    const footer = `... (+${visible.length - shownTop} more top-level entries)`;
-    if (charBudget + 1 + footer.length <= maxChars) {
-      lines.push(footer);
+    const appendLine = (line: string, reserve = 0): boolean => {
+      const nextCost = charBudget + line.length + (lines.length > 0 ? 1 : 0);
+      if (nextCost > maxChars - reserve) return false;
+      lines.push(line);
+      charBudget = nextCost;
+      return true;
+    };
+
+    // Pass 1a: compact root manifests & entrypoints line (capped at ~320 chars).
+    if (topFiles.length > 0) {
+      const maxRootLine = Math.min(
+        320,
+        Math.max(40, maxChars - charBudget - 120),
+      );
+      const prefix = "Root files: ";
+      const kept: string[] = [];
+      for (let i = 0; i < Math.min(topFiles.length, 16); i++) {
+        const desc = describeFile(
+          path.join(cwd, topFiles[i]!.name),
+          topFiles[i]!.name,
+        );
+        const rem = topFiles.length - (kept.length + 1);
+        const suffix = rem > 0 ? `, +${rem} more` : "";
+        const cand = `${prefix}${[...kept, desc].join(", ")}${suffix}`;
+        if (cand.length > maxRootLine && kept.length > 0) break;
+        kept.push(desc);
+      }
+      if (kept.length > 0) {
+        const rem = topFiles.length - kept.length;
+        const rootLine = `${prefix}${kept.join(", ")}${rem > 0 ? `, +${rem} more` : ""}`;
+        appendLine(rootLine, 0);
+      }
+    }
+
+    // Pass 2: expand highest-priority directories depth-2, reserving space for collapsed dirs summary.
+    const collapsedDirTokens: string[] = [];
+    const summaryReserve = topDirs.length > 0 ? 150 : 0;
+    let expandedDirs = 0;
+    let shownDirs = 0;
+
+    for (const dirEntry of topDirs) {
+      if (shownDirs >= MAX_TOP_ENTRIES) {
+        collapsedDirTokens.push(`+${topDirs.length - shownDirs} more dirs`);
+        break;
+      }
+      const fullPath = path.join(cwd, dirEntry.name);
+      const safeDirName = sanitizeDisplayName(dirEntry.name);
+      const priority = dirExpandPriority(dirEntry.name);
+      const shouldTryExpand = expandedDirs < dirExpandCap && priority <= 3;
+
+      if (shouldTryExpand) {
+        const children = dirChildren.has(dirEntry.name)
+          ? (dirChildren.get(dirEntry.name) ?? null)
+          : listVisibleEntries(fullPath);
+        if (children === null) {
+          collapsedDirTokens.push(`${safeDirName}/ (unreadable)`);
+          shownDirs += 1;
+          continue;
+        }
+        if (children.length === 0) {
+          collapsedDirTokens.push(`${safeDirName}/ (0)`);
+          shownDirs += 1;
+          continue;
+        }
+        const avail = Math.max(
+          0,
+          maxChars - charBudget - (lines.length > 0 ? 1 : 0) - summaryReserve,
+        );
+        if (avail >= 48) {
+          const line = formatExpandedDirLine(
+            safeDirName,
+            fullPath,
+            children,
+            subCap,
+            Math.min(avail, 180),
+          );
+          if (appendLine(line, summaryReserve)) {
+            expandedDirs += 1;
+            shownDirs += 1;
+            continue;
+          }
+        }
+        collapsedDirTokens.push(`${safeDirName}/ (${children.length})`);
+        shownDirs += 1;
+      } else {
+        const count = dirChildren.has(dirEntry.name)
+          ? (dirChildren.get(dirEntry.name)?.length ?? null)
+          : countVisibleEntries(fullPath);
+        collapsedDirTokens.push(
+          count === null
+            ? `${safeDirName}/ (unreadable)`
+            : `${safeDirName}/ (${count})`,
+        );
+        shownDirs += 1;
+      }
+    }
+
+    if (collapsedDirTokens.length > 0) {
+      const prefix = "Other dirs: ";
+      const kept: string[] = [];
+      const avail = Math.max(
+        0,
+        maxChars - charBudget - (lines.length > 0 ? 1 : 0),
+      );
+      for (let i = 0; i < collapsedDirTokens.length; i++) {
+        const tok = collapsedDirTokens[i]!;
+        const rem = collapsedDirTokens.length - (kept.length + 1);
+        const suffix = rem > 0 ? `, +${rem} more` : "";
+        const cand = `${prefix}${[...kept, tok].join(", ")}${suffix}`;
+        if (cand.length > avail) break;
+        kept.push(tok);
+      }
+      if (kept.length > 0) {
+        const rem = collapsedDirTokens.length - kept.length;
+        appendLine(
+          `${prefix}${kept.join(", ")}${rem > 0 ? `, +${rem} more` : ""}`,
+        );
+      }
     }
   }
 

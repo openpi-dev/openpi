@@ -55,6 +55,8 @@ export function createThrashSensorTracker() {
   let lastFailureWasUnchanged = false;
   let madeProgressOnLatestFail = false;
   let mutatedSinceLastFailedVerification = false;
+  let sawMutationSincePass = false;
+  let baselinePreEditFailure = false;
   const mutationsSincePassByPath = new Map<string, number>();
   const failedEditsByPath = new Map<string, number>();
   const failedEditCountedForRootPath = new Set<string>();
@@ -72,6 +74,8 @@ export function createThrashSensorTracker() {
     lastFailureWasUnchanged = false;
     madeProgressOnLatestFail = false;
     mutatedSinceLastFailedVerification = false;
+    sawMutationSincePass = false;
+    baselinePreEditFailure = false;
     mutationsSincePassByPath.clear();
     failedEditsByPath.clear();
     failedEditCountedForRootPath.clear();
@@ -144,6 +148,11 @@ export function createThrashSensorTracker() {
         failedEditsByPath.set(target, (failedEditsByPath.get(target) ?? 0) + 1);
       } else if (!event.isError) {
         failedEditsByPath.delete(target);
+        if (baselinePreEditFailure) {
+          consecutiveFailedVerifications = 0;
+          baselinePreEditFailure = false;
+        }
+        sawMutationSincePass = true;
         mutatedSinceLastFailedVerification = true;
         mutationsSincePassByPath.set(
           target,
@@ -184,12 +193,19 @@ export function createThrashSensorTracker() {
           lastFailedCount = undefined;
           lastFailureFingerprint = undefined;
           madeProgressOnLatestFail = false;
+          sawMutationSincePass = false;
+          baselinePreEditFailure = false;
           mutationsSincePassByPath.clear();
           return;
         }
         for (const p of touched) {
           const clean = p.trim();
           if (!clean) continue;
+          if (baselinePreEditFailure) {
+            consecutiveFailedVerifications = 0;
+            baselinePreEditFailure = false;
+          }
+          sawMutationSincePass = true;
           mutatedSinceLastFailedVerification = true;
           mutationsSincePassByPath.set(
             clean,
@@ -224,6 +240,8 @@ export function createThrashSensorTracker() {
         lastFailureWasUnchanged = false;
         madeProgressOnLatestFail = false;
         mutatedSinceLastFailedVerification = false;
+        sawMutationSincePass = false;
+        baselinePreEditFailure = false;
         mutationsSincePassByPath.clear();
       } else if (evidence.outcome === "failed") {
         // Count at most one identical failed verification per (parentToolCallId, scopeKey, fingerprint)
@@ -269,6 +287,9 @@ export function createThrashSensorTracker() {
             mutatedSinceLastFailedVerification ||
             sameUnchangedFailure)
         ) {
+          if (consecutiveFailedVerifications === 0 && !sawMutationSincePass) {
+            baselinePreEditFailure = true;
+          }
           consecutiveFailedVerifications += 1;
         }
         mutatedSinceLastFailedVerification = false;
@@ -372,6 +393,11 @@ export function createThrashSensorTracker() {
     for (const raw of changedPaths) {
       const clean = raw.trim();
       if (!clean || !isCodeOrConfigPath(clean)) continue;
+      if (baselinePreEditFailure) {
+        consecutiveFailedVerifications = 0;
+        baselinePreEditFailure = false;
+      }
+      sawMutationSincePass = true;
       mutatedSinceLastFailedVerification = true;
       mutationsSincePassByPath.set(
         clean,

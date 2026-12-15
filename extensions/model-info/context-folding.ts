@@ -745,6 +745,7 @@ export function planTurnEndContextFolding(options: {
   readonly reserveTokens?: number;
   readonly compactionEnabled?: boolean;
   readonly cacheReadCostRatio?: number;
+  readonly providerApi?: string;
 }): ContextFoldingPlan {
   const {
     contextEntries,
@@ -770,9 +771,17 @@ export function planTurnEndContextFolding(options: {
     };
   }
 
-  // Provably guaranteed historical freeze when occupancy is already <50% before
-  // Turn-0 savings (since positive Turn-0 savings can only reduce occupancy further)
-  // or when contextWindow is present with unknown live contextTokens.
+  // Provably guaranteed historical freeze when occupancy is already below the
+  // historical fold threshold before Turn-0 savings (since positive Turn-0
+  // savings can only reduce occupancy further) or when contextWindow is present
+  // with unknown live contextTokens. For stateful WebSocket delta APIs
+  // (`openai-codex-responses` / `openai-responses`), preserve `previous_response_id`
+  // incremental continuations all the way up to pre-compaction pressure (0.80).
+  const effectiveMinHistoricalFoldOccupancy =
+    options.providerApi === "openai-codex-responses" ||
+    options.providerApi === "openai-responses"
+      ? PRE_COMPACTION_TRIGGER_RATIO
+      : MIN_HISTORICAL_FOLD_OCCUPANCY;
   const preReserveTokens =
     options.reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
   const preCompactionCeiling = (options.contextWindow ?? 0) - preReserveTokens;
@@ -781,7 +790,7 @@ export function planTurnEndContextFolding(options: {
     (options.contextTokens != null &&
       preCompactionCeiling > 4_096 &&
       options.contextTokens / preCompactionCeiling <
-        MIN_HISTORICAL_FOLD_OCCUPANCY);
+        effectiveMinHistoricalFoldOccupancy);
 
   // 1. Bind toolResult entries to their originating assistant turn in transcript order
   // (never overwriting earlier signatures when a later turn reuses a toolCallId), and measure tokens via Pi.
@@ -965,7 +974,10 @@ export function planTurnEndContextFolding(options: {
         (!original.isError &&
           (original.toolName === "edit" || original.toolName === "write")) ||
         (original.toolName === "codemode" &&
-          hasNestedMutation(original.details)))
+          hasNestedMutation(
+            (original as { nestedCalls?: unknown }).nestedCalls ??
+              original.details,
+          )))
     ) {
       visibleIntactByHash.clear();
       visibleHistoricalIntactByKeyAndHash.clear();
@@ -1481,7 +1493,7 @@ export function planTurnEndContextFolding(options: {
           visibleIntactReadsByNormPath.set(normReadPath, pendingAnchor);
       }
     }
-    if (current) continue;
+    if (current || guaranteedHistoricalFreeze) continue;
 
     // Never historically fold an already Turn-0 projected output in Stage 4a/4b (preserves its rescued anomaly lines!).
     if (rawText.includes(PROJECTED_OUTPUT_MARKER)) {
@@ -1622,11 +1634,12 @@ export function planTurnEndContextFolding(options: {
       ? postTurn0Tokens / compactionCeiling
       : null;
 
-  // Freeze already-sent historical entries below 50% context occupancy — and also when live
-  // runtime provides a contextWindow but current token occupancy is temporarily unknown —
+  // Freeze already-sent historical entries below the historical fold threshold — and also
+  // when live runtime provides a contextWindow but current token occupancy is temporarily unknown —
   // so warm KV-cache prefixes and WebSocket `previous_response_id` delta continuations remain intact.
   const freezeHistoricalPrefix =
-    (liveOccupancy !== null && liveOccupancy < MIN_HISTORICAL_FOLD_OCCUPANCY) ||
+    (liveOccupancy !== null &&
+      liveOccupancy < effectiveMinHistoricalFoldOccupancy) ||
     (options.contextWindow != null && liveOccupancy === null);
 
   const eligibleHistoricalCandidates = freezeHistoricalPrefix
@@ -1635,20 +1648,28 @@ export function planTurnEndContextFolding(options: {
 
   // O(1) prefix sums for cached suffix tokens after `earliestIdx` excluding folded candidate
   // indices and current-turn uncached results (avoids O(N^2) suffix rescans in long sessions).
-  const prefixNonCurrentTokens = new Array<number>(
-    contextEntries.length + 1,
-  ).fill(0);
-  for (let i = 0; i < contextEntries.length; i++) {
-    const add = currentTurnToolResultIds.has(contextEntries[i]!.sourceEntry.id)
-      ? 0
-      : entryTokens[i]!;
-    prefixNonCurrentTokens[i + 1] = prefixNonCurrentTokens[i]! + add;
+  // Skip entirely when no historical candidates are eligible (guaranteed/frozen fast-path).
+  let prefixNonCurrentTokens: number[] | null = null;
+  let totalNonCurrentTokens = 0;
+  if (eligibleHistoricalCandidates.length > 0) {
+    prefixNonCurrentTokens = new Array<number>(contextEntries.length + 1).fill(
+      0,
+    );
+    for (let i = 0; i < contextEntries.length; i++) {
+      const add = currentTurnToolResultIds.has(
+        contextEntries[i]!.sourceEntry.id,
+      )
+        ? 0
+        : entryTokens[i]!;
+      prefixNonCurrentTokens[i + 1] = prefixNonCurrentTokens[i]! + add;
+    }
+    totalNonCurrentTokens = prefixNonCurrentTokens[contextEntries.length]!;
   }
-  const totalNonCurrentTokens = prefixNonCurrentTokens[contextEntries.length]!;
   const cachedSuffixTokensFrom = (
     earliestIdx: number,
     selectedIndices: ReadonlySet<number>,
   ) => {
+    if (!prefixNonCurrentTokens) return 0;
     let suffixTokens =
       totalNonCurrentTokens - prefixNonCurrentTokens[earliestIdx + 1]!;
     for (const idx of selectedIndices) {
