@@ -44,7 +44,6 @@ import {
   truncateHead,
 } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text } from "@earendil-works/pi-tui";
-import { findScientificMetric } from "../model-info/output-projection.ts";
 import type { VerificationOutcome } from "../model-info/verification-evidence.ts";
 import { extractToolOutputText } from "../model-info/verification-guard.ts";
 import { restorePlanModeState } from "../plan-mode/persisted-state.ts";
@@ -204,7 +203,6 @@ import {
   type SubagentRuntime,
   SubagentToolInterruptedError,
 } from "./src/runtime.ts";
-import { openSubagentPicker, openSubagentTakeover } from "./src/ui/takeover.ts";
 import {
   renderWaitResult,
   renderWaitResultPreview,
@@ -971,6 +969,7 @@ export default function (
         !manager.view.childExecutionAdmission?.()?.enabled
       )
         return;
+      const { openSubagentPicker } = await import("./src/ui/takeover.ts");
       await openSubagentPicker(ctx, manager.view, initialId);
       settledAcknowledgedAt = Date.now();
     } finally {
@@ -2052,6 +2051,9 @@ export default function (
           };
         };
 
+        const { findScientificMetric } = await import(
+          "../model-info/output-projection.ts"
+        );
         const projectTrialOutput = (cmdOutputText: string) => {
           const trimmedOut = cmdOutputText.trim();
           let projectedTrialOut = trimmedOut;
@@ -2957,6 +2959,7 @@ export default function (
       );
       return;
     }
+    const { openSubagentTakeover } = await import("./src/ui/takeover.ts");
     await openSubagentTakeover(ctx, manager.view, snap.id, {
       badge: "by the way",
     });
