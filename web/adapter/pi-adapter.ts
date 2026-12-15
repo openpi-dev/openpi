@@ -2000,16 +2000,45 @@ export class PiWebAdapter {
       history: { leafEntryId: manager.getLeafId(), beforeEntryId: projected.truncation.entriesOmitted > 0 ? projected.entries[0]?.id ?? null : null, anchorEntryId, anchorOnBranch: true },
     };
     // The complete response, not only the entry array, shares the transcript budget.
-    while (session.entries.length > 0 && jsonByteLength({ session }) > WEB_MAX_SELECTED_TRANSCRIPT_BYTES) {
-      const removed = session.entries.shift();
-      session.truncation = {
-        ...session.truncation,
-        truncated: true,
-        entriesOmitted: session.truncation.entriesOmitted + 1,
-        messagesTruncated: session.truncation.messagesTruncated - (removed?.message?.truncation ? 1 : 0),
-        messagePartsOmitted: session.truncation.messagePartsOmitted - (removed?.message?.truncation?.partsOmitted ?? 0),
-      };
-      session.history!.beforeEntryId = session.entries[0]?.id ?? null;
+    // Compute exact per-entry byte sizes once (O(N)) instead of repeated shift() + full JSON.stringify (O(N^2)).
+    let totalBytes = jsonByteLength({ session });
+    if (totalBytes > WEB_MAX_SELECTED_TRANSCRIPT_BYTES && session.entries.length > 0) {
+      const entrySizes = session.entries.map((entry) => jsonByteLength(entry));
+      let excess = totalBytes - WEB_MAX_SELECTED_TRANSCRIPT_BYTES;
+      let dropCount = 0;
+      let droppedTruncatedMessages = 0;
+      let droppedPartsOmitted = 0;
+      while (dropCount < session.entries.length && excess > 0) {
+        const entry = session.entries[dropCount]!;
+        const removedBytes = entrySizes[dropCount]! + (dropCount + 1 < session.entries.length ? 1 : 0);
+        excess -= removedBytes;
+        droppedTruncatedMessages += entry.message?.truncation ? 1 : 0;
+        droppedPartsOmitted += entry.message?.truncation?.partsOmitted ?? 0;
+        dropCount += 1;
+      }
+      if (dropCount > 0) {
+        session.entries = session.entries.slice(dropCount);
+        session.truncation = {
+          ...session.truncation,
+          truncated: true,
+          entriesOmitted: session.truncation.entriesOmitted + dropCount,
+          messagesTruncated: session.truncation.messagesTruncated - droppedTruncatedMessages,
+          messagePartsOmitted: session.truncation.messagePartsOmitted - droppedPartsOmitted,
+        };
+        session.history!.beforeEntryId = session.entries[0]?.id ?? null;
+      }
+      // Safety tail check if metadata digit width shifted by a few bytes.
+      while (session.entries.length > 0 && jsonByteLength({ session }) > WEB_MAX_SELECTED_TRANSCRIPT_BYTES) {
+        const removed = session.entries.shift();
+        session.truncation = {
+          ...session.truncation,
+          truncated: true,
+          entriesOmitted: session.truncation.entriesOmitted + 1,
+          messagesTruncated: session.truncation.messagesTruncated - (removed?.message?.truncation ? 1 : 0),
+          messagePartsOmitted: session.truncation.messagePartsOmitted - (removed?.message?.truncation?.partsOmitted ?? 0),
+        };
+        session.history!.beforeEntryId = session.entries[0]?.id ?? null;
+      }
     }
     alignHistoryPage(session, prefix.length);
     session.bytes = jsonByteLength(session.entries);

@@ -458,11 +458,12 @@ export class WebHost {
     ServerResponse,
     ReturnType<typeof setInterval>
   >();
-  private readonly events: {
+  private events: {
     event: WebEvent;
     record: string;
     recordBytes: number;
   }[] = [];
+  private eventsHead = 0;
   private cachedIndexHtml?: { etag: string; body: Buffer };
   private sequence = 0;
   private liveTools: LiveToolEvidence[] = [];
@@ -800,9 +801,42 @@ export class WebHost {
       timestamp: new Date().toISOString(),
       ...(detail ? { detail } : {}),
     };
+    const message = detail?.message;
+    // Fast pre-check for oversized streaming live messages: avoid triple full JSON.stringify
+    // when the message's raw text/thinking/parts already exceed the event byte budget.
+    if (
+      LIVE_MESSAGE_EVENTS.has(type) &&
+      message &&
+      typeof message === "object"
+    ) {
+      const liveMsg = message as WebLiveMessage;
+      let lowerBoundChars = 0;
+      if (Array.isArray(liveMsg.parts)) {
+        for (const p of liveMsg.parts) {
+          if ("text" in p && typeof p.text === "string") {
+            lowerBoundChars += p.text.length;
+          }
+        }
+      }
+      if (lowerBoundChars > WEB_MAX_EVENT_BYTES - 512) {
+        const envelopeOnlyBytes = jsonByteLength({
+          ...event,
+          detail: { ...detail, message: null },
+        });
+        event = {
+          ...event,
+          detail: {
+            ...detail,
+            message: fitLiveMessage(
+              liveMsg,
+              Math.max(1024, WEB_MAX_EVENT_BYTES - envelopeOnlyBytes),
+            ),
+          },
+        };
+      }
+    }
     let serialized = JSON.stringify(event);
     let bytes = Buffer.byteLength(serialized);
-    const message = detail?.message;
     if (
       bytes > WEB_MAX_EVENT_BYTES &&
       LIVE_MESSAGE_EVENTS.has(type) &&
@@ -812,13 +846,14 @@ export class WebHost {
       // Each live update repeats the whole message. Trim its reply text to
       // what this exact envelope leaves room for, rather than invalidating
       // every update of a long reply; the persisted entry keeps the full text.
-      const envelopeBytes = bytes - jsonByteLength(message);
+      const currentMessage = (event.detail?.message ?? message) as WebLiveMessage;
+      const envelopeBytes = bytes - jsonByteLength(currentMessage);
       event = {
         ...event,
         detail: {
           ...detail,
           message: fitLiveMessage(
-            message as WebLiveMessage,
+            currentMessage,
             WEB_MAX_EVENT_BYTES - envelopeBytes,
           ),
         },
@@ -839,7 +874,13 @@ export class WebHost {
     const record = `id: ${event.sequence}\ndata: ${serialized}\n\n`;
     const recordBytes = Buffer.byteLength(record);
     this.events.push({ event, record, recordBytes });
-    if (this.events.length > WEB_MAX_EVENTS) this.events.shift();
+    if (this.events.length - this.eventsHead > WEB_MAX_EVENTS) {
+      this.eventsHead += 1;
+      if (this.eventsHead >= 64 && this.eventsHead * 2 >= this.events.length) {
+        this.events = this.events.slice(this.eventsHead);
+        this.eventsHead = 0;
+      }
+    }
     for (const client of this.clients) {
       this.writeSseRecord(client, record, recordBytes);
     }
@@ -3621,8 +3662,9 @@ export class WebHost {
       });
     }
     const cursor = queryCursor.value ?? headerCursor.value;
-    const oldestCursor = this.events[0]?.event.sequence
-      ? this.events[0].event.sequence - 1
+    const oldestEvent = this.events[this.eventsHead];
+    const oldestCursor = oldestEvent?.event.sequence
+      ? oldestEvent.event.sequence - 1
       : this.sequence;
     if (
       cursor === undefined ||
@@ -3644,7 +3686,7 @@ export class WebHost {
     }
     const replay: string[] = [];
     let replayBytes = CONNECTED_RECORD_BYTES;
-    for (let index = 0; index < this.events.length; index++) {
+    for (let index = this.eventsHead; index < this.events.length; index++) {
       const entry = this.events[index]!;
       if (entry.event.sequence <= cursor) continue;
       replay.push(entry.record);

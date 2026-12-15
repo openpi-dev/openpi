@@ -392,7 +392,8 @@ export interface Turn0SuccessfulMutationObservation {
   readonly toolName: "edit" | "write";
   readonly rawPath: string;
   readonly absPath: string;
-  readonly preSyntax: SyntaxCheckResult["kind"];
+  readonly preSyntax?: SyntaxCheckResult["kind"];
+  readonly preRawContent?: string;
   readonly isNewFile?: boolean;
   readonly preLineCount: number | null;
   readonly preExports?: ReadonlySet<string>;
@@ -917,30 +918,34 @@ export function diagnoseTurnEndPostEdit(
   const postSyntax = classifySourceSyntax(relDisplay, rawText);
 
   // Priority 1: Syntax regression (`valid` -> `syntax_error`, or newly created file with syntax error).
-  if (
-    (obs.preSyntax === "valid" || obs.isNewFile === true) &&
-    postSyntax.kind === "syntax_error"
-  ) {
-    const locLabel = postSyntax.line
-      ? ` at L${postSyntax.line}${postSyntax.column ? `:${postSyntax.column}` : ""}`
-      : "";
-    if (
-      postSyntax.line &&
-      postSyntax.line >= 1 &&
-      postSyntax.line <= postLines.length
-    ) {
-      const snippet = formatLineBlock(
-        postLines,
-        postSyntax.line - 3,
-        postSyntax.line + 1,
-        320,
-      );
-      return `${POST_EDIT_SYNTAX_MARKER} in ${relDisplay}${locLabel} — ${postSyntax.message}]\n${snippet}`;
+  // Lazily evaluate pre-edit syntax ONLY when post-edit actually has a syntax error (skips 98%+ pre-edit subprocesses!).
+  if (postSyntax.kind === "syntax_error") {
+    const preSyntaxKind =
+      obs.preSyntax ??
+      (obs.preRawContent !== undefined
+        ? classifySourceSyntax(relDisplay, obs.preRawContent).kind
+        : "unsupported");
+    if (preSyntaxKind === "valid" || obs.isNewFile === true) {
+      const locLabel = postSyntax.line
+        ? ` at L${postSyntax.line}${postSyntax.column ? `:${postSyntax.column}` : ""}`
+        : "";
+      if (
+        postSyntax.line &&
+        postSyntax.line >= 1 &&
+        postSyntax.line <= postLines.length
+      ) {
+        const snippet = formatLineBlock(
+          postLines,
+          postSyntax.line - 3,
+          postSyntax.line + 1,
+          320,
+        );
+        return `${POST_EDIT_SYNTAX_MARKER} in ${relDisplay}${locLabel} — ${postSyntax.message}]\n${snippet}`;
+      }
+      return `${POST_EDIT_SYNTAX_MARKER} in ${relDisplay}${locLabel} — ${postSyntax.message}]`;
     }
-    return `${POST_EDIT_SYNTAX_MARKER} in ${relDisplay}${locLabel} — ${postSyntax.message}]`;
+    return null;
   }
-
-  if (postSyntax.kind === "syntax_error") return null;
 
   // Priority 1.5: Git-ignored target provenance fact (neutral across git-diff and system-state tasks).
   // Emitted at most once per session per path when a dedup set is provided.
@@ -1590,6 +1595,24 @@ export function samplePreEditModuleContract(
   };
 }
 
+const MODULE_BOUNDARY_LINE_RE = /\b(?:import|export|from)\b/u;
+
+function extractModuleBoundarySignature(src: string): string {
+  const out: string[] = [];
+  let start = 0;
+  while (start <= src.length) {
+    let end = src.indexOf("\n", start);
+    if (end === -1) end = src.length;
+    const line = src.slice(start, end);
+    if (MODULE_BOUNDARY_LINE_RE.test(line)) {
+      out.push(line.trim());
+    }
+    if (end === src.length) break;
+    start = end + 1;
+  }
+  return out.join("\n");
+}
+
 function diagnoseModuleContractBreakage(
   obs: Turn0SuccessfulMutationObservation,
   relDisplay: string,
@@ -1597,11 +1620,30 @@ function diagnoseModuleContractBreakage(
   cwd: string,
 ): string | null {
   if (!isStaticJsTsModulePath(relDisplay)) return null;
+  let effectiveObs = obs;
+  if (obs.preExports === undefined && obs.preRawContent !== undefined) {
+    // Fast-path: if no line mentioning import/export/from changed, skip AST blanking and workspace consumer scan completely.
+    if (
+      extractModuleBoundarySignature(obs.preRawContent) ===
+      extractModuleBoundarySignature(rawText)
+    ) {
+      return null;
+    }
+    effectiveObs = {
+      ...obs,
+      ...samplePreEditModuleContract(
+        relDisplay,
+        obs.absPath,
+        obs.preRawContent,
+        cwd,
+      ),
+    };
+  }
   let realCwd: string;
   let realTarget: string;
   try {
     realCwd = fs.realpathSync.native(cwd);
-    realTarget = fs.realpathSync.native(obs.absPath);
+    realTarget = fs.realpathSync.native(effectiveObs.absPath);
   } catch {
     return null;
   }
@@ -1616,7 +1658,7 @@ function diagnoseModuleContractBreakage(
       realCwd,
     );
     if (!resolved) {
-      if (!obs.preUnresolvedSpecifiers?.has(imp.specifier)) {
+      if (!effectiveObs.preUnresolvedSpecifiers?.has(imp.specifier)) {
         return `${POST_EDIT_CONTRACT_MARKER} in ${relDisplay} at L${imp.line} — relative import "${imp.specifier}" does not resolve on disk]`;
       }
       continue;
@@ -1628,7 +1670,7 @@ function diagnoseModuleContractBreakage(
           const key = `${imp.specifier}::${sym}`;
           if (
             !targetExports.exports.has(sym) &&
-            !obs.preMissingImportedSymbols?.has(key)
+            !effectiveObs.preMissingImportedSymbols?.has(key)
           ) {
             const avail = [...targetExports.exports].sort().slice(0, 8);
             const availNote =
@@ -1643,6 +1685,7 @@ function diagnoseModuleContractBreakage(
   }
 
   // Check B: Removed direct exports still imported by another workspace file at turn end.
+  obs = effectiveObs;
   if (
     !obs.preExports ||
     !obs.preCompleteStaticExports ||

@@ -517,6 +517,56 @@ function estimateMessageTokens(message: unknown): number {
   return Math.ceil(chars / 4);
 }
 
+const assistantTurnCallsCache = new WeakMap<
+  readonly unknown[],
+  Map<string, ToolCallSignature | null>
+>();
+
+function getCachedAssistantTurnCalls(
+  content: readonly unknown[],
+): Map<string, ToolCallSignature | null> {
+  const cached = assistantTurnCallsCache.get(content);
+  if (cached) return cached;
+  const parsed = extractAssistantTurnCalls(content);
+  assistantTurnCallsCache.set(content, parsed);
+  return parsed;
+}
+
+function isToolResultWorkspaceMutating(
+  original:
+    | {
+        readonly role?: unknown;
+        readonly toolName?: unknown;
+        readonly isError?: unknown;
+        readonly details?: unknown;
+      }
+    | undefined,
+  sig: ToolCallSignature | null,
+): boolean {
+  if (original?.role !== "toolResult") return false;
+  if (sig?.mayMutate) return true;
+  if (original.toolName === "agent" && isParentApply(original.details)) {
+    return true;
+  }
+  if (
+    !original.isError &&
+    (original.toolName === "edit" || original.toolName === "write")
+  ) {
+    return true;
+  }
+  if (original.toolName === "codemode") {
+    const nested = (original as { nestedCalls?: unknown }).nestedCalls;
+    const payload =
+      nested &&
+      typeof nested === "object" &&
+      ("calls" in nested || "complete" in nested)
+        ? nested
+        : original.details;
+    return hasNestedMutation(payload);
+  }
+  return false;
+}
+
 export function estimateProjectedEntryTokens(
   messages: ProjectedSessionEntry["messages"],
 ) {
@@ -810,10 +860,19 @@ export function planTurnEndContextFolding(options: {
   );
   const provenanceByTarget = new Map<string, Set<string>>();
   const entryTokens = new Array<number>(contextEntries.length).fill(0);
+  const entryMutates = new Uint8Array(contextEntries.length);
+  let firstCurrentTurnIndex = contextEntries.length;
+  let lastMutationBeforeCurrent = -1;
 
   for (let i = 0; i < contextEntries.length; i++) {
     const projected = contextEntries[i]!;
     const source = projected.sourceEntry;
+    if (
+      firstCurrentTurnIndex === contextEntries.length &&
+      currentTurnToolResultIds.has(source.id)
+    ) {
+      firstCurrentTurnIndex = i;
+    }
     if (
       source.type === "custom" &&
       source.customType === OPENPI_FOLD_PROVENANCE_ENTRY_TYPE
@@ -836,14 +895,20 @@ export function planTurnEndContextFolding(options: {
       if (msg.role === "assistant") {
         totalAssistantTurns += 1;
         activeTurnCalls = Array.isArray(msg.content)
-          ? extractAssistantTurnCalls(msg.content)
+          ? getCachedAssistantTurnCalls(msg.content)
           : new Map();
       }
     }
     // An omitted result can still have changed the workspace.
     if (source.type === "message" && source.message.role === "toolResult") {
-      entryCallSignatures[i] =
-        activeTurnCalls.get(source.message.toolCallId) ?? null;
+      const sig = activeTurnCalls.get(source.message.toolCallId) ?? null;
+      entryCallSignatures[i] = sig;
+      if (isToolResultWorkspaceMutating(source.message, sig)) {
+        entryMutates[i] = 1;
+        if (i < firstCurrentTurnIndex) {
+          lastMutationBeforeCurrent = i;
+        }
+      }
     }
     entryAssistantTurnIndex[i] = totalAssistantTurns;
   }
@@ -968,33 +1033,19 @@ export function planTurnEndContextFolding(options: {
   const visibleIntactReadsByNormPath = new Map<string, Anchor>();
   const turn0Candidates: Candidate[] = [];
   const candidates: Candidate[] = [];
-  for (let i = 0; i < contextEntries.length; i++) {
+  // When historical folding is guaranteed frozen, all historical anchors before the
+  // last mutation prior to the current turn are unconditionally cleared anyway, so
+  // Pass 2 can jump straight past them (O(tail) instead of O(full transcript)!).
+  const pass2Start =
+    guaranteedHistoricalFreeze && lastMutationBeforeCurrent >= 0
+      ? lastMutationBeforeCurrent + 1
+      : 0;
+  for (let i = pass2Start; i < contextEntries.length; i++) {
     const projected = contextEntries[i]!;
     const entryId = projected.sourceEntry.id;
     const source = projected.sourceEntry;
     const original = source.type === "message" ? source.message : undefined;
-    if (
-      original?.role === "toolResult" &&
-      (entryCallSignatures[i]?.mayMutate ||
-        (original.toolName === "agent" && isParentApply(original.details)) ||
-        (!original.isError &&
-          (original.toolName === "edit" || original.toolName === "write")) ||
-        (original.toolName === "codemode" &&
-          hasNestedMutation(
-            (() => {
-              const nested = (original as { nestedCalls?: unknown })
-                .nestedCalls;
-              if (
-                nested &&
-                typeof nested === "object" &&
-                ("calls" in nested || "complete" in nested)
-              ) {
-                return nested;
-              }
-              return original.details;
-            })(),
-          )))
-    ) {
+    if (entryMutates[i] === 1) {
       visibleIntactByHash.clear();
       visibleHistoricalIntactByKeyAndHash.clear();
       visibleIntactReadsByNormPath.clear();

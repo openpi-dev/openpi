@@ -112,7 +112,8 @@ async function* readLinesReverse(
   onRead: (bytes: number) => void,
 ): AsyncGenerator<ParsedLine> {
   let position = size;
-  let pending = Buffer.alloc(0);
+  const pendingChunks: Buffer[] = [];
+  let pendingBytes = 0;
   const readBuf = Buffer.allocUnsafe(
     Math.min(PREVIEW_READ_CHUNK_BYTES, Math.max(1, size)),
   );
@@ -129,36 +130,76 @@ async function* readLinesReverse(
     }
     onRead(bytesRead);
     const chunk = readBuf.subarray(0, bytesRead);
-    const combined =
-      pending.length === 0 ? chunk : Buffer.concat([chunk, pending]);
-    let lineEnd = combined.length;
+    const lastNl = chunk.lastIndexOf(0x0a);
+    if (lastNl === -1) {
+      // Accumulate multi-chunk line fragments in O(1) without quadratic Buffer.concat per chunk.
+      pendingChunks.push(Buffer.from(chunk));
+      pendingBytes += chunk.length;
+      if (pendingBytes > PREVIEW_MAX_LINE_BYTES) {
+        throw previewFormatError(path, start, "line exceeds 8388608 bytes");
+      }
+      position = start;
+      await scheduler.yield();
+      continue;
+    }
 
+    // Complete the line crossing the chunk boundary (suffix of chunk + accumulated pendingChunks).
+    const trailingAfterLastNl = chunk.subarray(lastNl + 1);
+    const boundaryLen = trailingAfterLastNl.length + pendingBytes;
+    if (boundaryLen > PREVIEW_MAX_LINE_BYTES) {
+      throw previewFormatError(
+        path,
+        start + lastNl + 1,
+        "line exceeds 8388608 bytes",
+      );
+    }
+    const boundaryLine =
+      pendingChunks.length === 0
+        ? trailingAfterLastNl
+        : Buffer.concat(
+            [trailingAfterLastNl, ...pendingChunks.reverse()],
+            boundaryLen,
+          );
+    pendingChunks.length = 0;
+    pendingBytes = 0;
+    const boundaryValue = decodeLine(path, boundaryLine, start + lastNl + 1);
+    if (boundaryValue)
+      yield { offset: start + lastNl + 1, value: boundaryValue };
+
+    // Yield remaining complete lines strictly inside this chunk (zero copy).
+    let lineEnd = lastNl;
     while (lineEnd > 0) {
-      const index = combined.lastIndexOf(0x0a, lineEnd - 1);
+      const index = chunk.lastIndexOf(0x0a, lineEnd - 1);
       if (index === -1) break;
       const offset = start + index + 1;
       const value = decodeLine(
         path,
-        combined.subarray(index + 1, lineEnd),
+        chunk.subarray(index + 1, lineEnd),
         offset,
       );
       if (value) yield { offset, value };
       lineEnd = index;
     }
 
-    pending =
-      lineEnd > 0
-        ? Buffer.from(combined.subarray(0, lineEnd))
-        : Buffer.alloc(0);
-    if (pending.length > PREVIEW_MAX_LINE_BYTES) {
-      throw previewFormatError(path, start, "line exceeds 8388608 bytes");
+    if (lineEnd > 0) {
+      pendingChunks.push(Buffer.from(chunk.subarray(0, lineEnd)));
+      pendingBytes = lineEnd;
+      if (pendingBytes > PREVIEW_MAX_LINE_BYTES) {
+        throw previewFormatError(path, start, "line exceeds 8388608 bytes");
+      }
     }
     position = start;
     await scheduler.yield();
   }
 
-  const value = decodeLine(path, pending, 0);
-  if (value) yield { offset: 0, value };
+  if (pendingBytes > 0) {
+    const firstLine =
+      pendingChunks.length === 1
+        ? pendingChunks[0]!
+        : Buffer.concat(pendingChunks.reverse(), pendingBytes);
+    const value = decodeLine(path, firstLine, 0);
+    if (value) yield { offset: 0, value };
+  }
 }
 
 async function* readLinesForward(
@@ -169,7 +210,8 @@ async function* readLinesForward(
   onRead: (bytes: number) => void,
 ): AsyncGenerator<ParsedLine> {
   let position = 0;
-  let pending = Buffer.alloc(0);
+  const pendingChunks: Buffer[] = [];
+  let pendingBytes = 0;
   let pendingOffset = 0;
   const readBuf = Buffer.allocUnsafe(
     Math.min(PREVIEW_READ_CHUNK_BYTES, Math.max(1, size)),
@@ -186,41 +228,79 @@ async function* readLinesForward(
     }
     onRead(bytesRead);
     const chunk = readBuf.subarray(0, bytesRead);
-    const combined =
-      pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
-    let lineStart = 0;
-
-    let index = combined.indexOf(0x0a, lineStart);
-    while (index !== -1) {
-      const offset = pendingOffset + lineStart;
-      const value = decodeLine(
-        path,
-        combined.subarray(lineStart, index),
-        offset,
-      );
-      if (value) yield { offset, value };
-      lineStart = index + 1;
-      index = combined.indexOf(0x0a, lineStart);
+    const firstNl = chunk.indexOf(0x0a);
+    if (firstNl === -1) {
+      // Accumulate multi-chunk line fragments in O(1) without quadratic Buffer.concat per chunk.
+      pendingChunks.push(Buffer.from(chunk));
+      pendingBytes += chunk.length;
+      if (pendingBytes > PREVIEW_MAX_LINE_BYTES) {
+        throw previewFormatError(
+          path,
+          pendingOffset,
+          "line exceeds 8388608 bytes",
+        );
+      }
+      position += readLength;
+      await scheduler.yield();
+      continue;
     }
 
-    pending =
-      lineStart < combined.length
-        ? Buffer.from(combined.subarray(lineStart))
-        : Buffer.alloc(0);
-    pendingOffset = position + readLength - pending.length;
-    if (pending.length > PREVIEW_MAX_LINE_BYTES) {
+    // Complete the line crossing the chunk boundary (accumulated pendingChunks + prefix of chunk).
+    const prefixBeforeFirstNl = chunk.subarray(0, firstNl);
+    const boundaryLen = pendingBytes + prefixBeforeFirstNl.length;
+    if (boundaryLen > PREVIEW_MAX_LINE_BYTES) {
       throw previewFormatError(
         path,
         pendingOffset,
         "line exceeds 8388608 bytes",
       );
     }
+    const boundaryLine =
+      pendingChunks.length === 0
+        ? prefixBeforeFirstNl
+        : Buffer.concat([...pendingChunks, prefixBeforeFirstNl], boundaryLen);
+    pendingChunks.length = 0;
+    pendingBytes = 0;
+    const boundaryValue = decodeLine(path, boundaryLine, pendingOffset);
+    if (boundaryValue) yield { offset: pendingOffset, value: boundaryValue };
+
+    // Yield remaining complete lines strictly inside this chunk (zero copy).
+    let lineStart = firstNl + 1;
+    let index = chunk.indexOf(0x0a, lineStart);
+    while (index !== -1) {
+      const offset = position + lineStart;
+      const value = decodeLine(path, chunk.subarray(lineStart, index), offset);
+      if (value) yield { offset, value };
+      lineStart = index + 1;
+      index = chunk.indexOf(0x0a, lineStart);
+    }
+
+    if (lineStart < chunk.length) {
+      pendingChunks.push(Buffer.from(chunk.subarray(lineStart)));
+      pendingBytes = chunk.length - lineStart;
+      pendingOffset = position + lineStart;
+      if (pendingBytes > PREVIEW_MAX_LINE_BYTES) {
+        throw previewFormatError(
+          path,
+          pendingOffset,
+          "line exceeds 8388608 bytes",
+        );
+      }
+    } else {
+      pendingOffset = position + readLength;
+    }
     position += readLength;
     await scheduler.yield();
   }
 
-  const value = decodeLine(path, pending, pendingOffset);
-  if (value) yield { offset: pendingOffset, value };
+  if (pendingBytes > 0) {
+    const tailLine =
+      pendingChunks.length === 1
+        ? pendingChunks[0]!
+        : Buffer.concat(pendingChunks, pendingBytes);
+    const value = decodeLine(path, tailLine, pendingOffset);
+    if (value) yield { offset: pendingOffset, value };
+  }
 }
 
 function fileIdentity(path: string, stats: BigIntStats): PreviewFileIdentity {

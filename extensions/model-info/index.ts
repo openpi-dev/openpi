@@ -238,7 +238,8 @@ export default function modelInfo(pi: ExtensionAPI) {
   // Reuse the first successful mutation's baseline. Overlapping calls have no
   // trustworthy ordering, so null disables attribution for the rest of the turn.
   type EditBaseline = {
-    preSyntax: SyntaxCheckResult["kind"];
+    preSyntax?: SyntaxCheckResult["kind"];
+    preRawContent?: string;
     isNewFile?: boolean;
     preLineCount: number | null;
   } & PreEditModuleContractSample;
@@ -724,19 +725,15 @@ export default function modelInfo(pi: ExtensionAPI) {
             const st = fs.statSync(absPath);
             if (st.isFile() && st.size <= 512 * 1024) {
               const raw = fs.readFileSync(absPath, "utf8");
-              const editDiag = getEditDiagnostics();
+              let lineCount = 1;
+              for (let idx = 0; idx < raw.length; idx++) {
+                if (raw.charCodeAt(idx) === 10) lineCount += 1;
+              }
+              // Lazy pre-edit capture: defer syntax subprocesses & module-contract scans
+              // until turn_end actually observes a syntax error or import/export change.
               sampled = {
-                preSyntax: editDiag.classifySourceSyntax(rawPath, raw).kind,
-                preLineCount: raw
-                  .replace(/^\uFEFF/u, "")
-                  .replace(/\r\n/gu, "\n")
-                  .split("\n").length,
-                ...editDiag.samplePreEditModuleContract(
-                  rawPath,
-                  absPath,
-                  raw,
-                  ctx.cwd,
-                ),
+                preRawContent: raw,
+                preLineCount: lineCount,
               };
             } else {
               sampled = { preSyntax: "unsupported", preLineCount: null };

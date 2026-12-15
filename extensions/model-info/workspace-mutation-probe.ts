@@ -437,21 +437,53 @@ function scanWorkspaceManifest(
     return false;
   };
 
-  const walk = (dir: string, relPrefix: string, depth: number) => {
-    if (isOverBudget()) return;
+  const PRIORITY_SOURCE_DIRS = new Set([
+    "src",
+    "lib",
+    "extensions",
+    "packages",
+    "tests",
+    "test",
+    "app",
+    "web",
+    "cmd",
+    "pkg",
+    "internal",
+    "crates",
+    "include",
+    "scripts",
+  ]);
+
+  const walkQueue: Array<{
+    readonly dir: string;
+    readonly relPrefix: string;
+    readonly depth: number;
+  }> = [{ dir: rootDir, relPrefix: "", depth: 0 }];
+  let queueHead = 0;
+
+  while (queueHead < walkQueue.length) {
+    if (isOverBudget()) break;
+    const { dir, relPrefix, depth } = walkQueue[queueHead++]!;
     if (depth > maxDepth) {
       skippedSubtrees = true;
-      return;
+      continue;
     }
     let dirents: fs.Dirent[];
     try {
       dirents = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
       skippedSubtrees = true;
-      return;
+      continue;
     }
 
-    const subdirs: Array<{ readonly full: string; readonly rel: string }> = [];
+    const prioritySubdirs: Array<{
+      readonly full: string;
+      readonly rel: string;
+    }> = [];
+    const normalSubdirs: Array<{
+      readonly full: string;
+      readonly rel: string;
+    }> = [];
     let dirEntriesComplete = true;
 
     for (let i = 0; i < dirents.length; i++) {
@@ -465,7 +497,11 @@ function scanWorkspaceManifest(
       if (entry.isDirectory()) {
         if (IGNORED_DIRS.has(entry.name)) continue;
         seenDirs.add(rel);
-        subdirs.push({ full: path.join(dir, entry.name), rel });
+        const target =
+          depth === 0 && PRIORITY_SOURCE_DIRS.has(entry.name)
+            ? prioritySubdirs
+            : normalSubdirs;
+        target.push({ full: path.join(dir, entry.name), rel });
         continue;
       }
       if (!entry.isFile()) continue;
@@ -493,13 +529,13 @@ function scanWorkspaceManifest(
       coveredDirs.add(relPrefix);
     }
 
-    for (const sub of subdirs) {
-      if (isOverBudget()) break;
-      walk(sub.full, sub.rel, depth + 1);
+    for (const sub of prioritySubdirs) {
+      walkQueue.push({ dir: sub.full, relPrefix: sub.rel, depth: depth + 1 });
     }
-  };
-
-  walk(rootDir, "", 0);
+    for (const sub of normalSubdirs) {
+      walkQueue.push({ dir: sub.full, relPrefix: sub.rel, depth: depth + 1 });
+    }
+  }
   return {
     files,
     coveredDirs,
