@@ -37,11 +37,19 @@ function formatCompactSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)}MiB`;
 }
 
+function sanitizeEntryName(name: string): string {
+  return name
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/gu, " ")
+    .replace(/[<>]/gu, "_")
+    .trim();
+}
+
 function describeFile(fullPath: string, name: string): string {
+  const safeName = sanitizeEntryName(name);
   try {
     const st = fs.statSync(fullPath);
-    if (!st.isFile()) return name;
-    if (st.size === 0) return `${name} (0B)`;
+    if (!st.isFile()) return safeName;
+    if (st.size === 0) return `${safeName} (0B)`;
     if (st.size <= MAX_LINE_COUNT_FILE_BYTES) {
       const buf = fs.readFileSync(fullPath);
       const probeLen = Math.min(buf.length, 512);
@@ -59,13 +67,13 @@ function describeFile(fullPath: string, name: string): string {
         }
         if (buf[buf.length - 1] === 10) lines = Math.max(1, lines - 1);
         return st.size >= 16 * 1024
-          ? `${name} (${lines}L, ${formatCompactSize(st.size)})`
-          : `${name} (${lines}L)`;
+          ? `${safeName} (${lines}L, ${formatCompactSize(st.size)})`
+          : `${safeName} (${lines}L)`;
       }
     }
-    return `${name} (${formatCompactSize(st.size)})`;
+    return `${safeName} (${formatCompactSize(st.size)})`;
   } catch {
-    return name;
+    return safeName;
   }
 }
 
@@ -106,6 +114,7 @@ export function buildWorkspaceMap(
   for (const entry of visible) {
     if (shownTop >= MAX_TOP_ENTRIES) break;
     const fullPath = path.join(cwd, entry.name);
+    const safeDirName = sanitizeEntryName(entry.name);
     let line: string;
 
     if (entry.isDirectory()) {
@@ -126,30 +135,35 @@ export function buildWorkspaceMap(
           children = [];
         }
         if (children.length === 0) {
-          line = `${entry.name}/`;
+          line = `${safeDirName}/`;
         } else {
           const shownChildren = children
             .slice(0, MAX_SUB_ENTRIES)
             .map((child) =>
               child.isDirectory()
-                ? `${child.name}/`
+                ? `${sanitizeEntryName(child.name)}/`
                 : describeFile(path.join(fullPath, child.name), child.name),
             );
           const extra =
             children.length > MAX_SUB_ENTRIES
               ? `, +${children.length - MAX_SUB_ENTRIES} more`
               : "";
-          line = `${entry.name}/: ${shownChildren.join(", ")}${extra}`;
+          line = `${safeDirName}/: ${shownChildren.join(", ")}${extra}`;
         }
       } else {
-        line = `${entry.name}/`;
+        line = `${safeDirName}/`;
       }
     } else {
       line = describeFile(fullPath, entry.name);
     }
 
+    const footerReserve = 38;
+    const availableForFirst = Math.max(24, maxChars - footerReserve);
+    if (lines.length === 0 && line.length > availableForFirst) {
+      line = `${line.slice(0, Math.max(1, availableForFirst - 1))}…`;
+    }
     const nextCost = charBudget + line.length + (lines.length > 0 ? 1 : 0);
-    if (nextCost > maxChars - 32 && lines.length > 0) {
+    if (nextCost > maxChars - footerReserve && lines.length > 0) {
       break;
     }
     lines.push(line);
@@ -158,8 +172,14 @@ export function buildWorkspaceMap(
   }
 
   if (shownTop < visible.length) {
-    lines.push(`... (+${visible.length - shownTop} more top-level entries)`);
+    const footer = `... (+${visible.length - shownTop} more top-level entries)`;
+    if (charBudget + 1 + footer.length <= maxChars) {
+      lines.push(footer);
+    }
   }
 
-  return lines.join("\n");
+  const joined = lines.join("\n");
+  return joined.length <= maxChars
+    ? joined
+    : `${joined.slice(0, Math.max(1, maxChars - 1))}…`;
 }

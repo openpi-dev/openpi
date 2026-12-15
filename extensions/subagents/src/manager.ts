@@ -51,9 +51,10 @@ import {
   SendError,
   SpawnError,
 } from "./domain.ts";
+import { MAX_RUNNING } from "./domain-helpers.ts";
 
 /** Model-spawned subagents get their own pool so a user aside cannot starve it. */
-export const MAX_RUNNING = 4;
+export { MAX_RUNNING };
 /**
  * User "by the way" asides run in a separate, smaller pool. Keeping them off the
  * model pool means a hung btw session can never consume a slot the model needs,

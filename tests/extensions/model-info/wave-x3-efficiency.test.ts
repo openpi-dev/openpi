@@ -55,6 +55,7 @@ test("wave X.3: buildWorkspaceMap produces bounded depth-2 summary ignoring nois
     } as unknown as ExtensionAPI;
     const ctx = {
       cwd: dir,
+      isProjectTrusted: () => true,
       model: { provider: "openai-codex", id: "gpt-6.3-astra", reasoning: true },
       getContextUsage: () => ({
         tokens: 2_000,
@@ -70,6 +71,23 @@ test("wave X.3: buildWorkspaceMap produces bounded depth-2 summary ignoring nois
 
     modelInfo(pi);
     handlers.get("session_start")?.({}, ctx);
+
+    // Untrusted projects must NEVER receive an automatic workspace_map in system prompt.
+    const untrustedCtx = {
+      ...ctx,
+      isProjectTrusted: () => false,
+    } as unknown as ExtensionContext;
+    const untrustedOpts = {
+      selectedTools: ["read", "bash", "edit", "write"],
+      sections: {} as Record<string, string>,
+      promptGuidelines: [] as string[],
+      skills: [],
+    };
+    handlers.get("before_agent_start")?.(
+      { systemPrompt: "", systemPromptOptions: untrustedOpts },
+      untrustedCtx,
+    );
+    assert.equal(untrustedOpts.sections.workspace_map, undefined);
 
     const turn1Opts = {
       selectedTools: ["read", "bash", "edit", "write"],
@@ -105,12 +123,34 @@ test("wave X.3: buildWorkspaceMap produces bounded depth-2 summary ignoring nois
       map,
       "workspace_map must remain frozen across turns for KV-cache prefix stability",
     );
+
+    // Strict maxChars cap holds even with very long filenames on the first line.
+    const longDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "openpi-wsmap-long-"),
+    );
+    try {
+      fs.mkdirSync(path.join(longDir, "alpha"));
+      for (let i = 0; i < 6; i++) {
+        fs.writeFileSync(
+          path.join(
+            longDir,
+            "alpha",
+            `${"very_long_filename_segment_".repeat(5)}${i}.ts`,
+          ),
+          "export const x = 1;\n",
+        );
+      }
+      const capped = buildWorkspaceMap(longDir, { maxChars: 120 });
+      assert.ok(capped && capped.length <= 120);
+    } finally {
+      fs.rmSync(longDir, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("wave X.3: Turn-0 projection collapses \\r progress overwrites losslessly on both small and medium outputs", () => {
+test("wave X.3: Turn-0 projection collapses repetitive \\r progress frames with locator while preserving diagnostics and non-progress CR data", () => {
   // 1. \r progress bar overwrite collapse (tqdm / cargo / pip)
   const progressFrames = Array.from(
     { length: 40 },
@@ -127,13 +167,16 @@ test("wave X.3: Turn-0 projection collapses \\r progress overwrites losslessly o
     toolName: "bash",
     entryId: "e-cr",
     observation: { isError: false, exitCode: 0 },
+    fullOutputPath: "/tmp/offload-cr.log",
   });
   assert.ok(projectedCr);
   assert.ok(projectedCr.projectedText.includes("progress overwrites"));
+  assert.ok(projectedCr.projectedText.includes("raw entry: e-cr"));
+  assert.ok(projectedCr.projectedText.includes("/tmp/offload-cr.log"));
   assert.ok(projectedCr.projectedText.includes("Build succeeded"));
 
-  // 2. \r progress spam before an error preserves the exact error message while dropping overwritten frames.
-  const rawErrCr = `Compiling crate\n${progressFrames}\rerror[E0308]: mismatched types in src/main.rs:42\n`;
+  // 2. Interior diagnostic before progress frames on the same line is preserved.
+  const rawErrCr = `Compiling crate\n${progressFrames}\rerror[E0308]: mismatched types in src/main.rs:42\rDownloading [####################] 100%\n`;
   const projectedErrCr = projectTurn0ShellOutput({
     rawText: rawErrCr,
     toolName: "bash",
@@ -147,4 +190,12 @@ test("wave X.3: Turn-0 projection collapses \\r progress overwrites losslessly o
     ),
   );
   assert.ok(projectedErrCr.savedChars >= 512);
+
+  // 3. Heterogeneous CR-delimited data is NOT collapsed.
+  const crData = Array.from(
+    { length: 40 },
+    (_, i) =>
+      `rec${i}_${"a".repeat(i % 7)}_${i % 2 === 0 ? "alpha" : "beta,gamma,delta"}:${i * 13}`,
+  ).join("\r");
+  assert.equal(collapseCarriageReturnProgress(crData), null);
 });

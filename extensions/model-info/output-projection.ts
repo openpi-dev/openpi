@@ -719,11 +719,13 @@ function detectCanonicalPassingTestUnits(
 
 const MIN_CARRIAGE_RETURN_COLLAPSE_CHARS = 1_024;
 const MIN_CARRIAGE_RETURN_SAVED_CHARS = 512;
+const MIN_PROGRESS_FRAMES_PER_LINE = 3;
 
 /**
- * Collapses terminal carriage-return (`\r`) progress overwrites (tqdm, cargo,
- * cmake, pip) keeping the final visible segment on each line. Returns null when
- * no significant progress spam is present.
+ * Collapses repetitive terminal carriage-return (`\r`) progress overwrites
+ * (tqdm, cargo, cmake, pip) keeping the final visible segment plus any
+ * high-signal diagnostic segment on each line. Requires >=3 `\r` frames on a
+ * line so CR-delimited data files are not silently truncated.
  */
 export function collapseCarriageReturnProgress(rawText: string): {
   readonly text: string;
@@ -737,17 +739,44 @@ export function collapseCarriageReturnProgress(rawText: string): {
   }
   const normalized = rawText.replace(/\r\n/gu, "\n");
   if (!normalized.includes("\r")) return null;
+  let collapsedAnyLine = false;
   const collapsed = normalized
     .split("\n")
     .map((line) => {
       if (!line.includes("\r")) return line;
-      const parts = line.split("\r");
-      for (let i = parts.length - 1; i >= 0; i--) {
-        if (parts[i]!.trim().length > 0) return parts[i]!;
+      const parts = line.split("\r").filter((part) => part.trim().length > 0);
+      if (parts.length < MIN_PROGRESS_FRAMES_PER_LINE) return line;
+      // Require genuine repetitive progress-frame evidence (>=50% segments share a
+      // structural template or ANSI cursor control) so CR-delimited data is never truncated.
+      const hasAnsiCursor = /\x1b\[[0-9;]*[KGA]/u.test(line);
+      if (!hasAnsiCursor) {
+        const tplCounts = new Map<string, number>();
+        let maxTpl = 0;
+        for (const seg of parts) {
+          const tpl = normalizeLineTemplate(
+            seg.replace(/[#=\-.█▓▒░━─]+/gu, "#"),
+          );
+          if (!tpl) continue;
+          const next = (tplCounts.get(tpl) ?? 0) + 1;
+          tplCounts.set(tpl, next);
+          if (next > maxTpl) maxTpl = next;
+        }
+        if (maxTpl / parts.length < 0.5) return line;
       }
-      return "";
+      collapsedAnyLine = true;
+      const finalSegment = parts[parts.length - 1]!;
+      const kept: string[] = [];
+      for (let i = 0; i < parts.length - 1; i++) {
+        const seg = parts[i]!;
+        if (isHighSignalDiagnosticLine(seg) && !kept.includes(seg)) {
+          kept.push(seg);
+        }
+      }
+      kept.push(finalSegment);
+      return kept.join("\n");
     })
     .join("\n");
+  if (!collapsedAnyLine) return null;
   const savedChars = rawText.length - collapsed.length;
   if (savedChars < MIN_CARRIAGE_RETURN_SAVED_CHARS) return null;
   return { text: collapsed, savedChars };
@@ -785,7 +814,11 @@ export function projectTurn0ShellOutput(options: {
         : observation?.isError
           ? "error"
           : "ok";
-    const header = `${PROJECTED_OUTPUT_MARKER}${toolName} ${statusTag} · collapsed ${crCollapsed.savedChars} chars of \\r progress overwrites]`;
+    const offloadPath = options.fullOutputPath ?? observation?.fullOutputPath;
+    const pathNote = offloadPath
+      ? `; full output: ${offloadPath} (inspect via read/grep)`
+      : "";
+    const header = `${PROJECTED_OUTPUT_MARKER}${toolName} ${statusTag} · collapsed ${crCollapsed.savedChars} chars of \\r progress overwrites · raw entry: ${entryId}${pathNote}]`;
     const projectedText = `${header}\n${rawText}`;
     if (projectedText.length >= originalRawText.length) return null;
     return {

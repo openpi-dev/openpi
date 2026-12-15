@@ -437,11 +437,16 @@ export default function modelInfo(pi: ExtensionAPI) {
           event.systemPromptOptions.sections.skills = compactSkills;
         }
       }
-      // Wave X.3: Freeze a compact depth-2 workspace map once per session (100% KV-cache safe)
+      // Wave X.3: Freeze a compact depth-2 workspace map once per trusted session (100% KV-cache safe)
       // to eliminate blind first-turn recon without injecting speculative promptGuidelines.
       const isChildPrompt = isBoundChildSessionManager(ctx.sessionManager);
+      const isProjectTrusted =
+        typeof ctx?.isProjectTrusted === "function"
+          ? ctx.isProjectTrusted() === true
+          : false;
       if (
         !isChildPrompt &&
+        isProjectTrusted &&
         ctx?.cwd &&
         event.systemPromptOptions.sections &&
         event.systemPromptOptions.sections.workspace_map === undefined

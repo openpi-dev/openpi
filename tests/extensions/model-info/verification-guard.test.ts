@@ -613,7 +613,7 @@ test("wave X.2: adequacy challenge catches filtered verification and scratch-onl
   ]);
   assert.equal(logRedirect.checkBeforeSettle(), null);
 
-  // 3. Delivery snapshot distinguishes scratch /tmp writes from real workspace writes.
+  // 3. Delivery snapshot distinguishes scratch /tmp writes from real workspace writes (including doc/txt deliverables).
   const scratchWrite = createStaleVerificationTracker();
   scratchWrite.observeToolCall({
     toolCallId: "sw1",
@@ -629,4 +629,34 @@ test("wave X.2: adequacy challenge catches filtered verification and scratch-onl
     workspaceMutationCount: 0,
     sawScratchActivity: true,
   });
+
+  scratchWrite.observeToolCall({
+    toolCallId: "dw1",
+    toolName: "write",
+    input: { path: "output/report.txt" },
+  });
+  scratchWrite.observeToolResult({
+    toolCallId: "dw1",
+    toolName: "write",
+    isError: false,
+  });
+  assert.deepEqual(scratchWrite.getDeliverySnapshot(), {
+    workspaceMutationCount: 1,
+    sawScratchActivity: true,
+  });
+
+  // 4. Non-executing make flags (-n, -t) are rejected as verification, and workspace runs with /tmp args are NOT scratch-only.
+  assert.equal(isVerificationCommand("make -n test"), false);
+  assert.equal(isVerificationCommand("make -t check"), false);
+  assert.equal(isVerificationCommand("make -C /app -j2 test"), true);
+
+  const workspaceWithTmpArg = runStaleScopeScript([
+    { edit: "src/main.py" },
+    {
+      bash: "python3 src/main.py --output /tmp/result.json",
+      exitCode: 0,
+      output: "ok",
+    },
+  ]);
+  assert.equal(workspaceWithTmpArg.checkBeforeSettle(), null);
 });

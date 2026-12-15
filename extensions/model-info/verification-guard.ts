@@ -16,12 +16,14 @@ const SCRATCH_REPRO_PATH_RE =
 const ENV_ASSIGNMENT_PREFIX_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/u;
 
 const ANCHORED_VERIFICATION_SEGMENT_RE =
-  /^(?:(?:bun|npm|pnpm|yarn)\s+(?:(?:test|check|typecheck|lint|verify)(?=\s|$)|run\s+(?:test|check|typecheck|lint|verify)(?::\S+)?(?=\s|$))|(?:npx|bunx|pnpm\s+exec|yarn(?:\s+exec)?)\s+(?:vitest|jest|tsc|biome|eslint|playwright|mocha|karma)(?=\s|$)|python(?:3)?\s+(?:-m\s+(?:pytest|mypy|unittest)|(?:\.\/)?tests\/runtests\.py)(?=\s|$)|(?:\.\/)?tests\/runtests\.py(?=\s|$)|(?:uv|poetry)\s+run\s+(?:pytest|mypy|ruff)(?=\s|$)|(?:vitest|jest|pytest|py\.test|eslint|mypy|pyright)(?=\s|$)|cargo\s+(?:test|check|clippy)(?=\s|$)|go\s+(?:test|vet)(?=\s|$)|node\s+(?:[^\n]*\s)?--test(?=\s|$)|tsc(?:\s+[^\n]*)?\s+(?:--noEmit|-p|--build)(?=\s|$)|biome\s+(?:check|lint|ci)(?=\s|$)|ruff\s+check(?=\s|$)|make(?:\s+(?:-[A-Za-z](?:\s+\S+)?|-j\d*|[A-Za-z_][A-Za-z0-9_]*=\S+))*\s+(?:test|check)(?=\s|$))/u;
+  /^(?:(?:bun|npm|pnpm|yarn)\s+(?:(?:test|check|typecheck|lint|verify)(?=\s|$)|run\s+(?:test|check|typecheck|lint|verify)(?::\S+)?(?=\s|$))|(?:npx|bunx|pnpm\s+exec|yarn(?:\s+exec)?)\s+(?:vitest|jest|tsc|biome|eslint|playwright|mocha|karma)(?=\s|$)|python(?:3)?\s+(?:-m\s+(?:pytest|mypy|unittest)|(?:\.\/)?tests\/runtests\.py)(?=\s|$)|(?:\.\/)?tests\/runtests\.py(?=\s|$)|(?:uv|poetry)\s+run\s+(?:pytest|mypy|ruff)(?=\s|$)|(?:vitest|jest|pytest|py\.test|eslint|mypy|pyright)(?=\s|$)|cargo\s+(?:test|check|clippy)(?=\s|$)|go\s+(?:test|vet)(?=\s|$)|node\s+(?:[^\n]*\s)?--test(?=\s|$)|tsc(?:\s+[^\n]*)?\s+(?:--noEmit|-p|--build)(?=\s|$)|biome\s+(?:check|lint|ci)(?=\s|$)|ruff\s+check(?=\s|$)|make(?:\s+(?:-(?:C|f)\s+\S+|-j\d*|-s|--silent|-k|--keep-going|-B|--always-make|[A-Za-z_][A-Za-z0-9_]*=\S+))*\s+(?:test|check)(?=\s|$))/u;
 
 const TMP_LOG_REDIRECT_RE =
   /(?:\d?>{1,2}\s*|\btee\s+(?:-a\s+)?)(?:\/(?:private\/)?tmp|\/var\/tmp)\/\S+/gu;
-const TMP_PATH_REF_RE =
-  /(?:^|[\s"'=:(])(?:\/(?:private\/)?tmp|\/var\/tmp)\/\S+/u;
+const TMP_EXECUTED_DRIVER_RE =
+  /(?:^|(?:&&|\|\||[;\n|])\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:(?:python(?:3)?|node|bun|sh|bash|zsh|perl|ruby|env)\s+(?:-\S+\s+)*)?(?:\/(?:private\/)?tmp|\/var\/tmp)\/\S+)/u;
+const TMP_INTERPRETER_ARG_RE =
+  /(?:^|(?:&&|\|\||[;\n|])\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:python(?:3)?|node|bun|sh|bash|zsh|perl|ruby)\s+(?:-\S+\s+)*(?:\/(?:private\/)?tmp|\/var\/tmp)\/\S+/u;
 const FILTERED_VERIFICATION_RE =
   /(?:\s(?:-k|-t|--test-name-pattern|--grep|--exact)(?:\s+|=)\S|\S::[A-Za-z0-9_]+|\bgo\s+test\b[^\n;|&]*\s-run(?:\s+|=)\S)/u;
 
@@ -30,7 +32,10 @@ export function isScratchOnlyShellCommand(
 ): boolean {
   if (!command) return false;
   const withoutLogRedirects = command.replace(TMP_LOG_REDIRECT_RE, " ");
-  return TMP_PATH_REF_RE.test(withoutLogRedirects);
+  return (
+    TMP_EXECUTED_DRIVER_RE.test(withoutLogRedirects) ||
+    TMP_INTERPRETER_ARG_RE.test(withoutLogRedirects)
+  );
 }
 
 export function isFilteredVerificationCommand(
@@ -517,11 +522,10 @@ export function createStaleVerificationTracker() {
         SCRATCH_REPRO_PATH_RE.test(targetPath.trim());
       if (isScratchPath) {
         sawScratchActivity = true;
-      }
-      if (targetPath !== undefined && !isCodeOrConfigPath(targetPath)) return;
-      if (!isScratchPath) {
+      } else {
         workspaceMutationCount += 1;
       }
+      if (targetPath !== undefined && !isCodeOrConfigPath(targetPath)) return;
       mutationSeq += 1;
       if (isL1ExecutableCodeOrConfigPath(targetPath)) {
         unexecutedEditMutationSeq = mutationSeq;
