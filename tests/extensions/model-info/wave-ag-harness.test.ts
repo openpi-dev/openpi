@@ -258,6 +258,104 @@ test("Wave AG-2: deliverable physical invariant probe handles JSONC, multiline R
       null,
       "valid output/*.json data generation after passing tsc must stay silent",
     );
+
+    // Wave AG.1 live catch (react-lead-form): `npx tsc && npm test && npm run build && npm run submit`
+    // emits `dist/` artifacts + `output/*.json` without changing source code; it must NOT bump
+    // source `mutationSeq` or trigger a bogus `[verification] workspace files modified` loop!
+    const tracker4 = createStaleVerificationTracker();
+    fs.mkdirSync(path.join(dir, "dist"), { recursive: true });
+    const distFile = path.join(dir, "dist", "app.js");
+    const nowSec = Date.now() / 1_000;
+    fs.writeFileSync(distFile, "console.log('built');\n");
+    fs.utimesSync(distFile, nowSec - 10, nowSec - 10);
+    tracker4.observeToolCall({
+      toolCallId: "e-src-4",
+      toolName: "edit",
+      input: { path: "src/mod0.ts" },
+    });
+    tracker4.observeToolResult({
+      toolCallId: "e-src-4",
+      toolName: "edit",
+      isError: false,
+    });
+    tracker4.observeToolCall({
+      toolCallId: "compound-4",
+      toolName: "bash",
+      input: {
+        command: "npx tsc && npm test && npm run build && npm run submit",
+      },
+    });
+    tracker4.observeToolResult({
+      toolCallId: "compound-4",
+      toolName: "bash",
+      isError: false,
+      content: [{ type: "text", text: "Tests 20 passed (20)\n" }],
+      details: { exitCode: 0 },
+    });
+    tracker4.observeShellWorkspaceMutations(["output/submission.json"], {
+      createdPaths: ["output/submission.json"],
+      artifactChangedPaths: ["dist/app.js"],
+      cwd: dir,
+      toolCallId: "compound-4",
+    });
+    assert.equal(
+      tracker4.checkBeforeSettle({ cwd: dir, isProjectTrusted: true }),
+      null,
+      "pure dist/ build artifact updates must not invalidate passing verification",
+    );
+
+    // Direct write to a derived artifact must also leave source verification freshness intact.
+    tracker4.observeToolCall({
+      toolCallId: "w-dist-4",
+      toolName: "write",
+      input: { path: "dist/app.js" },
+    });
+    tracker4.observeToolResult({
+      toolCallId: "w-dist-4",
+      toolName: "write",
+      isError: false,
+    });
+    assert.equal(
+      tracker4.checkBeforeSettle({ cwd: dir, isProjectTrusted: true }),
+      null,
+      "direct artifact write must not trigger stale-verification loop",
+    );
+
+    // Subsequent real source edit after build STILL flags stale derived artifact via artifactCausalSeq!
+    const srcMod0 = path.join(dir, "src", "mod0.ts");
+    fs.writeFileSync(srcMod0, "export const x = 2;\n");
+    fs.utimesSync(srcMod0, nowSec, nowSec);
+    tracker4.observeToolCall({
+      toolCallId: "e-src-5",
+      toolName: "edit",
+      input: { path: "src/mod0.ts" },
+    });
+    tracker4.observeToolResult({
+      toolCallId: "e-src-5",
+      toolName: "edit",
+      isError: false,
+    });
+    tracker4.observeToolCall({
+      toolCallId: "v-5",
+      toolName: "bash",
+      input: { command: "npx tsc && npm test" },
+    });
+    tracker4.observeToolResult({
+      toolCallId: "v-5",
+      toolName: "bash",
+      isError: false,
+      content: [{ type: "text", text: "Tests 20 passed (20)\n" }],
+      details: { exitCode: 0 },
+    });
+    const staleArtNotice = tracker4.checkBeforeSettle({
+      cwd: dir,
+      isProjectTrusted: true,
+    });
+    assert.ok(
+      staleArtNotice?.includes("[workspace] Derived artifact(s)") &&
+        staleArtNotice.includes("dist/app.js"),
+      `expected stale artifact notice after later source edit, got: ${staleArtNotice}`,
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });

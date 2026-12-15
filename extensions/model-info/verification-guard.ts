@@ -545,6 +545,7 @@ export function createStaleVerificationTracker() {
     string,
     { readonly seq: number; readonly pkgRoot: string }
   >();
+  let artifactCausalSeq = 0;
   let sessionCreatedScratchRels = new Map<
     string,
     { readonly dev?: bigint; readonly ino?: bigint }
@@ -602,6 +603,7 @@ export function createStaleVerificationTracker() {
     sawScratchActivity = false;
     sessionArtifactsByRel = new Map();
     causalSourceHistory = new Map();
+    artifactCausalSeq = 0;
     sessionCreatedScratchRels = new Map();
     sessionDeliverablesByRel = new Map();
     physicalSettlementRemindersEmitted = 0;
@@ -695,9 +697,9 @@ export function createStaleVerificationTracker() {
       }
       const isArtifact = normRel !== null && isDerivedArtifactPath(normRel);
       if (isArtifact) {
-        mutationSeq += 1;
+        artifactCausalSeq += 1;
         sessionArtifactsByRel.set(normRel, {
-          seq: mutationSeq,
+          seq: artifactCausalSeq,
           pkgRoot: packageRootOf(normRel),
         });
         return;
@@ -709,8 +711,9 @@ export function createStaleVerificationTracker() {
         latestExecutableMutationSeq = mutationSeq;
       }
       if (normRel && isCausalSourcePathForArtifacts(normRel)) {
+        artifactCausalSeq += 1;
         causalSourceHistory.set(normRel, {
-          seq: mutationSeq,
+          seq: artifactCausalSeq,
           pkgRoot: packageRootOf(normRel),
         });
       }
@@ -751,9 +754,34 @@ export function createStaleVerificationTracker() {
         workspaceMutationCount += 1;
         mutationSeq += 1;
         if (touched.length > 0) {
+          let bumpedArtifactCausalSeq = false;
           for (const p of touched) {
-            mutatedPaths.set(p.trim(), mutationSeq);
-            pathSeqHistory.set(p.trim(), mutationSeq);
+            const trimmed = p.trim();
+            mutatedPaths.set(trimmed, mutationSeq);
+            pathSeqHistory.set(trimmed, mutationSeq);
+            const normTouched = normalizeWorkspaceRelPath(trimmed);
+            if (normTouched && isDerivedArtifactPath(normTouched)) {
+              if (!bumpedArtifactCausalSeq) {
+                artifactCausalSeq += 1;
+                bumpedArtifactCausalSeq = true;
+              }
+              sessionArtifactsByRel.set(normTouched, {
+                seq: artifactCausalSeq,
+                pkgRoot: packageRootOf(normTouched),
+              });
+            } else if (
+              normTouched &&
+              isCausalSourcePathForArtifacts(normTouched)
+            ) {
+              if (!bumpedArtifactCausalSeq) {
+                artifactCausalSeq += 1;
+                bumpedArtifactCausalSeq = true;
+              }
+              causalSourceHistory.set(normTouched, {
+                seq: artifactCausalSeq,
+                pkgRoot: packageRootOf(normTouched),
+              });
+            }
           }
           if (touched.some(isL1ExecutableCodeOrConfigPath)) {
             unexecutedEditMutationSeq = mutationSeq;
@@ -954,11 +982,11 @@ export function createStaleVerificationTracker() {
     }
     if (observedArtifacts.length > 0 && codeDeliverables.length === 0) {
       // Pure build/compile step (e.g. `npm run build` updating `dist/`):
-      // advance sequence for artifacts WITHOUT touching source-code mutation seq.
-      mutationSeq += 1;
+      // advance artifact causal sequence WITHOUT touching source-code `mutationSeq`.
+      artifactCausalSeq += 1;
       for (const artRel of observedArtifacts) {
         sessionArtifactsByRel.set(artRel, {
-          seq: mutationSeq,
+          seq: artifactCausalSeq,
           pkgRoot: packageRootOf(artRel),
         });
       }
@@ -967,9 +995,15 @@ export function createStaleVerificationTracker() {
     if (codeDeliverables.length === 0) return;
     const seqBeforeShell = mutationSeq;
     mutationSeq += 1;
+    const hasArtifactOrCausal =
+      observedArtifacts.length > 0 ||
+      codeDeliverables.some((rel) => isCausalSourcePathForArtifacts(rel));
+    if (hasArtifactOrCausal) {
+      artifactCausalSeq += 1;
+    }
     for (const artRel of observedArtifacts) {
       sessionArtifactsByRel.set(artRel, {
-        seq: mutationSeq,
+        seq: artifactCausalSeq,
         pkgRoot: packageRootOf(artRel),
       });
     }
@@ -981,7 +1015,7 @@ export function createStaleVerificationTracker() {
       }
       if (isCausalSourcePathForArtifacts(rel)) {
         causalSourceHistory.set(rel, {
-          seq: mutationSeq,
+          seq: artifactCausalSeq,
           pkgRoot: packageRootOf(rel),
         });
       }
