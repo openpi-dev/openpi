@@ -772,7 +772,7 @@ function checkPythonSyntax(text: string, filename: string): SyntaxCheckResult {
       {
         input: text,
         encoding: "utf8",
-        timeout: 120,
+        timeout: 400,
         stdio: ["pipe", "ignore", "pipe"],
       },
     );
@@ -826,7 +826,7 @@ function checkShellSyntax(
     execFileSync(shell, args, {
       input: text,
       encoding: "utf8",
-      timeout: 80,
+      timeout: 250,
       stdio: ["pipe", "ignore", "pipe"],
     });
     if (shell === "bash") bashAvailable = true;
