@@ -814,9 +814,13 @@ export function inheritedChildToolAllowlist(
     return { tools: inherited, toolSources };
   }
   const readDerived = new Set<string>(CHILD_READ_DERIVED_TOOL_NAMES);
+  const packageReadTools = new Set<string>(CHILD_SAFE_PACKAGE_TOOL_NAMES);
   const derived = effectiveChildToolAllowlist(
     [...allowed].filter(
-      (name) => !parentActive.has(name) && readDerived.has(name),
+      (name) =>
+        !parentActive.has(name) &&
+        readDerived.has(name) &&
+        (!packageReadTools.has(name) || available.has(name)),
     ),
   )!.filter(permitted);
   return { tools: [...inherited, ...derived], toolSources };

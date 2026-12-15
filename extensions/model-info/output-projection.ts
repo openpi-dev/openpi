@@ -15,8 +15,8 @@ export const MIN_TURN0_TEST_PROJECTION_CHARS = 2_560; // 2.5 KiB for verbose pas
 export const MIN_TURN0_TEST_SAVED_CHARS = 1_280; // 1.25 KiB minimum test-suite savings
 export const MIN_TURN0_LOSSLESS_GREP_CHARS = 2_048; // 2 KiB for lossless file-grouped grep hits
 export const MIN_TURN0_LOSSLESS_GREP_SAVED_CHARS = 512;
-export const MIN_TURN0_TEMPLATE_DOMINANT_CHARS = 4_096; // 4 KiB when >=60% lines share one template
-export const MIN_TURN0_TEMPLATE_DOMINANT_SAVED_CHARS = 2_048;
+export const MIN_TURN0_TEMPLATE_DOMINANT_CHARS = 6_144; // 6 KiB when >=80% lines share one template
+export const MIN_TURN0_TEMPLATE_DOMINANT_SAVED_CHARS = 2_560;
 export const MAX_TURN0_SINGLE_LINE_CHARS = 1_200; // Clip minified JS / .js.map / huge single-line blobs
 export const CLIPPED_LINE_PREVIEW_CHARS = 200;
 export const CLIPPED_LINE_TAIL_CHARS = 160;
@@ -49,12 +49,32 @@ function clampUtf8Bytes(text: string, maxBytes: number): Buffer {
   return buf.subarray(0, end);
 }
 
-export function persistOffloadedToolOutput(options: {
+export interface OffloadedToolOutputResult {
+  readonly path: string;
+  readonly sourceBytes: number;
+  readonly retainedBytes: number;
+  readonly truncated: boolean;
+}
+
+export function formatOffloadPathNote(
+  offloadPath: string | undefined,
+  offload?: OffloadedToolOutputResult,
+): string {
+  if (!offloadPath) return "";
+  if (offload?.truncated) {
+    const retainedMiB = (offload.retainedBytes / (1024 * 1024)).toFixed(1);
+    const sourceMiB = (offload.sourceBytes / (1024 * 1024)).toFixed(1);
+    return `; retained first ${retainedMiB} MiB of ${sourceMiB} MiB: ${offloadPath} (inspect via read/grep)`;
+  }
+  return `; full output: ${offloadPath} (inspect via read/grep)`;
+}
+
+export function persistOffloadedToolOutputDetailed(options: {
   readonly rootDir: string;
   readonly sessionScope?: string;
   readonly entryId: string;
   readonly rawText: string;
-}): string | undefined {
+}): OffloadedToolOutputResult | undefined {
   try {
     const dir = path.join(options.rootDir, "cache", "openpi", "offloaded-logs");
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -68,11 +88,15 @@ export function persistOffloadedToolOutput(options: {
       dir,
       `${safeScope || "s"}-${safeEntry || "e"}.log`,
     );
+    const sourceBuf = Buffer.from(options.rawText, "utf8");
+    const sourceBytes = sourceBuf.length;
+    const payloadBuf =
+      sourceBytes <= MAX_OFFLOADED_LOG_BYTES
+        ? sourceBuf
+        : clampUtf8Bytes(options.rawText, MAX_OFFLOADED_LOG_BYTES);
+    const retainedBytes = payloadBuf.length;
+    const truncated = retainedBytes < sourceBytes;
     if (!fs.existsSync(target)) {
-      const payloadBuf = clampUtf8Bytes(
-        options.rawText,
-        MAX_OFFLOADED_LOG_BYTES,
-      );
       const tmp = `${target}.tmp-${randomBytes(4).toString("hex")}`;
       fs.writeFileSync(tmp, payloadBuf, { mode: 0o600 });
       fs.renameSync(tmp, target);
@@ -114,10 +138,19 @@ export function persistOffloadedToolOutput(options: {
         offloadWritesSincePruneByDir.set(dir, writes);
       }
     }
-    return target;
+    return { path: target, sourceBytes, retainedBytes, truncated };
   } catch {
     return undefined;
   }
+}
+
+export function persistOffloadedToolOutput(options: {
+  readonly rootDir: string;
+  readonly sessionScope?: string;
+  readonly entryId: string;
+  readonly rawText: string;
+}): string | undefined {
+  return persistOffloadedToolOutputDetailed(options)?.path;
 }
 
 const HEAD_PROTECTED_LINES = 16;
@@ -131,7 +164,7 @@ const RUN_KEEP_TAIL_EXAMPLES = 1;
 const ANSI_CSI_RE = /\x1b\[[0-9;]*[A-Za-z]/gu;
 
 const HIGH_SIGNAL_LINE_RE =
-  /\b(?:error|err!|fail|failed|failure|fatal|panic|exception|assert|assertionerror|typeerror|referenceerror|syntaxerror|rangeerror|uncaught|segfault|enoent|eacces|eperm|econnrefused|timed?\s*out|expected|actual|caused\s+by|mismatch)\b|\b(?:no tests? found|no test files? found|no test suite found|ran 0 tests|collected 0 items|no tests ran)\b|\b(?:p50|p90|p95|p99(?:\.9)?|throughput|rps|qps|ops\/s|req\/s|accuracy|pass@1|f1|rmse|mae)\b\s*[:=]\s*\d|(?:^|[\s{,])["']?(?:exit|rc|exit_code|returncode)["']?\s*[:=]\s*["']?[1-9]\d*\b|(?:^|[\s{,])["']?(?:status|status_code|http|http_status|code)["']?\s*[:=]\s*["']?(?![23]\d{2}\b)[1-9]\d*\b|(?:^|[\s{,])["']?(?:ok|success)["']?\s*:\s*false\b|HTTP\/\d(?:\.\d)?\s+[45]\d{2}\b|^(?:npm\s+ERR!|error\[E\d+\]|FAIL\s|not\s+ok\b|Bail\s+out!|1\.\.0\b|✖\s|✗\s|✕\s|<{7}\s|={7}$|>{7}\s|@@\s)/iu;
+  /\b(?:error|err!|fail|failed|failure|fatal|panic|exception|assert|assertionerror|typeerror|referenceerror|syntaxerror|rangeerror|uncaught|segfault|enoent|eacces|eperm|econnrefused|timed?\s*out|expected|actual|caused\s+by|mismatch|infeasible|unbounded|unsat|violat(?:e|ed|ion|ions)|invalid|corrupt(?:ed)?|diverg(?:e|ed|ence)|deadlock|conflict|aborted|oom|killed|nan)\b|[-+]?\binf(?:inity)?\b|\b(?:no tests? found|no test files? found|no test suite found|ran 0 tests|collected 0 items|no tests ran)\b|\b(?:p50|p90|p95|p99(?:\.9)?|throughput|rps|qps|ops\/s|req\/s|accuracy|pass@1|f1|rmse|mae|objective|profit|penalty|gap|bound|score|energy)\b\s*[:=]\s*[-+]?\d|(?:^|[\s{,])["']?(?:exit|rc|exit_code|returncode)["']?\s*[:=]\s*["']?[1-9]\d*\b|(?:^|[\s{,])["']?(?:status|status_code|http|http_status|code)["']?\s*[:=]\s*["']?(?![23]\d{2}\b)[1-9]\d*\b|(?:^|[\s{,])["']?(?:ok|success)["']?\s*:\s*false\b|HTTP\/\d(?:\.\d)?\s+[45]\d{2}\b|^(?:npm\s+ERR!|error\[E\d+\]|FAIL\s|not\s+ok\b|Bail\s+out!|1\.\.0\b|✖\s|✗\s|✕\s|<{7}\s|={7}$|>{7}\s|@@\s)/iu;
 
 const SEMANTIC_STATUS_VALUE_RE =
   /((?:^|[\s{,])["']?(?:status|status_code|http|http_status|code|exit|rc|exit_code|returncode)["']?\s*[:=]\s*["']?|HTTP\/\d(?:\.\d)?\s+)(\d+)/giu;
@@ -347,7 +380,7 @@ export function rescueTruncatedShellHead(options: {
 }
 
 const METRIC_NAME =
-  /(?:[a-z0-9]{1,16}[_-]|rel(?:ative)?|abs(?:olute)?|max|min|mean|avg|val|train|test)?(?:p50|p90|p95|p99(?:\.9)?|throughput|rps|qps|ops\/s|req\/s|accuracy|pass@1|f1|rmse|mse|mae|loss|err(?:or)?|residual|l1|l2|linf|latency)(?:[_-]?(?:ms|us|ns|s|sec|err(?:or)?|norm))?/iu;
+  /(?:[a-z0-9]{1,16}[_-]|rel(?:ative)?|abs(?:olute)?|max|min|mean|avg|val|train|test)?(?:p50|p90|p95|p99(?:\.9)?|throughput|rps|qps|ops\/s|req\/s|accuracy|pass@1|f1|rmse|mse|mae|loss|err(?:or)?|residual|l1|l2|linf|latency|objective|profit|penalty|gap|bound|score|energy)(?:[_-]?(?:ms|us|ns|s|sec|err(?:or)?|norm))?/iu;
 const METRIC_NUMBER = /[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?!\w|[.:]\d)/u;
 const METRIC_KEY_RE = new RegExp(`^${METRIC_NAME.source}$`, "iu");
 const SCIENTIFIC_METRIC_LINE_RE = new RegExp(
@@ -811,6 +844,7 @@ export function projectTurn0ShellOutput(options: {
   readonly entryId: string;
   readonly observation?: Turn0ShellObservation;
   readonly fullOutputPath?: string;
+  readonly offload?: OffloadedToolOutputResult;
 }): Turn0ProjectionResult | null {
   const { rawText: originalRawText, toolName, entryId, observation } = options;
   if (
@@ -837,10 +871,11 @@ export function projectTurn0ShellOutput(options: {
         : observation?.isError
           ? "error"
           : "ok";
-    const offloadPath = options.fullOutputPath ?? observation?.fullOutputPath;
-    const pathNote = offloadPath
-      ? `; full output: ${offloadPath} (inspect via read/grep)`
-      : "";
+    const offloadPath =
+      options.offload?.path ??
+      options.fullOutputPath ??
+      observation?.fullOutputPath;
+    const pathNote = formatOffloadPathNote(offloadPath, options.offload);
     const header = `${PROJECTED_OUTPUT_MARKER}${toolName} ${statusTag} · collapsed ${crCollapsed.savedChars} chars of \\r progress overwrites · raw entry: ${entryId}${pathNote}]`;
     const projectedText = `${header}\n${rawText}`;
     if (projectedText.length >= originalRawText.length) return null;
@@ -920,7 +955,7 @@ export function projectTurn0ShellOutput(options: {
         if (next > maxTplCount) maxTplCount = next;
       }
     }
-    if (nonEmptyCount >= 30 && maxTplCount / nonEmptyCount >= 0.6) {
+    if (nonEmptyCount >= 30 && maxTplCount / nonEmptyCount >= 0.8) {
       templateDominantMode = true;
     }
   }
@@ -937,10 +972,11 @@ export function projectTurn0ShellOutput(options: {
         : observation?.isError
           ? "error"
           : "ok";
-    const offloadPath = options.fullOutputPath ?? observation?.fullOutputPath;
-    const pathNote = offloadPath
-      ? `; full output: ${offloadPath} (inspect via read/grep)`
-      : "";
+    const offloadPath =
+      options.offload?.path ??
+      options.fullOutputPath ??
+      observation?.fullOutputPath;
+    const pathNote = formatOffloadPathNote(offloadPath, options.offload);
     const actionParts: string[] = [];
     if (groupedLineCount > 0) {
       actionParts.push(`${groupedLineCount} repetitive lines grouped`);

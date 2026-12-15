@@ -132,7 +132,15 @@ export function agentTypeToolAllowlist(
   return planModeChildTools(tools);
 }
 
-export const READ_ONLY_AGENT_TOOLS = ["read", "grep", "find", "ls"];
+export const READ_ONLY_AGENT_TOOLS = [
+  "read",
+  "grep",
+  "find",
+  "ls",
+  "git_diff",
+  "git_show",
+  "git_log",
+];
 
 /**
  * Built-in role definitions are deliberately provider-free: model selection is

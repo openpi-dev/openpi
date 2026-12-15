@@ -6,9 +6,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 const builtinFactories = [
-  { name: "tool-search", create: createToolSearchExtension },
-  { name: "codemode", create: createCodemodeExtension },
-  { name: "mcp", create: createMcpExtension },
+  { name: "tool-search", create: () => createToolSearchExtension() },
+  {
+    name: "codemode",
+    create: () => createCodemodeExtension({ models: false }),
+  },
+  { name: "mcp", create: () => createMcpExtension() },
 ] as const;
 
 /** Only the factories supplied by this module have a Pi-version-bound identity. */

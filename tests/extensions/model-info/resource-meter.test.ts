@@ -70,7 +70,7 @@ test("crossing a token or window threshold emits once per cycle and resets on co
   });
   assert.equal(
     first,
-    "[resources] context ~34k/128k (27%) · turn 4 · cached 88% · branch ~$0.14 · elapsed 18s",
+    "[resources] context ~34k/128k (27%) · turn 4 · elapsed 18s",
   );
 
   // Staying between 32k and 64k does not re-emit on subsequent turns.
@@ -85,8 +85,8 @@ test("crossing a token or window threshold emits once per cycle and resets on co
   });
   assert.equal(duplicate, null);
 
-  // Crossing 50% on a large 500K window emits cleanly.
-  const pctCross = tracker.observe({
+  // 50% on a large 500K window stays quiet (no premature watermark noise); crossing 75% emits cleanly.
+  const quietAt52 = tracker.observe({
     contextTokens: 260_000,
     toolResultsTokens: 0,
     contextWindow: 500_000,
@@ -95,7 +95,18 @@ test("crossing a token or window threshold emits once per cycle and resets on co
     cost: 0,
     elapsedMs: 500,
   });
-  assert.equal(pctCross, "[resources] context ~260k/500k (52%) · turn 6");
+  assert.equal(quietAt52, null);
+
+  const pctCross = tracker.observe({
+    contextTokens: 380_000,
+    toolResultsTokens: 0,
+    contextWindow: 500_000,
+    turnIndex: 6,
+    cachePercent: null,
+    cost: 0,
+    elapsedMs: 500,
+  });
+  assert.equal(pctCross, "[resources] context ~380k/500k (76%) · turn 7");
 
   // Resetting after compaction allows re-triggering if context grows large again.
   tracker.reset();
@@ -266,7 +277,7 @@ test("deadline-aware resource meter fires sparsely at remaining thresholds even 
   });
   assert.equal(
     firstAlert,
-    "[resources] turn 12 · cached 98% · branch ~$0.25 · elapsed 7m07s · remaining 2m53s (~2 rounds at ~46s/round) · last turn 46s",
+    "[resources] turn 12 · elapsed 7m07s · remaining 2m53s (~2 rounds at ~46s/round) · last turn 46s",
   );
 
   // Subsequent turn still above 75s stays silent (no repeat spam).

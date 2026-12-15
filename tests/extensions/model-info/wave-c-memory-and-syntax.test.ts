@@ -2061,8 +2061,8 @@ test("wave K: codemode-only skill compaction, nested sensor rollup preserving id
         canUseAgentTool: true,
         codemodeOnly: true,
       }) ?? "",
-      /3 consecutive failed edits.*tools\.read/,
-      "3 failed edits across distinct codemode turns must fire with tools.read hint",
+      /3 consecutive failed edits on `calc\.js`/,
+      "3 failed edits across distinct codemode turns must fire pure factual evidence",
     );
 
     // 2. Nested tools.edit (syntax regression) + nested tools.bash (zero-tests) inside codemode

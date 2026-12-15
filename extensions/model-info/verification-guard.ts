@@ -4,6 +4,7 @@ import {
   type VerificationEvidence,
 } from "./verification-evidence.ts";
 import { sanitizeDisplayName } from "./workspace-map.ts";
+import { shellCommandMayMutate } from "./workspace-mutation-probe.ts";
 
 export const STALE_VERIFICATION_CUSTOM_TYPE = "openpi-stale-verification";
 const MAX_REMINDERS_PER_PROMPT = 2;
@@ -17,7 +18,7 @@ const SCRATCH_REPRO_PATH_RE =
 const ENV_ASSIGNMENT_PREFIX_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/u;
 
 const ANCHORED_VERIFICATION_SEGMENT_RE =
-  /^(?:(?:bun|npm|pnpm|yarn)\s+(?:(?:test|check|typecheck|lint|verify)(?=\s|$)|run\s+(?:test|check|typecheck|lint|verify)(?::\S+)?(?=\s|$))|(?:npx|bunx|pnpm\s+exec|yarn(?:\s+exec)?)\s+(?:vitest|jest|tsc|biome|eslint|playwright|mocha|karma)(?=\s|$)|python(?:3)?\s+(?:-m\s+(?:pytest|mypy|unittest)|(?:\.\/)?tests\/runtests\.py)(?=\s|$)|(?:\.\/)?tests\/runtests\.py(?=\s|$)|(?:uv|poetry)\s+run\s+(?:pytest|mypy|ruff)(?=\s|$)|(?:vitest|jest|pytest|py\.test|eslint|mypy|pyright)(?=\s|$)|cargo\s+(?:test|check|clippy)(?=\s|$)|go\s+(?:test|vet)(?=\s|$)|node\s+(?:[^\n]*\s)?--test(?=\s|$)|tsc(?:\s+[^\n]*)?\s+(?:--noEmit|-p|--build)(?=\s|$)|biome\s+(?:check|lint|ci)(?=\s|$)|ruff\s+check(?=\s|$)|make(?:\s+(?:-(?:C|f)\s+\S+|-j\d*|-s|--silent|-k|--keep-going|-B|--always-make|[A-Za-z_][A-Za-z0-9_]*=\S+))*\s+(?:test|check)(?=\s|$))/u;
+  /^(?:(?:bun|npm|pnpm|yarn)\s+(?:(?:test|check|typecheck|lint|verify)(?=\s|$)|run\s+(?:test|check|typecheck|lint|verify)(?::\S+)?(?=\s|$))|(?:npx|bunx|pnpm\s+exec|yarn(?:\s+exec)?)\s+(?:vitest|jest|tsc|biome|eslint|playwright|mocha|karma)(?=\s|$)|python(?:3)?\s+(?:-m\s+(?:pytest|mypy|unittest)|(?:\.\/)?tests\/runtests\.py)(?=\s|$)|(?:\.\/)?tests\/runtests\.py(?=\s|$)|(?:uv|poetry)\s+run\s+(?:pytest|mypy|ruff)(?=\s|$)|(?:vitest|jest|pytest|py\.test|eslint|mypy|pyright|ctest)(?=\s|$)|cargo\s+(?:test|check|clippy)(?=\s|$)|go\s+(?:test|vet)(?=\s|$)|zig\s+(?:build\s+)?test(?=\s|$)|(?:mvn|gradle|\.\/gradlew)\s+(?:test|check)(?=\s|$)|dotnet\s+test(?=\s|$)|node\s+(?:[^\n]*\s)?--test(?=\s|$)|tsc(?:\s+[^\n]*)?\s+(?:--noEmit|-p|--build)(?=\s|$)|biome\s+(?:check|lint|ci)(?=\s|$)|ruff\s+check(?=\s|$)|(?:sh|bash|python(?:3)?|bun|node)\s+(?:\.\/)?(?:test|tests|verify|check)[_./-]\S*(?=\s|$)|make(?:\s+(?:-(?:C|f)\s+\S+|-j\d*|-s|--silent|-k|--keep-going|-B|--always-make|[A-Za-z_][A-Za-z0-9_]*=\S+))*\s+(?:test|check)(?=\s|$))/u;
 
 const TMP_LOG_REDIRECT_RE =
   /(?:\d?>{1,2}\s*|\btee\s+(?:-a\s+)?)(?:\/(?:private\/)?tmp|\/var\/tmp)\/\S+/gu;
@@ -617,16 +618,25 @@ export function createStaleVerificationTracker() {
       const command = pending?.command;
       const coveredSeq = pending?.mutationSeqAtStart ?? mutationSeq;
       const exitCode = extractShellExitCode(event);
-      // Record confirmed shell execution BEFORE filtering through isVerificationCommand (Wave L1):
-      // works for bun run release, python -c, curl, psql, make, etc.
+      const verifClass = classifyVerificationCommand(command);
+      // Record confirmed shell execution for non-read-only or recognized verification commands:
+      // strictly read-only inspection (`git diff`, `git status`, `ls`, `cat`, `rg`, `head`, `tail`, `wc`)
+      // must NOT mark subsequent executable edits as executed/verified!
       if (exitCode !== undefined) {
         sawShellExecution = true;
-        executedUpToMutationSeq = Math.max(executedUpToMutationSeq, coveredSeq);
+        if (
+          verifClass.isVerification ||
+          shellCommandMayMutate(command, event.toolName)
+        ) {
+          executedUpToMutationSeq = Math.max(
+            executedUpToMutationSeq,
+            coveredSeq,
+          );
+        }
         if (isScratchOnlyShellCommand(command)) {
           sawScratchActivity = true;
         }
       }
-      const verifClass = classifyVerificationCommand(command);
       if (!verifClass.isVerification || typeof command !== "string") return;
       const evidence =
         precomputedEvidence ??

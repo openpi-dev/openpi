@@ -218,6 +218,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       { readonly notice: string; readonly usesManifestFacts: boolean }
     >
   >();
+  const turn0NestedNonZeroShellByRoot = new Map<string, Map<string, string>>();
   const turn0NestedShellEnvProbeCountByRoot = new Map<string, number>();
   const fileDriftByAbsPath = new Map<
     string,
@@ -347,6 +348,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0NestedFailedEditsByRoot.clear();
     turn0NestedVerificationsByRoot.clear();
     turn0NestedShellEnvByRoot.clear();
+    turn0NestedNonZeroShellByRoot.clear();
     turn0NestedShellEnvProbeCountByRoot.clear();
     fileDriftByAbsPath.clear();
     sessionMutatedAbsPaths.clear();
@@ -480,15 +482,14 @@ export default function modelInfo(pi: ExtensionAPI) {
           event.systemPromptOptions.sections.skills = compactSkills;
         }
       }
-      // Wave X.3: Freeze a compact depth-2 workspace map once per trusted session (100% KV-cache safe)
-      // to eliminate blind first-turn recon without injecting speculative promptGuidelines.
-      const isChildPrompt = isBoundChildSessionManager(ctx.sessionManager);
+      // Wave X.3 / AD-1: Freeze a compact depth-2 workspace map once per trusted session
+      // (both parent and trusted child sessions) so subagents skip Turn-1 blind ls/find
+      // while remaining 100% KV-cache safe.
       const isProjectTrusted =
         typeof ctx?.isProjectTrusted === "function"
           ? ctx.isProjectTrusted() === true
           : false;
       if (
-        !isChildPrompt &&
         isProjectTrusted &&
         ctx?.cwd &&
         event.systemPromptOptions.sections &&
@@ -528,6 +529,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0NestedFailedEditsByRoot.clear();
     turn0NestedVerificationsByRoot.clear();
     turn0NestedShellEnvByRoot.clear();
+    turn0NestedNonZeroShellByRoot.clear();
     turn0NestedShellEnvProbeCountByRoot.clear();
     pendingEditPaths.clear();
     turnEditBaselines.clear();
@@ -1186,12 +1188,38 @@ export default function modelInfo(pi: ExtensionAPI) {
           shellCmd?.trim() ??
           event.toolCallId;
         if (!event.isError && exitCode === 0) {
-          // Recovered retry inside the same codemode script clears earlier env diagnostic for this command.
+          // Recovered retry inside the same codemode script clears earlier env & non-zero shell facts for this command.
           turn0NestedShellEnvByRoot.get(rootToolCallId)?.delete(shellScopeKey);
+          turn0NestedNonZeroShellByRoot
+            .get(rootToolCallId)
+            ?.delete(shellScopeKey);
         } else if (
           event.isError ||
           (exitCode !== undefined && exitCode !== 0)
         ) {
+          if (exitCode !== undefined && exitCode !== 0) {
+            const rawOut = extractToolOutputText(event) ?? "";
+            const firstDiagLine = rawOut
+              .split("\n")
+              .map((l) => l.trim())
+              .find((l) => l.length > 0 && !l.startsWith("Command exited"));
+            const compactCmd = (shellCmd ?? event.toolName)
+              .replace(/\s+/gu, " ")
+              .trim()
+              .slice(0, 100);
+            const summary = firstDiagLine
+              ? ` — ${firstDiagLine.slice(0, 140)}`
+              : "";
+            let byScope = turn0NestedNonZeroShellByRoot.get(rootToolCallId);
+            if (!byScope) {
+              byScope = new Map();
+              turn0NestedNonZeroShellByRoot.set(rootToolCallId, byScope);
+            }
+            byScope.set(
+              shellScopeKey,
+              `[nested shell fact] tools.${event.toolName} exited ${exitCode}: \`${compactCmd}\`${summary}`,
+            );
+          }
           const probeCount =
             turn0NestedShellEnvProbeCountByRoot.get(rootToolCallId) ?? 0;
           if (probeCount < 4) {
@@ -1436,6 +1464,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       const nestedBucketsByRoot = new Map<
         string,
         {
+          nonZeroShell: string[];
           syntax: string[];
           failedEdit: string[];
           verification: string[];
@@ -1450,6 +1479,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         let b = nestedBucketsByRoot.get(rootId);
         if (!b) {
           b = {
+            nonZeroShell: [],
             syntax: [],
             failedEdit: [],
             verification: [],
@@ -1513,6 +1543,11 @@ export default function modelInfo(pi: ExtensionAPI) {
           ensureBucket(rootId).verification.push(notice);
         }
       }
+      for (const [rootId, byScope] of turn0NestedNonZeroShellByRoot) {
+        for (const notice of byScope.values()) {
+          ensureBucket(rootId).nonZeroShell.push(notice);
+        }
+      }
       for (const [rootId, byScope] of turn0NestedShellEnvByRoot) {
         for (const entry of byScope.values()) {
           ensureBucket(rootId).shellEnv.push(entry);
@@ -1523,12 +1558,13 @@ export default function modelInfo(pi: ExtensionAPI) {
           readonly notice: string;
           readonly usesManifestFacts?: boolean;
         }> = [
+          ...b.nonZeroShell.map((notice) => ({ notice })),
           ...b.syntax.map((notice) => ({ notice })),
           ...b.failedEdit.map((notice) => ({ notice })),
           ...b.verification.map((notice) => ({ notice })),
           ...b.shellEnv,
           ...b.otherEdit.map((notice) => ({ notice })),
-        ].slice(0, 3);
+        ].slice(0, 4);
         const prioritized: string[] = [];
         for (const item of prioritizedEntries) {
           if (item.usesManifestFacts) {
@@ -1578,6 +1614,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       turn0NestedFailedEditsByRoot.clear();
       turn0NestedVerificationsByRoot.clear();
       turn0NestedShellEnvByRoot.clear();
+      turn0NestedNonZeroShellByRoot.clear();
       turn0NestedShellEnvProbeCountByRoot.clear();
       turnCallAncestry.clear();
       turnEditBaselines.clear();
@@ -1759,6 +1796,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0NestedFailedEditsByRoot.clear();
     turn0NestedVerificationsByRoot.clear();
     turn0NestedShellEnvByRoot.clear();
+    turn0NestedNonZeroShellByRoot.clear();
     turn0NestedShellEnvProbeCountByRoot.clear();
     fileDriftByAbsPath.clear();
     cachedLedger = undefined;
@@ -1977,6 +2015,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0NestedFailedEditsByRoot.clear();
     turn0NestedVerificationsByRoot.clear();
     turn0NestedShellEnvByRoot.clear();
+    turn0NestedNonZeroShellByRoot.clear();
     turn0NestedShellEnvProbeCountByRoot.clear();
     fileDriftByAbsPath.clear();
     sessionMutatedAbsPaths.clear();

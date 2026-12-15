@@ -4,7 +4,7 @@ import { formatTurnDuration } from "../shared/duration.ts";
 
 export const RESOURCE_METER_CUSTOM_TYPE = "openpi-resource-meter";
 
-export const RESOURCE_METER_PERCENT_THRESHOLDS = [50, 75, 88] as const;
+export const RESOURCE_METER_PERCENT_THRESHOLDS = [75, 88] as const;
 export const RESOURCE_METER_TOKEN_THRESHOLDS = [
   32_000, 64_000, 128_000, 256_000,
 ] as const;
@@ -207,16 +207,6 @@ export function formatResourceMeterLine(input: {
     }
   }
   parts.push(`turn ${input.turnIndex + 1}`);
-  if (
-    input.cachePercent !== null &&
-    Number.isFinite(input.cachePercent) &&
-    input.cachePercent >= 0
-  ) {
-    parts.push(`cached ${Math.round(input.cachePercent)}%`);
-  }
-  if (Number.isFinite(input.cost) && input.cost >= 0.01) {
-    parts.push(`branch ~$${input.cost.toFixed(2)}`);
-  }
   if (
     input.elapsedMs !== null &&
     Number.isFinite(input.elapsedMs) &&

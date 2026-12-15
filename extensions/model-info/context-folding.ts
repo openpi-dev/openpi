@@ -16,9 +16,11 @@ import {
 } from "./edit-diagnostics.ts";
 import {
   EDIT_ATTRIBUTION_MARKER,
+  formatOffloadPathNote,
   MIN_TURN0_LOSSLESS_GREP_CHARS,
+  type OffloadedToolOutputResult,
   PROJECTED_OUTPUT_MARKER,
-  persistOffloadedToolOutput,
+  persistOffloadedToolOutputDetailed,
   projectTurn0ShellOutput,
   RESCUED_HEAD_MARKER,
   type Turn0ShellObservation,
@@ -28,7 +30,8 @@ import { classifyVerificationCommand } from "./verification-guard.ts";
 
 export const FOLDED_OUTPUT_MARKER = "[... folded ";
 export const DEDUPED_OUTPUT_MARKER = "[deduped ";
-export const MIN_HISTORICAL_FOLD_OCCUPANCY = 0.5;
+export const MIN_HISTORICAL_FOLD_OCCUPANCY = 0.75;
+const DEFAULT_UNKNOWN_CACHE_READ_COST_RATIO = 0.15;
 export const MIN_TURN0_DEDUP_CHARS = 1_024;
 export const RESCUED_HEAD_SEPARATOR =
   "\n--- [retained tail output below] ---\n";
@@ -547,10 +550,12 @@ export function buildFoldedToolResultText(
   resolvedBySuccess = false,
   underContextPressure = false,
   fullOutputPath?: string,
+  offload?: OffloadedToolOutputResult,
 ): string {
-  const pathNote = fullOutputPath
-    ? `; full output: ${fullOutputPath} (inspect via read/grep)`
-    : "";
+  const pathNote = formatOffloadPathNote(
+    offload?.path ?? fullOutputPath,
+    offload,
+  );
   const qualifier = resolvedBySuccess
     ? `earlier failing ${toolName} output (a later run of the same command completed without error)`
     : underContextPressure
@@ -1220,16 +1225,53 @@ export function planTurnEndContextFolding(options: {
           // prefix (with lossless disk offload), and append at most one bounded trailing
           // factual notice block from nested calls.
           const nestedNotices = turn0NestedNoticesByRoot?.get(msg.toolCallId);
-          const filteredNotices = nestedNotices?.filter(
-            (n) => n.trim().length > 0 && !rawText.includes(n),
-          );
+          const filteredNotices = nestedNotices?.filter((n) => {
+            if (n.trim().length === 0 || rawText.includes(n)) return false;
+            if (n.startsWith("[nested shell fact]")) {
+              if (msg.isError) return false;
+              const codeMatch = /exited (\d+):/u.exec(n);
+              if (codeMatch) {
+                const code = codeMatch[1]!;
+                if (
+                  new RegExp(
+                    `\\b(?:exit(?:ed|_code|\\s+code)?|rc|returncode)\\s*[:=]?\\s*${code}\\b`,
+                    "iu",
+                  ).test(rawText)
+                ) {
+                  return false;
+                }
+              }
+            }
+            return true;
+          });
           const cappedNotice =
             filteredNotices && filteredNotices.length > 0
               ? (() => {
-                  const joined = filteredNotices.join("\n");
-                  return joined.length > 1_600
-                    ? `${joined.slice(0, 1_597)}...`
-                    : joined;
+                  const kept: string[] = [];
+                  let used = 0;
+                  for (let idx = 0; idx < filteredNotices.length; idx++) {
+                    const notice = filteredNotices[idx]!;
+                    const sep = kept.length > 0 ? 1 : 0;
+                    if (kept.length > 0 && used + sep + notice.length > 1_600) {
+                      const omitted = filteredNotices.length - idx;
+                      kept.push(
+                        `[+${omitted} additional nested notice(s) omitted]`,
+                      );
+                      break;
+                    }
+                    if (kept.length === 0 && notice.length > 1_600) {
+                      const omitted = filteredNotices.length - 1;
+                      kept.push(
+                        omitted > 0
+                          ? `${notice.slice(0, 1_550)}...\n[+${omitted} additional nested notice(s) omitted]`
+                          : `${notice.slice(0, 1_597)}...`,
+                      );
+                      break;
+                    }
+                    kept.push(notice);
+                    used += sep + notice.length;
+                  }
+                  return kept.join("\n");
                 })()
               : undefined;
 
@@ -1285,21 +1327,22 @@ export function planTurnEndContextFolding(options: {
               if (isLosslessGrouping) {
                 projectedBody = stage1Probe.projectedText;
               } else if (offloadRootDir) {
-                const offloadPath = persistOffloadedToolOutput({
+                const offload = persistOffloadedToolOutputDetailed({
                   rootDir: offloadRootDir,
                   sessionScope,
                   entryId,
                   rawText: cmSplit.body,
                 });
-                if (offloadPath) {
+                if (offload) {
                   const stage1Final = projectTurn0ShellOutput({
                     rawText: cmSplit.body,
                     toolName: "codemode",
                     entryId,
                     observation: cmObs,
-                    fullOutputPath: offloadPath,
+                    fullOutputPath: offload.path,
+                    offload,
                   });
-                  if (stage1Final?.projectedText.includes(offloadPath)) {
+                  if (stage1Final?.projectedText.includes(offload.path)) {
                     projectedBody = stage1Final.projectedText;
                   }
                 }
@@ -1370,15 +1413,16 @@ export function planTurnEndContextFolding(options: {
             entryId,
             observation,
           });
-          const offloadPath =
+          const offload =
             probe && !observation.fullOutputPath && offloadRootDir
-              ? persistOffloadedToolOutput({
+              ? persistOffloadedToolOutputDetailed({
                   rootDir: offloadRootDir,
                   sessionScope,
                   entryId,
                   rawText,
                 })
-              : observation.fullOutputPath;
+              : undefined;
+          const offloadPath = offload?.path ?? observation.fullOutputPath;
           const projectedTurn0 =
             probe && offloadPath && offloadPath !== observation.fullOutputPath
               ? projectTurn0ShellOutput({
@@ -1387,6 +1431,7 @@ export function planTurnEndContextFolding(options: {
                   entryId,
                   observation,
                   fullOutputPath: offloadPath,
+                  ...(offload ? { offload } : {}),
                 })
               : probe;
           const rescued =
@@ -1696,36 +1741,37 @@ export function planTurnEndContextFolding(options: {
     return suffixTokens;
   };
 
-  // Exact KV-cache break-even check when model cacheRead cost ratio `r` is known (`D > ((1-r)/(N*r)) * (B + S)`).
+  // Exact KV-cache break-even check (`D > ((1-r)/(N*r)) * (B + S)`).
+  // When model cacheRead pricing is unavailable, fall back to a conservative
+  // provider prefix-cache discount (r = 0.15) rather than busting the cached suffix.
   const isHistoricallyProfitable = (
     batch: readonly Candidate[],
     suffixTokens: number,
-    fallbackRatio: number,
+    _fallbackRatio: number,
     expectedFutureRequests = 8,
   ) => {
     const savedTokens = batch.reduce((sum, c) => sum + c.savedTokens, 0);
-    if (
+    const effectiveCacheRatio =
       typeof cacheReadCostRatio === "number" &&
       Number.isFinite(cacheReadCostRatio) &&
       cacheReadCostRatio >= 0 &&
       cacheReadCostRatio < 1
-    ) {
-      // When cached prompt reads are explicitly free (r === 0), rewriting an
-      // already-cached historical suffix never pays back in token cost; only
-      // context-pressure compaction should rewrite history.
-      if (cacheReadCostRatio === 0) return false;
-      const replacementTokens = batch.reduce(
-        (sum, c) =>
-          sum + Math.ceil(c.replacementText.length / CHARS_PER_ESTIMATED_TOKEN),
-        0,
-      );
-      const extraUncached = replacementTokens + suffixTokens;
-      return (
-        expectedFutureRequests * cacheReadCostRatio * savedTokens >=
-        (1 - cacheReadCostRatio) * extraUncached
-      );
-    }
-    return savedTokens >= suffixTokens * fallbackRatio;
+        ? cacheReadCostRatio
+        : DEFAULT_UNKNOWN_CACHE_READ_COST_RATIO;
+    // When cached prompt reads are explicitly free (r === 0), rewriting an
+    // already-cached historical suffix never pays back in token cost; only
+    // context-pressure compaction should rewrite history.
+    if (effectiveCacheRatio === 0) return false;
+    const replacementTokens = batch.reduce(
+      (sum, c) =>
+        sum + Math.ceil(c.replacementText.length / CHARS_PER_ESTIMATED_TOKEN),
+      0,
+    );
+    const extraUncached = replacementTokens + suffixTokens;
+    return (
+      expectedFutureRequests * effectiveCacheRatio * savedTokens >=
+      (1 - effectiveCacheRatio) * extraUncached
+    );
   };
 
   // 4a. Evaluate superseded candidates independently.
@@ -1913,20 +1959,21 @@ export function planTurnEndContextFolding(options: {
   // Materialize `.log` offloads ONLY for accepted historical candidates (zero wasted I/O on rejected ones!).
   const materializeAccepted = (c: Candidate): Candidate => {
     if (!c.deferredOffload || !offloadRootDir) return c;
-    const offloadPath = persistOffloadedToolOutput({
+    const offload = persistOffloadedToolOutputDetailed({
       rootDir: offloadRootDir,
       sessionScope,
       entryId: c.entryId,
       rawText: c.deferredOffload.rawText,
     });
-    if (!offloadPath) return c;
+    if (!offload) return c;
     const finalFoldedText = buildFoldedToolResultText(
       c.deferredOffload.rawText,
       c.deferredOffload.toolName,
       c.entryId,
       c.deferredOffload.resolvedErrorToSuccess,
       c.deferredOffload.underContextPressure,
-      offloadPath,
+      offload.path,
+      offload,
     );
     const savedChars =
       c.deferredOffload.rawText.length - finalFoldedText.length;

@@ -362,21 +362,8 @@ export function createThrashSensorTracker() {
       !triggeredByRepeatedTestFail &&
       !triggeredByFileChurn
     ) {
-      const readHint = options.codemodeOnly ? "`tools.read`" : "`read`";
-      return `[thrash-sensor] Observed ${failedEditHotspot.count} consecutive failed edits on \`${sanitizeDisplayName(failedEditHotspot.path)}\` (inspect target lines via ${readHint} with offset/limit).`;
+      return `[thrash-sensor] Observed ${failedEditHotspot.count} consecutive failed edits on \`${sanitizeDisplayName(failedEditHotspot.path)}\`.`;
     }
-
-    const resolvedRoleModels = options.roleModels ?? options.getRoleModels?.();
-    const criticModel =
-      resolvedRoleModels?.reviewer ?? resolvedRoleModels?.advisor;
-    const criticKey = criticModel
-      ? `${criticModel.provider}/${criticModel.model}`
-      : undefined;
-    const criticRole = resolvedRoleModels?.reviewer ? "reviewer" : "advisor";
-    const heteroCriticFact =
-      criticKey && criticKey !== options.currentModelKey
-        ? ` Configured cross-model ${criticRole}: ${criticKey}.`
-        : "";
 
     const unchangedNote =
       lastFailureWasUnchanged && lastFailureFingerprint
@@ -387,7 +374,7 @@ export function createThrashSensorTracker() {
         ? `${churnHotspot.count} unverified edits on \`${sanitizeDisplayName(churnHotspot.path)}\` with ${consecutiveFailedVerifications} failing check(s)${unchangedNote}`
         : `${consecutiveFailedVerifications} consecutive verification failures without error reduction${lastFailedVerificationCmd ? ` (\`${lastFailedVerificationCmd}\`)` : ""}${unchangedNote}`;
 
-    return `[thrash-sensor] Observed ${symptom}.${heteroCriticFact}`;
+    return `[thrash-sensor] Observed ${symptom}.`;
   };
 
   const observeShellMutations = (changedPaths: readonly string[]) => {
