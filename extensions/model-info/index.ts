@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
 import * as path from "node:path";
 import {
   type ExtensionAPI,
@@ -23,43 +24,17 @@ import {
   createCacheDiagnosticsTracker,
   fingerprintCacheSurface,
 } from "./cache-diagnostics.ts";
-import {
-  BRANCH_LESSONS_ENTRY_TYPE,
-  BRANCH_LESSONS_OPEN_TAG,
-  BRANCH_STATE_NOTICE,
-  branchHasExternalRedaction,
-  buildBranchLessons,
-  buildCompactionLedger,
-  COMPACTION_LEDGER_ENTRY_TYPE,
-  EXECUTION_LEDGER_OPEN_TAG,
-  type PendingBranchLessons,
-  type PersistedBranchLessons,
-  resolveActiveCompactionLedgerXml,
-  resolveBranchLessonsXmlForSummary,
-  walkActiveBranchEntries,
+import type {
+  PendingBranchLessons,
+  PersistedBranchLessons,
 } from "./compaction-ledger.ts";
-import {
-  DEFAULT_COMPACTION_RESERVE_TOKENS,
-  normalizeCommandKey,
-  planTurnEndContextFolding,
-  type Turn0EditFailureObservation,
-} from "./context-folding.ts";
-import {
-  classifySourceSyntax,
-  diagnoseFailedEdit,
-  diagnoseTurnEndPostEdit,
-  POST_EDIT_SYNTAX_MARKER,
-  type PreEditModuleContractSample,
-  parseUnifiedPatchHunks,
-  type SyntaxCheckResult,
-  samplePreEditModuleContract,
-  type Turn0SuccessfulMutationObservation,
+import type { Turn0EditFailureObservation } from "./context-folding.ts";
+import type {
+  PreEditModuleContractSample,
+  SyntaxCheckResult,
+  Turn0SuccessfulMutationObservation,
 } from "./edit-diagnostics.ts";
-import {
-  diagnoseShellFailureEnvironment,
-  rescueTruncatedShellHead,
-  type Turn0ShellObservation,
-} from "./output-projection.ts";
+import type { Turn0ShellObservation } from "./output-projection.ts";
 import {
   createResourceMeterTracker,
   type ExternalDeadline,
@@ -85,6 +60,33 @@ import {
   STALE_VERIFICATION_CUSTOM_TYPE,
 } from "./verification-guard.ts";
 import { buildWorkspaceMap } from "./workspace-map.ts";
+
+const syncRequire =
+  typeof require === "function" ? require : createRequire(import.meta.url);
+
+let cachedCompactionLedger: typeof import("./compaction-ledger.ts") | undefined;
+const getCompactionLedger = () =>
+  (cachedCompactionLedger ??= syncRequire(
+    "./compaction-ledger.ts",
+  ) as typeof import("./compaction-ledger.ts"));
+
+let cachedContextFolding: typeof import("./context-folding.ts") | undefined;
+const getContextFolding = () =>
+  (cachedContextFolding ??= syncRequire(
+    "./context-folding.ts",
+  ) as typeof import("./context-folding.ts"));
+
+let cachedEditDiagnostics: typeof import("./edit-diagnostics.ts") | undefined;
+const getEditDiagnostics = () =>
+  (cachedEditDiagnostics ??= syncRequire(
+    "./edit-diagnostics.ts",
+  ) as typeof import("./edit-diagnostics.ts"));
+
+let cachedOutputProjection: typeof import("./output-projection.ts") | undefined;
+const getOutputProjection = () =>
+  (cachedOutputProjection ??= syncRequire(
+    "./output-projection.ts",
+  ) as typeof import("./output-projection.ts"));
 
 const CHARS_PER_ESTIMATED_TOKEN = 4;
 const LIVE_UPDATE_INTERVAL_MS = 200;
@@ -658,13 +660,19 @@ export default function modelInfo(pi: ExtensionAPI) {
             const st = fs.statSync(absPath);
             if (st.isFile() && st.size <= 512 * 1024) {
               const raw = fs.readFileSync(absPath, "utf8");
+              const editDiag = getEditDiagnostics();
               sampled = {
-                preSyntax: classifySourceSyntax(rawPath, raw).kind,
+                preSyntax: editDiag.classifySourceSyntax(rawPath, raw).kind,
                 preLineCount: raw
                   .replace(/^\uFEFF/u, "")
                   .replace(/\r\n/gu, "\n")
                   .split("\n").length,
-                ...samplePreEditModuleContract(rawPath, absPath, raw, ctx.cwd),
+                ...editDiag.samplePreEditModuleContract(
+                  rawPath,
+                  absPath,
+                  raw,
+                  ctx.cwd,
+                ),
               };
             } else {
               sampled = { preSyntax: "unsupported", preLineCount: null };
@@ -756,7 +764,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     ) {
       const patchText = (event.details as { patch?: unknown } | undefined)
         ?.patch;
-      const hunks = parseUnifiedPatchHunks(patchText);
+      const hunks = getEditDiagnostics().parseUnifiedPatchHunks(patchText);
       const callLineDelta =
         event.toolName === "edit"
           ? hunks.reduce((s, h) => s + (h.newCount - h.oldCount), 0)
@@ -854,7 +862,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     ) {
       const verifClass = classifyVerificationCommand(shellCmd);
       if (verifClass.isVerification) {
-        const scopeKey = `${ctx.cwd ?? ""}::${normalizeCommandKey(shellCmd, event.toolName) ?? shellCmd.trim()}`;
+        const scopeKey = `${ctx.cwd ?? ""}::${getContextFolding().normalizeCommandKey(shellCmd, event.toolName) ?? shellCmd.trim()}`;
         verificationEvidence = analyzeVerificationExecution({
           command: shellCmd,
           scopeKey,
@@ -919,7 +927,7 @@ export default function modelInfo(pi: ExtensionAPI) {
           structured.output.length > 0
         ) {
           rescuedHeadBlock =
-            rescueTruncatedShellHead({
+            getOutputProjection().rescueTruncatedShellHead({
               fullOutput: structured.output,
               fullTruncated: Boolean(structured.truncated),
               totalLines: trunc.totalLines,
@@ -935,14 +943,16 @@ export default function modelInfo(pi: ExtensionAPI) {
           (event.toolName === "bash" || event.toolName === "powershell") &&
           (Boolean(event.isError) || (exitCode !== undefined && exitCode !== 0))
         ) {
-          const envDiag = diagnoseShellFailureEnvironment({
-            cwd: ctx.cwd,
-            exitCode,
-            isError: Boolean(event.isError),
-            rawOutput: extractToolOutputText(event) ?? "",
-            mutatedAbsPaths: sessionMutatedAbsPaths,
-            alreadyEmittedManifestFacts: emittedShellManifestFacts,
-          });
+          const envDiag = getOutputProjection().diagnoseShellFailureEnvironment(
+            {
+              cwd: ctx.cwd,
+              exitCode,
+              isError: Boolean(event.isError),
+              rawOutput: extractToolOutputText(event) ?? "",
+              mutatedAbsPaths: sessionMutatedAbsPaths,
+              alreadyEmittedManifestFacts: emittedShellManifestFacts,
+            },
+          );
           if (envDiag.emittedManifestFacts) {
             emittedShellManifestFacts = true;
           }
@@ -966,7 +976,9 @@ export default function modelInfo(pi: ExtensionAPI) {
         (event.toolName === "bash" || event.toolName === "powershell")
       ) {
         const shellScopeKey =
-          (shellCmd ? normalizeCommandKey(shellCmd, event.toolName) : null) ??
+          (shellCmd
+            ? getContextFolding().normalizeCommandKey(shellCmd, event.toolName)
+            : null) ??
           shellCmd?.trim() ??
           event.toolCallId;
         if (!event.isError && exitCode === 0) {
@@ -983,14 +995,15 @@ export default function modelInfo(pi: ExtensionAPI) {
               rootToolCallId,
               probeCount + 1,
             );
-            const envDiag = diagnoseShellFailureEnvironment({
-              cwd: ctx.cwd,
-              exitCode,
-              isError: Boolean(event.isError),
-              rawOutput: extractToolOutputText(event) ?? "",
-              mutatedAbsPaths: sessionMutatedAbsPaths,
-              alreadyEmittedManifestFacts: emittedShellManifestFacts,
-            });
+            const envDiag =
+              getOutputProjection().diagnoseShellFailureEnvironment({
+                cwd: ctx.cwd,
+                exitCode,
+                isError: Boolean(event.isError),
+                rawOutput: extractToolOutputText(event) ?? "",
+                mutatedAbsPaths: sessionMutatedAbsPaths,
+                alreadyEmittedManifestFacts: emittedShellManifestFacts,
+              });
             if (envDiag.notice) {
               let byScope = turn0NestedShellEnvByRoot.get(rootToolCallId);
               if (!byScope) {
@@ -1175,7 +1188,7 @@ export default function modelInfo(pi: ExtensionAPI) {
           ? compactionSettings?.modelOverrides?.[modelKey]?.reserveTokens
           : undefined) ??
         compactionSettings?.reserveTokens ??
-        DEFAULT_COMPACTION_RESERVE_TOKENS;
+        getContextFolding().DEFAULT_COMPACTION_RESERVE_TOKENS;
       const effectiveCompactionEnabled = compactionSettings?.enabled ?? true;
 
       const activeTools =
@@ -1247,14 +1260,15 @@ export default function modelInfo(pi: ExtensionAPI) {
         if (!obs.fromNested) {
           turn0PostEditMutations.set(obs.toolCallId, obs);
         } else if (ctx.cwd && canReadWorkspaceFiles) {
-          const postDiag = diagnoseTurnEndPostEdit(
+          const editDiag = getEditDiagnostics();
+          const postDiag = editDiag.diagnoseTurnEndPostEdit(
             obs,
             ctx.cwd,
             emittedGitIgnoredPaths,
           );
           if (postDiag) {
             const b = ensureBucket(obs.ownerToolCallId);
-            if (postDiag.includes(POST_EDIT_SYNTAX_MARKER)) {
+            if (postDiag.includes(editDiag.POST_EDIT_SYNTAX_MARKER)) {
               b.syntax.push(postDiag);
             } else {
               b.otherEdit.push(postDiag);
@@ -1265,7 +1279,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       if (ctx.cwd && canReadWorkspaceFiles) {
         for (const [rootId, byPath] of turn0NestedFailedEditsByRoot) {
           for (const failed of byPath.values()) {
-            const diag = diagnoseFailedEdit({
+            const diag = getEditDiagnostics().diagnoseFailedEdit({
               cwd: ctx.cwd,
               input: failed.input,
               errorText: failed.errorText,
@@ -1312,7 +1326,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       const folding =
         Array.isArray(event.context?.contextEntries) &&
         Array.isArray(event.toolResultEntryIds)
-          ? planTurnEndContextFolding({
+          ? getContextFolding().planTurnEndContextFolding({
               contextEntries: event.context.contextEntries,
               currentTurnToolResultIds: new Set(event.toolResultEntryIds),
               alreadyEditedTargetIds: editedIds,
@@ -1435,14 +1449,15 @@ export default function modelInfo(pi: ExtensionAPI) {
         ctx.sessionManager &&
         typeof pi.appendEntry === "function"
       ) {
-        const branch = walkActiveBranchEntries(ctx.sessionManager);
+        const ledgerMod = getCompactionLedger();
+        const branch = ledgerMod.walkActiveBranchEntries(ctx.sessionManager);
         if (branch.length > 0) {
-          const ledger = buildCompactionLedger({
+          const ledger = ledgerMod.buildCompactionLedger({
             branch,
             compactionEntryId: compactionId,
             cwd: ctx.cwd,
           });
-          pi.appendEntry(COMPACTION_LEDGER_ENTRY_TYPE, {
+          pi.appendEntry(ledgerMod.COMPACTION_LEDGER_ENTRY_TYPE, {
             compactionId,
             xml: ledger.xml,
           });
@@ -1475,7 +1490,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         prep.oldLeafId && typeof getBranchFn === "function"
           ? getBranchFn.call(ctx.sessionManager, prep.oldLeafId)
           : prep.entriesToSummarize;
-      const lessons = buildBranchLessons({
+      const lessons = getCompactionLedger().buildBranchLessons({
         abandonedEntries: prep.entriesToSummarize,
         fullAbandonedBranch,
         cwd: ctx.cwd,
@@ -1532,7 +1547,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         pending.xml.length > 0 &&
         typeof pi.appendEntry === "function"
       ) {
-        pi.appendEntry(BRANCH_LESSONS_ENTRY_TYPE, {
+        pi.appendEntry(getCompactionLedger().BRANCH_LESSONS_ENTRY_TYPE, {
           summaryEntryId: summaryEntry.id,
           fromId: summaryEntry.fromId,
           commonAncestorId: pending.commonAncestorId,
@@ -1563,12 +1578,13 @@ export default function modelInfo(pi: ExtensionAPI) {
     }
     if (!hasSummaryMsg) return undefined;
 
+    const ledgerMod = getCompactionLedger();
     let ledgerXml = "";
     const branch = ctx.sessionManager
-      ? walkActiveBranchEntries(ctx.sessionManager)
+      ? ledgerMod.walkActiveBranchEntries(ctx.sessionManager)
       : [];
     const hasBranchRedaction =
-      branch.length > 0 && branchHasExternalRedaction(branch);
+      branch.length > 0 && ledgerMod.branchHasExternalRedaction(branch);
     if (branch.length > 0) {
       const sessionId = ctx.sessionManager?.getSessionId?.() ?? "";
       let latestCompactionId: string | undefined;
@@ -1587,7 +1603,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         ) {
           ledgerXml = cachedLedger.xml;
         } else {
-          const resolved = resolveActiveCompactionLedgerXml({
+          const resolved = ledgerMod.resolveActiveCompactionLedgerXml({
             branch,
             cwd: ctx.cwd,
           });
@@ -1611,7 +1627,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         msg.role === "compactionSummary" &&
         ledgerXml.length > 0 &&
         typeof msg.summary === "string" &&
-        !msg.summary.includes(EXECUTION_LEDGER_OPEN_TAG)
+        !msg.summary.includes(ledgerMod.EXECUTION_LEDGER_OPEN_TAG)
       ) {
         changed = true;
         return {
@@ -1623,7 +1639,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         msg.role === "branchSummary" &&
         typeof msg.summary === "string" &&
         !msg.summary.includes("[branch-state-notice]") &&
-        !msg.summary.includes(BRANCH_LESSONS_OPEN_TAG)
+        !msg.summary.includes(ledgerMod.BRANCH_LESSONS_OPEN_TAG)
       ) {
         const fromId = (msg as { fromId?: unknown }).fromId;
         let lessonsXml = "";
@@ -1633,7 +1649,7 @@ export default function modelInfo(pi: ExtensionAPI) {
           if (!hasBranchRedaction && cachedBranchLessons.has(cacheKey)) {
             lessonsXml = cachedBranchLessons.get(cacheKey)!;
           } else {
-            lessonsXml = resolveBranchLessonsXmlForSummary({
+            lessonsXml = ledgerMod.resolveBranchLessonsXmlForSummary({
               fromId,
               activeBranch: branch,
               getBranchByLeaf:
@@ -1651,7 +1667,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         changed = true;
         return {
           ...msg,
-          summary: `${msg.summary}${lessonsXml ? `\n\n${lessonsXml}` : ""}${BRANCH_STATE_NOTICE}`,
+          summary: `${msg.summary}${lessonsXml ? `\n\n${lessonsXml}` : ""}${ledgerMod.BRANCH_STATE_NOTICE}`,
         };
       }
       return msg;
