@@ -33,6 +33,192 @@ const UNICODE_SPACES_RE = /[\u00A0\u2000-\u200B\u202F\u205F\u3000]/gu;
 const DEFAULT_MAX_DEPTH = 5;
 const DEFAULT_MAX_FILES = 2_000;
 const DEFAULT_MAX_SCAN_MS = 8;
+const MAX_CHANGED_FILE_LINE_COUNT_BYTES = 128 * 1024;
+const MAX_LINE_ESTIMATE_FILES_PER_DIFF = 12;
+
+const READ_ONLY_SINGLE_VERBS = new Set([
+  "ls",
+  "ll",
+  "la",
+  "pwd",
+  "cat",
+  "head",
+  "tail",
+  "wc",
+  "stat",
+  "file",
+  "which",
+  "type",
+  "whoami",
+  "id",
+  "uname",
+  "date",
+  "env",
+  "printenv",
+  "echo",
+  "printf",
+  "rg",
+  "grep",
+  "egrep",
+  "fgrep",
+  "sort",
+  "uniq",
+  "cut",
+  "tr",
+  "diff",
+  "cmp",
+  "md5sum",
+  "sha256sum",
+  "readlink",
+  "realpath",
+  "basename",
+  "dirname",
+  "tree",
+  "du",
+  "df",
+  "ps",
+  "nl",
+  "true",
+  "false",
+]);
+
+const READ_ONLY_GIT_SUBCOMMANDS = new Set([
+  "status",
+  "log",
+  "diff",
+  "show",
+  "branch",
+  "rev-parse",
+  "ls-files",
+  "grep",
+  "describe",
+  "blame",
+  "shortlog",
+]);
+
+const MUTATING_SHELL_SYNTAX_RE = /(?:>>?|\$\(|`|\btee\b)/u;
+const MUTATING_FIND_FLAGS_RE = /-(?:delete|exec|execdir|ok|okdir|fprint)/u;
+const ENV_PREFIX_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/u;
+
+/**
+ * Conservative fail-closed predicate: returns `false` ONLY when every command
+ * segment is provably read-only (no redirections, command substitutions, or
+ * mutating verbs), allowing `WorkspaceMutationProbe` to stay O(0) on read-only
+ * `bash` exploration while never skipping scans on mutating or compound shells.
+ */
+export function shellCommandMayMutate(command: string | undefined): boolean {
+  if (typeof command !== "string") return true;
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes("\n") || MUTATING_SHELL_SYNTAX_RE.test(trimmed)) {
+    return true;
+  }
+  // Split conservatively on `&&`, `||`, `;`, `|` outside quotes.
+  const segments: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && i + 1 < trimmed.length) {
+        cur += ch + trimmed[++i]!;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "&" && trimmed[i + 1] === "&") {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      i += 1;
+      continue;
+    }
+    if (ch === "|" && trimmed[i + 1] === "|") {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      i += 1;
+      continue;
+    }
+    if (ch === ";" || ch === "|") {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    if (ch === "&") return true; // background job / redirection
+    cur += ch;
+  }
+  if (quote !== null) return true;
+  if (cur.trim()) segments.push(cur.trim());
+  if (segments.length === 0) return false;
+
+  for (const rawSeg of segments) {
+    const seg = rawSeg.replace(ENV_PREFIX_RE, "").trim();
+    if (!seg) continue;
+    const tokens = seg.split(/\s+/u);
+    const verb = tokens[0]!;
+    if (verb === "cd") continue;
+    if (READ_ONLY_SINGLE_VERBS.has(verb)) continue;
+    if (verb === "git") {
+      // Skip leading `-C <dir>` / `--no-pager` flags to reach the subcommand.
+      let idx = 1;
+      while (idx < tokens.length) {
+        const tok = tokens[idx]!;
+        if (tok === "-C" || tok === "--git-dir" || tok === "--work-tree") {
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith("-")) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      const sub = tokens[idx];
+      if (sub && READ_ONLY_GIT_SUBCOMMANDS.has(sub)) continue;
+      return true;
+    }
+    if (verb === "find") {
+      if (MUTATING_FIND_FLAGS_RE.test(seg)) return true;
+      continue;
+    }
+    if (verb === "sed") {
+      // Allow read-only `sed -n '...'` only; reject any `-i` in-place flag.
+      if (tokens.some((t) => /^-[a-z]*i/u.test(t) || t === "--in-place")) {
+        return true;
+      }
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true when a shell command contains compound mutation/multi-step
+ * structure (`&&`, `;`, `\n`, redirections, heredocs, `tee`, `sed -i`) so
+ * verification commands embedded in compound write+test shells never hide
+ * workspace mutations.
+ */
+export function isCompoundShellCommand(command: string | undefined): boolean {
+  if (typeof command !== "string") return false;
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  return (
+    trimmed.includes("\n") ||
+    trimmed.includes("&&") ||
+    trimmed.includes(";") ||
+    trimmed.includes("<<") ||
+    /(?:^|[^0-9])>>?(?!&)/u.test(trimmed) ||
+    /\bsed\s+-[a-z]*i/u.test(trimmed) ||
+    /\btee\b/u.test(trimmed)
+  );
+}
 
 interface FileMeta {
   readonly size: bigint;
@@ -52,6 +238,8 @@ interface WorkspaceSnapshot {
 
 export interface WorkspaceMutationDiff {
   readonly changedPaths: readonly string[];
+  readonly deletedPaths: readonly string[];
+  readonly estimatedChangedLines: number;
   readonly coverage: "complete" | "partial";
 }
 
@@ -60,15 +248,6 @@ function parentDirOf(relPath: string): string {
   return slash < 0 ? "" : relPath.slice(0, slash);
 }
 
-/**
- * Returns true iff the baseline scan provably covered the location of `relPath`,
- * meaning its absence from `prev.files` proves creation rather than an incomplete
- * baseline scan:
- * - Either `parentDirOf(relPath)` itself was completely scanned in `prev`, OR
- * - An ancestor directory of `relPath` did not exist in `prev.seenDirs` while its
- *   immediate parent WAS completely scanned in `prev.coveredDirs` (newly created
- *   subdirectory tree).
- */
 function wasAbsenceCoveredByBaseline(
   relPath: string,
   prev: WorkspaceSnapshot,
@@ -92,6 +271,51 @@ function normalizePiInputPath(rawPath: string): string {
     return path.join(os.homedir(), cleaned.slice(2));
   }
   return cleaned;
+}
+
+function estimateChangedFileLines(absPath: string, size: bigint): number {
+  if (size <= 0n || size > BigInt(MAX_CHANGED_FILE_LINE_COUNT_BYTES)) return 0;
+  let fd: number | undefined;
+  try {
+    const noFollow =
+      typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+    fd = fs.openSync(absPath, fs.constants.O_RDONLY | noFollow);
+    const st = fs.fstatSync(fd);
+    if (
+      !st.isFile() ||
+      st.size === 0 ||
+      st.size > MAX_CHANGED_FILE_LINE_COUNT_BYTES
+    ) {
+      return 0;
+    }
+    const buf = Buffer.allocUnsafe(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const n = fs.readSync(fd, buf, offset, st.size - offset, null);
+      if (n <= 0) break;
+      offset += n;
+    }
+    const probeLen = Math.min(offset, 512);
+    for (let i = 0; i < probeLen; i++) {
+      if (buf[i] === 0) return 0; // binary
+    }
+    let lines = 1;
+    for (let i = 0; i < offset; i++) {
+      if (buf[i] === 10) lines += 1;
+    }
+    if (offset > 0 && buf[offset - 1] === 10) lines = Math.max(1, lines - 1);
+    return lines;
+  } catch {
+    return 0;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
 }
 
 function scanWorkspaceManifest(
@@ -124,7 +348,6 @@ function scanWorkspaceManifest(
   const walk = (dir: string, relPrefix: string, depth: number) => {
     if (isOverBudget()) return;
     if (depth > maxDepth) {
-      // Skip only this over-depth subtree; keep scanning sibling directories.
       skippedSubtrees = true;
       return;
     }
@@ -169,7 +392,7 @@ function scanWorkspaceManifest(
           ino: st.ino,
         });
       } catch {
-        // File vanished mid-scan; ignore cleanly.
+        skippedSubtrees = true;
       }
     }
 
@@ -194,10 +417,10 @@ function scanWorkspaceManifest(
 
 /**
  * Bounded, pure-Node in-process workspace mutation observer for trusted parent
- * sessions. Detects files created or modified by shell commands (e.g.
- * `python /tmp/plan.py` generating `/app/output/*.sql`) without spawning `git`
- * or following symlinks, and stays zero-cost when no shell commands run.
- * Partial scans only report creations inside provably covered baseline dirs.
+ * sessions. Detects files created, modified, or deleted by shell commands
+ * without spawning `git` or following symlinks, stays zero-cost on read-only
+ * commands (`shellCommandMayMutate === false`), and only infers creations or
+ * deletions inside provably covered directories.
  */
 export function createWorkspaceMutationProbe(options?: {
   readonly maxDepth?: number;
@@ -211,6 +434,9 @@ export function createWorkspaceMutationProbe(options?: {
     rootDir = null;
     baseline = null;
   };
+
+  const hasBaselineFor = (cwd: string) =>
+    baseline !== null && rootDir === path.resolve(cwd);
 
   const ensureBaseline = (cwd: string) => {
     const resolved = path.resolve(cwd);
@@ -241,8 +467,6 @@ export function createWorkspaceMutationProbe(options?: {
         ctimeNs: st.ctimeNs,
         ino: st.ino,
       });
-      // Record ancestor directories so newly created parent dirs of direct writes
-      // are known to exist in the baseline.
       let dir = parentDirOf(rel);
       while (dir) {
         baseline.seenDirs.add(dir);
@@ -260,14 +484,20 @@ export function createWorkspaceMutationProbe(options?: {
       ensureBaseline(resolved);
       return {
         changedPaths: [],
+        deletedPaths: [],
+        estimatedChangedLines: 0,
         coverage: baseline?.complete ? "complete" : "partial",
       };
     }
     const prev = baseline;
     const next = scanWorkspaceManifest(resolved, options);
     const changed: string[] = [];
+    let estimatedChangedLines = 0;
+    let lineCountedFiles = 0;
+
     for (const [rel, meta] of next.files) {
       const prevMeta = prev.files.get(rel);
+      let isChanged = false;
       if (prevMeta) {
         if (
           prevMeta.size !== meta.size ||
@@ -275,16 +505,45 @@ export function createWorkspaceMutationProbe(options?: {
           prevMeta.ctimeNs !== meta.ctimeNs ||
           prevMeta.ino !== meta.ino
         ) {
-          changed.push(rel);
+          isChanged = true;
         }
       } else if (wasAbsenceCoveredByBaseline(rel, prev)) {
+        isChanged = true;
+      }
+      if (isChanged) {
         changed.push(rel);
+        if (lineCountedFiles < MAX_LINE_ESTIMATE_FILES_PER_DIFF) {
+          lineCountedFiles += 1;
+          estimatedChangedLines += estimateChangedFileLines(
+            path.join(resolved, rel),
+            meta.size,
+          );
+        }
       }
     }
+
+    const deleted: string[] = [];
+    for (const rel of prev.files.keys()) {
+      if (!next.files.has(rel) && next.coveredDirs.has(parentDirOf(rel))) {
+        deleted.push(rel);
+      }
+    }
+
     const coverage = prev.complete && next.complete ? "complete" : "partial";
     baseline = next;
-    return { changedPaths: changed, coverage };
+    return {
+      changedPaths: changed,
+      deletedPaths: deleted,
+      estimatedChangedLines,
+      coverage,
+    };
   };
 
-  return { reset, ensureBaseline, syncKnownPath, diffAndAdvance };
+  return {
+    reset,
+    hasBaselineFor,
+    ensureBaseline,
+    syncKnownPath,
+    diffAndAdvance,
+  };
 }

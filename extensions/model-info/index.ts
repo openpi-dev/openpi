@@ -674,9 +674,11 @@ export default function modelInfo(pi: ExtensionAPI) {
         typeof ctx.isProjectTrusted === "function" &&
         ctx.isProjectTrusted() === true
       ) {
-        workspaceMutationProbe ??=
-          getWorkspaceMutationProbeModule().createWorkspaceMutationProbe();
-        workspaceMutationProbe.ensureBaseline(ctx.cwd);
+        const probeMod = getWorkspaceMutationProbeModule();
+        if (probeMod.shellCommandMayMutate(cmd)) {
+          workspaceMutationProbe ??= probeMod.createWorkspaceMutationProbe();
+          workspaceMutationProbe.ensureBaseline(ctx.cwd);
+        }
       }
     } else if (
       (event.toolName === "edit" || event.toolName === "write") &&
@@ -940,12 +942,29 @@ export default function modelInfo(pi: ExtensionAPI) {
       ctx?.cwd &&
       (event.toolName === "bash" || event.toolName === "powershell")
     ) {
-      // Always advance the baseline on every observed shell call (including
-      // nested codemode `tools.bash()` and verification commands) so fixtures
-      // created by `pytest` are never misattributed to a later `pwd`.
-      const diff = workspaceMutationProbe.diffAndAdvance(ctx.cwd);
-      if (diff.changedPaths.length > 0 && !verificationEvidence) {
-        staleVerification.observeShellWorkspaceMutations(diff.changedPaths);
+      const probeMod = getWorkspaceMutationProbeModule();
+      if (
+        !workspaceMutationProbe.hasBaselineFor(ctx.cwd) ||
+        probeMod.shellCommandMayMutate(shellCmd)
+      ) {
+        // Always advance the baseline on every potentially mutating shell call
+        // (including nested codemode `tools.bash()` and compound write+test
+        // shells) while skipping redundant directory walks on pure read-only cmds.
+        const diff = workspaceMutationProbe.diffAndAdvance(ctx.cwd);
+        const passedPureVerification =
+          verificationEvidence?.outcome === "passed" &&
+          !probeMod.isCompoundShellCommand(shellCmd);
+        if (diff.changedPaths.length > 0 && !passedPureVerification) {
+          for (const rel of diff.changedPaths) {
+            sessionMutatedAbsPaths.add(path.resolve(ctx.cwd, rel));
+          }
+          thrashSensor.observeShellMutations(diff.changedPaths);
+          staleVerification.observeShellWorkspaceMutations(diff.changedPaths, {
+            estimatedLines: diff.estimatedChangedLines,
+            withinPassingVerification:
+              verificationEvidence?.outcome === "passed",
+          });
+        }
       }
     }
     // Observe shell/codemode and failed-edit metadata read-only; never mutate tool_result directly
@@ -1275,7 +1294,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         typeof modelCost.input === "number" &&
         modelCost.input > 0 &&
         typeof modelCost.cacheRead === "number" &&
-        modelCost.cacheRead > 0 &&
+        modelCost.cacheRead >= 0 &&
         modelCost.cacheRead < modelCost.input
           ? modelCost.cacheRead / modelCost.input
           : undefined;

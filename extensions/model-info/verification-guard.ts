@@ -454,6 +454,7 @@ export function createStaleVerificationTracker() {
   let executedNonScratchUpToMutationSeq = 0;
   let lastScratchOnlyCommand: string | null = null;
   let unfilteredVerificationPassedUpToSeq = 0;
+  let hasUnfilteredPassingVerification = false;
   let adequacyRemindersEmitted = 0;
   let shellDeliverableMutationSeq = 0;
   let shellDeliverablePaths = new Map<string, number>();
@@ -516,6 +517,7 @@ export function createStaleVerificationTracker() {
     executedNonScratchUpToMutationSeq = 0;
     lastScratchOnlyCommand = null;
     unfilteredVerificationPassedUpToSeq = 0;
+    hasUnfilteredPassingVerification = false;
     adequacyRemindersEmitted = 0;
     shellDeliverableMutationSeq = 0;
     shellDeliverablePaths = new Map();
@@ -688,6 +690,7 @@ export function createStaleVerificationTracker() {
             mutationSeq,
           );
           if (!isFilteredVerificationCommand(details.verifiedTrialCommand)) {
+            hasUnfilteredPassingVerification = true;
             unfilteredVerificationPassedUpToSeq = Math.max(
               unfilteredVerificationPassedUpToSeq,
               mutationSeq,
@@ -753,6 +756,7 @@ export function createStaleVerificationTracker() {
         hasPassingVerification = true;
         verifiedUpToMutationSeq = Math.max(verifiedUpToMutationSeq, coveredSeq);
         if (!isFilteredVerificationCommand(command)) {
+          hasUnfilteredPassingVerification = true;
           unfilteredVerificationPassedUpToSeq = Math.max(
             unfilteredVerificationPassedUpToSeq,
             coveredSeq,
@@ -786,11 +790,19 @@ export function createStaleVerificationTracker() {
 
   /**
    * Record workspace files created or modified by shell execution (observed by
-   * `WorkspaceMutationProbe`). Bumps `mutationSeq` AFTER the command's start
-   * sequence so a generator script never counts as verification of its own output.
+   * `WorkspaceMutationProbe`). Preserves observed mutations even when a single
+   * compound shell command (e.g. `cat > src/a.cc && make test`) also passed
+   * verification, without creating false stale-verification loops on pure tests.
    */
-  const observeShellWorkspaceMutations = (changedPaths: readonly string[]) => {
+  const observeShellWorkspaceMutations = (
+    changedPaths: readonly string[],
+    options?: {
+      readonly estimatedLines?: number;
+      readonly withinPassingVerification?: boolean;
+    },
+  ) => {
     const deliverables: string[] = [];
+    let nonTestExecutableCount = 0;
     for (const raw of changedPaths) {
       const trimmed = raw.trim();
       if (!trimmed) continue;
@@ -799,10 +811,20 @@ export function createStaleVerificationTracker() {
       deliverables.push(trimmed);
       if (TEST_FILE_PATH_RE.test(trimmed)) {
         testFileMutationCount += 1;
+      } else if (isL1ExecutableCodeOrConfigPath(trimmed)) {
+        nonTestExecutableCount += 1;
       }
     }
     if (deliverables.length === 0) return;
     workspaceMutationCount += deliverables.length;
+    if (
+      nonTestExecutableCount > 0 &&
+      typeof options?.estimatedLines === "number" &&
+      Number.isFinite(options.estimatedLines) &&
+      options.estimatedLines > 0
+    ) {
+      productionChangedLines += Math.round(options.estimatedLines);
+    }
     mutationSeq += 1;
     shellDeliverableMutationSeq = mutationSeq;
     for (const rel of deliverables) {
@@ -811,6 +833,38 @@ export function createStaleVerificationTracker() {
       shellDeliverablePaths.set(rel, mutationSeq);
       if (isL1ExecutableCodeOrConfigPath(rel)) {
         latestExecutableMutationSeq = mutationSeq;
+      }
+    }
+    if (options?.withinPassingVerification) {
+      // Verification ran within the same compound command: advance freshness
+      // watermarks and scopes so stale-verification/stale-scope don't loop,
+      // while preserving `shellDeliverableMutationSeq` and
+      // `latestExecutableMutationSeq` for adequacy / zero-new-test checks.
+      const prevSeq = mutationSeq - 1;
+      attemptedUpToMutationSeq = Math.max(
+        attemptedUpToMutationSeq,
+        mutationSeq,
+      );
+      verifiedUpToMutationSeq = Math.max(verifiedUpToMutationSeq, mutationSeq);
+      if (wildcardAttemptedSeq >= prevSeq) {
+        wildcardAttemptedSeq = Math.max(wildcardAttemptedSeq, mutationSeq);
+      }
+      for (const scope of scopes.values()) {
+        if (scope.lastOutcome === "passed" && scope.attemptedSeq >= prevSeq) {
+          scope.attemptedSeq = Math.max(scope.attemptedSeq, mutationSeq);
+        }
+      }
+      if (hasUnfilteredPassingVerification) {
+        unfilteredVerificationPassedUpToSeq = Math.max(
+          unfilteredVerificationPassedUpToSeq,
+          mutationSeq,
+        );
+      }
+      if (latestCountedTest) {
+        latestCountedTest = { ...latestCountedTest, coveredSeq: mutationSeq };
+      }
+      for (const [label, seq] of mutatedPaths) {
+        if (seq <= verifiedUpToMutationSeq) mutatedPaths.delete(label);
       }
     }
   };
@@ -1015,17 +1069,23 @@ export function createStaleVerificationTracker() {
         remindersEmitted += 1;
         return `[verification] Modified/created ${filesLabel} (~${productionChangedLines} lines) with no passing test-suite record. Before finishing, audit every explicit requirement in the user request and test boundary, malformed, and adversarial inputs.`;
       }
+      const hasSubstantiveProductionChange =
+        productionChangedLines >= 8 || shellDeliverableMutationSeq > 0;
+      const zeroNewTestsObserved =
+        testFileMutationCount === 0 &&
+        (latestCountedTest === null ||
+          (baselineCountedTest !== null &&
+            latestCountedTest.coveredSeq >= latestExec &&
+            latestCountedTest.passed <= baselineCountedTest.passed) ||
+          (baselineCountedTest === null &&
+            latestCountedTest.coveredSeq >= latestExec &&
+            latestCountedTest.passed <= 12));
       if (
         latestExec > 0 &&
         hasPassingVerification &&
         verifiedUpToMutationSeq >= latestExec &&
-        productionChangedLines >= 8 &&
-        testFileMutationCount === 0 &&
-        latestCountedTest !== null &&
-        latestCountedTest.coveredSeq >= latestExec &&
-        latestCountedTest.passed <= 12 &&
-        (baselineCountedTest === null ||
-          latestCountedTest.passed <= baselineCountedTest.passed)
+        hasSubstantiveProductionChange &&
+        zeroNewTestsObserved
       ) {
         adequacyRemindersEmitted = 1;
         lastChallengedMutationSeq = Math.max(
@@ -1033,11 +1093,19 @@ export function createStaleVerificationTracker() {
           mutationSeq,
         );
         remindersEmitted += 1;
-        const provenanceLabel =
-          baselineCountedTest !== null
-            ? "pre-existing tests"
-            : "a small test suite";
-        return `[verification] Only ${provenanceLabel} (\`${latestCountedTest.command}\`, ${latestCountedTest.passed} passed) ran after your ~${productionChangedLines}-line change in ${filesLabel}, with 0 new test files observed. Before finishing, check whether any specification requirement, edge case, or state/ordering transition could be missed by the existing suite, and test the strongest counterexample if useful.`;
+        const linesLabel =
+          productionChangedLines > 0
+            ? ` (~${productionChangedLines} lines)`
+            : "";
+        if (latestCountedTest !== null) {
+          const provenanceLabel =
+            baselineCountedTest !== null
+              ? "pre-existing tests"
+              : "a small test suite";
+          return `[verification] Only ${provenanceLabel} (\`${latestCountedTest.command}\`, ${latestCountedTest.passed} passed) ran after your change in ${filesLabel}${linesLabel}, with 0 new test files observed. Before finishing, check whether any specification requirement, edge case, or state/ordering transition could be missed by the existing suite, and test the strongest counterexample if useful.`;
+        }
+        const cmdLabel = lastVerificationCommand ?? "last check";
+        return `[verification] Modified ${filesLabel}${linesLabel} and ran \`${cmdLabel}\` (exit 0, assertion count unknown) with 0 new/updated test files observed. Before finishing, verify every explicit requirement, ordering/state transition, and edge case not covered by pre-existing checks.`;
       }
     }
     return null;

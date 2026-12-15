@@ -288,6 +288,7 @@ export function createResourceMeterTracker() {
   let crossedDeadlineTiers = new Set<number>();
   let emittedZeroDeliverableAlert = false;
   let emittedEarlySlowPacing = false;
+  let emittedMidBudgetHorizon = false;
   let emittedSerialBatchNote = false;
   let lastSingleToolTurn: {
     readonly kind: "read" | "mutation";
@@ -302,6 +303,7 @@ export function createResourceMeterTracker() {
     crossedDeadlineTiers = new Set();
     emittedZeroDeliverableAlert = false;
     emittedEarlySlowPacing = false;
+    emittedMidBudgetHorizon = false;
     emittedSerialBatchNote = false;
     lastSingleToolTurn = null;
     recentTurnDurationsMs = [];
@@ -310,12 +312,14 @@ export function createResourceMeterTracker() {
   const resetDeadline = () => {
     crossedDeadlineTiers = new Set();
     emittedEarlySlowPacing = false;
+    emittedMidBudgetHorizon = false;
   };
 
   /** Reset prompt-scoped pacing samples and latches while preserving session context thresholds. */
   const resetPromptPacing = () => {
     emittedZeroDeliverableAlert = false;
     emittedEarlySlowPacing = false;
+    emittedMidBudgetHorizon = false;
     emittedSerialBatchNote = false;
     lastSingleToolTurn = null;
     recentTurnDurationsMs = [];
@@ -411,6 +415,30 @@ export function createResourceMeterTracker() {
       triggered = true;
     }
 
+    // Mid-budget horizon fact (50% budget elapsed, >=6 turns): gives fast-turn
+    // models (~15s/turn) a single factual pacing anchor before 70% budget is gone.
+    let midBudgetTriggered = false;
+    if (
+      !emittedMidBudgetHorizon &&
+      !emittedEarlySlowPacing &&
+      crossedDeadlineTiers.size === 0 &&
+      !earlySlowTriggered &&
+      !deadlineTriggered &&
+      input.turnIndex >= 6 &&
+      input.deadlineBudgetMs !== null &&
+      input.deadlineBudgetMs !== undefined &&
+      Number.isFinite(input.deadlineBudgetMs) &&
+      input.deadlineBudgetMs >= 180_000 &&
+      input.remainingMs !== null &&
+      input.remainingMs !== undefined &&
+      Number.isFinite(input.remainingMs) &&
+      input.remainingMs <= input.deadlineBudgetMs * 0.5
+    ) {
+      emittedMidBudgetHorizon = true;
+      midBudgetTriggered = true;
+      triggered = true;
+    }
+
     const zeroWorkspaceWritesWithScratch =
       input.workspaceMutationCount === 0 && input.sawScratchActivity === true;
     const zeroWorkspaceWritesSlow =
@@ -488,7 +516,7 @@ export function createResourceMeterTracker() {
       zeroWorkspaceWritesSlow:
         input.workspaceMutationCount === 0 &&
         !zeroWorkspaceWritesWithScratch &&
-        (earlySlowTriggered || zeroWorkspaceWritesSlow),
+        (earlySlowTriggered || midBudgetTriggered || zeroWorkspaceWritesSlow),
       serialBatchNote,
     });
   };

@@ -367,10 +367,23 @@ export function createThrashSensorTracker() {
     return `[thrash-sensor] Observed ${symptom}.${heteroCriticFact}`;
   };
 
+  const observeShellMutations = (changedPaths: readonly string[]) => {
+    for (const raw of changedPaths) {
+      const clean = raw.trim();
+      if (!clean || !isCodeOrConfigPath(clean)) continue;
+      mutatedSinceLastFailedVerification = true;
+      mutationsSincePassByPath.set(
+        clean,
+        (mutationsSincePassByPath.get(clean) ?? 0) + 1,
+      );
+    }
+  };
+
   return {
     reset,
     observeToolCall,
     observeToolResult,
+    observeShellMutations,
     evaluateAtTurnEnd,
   };
 }

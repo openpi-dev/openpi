@@ -6,7 +6,11 @@ import test from "node:test";
 import { createResourceMeterTracker } from "../../../extensions/model-info/resource-meter.ts";
 import { createStaleVerificationTracker } from "../../../extensions/model-info/verification-guard.ts";
 import { buildWorkspaceMap } from "../../../extensions/model-info/workspace-map.ts";
-import { createWorkspaceMutationProbe } from "../../../extensions/model-info/workspace-mutation-probe.ts";
+import {
+  createWorkspaceMutationProbe,
+  isCompoundShellCommand,
+  shellCommandMayMutate,
+} from "../../../extensions/model-info/workspace-mutation-probe.ts";
 
 test("wave Z.0: workspace-map eliminates A-Z censoring on small repos, distinguishes empty vs non-empty dirs, and skips symlinks", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-z0-map-"));
@@ -557,4 +561,168 @@ test("wave Z audit regressions: partial-scan soundness, sibling depth resilience
   assert.equal(meter.getPacingSnapshot().p75TurnMs, 55_000);
   meter.resetPromptPacing();
   assert.equal(meter.getPacingSnapshot().p75TurnMs, null);
+});
+
+test("wave AA-1: read-only shell skip, compound write+test tracking, count-free C++ adequacy, pre-existing >12 suite check, and 50% mid-budget fast-turn horizon", () => {
+  // 1. Conservative shellCommandMayMutate fast-path
+  assert.equal(
+    shellCommandMayMutate("ls -la && git status | head -n 20"),
+    false,
+  );
+  assert.equal(shellCommandMayMutate("rg foo src/ | wc -l"), false);
+  assert.equal(shellCommandMayMutate("sed -n '1,20p' app.py"), false);
+  assert.equal(shellCommandMayMutate("sed -i 's/a/b/' app.py"), true);
+  assert.equal(
+    shellCommandMayMutate("cat > src/a.cc <<'EOF'\nint x;\nEOF"),
+    true,
+  );
+  assert.equal(shellCommandMayMutate("python3 solve.py"), true);
+  assert.equal(isCompoundShellCommand("pytest -q"), false);
+  assert.equal(
+    isCompoundShellCommand(
+      "cat > src/snapshot_context.cc <<'EOF'\n...\nEOF && make test",
+    ),
+    true,
+  );
+
+  // 2. Deleted file detection + line-count estimate on changed files
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-aa1-"));
+  try {
+    fs.writeFileSync(path.join(dir, "keep.py"), "a = 1\n");
+    fs.writeFileSync(path.join(dir, "drop.py"), "b = 2\n");
+    const probe = createWorkspaceMutationProbe();
+    probe.ensureBaseline(dir);
+    fs.unlinkSync(path.join(dir, "drop.py"));
+    fs.writeFileSync(
+      path.join(dir, "keep.py"),
+      Array.from({ length: 12 }, (_, i) => `a_${i} = ${i}`).join("\n") + "\n",
+    );
+    const diff = probe.diffAndAdvance(dir);
+    assert.deepEqual(diff.changedPaths, ["keep.py"]);
+    assert.deepEqual(diff.deletedPaths, ["drop.py"]);
+    assert.equal(diff.estimatedChangedLines, 12);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3. Compound write + count-free C++ `make test` preserves mutation and triggers once
+  const cpp = createStaleVerificationTracker();
+  cpp.observeToolCall({
+    toolCallId: "b1",
+    toolName: "bash",
+    input: {
+      command: "cat > src/snapshot_context.cc && make test && make repro",
+    },
+  });
+  cpp.observeToolResult({
+    toolCallId: "b1",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+    content: [{ type: "text", text: "stress reproduction passed" }],
+  });
+  cpp.observeShellWorkspaceMutations(["src/snapshot_context.cc"], {
+    estimatedLines: 40,
+    withinPassingVerification: true,
+  });
+  const cppNotice = cpp.checkBeforeSettle() ?? "";
+  assert.match(
+    cppNotice,
+    /Modified src\/snapshot_context\.cc.*assertion count unknown.*0 new\/updated test files/,
+  );
+  assert.equal(cpp.checkBeforeSettle(), null);
+
+  // 4. Pre-existing suite with >12 tests (e.g. 25 passed before & after, 0 new test files) triggers once
+  const largePreexisting = createStaleVerificationTracker();
+  largePreexisting.observeToolCall({
+    toolCallId: "base",
+    toolName: "bash",
+    input: { command: "pytest" },
+  });
+  largePreexisting.observeToolResult({
+    toolCallId: "base",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+    content: [{ type: "text", text: "25 passed in 0.4s" }],
+  });
+  largePreexisting.observeToolCall({
+    toolCallId: "e1",
+    toolName: "edit",
+    input: {
+      path: "src/wal.py",
+      oldText: "pass",
+      newText: Array.from({ length: 10 }, (_, i) => `x_${i} = ${i}`).join("\n"),
+    },
+  });
+  largePreexisting.observeToolResult({
+    toolCallId: "e1",
+    toolName: "edit",
+    isError: false,
+  });
+  largePreexisting.observeToolCall({
+    toolCallId: "t2",
+    toolName: "bash",
+    input: { command: "pytest" },
+  });
+  largePreexisting.observeToolResult({
+    toolCallId: "t2",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+    content: [{ type: "text", text: "25 passed in 0.4s" }],
+  });
+  assert.match(
+    largePreexisting.checkBeforeSettle() ?? "",
+    /Only pre-existing tests \(`pytest`, 25 passed\)/,
+  );
+  assert.equal(largePreexisting.checkBeforeSettle(), null);
+
+  // 5. Mid-budget 50% factual horizon fires once on fast-turn (~15s) model
+  const fastMeter = createResourceMeterTracker();
+  for (let i = 0; i < 18; i++) {
+    const out = fastMeter.observe({
+      contextTokens: 20_000 + i * 1_000,
+      contextWindow: 400_000,
+      turnIndex: i,
+      cachePercent: 95,
+      cost: 0,
+      elapsedMs: (i + 1) * 15_000,
+      remainingMs: 600_000 - (i + 1) * 15_000,
+      lastTurnMs: 15_000,
+      deadlineBudgetMs: 600_000,
+      workspaceMutationCount: 0,
+    });
+    assert.equal(out, null);
+  }
+  const midOut = fastMeter.observe({
+    contextTokens: 40_000,
+    contextWindow: 400_000,
+    turnIndex: 19,
+    cachePercent: 96,
+    cost: 0,
+    elapsedMs: 300_000,
+    remainingMs: 300_000,
+    lastTurnMs: 15_000,
+    deadlineBudgetMs: 600_000,
+    workspaceMutationCount: 0,
+  });
+  assert.ok(midOut?.includes("remaining 5m00s"));
+  assert.ok(midOut?.includes("0 workspace writes observed yet"));
+  // Next turn does not repeat mid-budget horizon.
+  assert.equal(
+    fastMeter.observe({
+      contextTokens: 42_000,
+      contextWindow: 400_000,
+      turnIndex: 20,
+      cachePercent: 96,
+      cost: 0,
+      elapsedMs: 315_000,
+      remainingMs: 285_000,
+      lastTurnMs: 15_000,
+      deadlineBudgetMs: 600_000,
+      workspaceMutationCount: 0,
+    }),
+    null,
+  );
 });
