@@ -2,8 +2,15 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as nodeModule from "node:module";
 import * as path from "node:path";
-import * as acorn from "acorn";
-import { createJiti, type Jiti } from "jiti";
+import type * as AcornModule from "acorn";
+import type { Jiti } from "jiti";
+
+const lazyRequire = nodeModule.createRequire(import.meta.url);
+let cachedAcorn: typeof AcornModule | undefined;
+function getAcorn(): typeof AcornModule {
+  cachedAcorn ??= lazyRequire("acorn") as typeof AcornModule;
+  return cachedAcorn;
+}
 
 export const EDIT_DIAGNOSTIC_MARKER = "[edit diagnostic";
 export const POST_EDIT_SYNTAX_MARKER = "[edit diagnostic: syntax regression";
@@ -404,12 +411,15 @@ let cachedSyntaxJiti: Jiti | undefined;
 const JITI_ERROR_MARKER = "exports.__JITI_ERROR__ = ";
 
 function getSyntaxJiti(): Jiti {
-  cachedSyntaxJiti ??= createJiti(import.meta.url, {
-    fsCache: false,
-    moduleCache: false,
-    tryNative: false,
-    jsx: { throwIfNamespace: false },
-  });
+  if (!cachedSyntaxJiti) {
+    const { createJiti } = lazyRequire("jiti") as typeof import("jiti");
+    cachedSyntaxJiti = createJiti(import.meta.url, {
+      fsCache: false,
+      moduleCache: false,
+      tryNative: false,
+      jsx: { throwIfNamespace: false },
+    });
+  }
   return cachedSyntaxJiti;
 }
 
@@ -530,6 +540,7 @@ function parseAcornJs(
   code: string,
   allowScriptFallback: boolean,
 ): SyntaxCheckResult {
+  const acorn = getAcorn();
   try {
     acorn.parse(code, {
       ecmaVersion: "latest",
