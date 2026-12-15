@@ -14,7 +14,7 @@ import {
   resetSharedRelativeDeadline,
   resolveExternalDeadline,
 } from "../model-info/resource-meter.ts";
-import { isBoundChildSessionManager } from "../shared/child-session.ts";
+import { isBoundChildSessionManager } from "../shared/child-identity.ts";
 
 export const DEFAULT_BASH_TIMEOUT_SECONDS = 120;
 export const DEFAULT_HEADLESS_CODEMODE_TIMEOUT_MS = 180_000;

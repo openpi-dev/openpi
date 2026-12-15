@@ -21,7 +21,7 @@ import {
   roleModelForAgentType,
   selectSubagentModel,
 } from "./agent-types.ts";
-import { REASONING_EFFORTS } from "./domain.ts";
+import { REASONING_EFFORTS } from "./domain-helpers.ts";
 import { MAX_RUNNING } from "./manager.ts";
 
 export const SUBAGENT_SCHEMA_BUDGETS = Object.freeze({

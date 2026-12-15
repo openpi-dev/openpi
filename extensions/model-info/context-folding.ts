@@ -772,18 +772,20 @@ export function planTurnEndContextFolding(options: {
         const verifClass = classifyVerificationCommand(sig.rawCommand);
         if (verifClass.isVerification) {
           const obs = turn0ShellObservations?.get(msg.toolCallId);
-          const curText = extractPureText(
-            (msg as unknown as { content?: unknown }).content,
-          );
-          const evidence = analyzeVerificationExecution({
-            command: sig.rawCommand,
-            scopeKey: sig.key,
-            isError: false,
-            exitCode: obs?.exitCode,
-            rawOutput: curText ?? undefined,
-            exitCodeReliable: verifClass.exitCodeReliable,
-          });
-          if (evidence.outcome === "passed") {
+          const outcome =
+            obs?.verificationOutcome ??
+            analyzeVerificationExecution({
+              command: sig.rawCommand,
+              scopeKey: sig.key,
+              isError: false,
+              exitCode: obs?.exitCode,
+              rawOutput:
+                extractPureText(
+                  (msg as unknown as { content?: unknown }).content,
+                ) ?? undefined,
+              exitCodeReliable: verifClass.exitCodeReliable,
+            }).outcome;
+          if (outcome === "passed") {
             currentSuccessKeys.add(sig.key);
           }
         } else {

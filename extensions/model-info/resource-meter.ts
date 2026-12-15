@@ -1,6 +1,6 @@
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import { formatCompactTokens } from "../shared/context-utilization.ts";
-import { formatTurnDuration } from "../turn-time/index.ts";
+import { formatTurnDuration } from "../shared/duration.ts";
 
 export const RESOURCE_METER_CUSTOM_TYPE = "openpi-resource-meter";
 

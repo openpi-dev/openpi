@@ -10,7 +10,7 @@ import {
   filterHeadlessChildPromptSkills,
   isBoundChildSessionManager,
   releaseBoundChildSessionManager,
-} from "../shared/child-session.ts";
+} from "../shared/child-identity.ts";
 import {
   emptyModelInfoState,
   MODEL_INFO_CHANNEL,
@@ -927,6 +927,9 @@ export default function modelInfo(pi: ExtensionAPI) {
           ...(rescuedHeadBlock ? { rescuedHeadBlock } : {}),
           ...(fullOutputPath ? { fullOutputPath } : {}),
           ...(combinedNotice ? { verificationNotice: combinedNotice } : {}),
+          ...(verificationEvidence
+            ? { verificationOutcome: verificationEvidence.outcome }
+            : {}),
         });
       } else if (
         ctx?.cwd &&

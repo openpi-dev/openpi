@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { VerificationOutcome } from "./verification-evidence.ts";
 
 export const PROJECTED_OUTPUT_MARKER = "[projected ";
 export const GROUPED_LINES_MARKER = "[... grouped ";
@@ -156,6 +157,7 @@ export interface Turn0ShellObservation {
   readonly rescuedHeadBlock?: string;
   readonly fullOutputPath?: string;
   readonly verificationNotice?: string;
+  readonly verificationOutcome?: VerificationOutcome;
 }
 
 const MAX_RESCUED_LINES = 24;

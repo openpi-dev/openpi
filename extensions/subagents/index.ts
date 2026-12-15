@@ -139,13 +139,13 @@ import {
   isModelVisible,
 } from "./src/by-the-way.ts";
 import { subagentCompletion } from "./src/completion.ts";
+import type { SubagentSnapshot, SubagentSpend } from "./src/domain.ts";
 import {
   BACKEND_NAMES,
   formatElapsed,
   latestText,
-  type SubagentSnapshot,
-  type SubagentSpend,
-} from "./src/domain.ts";
+  MAX_RUNNING,
+} from "./src/domain-helpers.ts";
 import {
   queryDirectEvidence,
   resolveVerifiedHandoffArtifact,
@@ -156,11 +156,7 @@ import {
   type SubagentIdCounters,
   subagentIdWatermark,
 } from "./src/id-sequence.ts";
-import {
-  MAX_RUNNING,
-  SubagentManager,
-  type SubagentManagerShape,
-} from "./src/manager.ts";
+import type { SubagentManagerShape } from "./src/manager.ts";
 import {
   computeBaselineReceipt,
   evaluateTrialOutcome,
@@ -197,12 +193,7 @@ import {
   type ResultProjection,
 } from "./src/result-artifact.ts";
 import { createSubagentResultDelivery } from "./src/result-delivery.ts";
-import {
-  createSubagentRuntime,
-  runTool,
-  type SubagentRuntime,
-  SubagentToolInterruptedError,
-} from "./src/runtime.ts";
+import type { SubagentRuntime } from "./src/runtime.ts";
 import {
   renderWaitResult,
   renderWaitResultPreview,
@@ -649,12 +640,31 @@ export default function (
       enable: OPENPI_TOOL_SURFACE.subagents.resident,
     });
 
-  const getRuntime = () =>
-    (runtime ??= createSubagentRuntime({
+  let runtimeModulePromise:
+    | Promise<typeof import("./src/runtime.ts")>
+    | undefined;
+  const loadRuntimeModule = () =>
+    (runtimeModulePromise ??= import("./src/runtime.ts"));
+
+  const getRuntime = async () => {
+    if (runtime) return runtime;
+    const mod = await loadRuntimeModule();
+    runtime ??= mod.createSubagentRuntime({
       initialModelCounter: restoredIdCounters.modelCounter,
       initialBtwCounter: restoredIdCounters.btwCounter,
       ...(admission ? { admission } : {}),
-    }));
+    });
+    return runtime;
+  };
+
+  const runToolAsync: typeof import("./src/runtime.ts").runTool = async (
+    rt,
+    effect,
+    opts,
+  ) => {
+    const mod = await loadRuntimeModule();
+    return mod.runTool(rt, effect, opts);
+  };
 
   let lastRoleModelsKey = JSON.stringify(
     loadSetupConfig().subagents.roleModels,
@@ -790,8 +800,8 @@ export default function (
   /** Resolve the manager service once per runtime and wire the extension hooks. */
   const getManager = () => {
     const scope = sessionContext?.sessionManager;
-    managerPromise ??= getRuntime()
-      .runPromise(SubagentManager)
+    managerPromise ??= Promise.all([getRuntime(), import("./src/manager.ts")])
+      .then(([rt, { SubagentManager }]) => rt.runPromise(SubagentManager))
       .then((manager) => {
         navigationManager = manager;
         unregisterWebCapability?.();
@@ -859,8 +869,8 @@ export default function (
           })
         : undefined;
     const manager = await getManager();
-    const snap = await runTool(
-      getRuntime(),
+    const snap = await runToolAsync(
+      await getRuntime(),
       manager.spawn("pi", {
         origin: "btw",
         prompt,
@@ -1116,13 +1126,17 @@ export default function (
           throw new Error(`Unknown side conversation id "${request.id}".`);
         }
         if (request.action === "send-btw") {
-          await runTool(getRuntime(), manager.send(request.id, request.text), {
-            signal,
-            interruptMessage: "Side conversation send aborted.",
-          });
+          await runToolAsync(
+            await getRuntime(),
+            manager.send(request.id, request.text),
+            {
+              signal,
+              interruptMessage: "Side conversation send aborted.",
+            },
+          );
           resultDelivery.consume([request.id]);
         } else {
-          await runTool(getRuntime(), manager.cancel([request.id]), {
+          await runToolAsync(await getRuntime(), manager.cancel([request.id]), {
             signal,
             interruptMessage: "Side conversation cancellation aborted.",
           });
@@ -1516,7 +1530,7 @@ export default function (
 
         let snap;
         try {
-          snap = await runTool(getRuntime(), spawn, {
+          snap = await runToolAsync(await getRuntime(), spawn, {
             signal,
             interruptMessage: "Subagent spawn aborted.",
           });
@@ -1524,6 +1538,7 @@ export default function (
           if (worktree) {
             const spawnError =
               error instanceof Error ? error.message : String(error);
+            const { SubagentToolInterruptedError } = await loadRuntimeModule();
             if (
               signal?.aborted ||
               error instanceof SubagentToolInterruptedError
@@ -1624,8 +1639,8 @@ export default function (
         }
 
         const waitMode = params.wait_mode ?? "all";
-        const waitOutcome = await runTool(
-          getRuntime(),
+        const waitOutcome = await runToolAsync(
+          await getRuntime(),
           manager.waitFor(ids, {
             mode: waitMode,
             onPending: (pending) => {
@@ -1805,10 +1820,14 @@ export default function (
           );
         }
 
-        const report = await runTool(getRuntime(), manager.cancel(ids), {
-          signal,
-          interruptMessage: "Subagent cancellation aborted.",
-        });
+        const report = await runToolAsync(
+          await getRuntime(),
+          manager.cancel(ids),
+          {
+            signal,
+            interruptMessage: "Subagent cancellation aborted.",
+          },
+        );
 
         const lines = report.map((entry) =>
           entry.cancelled
@@ -1851,7 +1870,7 @@ export default function (
         if (!text) throw new Error("Provide a non-empty message.");
 
         const wasRunning = snap.status === "running";
-        await runTool(getRuntime(), manager.send(params.id, text), {
+        await runToolAsync(await getRuntime(), manager.send(params.id, text), {
           signal,
           interruptMessage: "Subagent send aborted.",
         });

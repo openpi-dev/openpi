@@ -10,7 +10,6 @@ import {
   loadSetupConfig,
   SETUP_CONFIG_CHANGED_CHANNEL,
 } from "../shared/setup-config.ts";
-import { predictNextAction } from "./src/predictor.ts";
 import {
   createRunBoundary,
   getRunEntries,
@@ -132,6 +131,7 @@ export default function (pi: ExtensionAPI) {
     statusContext = ctx;
     const task = (async () => {
       try {
+        const { predictNextAction } = await import("./src/predictor.ts");
         const suggestion = await predictNextAction({
           modelRegistry: ctx.modelRegistry,
           config: setup.suggestions.model!,
