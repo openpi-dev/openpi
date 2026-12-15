@@ -1370,6 +1370,9 @@ export default function (
           'view is only supported with op: "check" (e.g. agent({ op: "check", view: "models" }) or view: "roles").',
         );
       }
+      if (params.wait !== undefined && params.op !== "spawn") {
+        throw new Error('wait is only supported with op: "spawn".');
+      }
       if (params.wait_mode !== undefined && params.op !== "wait") {
         throw new Error('wait_mode is only supported with op: "wait".');
       }
@@ -1379,6 +1382,156 @@ export default function (
       if (params.expect !== undefined && params.op !== "apply") {
         throw new Error('expect is only supported with op: "apply".');
       }
+
+      const buildWaitToolResult = (
+        manager: Awaited<ReturnType<typeof getManager>>,
+        waitOutcome: {
+          readonly mode: "all" | "any";
+          readonly pending: readonly string[];
+          readonly settled: readonly {
+            readonly id: string;
+            readonly generation: number;
+            readonly status: SubagentSnapshot["status"];
+            readonly outcome?: SubagentSnapshot["outcome"];
+            readonly snapshot?: SubagentSnapshot;
+          }[];
+        },
+        extraDetails?: Record<string, unknown>,
+      ) => {
+        const settledById = new Map(
+          waitOutcome.settled.map((item) => [item.id, item]),
+        );
+        const returnedIds = waitOutcome.settled.map((item) => item.id);
+        const entries: Array<
+          | { readonly id: string; readonly section: string }
+          | {
+              readonly id: string;
+              readonly snap: SubagentSnapshot;
+              readonly header: string;
+            }
+        > = returnedIds.map((id) => {
+          const snap = settledById.get(id)?.snapshot ?? manager.view.get(id);
+          if (!snap) return { id, section: `## ${id}\n\n(no longer tracked)` };
+          const verb = snap.status === "error" ? "failed" : "finished";
+          let header = `## ${snap.id} "${snap.title}" ${verb}`;
+          if (snap.errorText) header += `\nError: ${snap.errorText}`;
+          if (snap.evidence?.handoff) {
+            header += `\n\n${formatWorkspaceHandoffHeader(
+              snap.id,
+              snap.completionGeneration ?? snap.runGeneration ?? 1,
+              snap.evidence.handoff,
+            )}`;
+          }
+          header += `\n\n${delegationCompletionText(subagentCompletion(snap))}`;
+          return { id, snap, header };
+        });
+        const separatorsBytes = Math.max(0, entries.length - 1) * 7;
+        const fixedBytes =
+          separatorsBytes +
+          entries.reduce(
+            (sum, entry) =>
+              sum +
+              Buffer.byteLength(
+                "section" in entry ? entry.section : `${entry.header}\n\n`,
+                "utf8",
+              ),
+            0,
+          );
+        const resultEntries = entries.filter(
+          (
+            entry,
+          ): entry is {
+            readonly id: string;
+            readonly snap: SubagentSnapshot;
+            readonly header: string;
+          } => "snap" in entry,
+        );
+        const projectionBatchBytes = Math.max(
+          WAIT_MIN_RESULT_BYTES * Math.max(1, resultEntries.length),
+          WAIT_OUTPUT_MAX_BYTES - fixedBytes,
+        );
+        const allocation = allocateResultBudgets(
+          resultEntries.map(({ snap }) =>
+            Buffer.byteLength(subagentResultContent(snap), "utf8"),
+          ),
+          ctx.getContextUsage(),
+          {
+            maxBatchBytes: projectionBatchBytes,
+            maxResultBytes: WAIT_PER_AGENT_MAX_BYTES,
+            minResultBytes: WAIT_MIN_RESULT_BYTES,
+            headroomShare: RESULT_HEADROOM_SHARE,
+            estimatedBytesPerToken: ESTIMATED_BYTES_PER_TOKEN,
+            fixedBytes,
+          },
+        );
+        let resultIndex = 0;
+        const artifactSaveFailures = new Set<string>();
+        const fullResultsSaved = new Set<string>();
+        const sections = entries.map((entry) => {
+          if ("section" in entry) return entry.section;
+          const outputBudget = allocation.budgets[resultIndex++]!;
+          const projection = projectSubagentOutput(entry.snap, outputBudget);
+          if (projection.artifactSaveFailed) artifactSaveFailures.add(entry.id);
+          if (projection.artifactPath) fullResultsSaved.add(entry.id);
+          return `${entry.header}\n\n${projection.text}`;
+        });
+        if (waitOutcome.pending.length > 0) {
+          sections.push(
+            `Pending (still running; will auto-deliver or pass to wait): ${waitOutcome.pending.join(", ")}`,
+          );
+        }
+
+        const combined = sections.join("\n\n---\n\n");
+        const bounded = truncateHead(combined, {
+          maxBytes: WAIT_OUTPUT_MAX_BYTES - 128,
+          maxLines: DEFAULT_MAX_LINES,
+        });
+        const text = bounded.truncated
+          ? `${bounded.content}\n\n[wait output truncated at the total output limit]`
+          : bounded.content;
+        return {
+          content: [{ type: "text" as const, text }],
+          details: {
+            op: "wait" as const,
+            waitMode: waitOutcome.mode,
+            pending: waitOutcome.pending,
+            settled: waitOutcome.settled.map((item) => ({
+              id: item.id,
+              generation: item.generation,
+              status: item.status,
+              ...(item.outcome ? { outcome: item.outcome } : {}),
+            })),
+            results: returnedIds.map((id) => {
+              const snap =
+                settledById.get(id)?.snapshot ?? manager.view.get(id);
+              return {
+                id,
+                ...(snap ? { completion: subagentCompletion(snap) } : {}),
+                title: snap?.title,
+                status: snap?.status,
+                ...(snap?.outcome ? { outcome: snap.outcome } : {}),
+                ...(snap?.worktreeBranch
+                  ? { worktreeBranch: snap.worktreeBranch }
+                  : {}),
+                ...(snap ? { elapsed: formatElapsed(snap) } : {}),
+                ...(snap?.spend ? { spend: snap.spend } : {}),
+                ...(fullResultsSaved.has(id) ? { fullResultSaved: true } : {}),
+                ...(artifactSaveFailures.has(id)
+                  ? { artifactSaveFailed: true }
+                  : {}),
+                ...(snap?.structuredResult
+                  ? {
+                      structured: snap.structuredResult.value,
+                      structuredArtifactPath:
+                        snap.structuredResult.artifactPath,
+                    }
+                  : {}),
+              };
+            }),
+            ...(extraDetails ?? {}),
+          },
+        };
+      };
 
       if (params.op === "spawn") {
         if (!params.prompt || !params.prompt.trim()) {
@@ -1613,6 +1766,72 @@ export default function (
         }
         persistId(snap.id);
 
+        if (params.wait === true) {
+          const expectedGeneration = snap.runGeneration ?? 1;
+          const waitOutcome = await runToolAsync(
+            await getRuntime(),
+            manager.waitFor([snap.id], {
+              mode: "all",
+              onPending: (pending) => {
+                onUpdate?.({
+                  content: [
+                    {
+                      type: "text",
+                      text: `Waiting for ${pending.join(", ")}...`,
+                    },
+                  ],
+                  details: {
+                    op: "wait" as const,
+                    spawned: true,
+                    id: snap.id,
+                    title: snap.title,
+                    pending,
+                  },
+                });
+              },
+            }),
+            {
+              signal,
+              interruptMessage: `Wait aborted. Subagent ${snap.id} keeps running.`,
+            },
+          );
+          const settledItem = waitOutcome.settled.find(
+            (item) =>
+              item.id === snap.id &&
+              item.generation === expectedGeneration &&
+              item.snapshot !== undefined &&
+              item.snapshot.status !== "running",
+          );
+          if (!settledItem?.snapshot) {
+            throw new Error(
+              `Spawned subagent ${snap.id} (generation ${expectedGeneration}) did not produce a settled snapshot during wait.`,
+            );
+          }
+          resultDelivery.consumeGenerations([
+            { id: settledItem.id, generation: settledItem.generation },
+          ]);
+          return buildWaitToolResult(
+            manager,
+            {
+              mode: waitOutcome.mode,
+              pending: waitOutcome.pending,
+              settled: [settledItem],
+            },
+            {
+              spawned: true,
+              id: settledItem.snapshot.id,
+              title: settledItem.snapshot.title,
+              cwd: childCwd,
+              harness,
+              model: settledItem.snapshot.meta.modelLabel,
+              ...(agentType ? { agentType: agentType.name } : {}),
+              ...(params.output_schema !== undefined
+                ? { structured: true }
+                : {}),
+            },
+          );
+        }
+
         return {
           content: [
             {
@@ -1698,138 +1917,7 @@ export default function (
           })),
         );
 
-        const settledById = new Map(
-          waitOutcome.settled.map((item) => [item.id, item]),
-        );
-        const returnedIds = waitOutcome.settled.map((item) => item.id);
-        const entries: Array<
-          | { readonly id: string; readonly section: string }
-          | {
-              readonly id: string;
-              readonly snap: SubagentSnapshot;
-              readonly header: string;
-            }
-        > = returnedIds.map((id) => {
-          const snap = settledById.get(id)?.snapshot ?? manager.view.get(id);
-          if (!snap) return { id, section: `## ${id}\n\n(no longer tracked)` };
-          const verb = snap.status === "error" ? "failed" : "finished";
-          let header = `## ${snap.id} "${snap.title}" ${verb}`;
-          if (snap.errorText) header += `\nError: ${snap.errorText}`;
-          if (snap.evidence?.handoff) {
-            header += `\n\n${formatWorkspaceHandoffHeader(
-              snap.id,
-              snap.completionGeneration ?? snap.runGeneration ?? 1,
-              snap.evidence.handoff,
-            )}`;
-          }
-          header += `\n\n${delegationCompletionText(subagentCompletion(snap))}`;
-          return { id, snap, header };
-        });
-        const separatorsBytes = Math.max(0, entries.length - 1) * 7;
-        const fixedBytes =
-          separatorsBytes +
-          entries.reduce(
-            (sum, entry) =>
-              sum +
-              Buffer.byteLength(
-                "section" in entry ? entry.section : `${entry.header}\n\n`,
-                "utf8",
-              ),
-            0,
-          );
-        const resultEntries = entries.filter(
-          (
-            entry,
-          ): entry is {
-            readonly id: string;
-            readonly snap: SubagentSnapshot;
-            readonly header: string;
-          } => "snap" in entry,
-        );
-        const projectionBatchBytes = Math.max(
-          WAIT_MIN_RESULT_BYTES * Math.max(1, resultEntries.length),
-          WAIT_OUTPUT_MAX_BYTES - fixedBytes,
-        );
-        const allocation = allocateResultBudgets(
-          resultEntries.map(({ snap }) =>
-            Buffer.byteLength(subagentResultContent(snap), "utf8"),
-          ),
-          ctx.getContextUsage(),
-          {
-            maxBatchBytes: projectionBatchBytes,
-            maxResultBytes: WAIT_PER_AGENT_MAX_BYTES,
-            minResultBytes: WAIT_MIN_RESULT_BYTES,
-            headroomShare: RESULT_HEADROOM_SHARE,
-            estimatedBytesPerToken: ESTIMATED_BYTES_PER_TOKEN,
-            fixedBytes,
-          },
-        );
-        let resultIndex = 0;
-        const artifactSaveFailures = new Set<string>();
-        const fullResultsSaved = new Set<string>();
-        const sections = entries.map((entry) => {
-          if ("section" in entry) return entry.section;
-          const outputBudget = allocation.budgets[resultIndex++]!;
-          const projection = projectSubagentOutput(entry.snap, outputBudget);
-          if (projection.artifactSaveFailed) artifactSaveFailures.add(entry.id);
-          if (projection.artifactPath) fullResultsSaved.add(entry.id);
-          return `${entry.header}\n\n${projection.text}`;
-        });
-        if (waitOutcome.pending.length > 0) {
-          sections.push(
-            `Pending (still running; will auto-deliver or pass to wait): ${waitOutcome.pending.join(", ")}`,
-          );
-        }
-
-        const combined = sections.join("\n\n---\n\n");
-        const bounded = truncateHead(combined, {
-          maxBytes: WAIT_OUTPUT_MAX_BYTES - 128,
-          maxLines: DEFAULT_MAX_LINES,
-        });
-        const text = bounded.truncated
-          ? `${bounded.content}\n\n[wait output truncated at the total output limit]`
-          : bounded.content;
-        return {
-          content: [{ type: "text", text }],
-          details: {
-            op: "wait" as const,
-            waitMode: waitOutcome.mode,
-            pending: waitOutcome.pending,
-            settled: waitOutcome.settled.map((item) => ({
-              id: item.id,
-              generation: item.generation,
-              status: item.status,
-              ...(item.outcome ? { outcome: item.outcome } : {}),
-            })),
-            results: returnedIds.map((id) => {
-              const snap =
-                settledById.get(id)?.snapshot ?? manager.view.get(id);
-              return {
-                id,
-                ...(snap ? { completion: subagentCompletion(snap) } : {}),
-                title: snap?.title,
-                status: snap?.status,
-                ...(snap?.outcome ? { outcome: snap.outcome } : {}),
-                ...(snap?.worktreeBranch
-                  ? { worktreeBranch: snap.worktreeBranch }
-                  : {}),
-                ...(snap ? { elapsed: formatElapsed(snap) } : {}),
-                ...(snap?.spend ? { spend: snap.spend } : {}),
-                ...(fullResultsSaved.has(id) ? { fullResultSaved: true } : {}),
-                ...(artifactSaveFailures.has(id)
-                  ? { artifactSaveFailed: true }
-                  : {}),
-                ...(snap?.structuredResult
-                  ? {
-                      structured: snap.structuredResult.value,
-                      structuredArtifactPath:
-                        snap.structuredResult.artifactPath,
-                    }
-                  : {}),
-              };
-            }),
-          },
-        };
+        return buildWaitToolResult(manager, waitOutcome);
       }
 
       if (params.op === "cancel") {

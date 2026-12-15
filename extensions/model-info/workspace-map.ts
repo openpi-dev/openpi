@@ -6,9 +6,6 @@ const IGNORED_NAMES = new Set([
   ".hg",
   ".svn",
   "node_modules",
-  "target",
-  "dist",
-  "build",
   "__pycache__",
   ".venv",
   "venv",
@@ -19,7 +16,6 @@ const IGNORED_NAMES = new Set([
   ".mypy_cache",
   ".ruff_cache",
   ".turbo",
-  "coverage",
   ".DS_Store",
   ".idea",
   ".vscode",
@@ -130,6 +126,11 @@ const LOW_PRIORITY_DIRS = new Set([
   "benchmarks",
   "examples",
   "fixtures",
+  "dist",
+  "build",
+  "target",
+  "coverage",
+  "out",
 ]);
 const ROOT_MANIFEST_NAMES = new Set([
   "package.json",
@@ -170,6 +171,47 @@ function rootFilePriority(name: string): number {
   if (ROOT_CODE_EXT_RE.test(lower)) return 1;
   if (name.startsWith(".")) return 3;
   return 2;
+}
+
+function listVisibleEntriesBounded(
+  dirPath: string,
+  maxEntries: number,
+): { readonly entries: fs.Dirent[]; readonly capped: boolean } | null {
+  let dir: fs.Dir;
+  try {
+    dir = fs.opendirSync(dirPath);
+  } catch {
+    return null;
+  }
+  const entries: fs.Dirent[] = [];
+  let capped = false;
+  try {
+    for (;;) {
+      const entry = dir.readSync();
+      if (entry === null) break;
+      if (IGNORED_NAMES.has(entry.name) || entry.isSymbolicLink()) continue;
+      if (entries.length >= maxEntries) {
+        capped = true;
+        break;
+      }
+      entries.push(entry);
+    }
+  } catch {
+    return null;
+  } finally {
+    try {
+      dir.closeSync();
+    } catch {
+      // Best-effort descriptor close.
+    }
+  }
+  entries.sort((a, b) => {
+    const aDir = a.isDirectory() ? 0 : 1;
+    const bDir = b.isDirectory() ? 0 : 1;
+    if (aDir !== bDir) return aDir - bDir;
+    return a.name.localeCompare(b.name);
+  });
+  return { entries, capped };
 }
 
 function listVisibleEntries(dirPath: string): fs.Dirent[] | null {
@@ -250,9 +292,155 @@ function formatExpandedDirLine(
  * Intended to be generated once at session start and frozen across turns so the
  * system prompt prefix stays 100% KV-cache safe.
  */
+const ENV_SCRIPT_KEYS = [
+  "test",
+  "check",
+  "build",
+  "lint",
+  "typecheck",
+  "verify",
+  "bench",
+  "dev",
+];
+
+function readBoundedRegularFile(
+  filePath: string,
+  maxBytes = 16_384,
+): string | null {
+  // Fail closed on platforms lacking O_NOFOLLOW so symlinks are never followed.
+  const noFollow = fs.constants.O_NOFOLLOW;
+  if (typeof noFollow !== "number" || noFollow === 0) return null;
+  try {
+    // Reject FIFOs, sockets, devices, directories, and symlinks BEFORE open()
+    // so opening a FIFO can never block the parent/in-process event loop.
+    const lst = fs.lstatSync(filePath);
+    if (!lst.isFile() || lst.size === 0 || lst.size > maxBytes) return null;
+    const nonBlock =
+      typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0;
+    const fd = fs.openSync(
+      filePath,
+      fs.constants.O_RDONLY | noFollow | nonBlock,
+    );
+    try {
+      const fst = fs.fstatSync(fd);
+      if (
+        !fst.isFile() ||
+        fst.dev !== lst.dev ||
+        fst.ino !== lst.ino ||
+        fst.size === 0 ||
+        fst.size > maxBytes
+      ) {
+        return null;
+      }
+      const buf = Buffer.allocUnsafe(fst.size);
+      const read = fs.readSync(fd, buf, 0, fst.size, 0);
+      return buf.subarray(0, read).toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+function hasGitRepositoryMarker(cwd: string): boolean {
+  let cur = path.resolve(cwd);
+  for (let depth = 0; depth < 6; depth++) {
+    try {
+      const st = fs.lstatSync(path.join(cur, ".git"));
+      if (st.isDirectory() || st.isFile()) return true;
+    } catch {
+      // Not at this level; walk up.
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function isRunnableLocalBinary(targetPath: string): boolean {
+  try {
+    const st = fs.statSync(targetPath);
+    if (!st.isFile()) return false;
+    fs.accessSync(targetPath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function buildCompactEnvLine(cwd: string): string | null {
+  const parts: string[] = [];
+  if (hasGitRepositoryMarker(cwd)) {
+    parts.push("vcs=git");
+  }
+
+  const localBins: string[] = [];
+  for (const [rel, label] of [
+    [".venv/bin/pytest", ".venv/bin/pytest"],
+    [".venv/bin/python", ".venv/bin/python"],
+    ["venv/bin/pytest", "venv/bin/pytest"],
+    ["venv/bin/python", "venv/bin/python"],
+    ["node_modules/.bin/vitest", "vitest"],
+    ["node_modules/.bin/jest", "jest"],
+    ["node_modules/.bin/tsc", "tsc"],
+    ["node_modules/.bin/biome", "biome"],
+  ] as const) {
+    if (isRunnableLocalBinary(path.join(cwd, rel))) {
+      localBins.push(label);
+      if (localBins.length >= 4) break;
+    }
+  }
+  if (localBins.length > 0) {
+    parts.push(`bins=${localBins.join(",")}`);
+  }
+
+  const pkgRaw = readBoundedRegularFile(path.join(cwd, "package.json"));
+  if (pkgRaw) {
+    try {
+      const parsed = JSON.parse(pkgRaw) as {
+        scripts?: Record<string, unknown>;
+      };
+      if (parsed && typeof parsed.scripts === "object" && parsed.scripts) {
+        const names = Object.keys(parsed.scripts)
+          .filter((k) => ENV_SCRIPT_KEYS.includes(k))
+          .slice(0, 6);
+        if (names.length > 0) {
+          parts.push(`scripts=${names.join(",")}`);
+        }
+      }
+    } catch {
+      // Ignore malformed package.json
+    }
+  } else {
+    const mkRaw = readBoundedRegularFile(path.join(cwd, "Makefile"));
+    if (mkRaw) {
+      const targets: string[] = [];
+      for (const line of mkRaw.split("\n")) {
+        const m = /^([A-Za-z][A-Za-z0-9_-]{1,24})\s*:(?!=)/u.exec(line);
+        if (m && !targets.includes(m[1]!)) {
+          targets.push(m[1]!);
+          if (targets.length >= 6) break;
+        }
+      }
+      if (targets.length > 0) {
+        parts.push(`make=${targets.join(",")}`);
+      }
+    }
+  }
+
+  if (parts.length === 0) return null;
+  const line = `# Env: ${parts.join(" · ")}`;
+  return line.length <= 160 ? line : `${line.slice(0, 159)}…`;
+}
+
 export function buildWorkspaceMap(
   cwd: string,
-  options?: { readonly maxChars?: number },
+  options?: {
+    readonly maxChars?: number;
+    readonly includeEnvSummary?: boolean;
+  },
 ): string | null {
   if (!cwd) return null;
   const maxChars = options?.maxChars ?? DEFAULT_MAX_CHARS;
@@ -261,16 +449,31 @@ export function buildWorkspaceMap(
   if (visible === null || visible.length === 0) return null;
 
   // Bounded early-stopping probe: determine whether the depth-2 tree fits within
-  // SMALL_REPO_FILE_CAP without scanning large monorepos eagerly.
+  // SMALL_REPO_FILE_CAP without eagerly enumerating huge build/dist directories.
   const dirChildren = new Map<string, fs.Dirent[] | null>();
   let smallWorkspace = visible.length <= SMALL_REPO_FILE_CAP;
   if (smallWorkspace) {
     let totalDepth2Entries = 0;
     for (const entry of visible) {
       if (entry.isDirectory()) {
-        const children = listVisibleEntries(path.join(cwd, entry.name));
-        dirChildren.set(entry.name, children);
-        totalDepth2Entries += Math.max(1, children?.length ?? 1);
+        const remainingCap = Math.max(
+          1,
+          SMALL_REPO_FILE_CAP - totalDepth2Entries,
+        );
+        const res = listVisibleEntriesBounded(
+          path.join(cwd, entry.name),
+          remainingCap,
+        );
+        if (res === null) {
+          dirChildren.set(entry.name, null);
+          totalDepth2Entries += 1;
+        } else if (res.capped) {
+          smallWorkspace = false;
+          break;
+        } else {
+          dirChildren.set(entry.name, res.entries);
+          totalDepth2Entries += Math.max(1, res.entries.length);
+        }
       } else {
         totalDepth2Entries += 1;
       }
@@ -291,12 +494,34 @@ export function buildWorkspaceMap(
   }
 
   if (smallWorkspace) {
+    // Prioritize source/test/manifest entries ahead of LOW_PRIORITY_DIRS (dist/build/target/coverage)
+    // so output artifacts can never evict source directories even in small workspaces.
+    const orderedVisible = [...visible].sort((a, b) => {
+      const aDir = a.isDirectory();
+      const bDir = b.isDirectory();
+      const aLow = aDir && LOW_PRIORITY_DIRS.has(a.name.toLowerCase());
+      const bLow = bDir && LOW_PRIORITY_DIRS.has(b.name.toLowerCase());
+      if (aLow !== bLow) return aLow ? 1 : -1;
+      if (aDir !== bDir) return aDir ? -1 : 1;
+      if (aDir && bDir) {
+        const pa = dirExpandPriority(a.name);
+        const pb = dirExpandPriority(b.name);
+        if (pa !== pb) return pa - pb;
+      } else {
+        const pa = rootFilePriority(a.name);
+        const pb = rootFilePriority(b.name);
+        if (pa !== pb) return pa - pb;
+      }
+      return a.name.localeCompare(b.name);
+    });
     let expandedDirs = 0;
     let shownTop = 0;
 
-    for (const entry of visible) {
+    for (const entry of orderedVisible) {
       const fullPath = path.join(cwd, entry.name);
       const safeDirName = sanitizeDisplayName(entry.name);
+      const isLowPriorityDir =
+        entry.isDirectory() && LOW_PRIORITY_DIRS.has(entry.name.toLowerCase());
       const footerReserve = 38;
       const firstContentLine =
         lines.length === 0 || (lines.length === 1 && lines[0] === HEADER_LINE);
@@ -321,12 +546,17 @@ export function buildWorkspaceMap(
           expandedDirs += 1;
           const maxLine = firstContentLine
             ? Math.max(1, maxChars - charBudget - (lines.length > 0 ? 1 : 0))
-            : undefined;
+            : isLowPriorityDir
+              ? Math.min(availableForLine, 120)
+              : undefined;
+          const effectiveSubCap = isLowPriorityDir
+            ? Math.min(subCap, 4)
+            : subCap;
           line = formatExpandedDirLine(
             safeDirName,
             fullPath,
             children,
-            subCap,
+            effectiveSubCap,
             maxLine,
           );
         } else {
@@ -351,8 +581,8 @@ export function buildWorkspaceMap(
       shownTop += 1;
     }
 
-    if (shownTop < visible.length) {
-      const footer = `... (+${visible.length - shownTop} more top-level entries)`;
+    if (shownTop < orderedVisible.length) {
+      const footer = `... (+${orderedVisible.length - shownTop} more top-level entries)`;
       if (charBudget + 1 + footer.length <= maxChars) {
         lines.push(footer);
       }
@@ -587,9 +817,27 @@ export function buildWorkspaceMap(
     }
   }
 
+  const envLine =
+    options?.includeEnvSummary !== false && maxChars >= 240
+      ? buildCompactEnvLine(cwd)
+      : null;
+  if (envLine && joinedWithEnvFits(lines, envLine, maxChars)) {
+    lines.push(envLine);
+  }
+
   const joined = lines.join("\n");
   if (joined.length <= maxChars) return joined;
   return maxChars <= 1
     ? joined.slice(0, maxChars)
     : `${joined.slice(0, maxChars - 1)}…`;
+}
+
+function joinedWithEnvFits(
+  lines: readonly string[],
+  envLine: string,
+  maxChars: number,
+): boolean {
+  const currentLen =
+    lines.reduce((sum, l) => sum + l.length, 0) + Math.max(0, lines.length - 1);
+  return currentLen + 1 + envLine.length <= maxChars;
 }

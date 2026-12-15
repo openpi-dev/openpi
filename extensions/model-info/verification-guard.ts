@@ -1,3 +1,5 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import {
   analyzeVerificationExecution,
   classifyVerificationKind,
@@ -376,6 +378,127 @@ export function isL1ExecutableCodeOrConfigPath(
   return !DATA_ONLY_EXT_RE.test(rawPath.trim());
 }
 
+const DERIVED_ARTIFACT_PATH_RE =
+  /(?:(?:^|\/)(?:dist|build|out)\/(?:.+)\.(?:js|mjs|cjs|ts|css|map|wasm|json)$|\.(?:o|so|a|dylib|wasm)$)/iu;
+const DERIVED_ARTIFACT_EXCLUDED_RE =
+  /(?:^|\/)(?:tests?|testing|specs?|__tests__|fixtures?)\/|(?:^|\/)(?:package(?:-lock)?|tsconfig(?:\.[^/]+)?|biome|deno|jsr|composer|manifest)\.json$/iu;
+const TEST_ONLY_PATH_RE =
+  /(?:^|\/)(?:tests?|testing|specs?|__tests__|fixtures?)\/|\.(?:test|spec)\.[^/]+$/iu;
+const WORKSPACE_SCRATCH_BASENAME_RE =
+  /^(?:tmp[_-]|scratch[_-]|debug_repro[_-]|repro[_-]\d)|(?:\.(?:bak|orig|tmp)$|^a\.out$)/iu;
+
+function normalizeWorkspaceRelPath(rawPath: string | undefined): string | null {
+  if (!rawPath) return null;
+  const cleaned = rawPath.trim().replace(/^@+/u, "").replace(/\\/gu, "/");
+  if (!cleaned || cleaned.startsWith("/") || /^[A-Za-z]:/u.test(cleaned)) {
+    return null;
+  }
+  const normalized = path.posix.normalize(cleaned);
+  if (
+    !normalized ||
+    normalized === "." ||
+    normalized === ".." ||
+    normalized.startsWith("../")
+  ) {
+    return null;
+  }
+  return normalized;
+}
+
+function packageRootOf(relPath: string): string {
+  const parts = relPath.split("/");
+  if (
+    parts.length >= 3 &&
+    (parts[0] === "packages" ||
+      parts[0] === "apps" ||
+      parts[0] === "crates" ||
+      parts[0] === "services" ||
+      parts[0] === "libs" ||
+      parts[0] === "modules")
+  ) {
+    return `${parts[0]}/${parts[1]}`;
+  }
+  return "";
+}
+
+function isDerivedArtifactPath(rawPath: string | undefined): boolean {
+  const clean = normalizeWorkspaceRelPath(rawPath);
+  if (!clean || DERIVED_ARTIFACT_EXCLUDED_RE.test(clean)) return false;
+  return DERIVED_ARTIFACT_PATH_RE.test(clean);
+}
+
+function isCausalSourcePathForArtifacts(rawPath: string | undefined): boolean {
+  const clean = normalizeWorkspaceRelPath(rawPath);
+  if (!clean) return false;
+  if (isDerivedArtifactPath(clean)) return false;
+  if (TEST_ONLY_PATH_RE.test(clean)) return false;
+  return isL1ExecutableCodeOrConfigPath(clean);
+}
+
+export function isWorkspaceScratchFilePath(
+  rawPath: string | undefined,
+): boolean {
+  const clean = normalizeWorkspaceRelPath(rawPath);
+  if (!clean) return false;
+  const base = path.posix.basename(clean);
+  return WORKSPACE_SCRATCH_BASENAME_RE.test(base);
+}
+
+interface SafeWorkspaceFile {
+  readonly rel: string;
+  readonly abs: string;
+  readonly mtimeMs: number;
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
+/** Fail-closed workspace file metadata probe: rejects escapes, symlinks, and symlinked ancestor swaps. */
+function resolveSafeWorkspaceFile(
+  cwd: string,
+  rawRel: string,
+): SafeWorkspaceFile | null {
+  const normRel = normalizeWorkspaceRelPath(rawRel);
+  if (!normRel) return null;
+  try {
+    const realCwd = fs.realpathSync(cwd);
+    const abs = path.resolve(cwd, normRel);
+    const lexRel = path.relative(cwd, abs);
+    if (!lexRel || lexRel.startsWith("..") || path.isAbsolute(lexRel)) {
+      return null;
+    }
+    const lst = fs.lstatSync(abs, { bigint: true });
+    if (lst.isSymbolicLink() || !lst.isFile()) return null;
+    const realParent = fs.realpathSync(path.dirname(abs));
+    if (
+      realParent !== realCwd &&
+      !realParent.startsWith(`${realCwd}${path.sep}`)
+    ) {
+      return null;
+    }
+    const canonicalAbs = path.join(realParent, path.basename(abs));
+    const canonicalRel = path
+      .relative(realCwd, canonicalAbs)
+      .split(path.sep)
+      .join("/");
+    if (
+      !canonicalRel ||
+      canonicalRel.startsWith("..") ||
+      path.isAbsolute(canonicalRel)
+    ) {
+      return null;
+    }
+    return {
+      rel: canonicalRel,
+      abs: canonicalAbs,
+      mtimeMs: Number(lst.mtimeNs) / 1e6,
+      dev: lst.dev,
+      ino: lst.ino,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function createStaleVerificationTracker() {
   const pendingCalls = new Map<string, PendingToolInput>();
   let mutationSeq = 0;
@@ -403,6 +526,19 @@ export function createStaleVerificationTracker() {
   let staleScopeRemindersEmitted = 0;
   let workspaceMutationCount = 0;
   let sawScratchActivity = false;
+  let sessionArtifactsByRel = new Map<
+    string,
+    { readonly seq: number; readonly pkgRoot: string }
+  >();
+  let causalSourceHistory = new Map<
+    string,
+    { readonly seq: number; readonly pkgRoot: string }
+  >();
+  let sessionCreatedScratchRels = new Map<
+    string,
+    { readonly dev?: bigint; readonly ino?: bigint }
+  >();
+  let physicalSettlementRemindersEmitted = 0;
   let lastCallVerification: {
     readonly toolCallId: string;
     readonly mutationSeqAtStart: number;
@@ -452,6 +588,10 @@ export function createStaleVerificationTracker() {
     staleScopeRemindersEmitted = 0;
     workspaceMutationCount = 0;
     sawScratchActivity = false;
+    sessionArtifactsByRel = new Map();
+    causalSourceHistory = new Map();
+    sessionCreatedScratchRels = new Map();
+    physicalSettlementRemindersEmitted = 0;
     lastCallVerification = null;
   };
 
@@ -524,13 +664,29 @@ export function createStaleVerificationTracker() {
       } else {
         workspaceMutationCount += 1;
       }
+      const normRel = normalizeWorkspaceRelPath(targetPath);
+      const isArtifact = normRel !== null && isDerivedArtifactPath(normRel);
+      if (isArtifact) {
+        mutationSeq += 1;
+        sessionArtifactsByRel.set(normRel, {
+          seq: mutationSeq,
+          pkgRoot: packageRootOf(normRel),
+        });
+        return;
+      }
       if (targetPath !== undefined && !isCodeOrConfigPath(targetPath)) return;
       mutationSeq += 1;
       if (isL1ExecutableCodeOrConfigPath(targetPath)) {
         unexecutedEditMutationSeq = mutationSeq;
         latestExecutableMutationSeq = mutationSeq;
       }
-      const label = targetPath?.trim() || event.toolName;
+      if (normRel && isCausalSourcePathForArtifacts(normRel)) {
+        causalSourceHistory.set(normRel, {
+          seq: mutationSeq,
+          pkgRoot: packageRootOf(normRel),
+        });
+      }
+      const label = normRel || targetPath?.trim() || event.toolName;
       mutatedPaths.set(label, mutationSeq);
       pathSeqHistory.set(label, mutationSeq);
       return;
@@ -687,26 +843,54 @@ export function createStaleVerificationTracker() {
   const observeShellWorkspaceMutations = (
     changedPaths: readonly string[],
     options?: {
+      readonly createdPaths?: readonly string[];
       readonly deletedPaths?: readonly string[];
+      readonly artifactChangedPaths?: readonly string[];
+      readonly artifactDeletedPaths?: readonly string[];
+      readonly cwd?: string;
       readonly withinPassingVerification?: boolean;
       readonly toolCallId?: string;
       readonly tailVerificationSegments?: readonly string[];
     },
   ) => {
     const codeDeliverables: string[] = [];
+    const observedArtifacts: string[] = [];
     let totalWorkspaceChanges = 0;
     for (const raw of changedPaths) {
-      const trimmed = raw.trim();
+      const trimmed = normalizeWorkspaceRelPath(raw);
       if (!trimmed) continue;
       if (SCRATCH_REPRO_PATH_RE.test(trimmed)) continue;
       totalWorkspaceChanges += 1;
+      if (isDerivedArtifactPath(trimmed)) {
+        observedArtifacts.push(trimmed);
+        continue;
+      }
       if (DOC_ONLY_PATH_RE.test(trimmed)) continue;
       if (DATA_ONLY_EXT_RE.test(trimmed)) continue;
       codeDeliverables.push(trimmed);
     }
+    for (const raw of options?.artifactChangedPaths ?? []) {
+      const trimmed = normalizeWorkspaceRelPath(raw);
+      if (trimmed && isDerivedArtifactPath(trimmed)) {
+        observedArtifacts.push(trimmed);
+      }
+    }
+    for (const raw of options?.artifactDeletedPaths ?? []) {
+      const trimmed = normalizeWorkspaceRelPath(raw);
+      if (trimmed) sessionArtifactsByRel.delete(trimmed);
+    }
+    for (const raw of options?.createdPaths ?? []) {
+      const trimmed = normalizeWorkspaceRelPath(raw);
+      if (trimmed && isWorkspaceScratchFilePath(trimmed)) {
+        observeSessionCreatedScratchFile(trimmed, options?.cwd);
+      }
+    }
     for (const raw of options?.deletedPaths ?? []) {
-      const trimmed = raw.trim();
+      const trimmed = normalizeWorkspaceRelPath(raw);
       if (!trimmed) continue;
+      sessionArtifactsByRel.delete(trimmed);
+      causalSourceHistory.delete(trimmed);
+      sessionCreatedScratchRels.delete(trimmed);
       if (SCRATCH_REPRO_PATH_RE.test(trimmed)) continue;
       totalWorkspaceChanges += 1;
       if (DOC_ONLY_PATH_RE.test(trimmed)) continue;
@@ -716,14 +900,38 @@ export function createStaleVerificationTracker() {
     if (totalWorkspaceChanges > 0) {
       workspaceMutationCount += totalWorkspaceChanges;
     }
+    if (observedArtifacts.length > 0 && codeDeliverables.length === 0) {
+      // Pure build/compile step (e.g. `npm run build` updating `dist/`):
+      // advance sequence for artifacts WITHOUT touching source-code mutation seq.
+      mutationSeq += 1;
+      for (const artRel of observedArtifacts) {
+        sessionArtifactsByRel.set(artRel, {
+          seq: mutationSeq,
+          pkgRoot: packageRootOf(artRel),
+        });
+      }
+      return;
+    }
     if (codeDeliverables.length === 0) return;
     const seqBeforeShell = mutationSeq;
     mutationSeq += 1;
+    for (const artRel of observedArtifacts) {
+      sessionArtifactsByRel.set(artRel, {
+        seq: mutationSeq,
+        pkgRoot: packageRootOf(artRel),
+      });
+    }
     for (const rel of codeDeliverables) {
       mutatedPaths.set(rel, mutationSeq);
       pathSeqHistory.set(rel, mutationSeq);
       if (isL1ExecutableCodeOrConfigPath(rel)) {
         latestExecutableMutationSeq = mutationSeq;
+      }
+      if (isCausalSourcePathForArtifacts(rel)) {
+        causalSourceHistory.set(rel, {
+          seq: mutationSeq,
+          pkgRoot: packageRootOf(rel),
+        });
       }
     }
     if (
@@ -769,11 +977,28 @@ export function createStaleVerificationTracker() {
     }
   };
 
+  const observeSessionCreatedScratchFile = (relPath: string, cwd?: string) => {
+    const clean = normalizeWorkspaceRelPath(relPath);
+    if (!clean || !isWorkspaceScratchFilePath(clean)) return;
+    if (cwd) {
+      const safe = resolveSafeWorkspaceFile(cwd, clean);
+      if (!safe) return;
+      sessionCreatedScratchRels.set(safe.rel, {
+        dev: safe.dev,
+        ino: safe.ino,
+      });
+    } else {
+      sessionCreatedScratchRels.set(clean, {});
+    }
+  };
+
   const checkBeforeSettle = (options?: {
     readonly allowUnexecutedFallback?: boolean;
     readonly allowStaleScopeReminder?: boolean;
     readonly remainingMs?: number | null;
     readonly p75TurnMs?: number | null;
+    readonly cwd?: string;
+    readonly isProjectTrusted?: boolean;
   }): string | null => {
     if (
       sawTerminatingStructuredOutput ||
@@ -878,6 +1103,105 @@ export function createStaleVerificationTracker() {
         return `[verification] ${staleLabels} passed earlier but was not re-run after later edits to ${filesLabel}; only ${coveringLabel} ran after them. Re-run it before finishing if those edits can affect it.`;
       }
     }
+    if (
+      options?.allowUnexecutedFallback !== false &&
+      options?.isProjectTrusted === true &&
+      options?.cwd &&
+      physicalSettlementRemindersEmitted < 1
+    ) {
+      const cwd = options.cwd;
+      const physicalNotices: string[] = [];
+
+      if (sessionArtifactsByRel.size > 0 && causalSourceHistory.size > 0) {
+        // Resolve current safe metadata for each tracked causal source file once.
+        const resolvedSources: Array<{
+          readonly rel: string;
+          readonly seq: number;
+          readonly pkgRoot: string;
+          readonly mtimeMs: number;
+        }> = [];
+        for (const [srcRel, info] of causalSourceHistory) {
+          const safe = resolveSafeWorkspaceFile(cwd, srcRel);
+          if (safe) {
+            resolvedSources.push({
+              rel: safe.rel,
+              seq: info.seq,
+              pkgRoot: info.pkgRoot,
+              mtimeMs: safe.mtimeMs,
+            });
+          }
+        }
+        const staleArtifacts: string[] = [];
+        const newerSourceSet = new Set<string>();
+        if (resolvedSources.length > 0) {
+          for (const [artRel, artInfo] of sessionArtifactsByRel) {
+            const artSafe = resolveSafeWorkspaceFile(cwd, artRel);
+            if (!artSafe) continue;
+            let matchedNewerSource = false;
+            for (const src of resolvedSources) {
+              if (src.seq <= artInfo.seq) continue;
+              // Monorepo scope check: if both live under distinct named packages,
+              // do not claim causality between unrelated packages.
+              if (
+                artInfo.pkgRoot !== "" &&
+                src.pkgRoot !== "" &&
+                artInfo.pkgRoot !== src.pkgRoot
+              ) {
+                continue;
+              }
+              if (artSafe.mtimeMs + 50 < src.mtimeMs) {
+                matchedNewerSource = true;
+                newerSourceSet.add(src.rel);
+              }
+            }
+            if (matchedNewerSource) {
+              staleArtifacts.push(artSafe.rel);
+            }
+          }
+        }
+        if (staleArtifacts.length > 0) {
+          const codeLabel =
+            newerSourceSet.size > 0
+              ? summarizePaths([...newerSourceSet])
+              : "source files";
+          physicalNotices.push(
+            `[workspace] Derived artifact(s) (${summarizePaths(staleArtifacts)}) predate later edits to ${codeLabel} and were not regenerated.`,
+          );
+        }
+      }
+
+      if (sessionCreatedScratchRels.size > 0) {
+        const lingering: string[] = [];
+        for (const [rel, identity] of sessionCreatedScratchRels) {
+          const safe = resolveSafeWorkspaceFile(cwd, rel);
+          if (!safe) {
+            sessionCreatedScratchRels.delete(rel);
+            continue;
+          }
+          if (
+            identity.dev !== undefined &&
+            identity.ino !== undefined &&
+            (safe.dev !== identity.dev || safe.ino !== identity.ino)
+          ) {
+            // File was replaced externally; do not claim session ownership.
+            sessionCreatedScratchRels.delete(rel);
+            continue;
+          }
+          lingering.push(safe.rel);
+        }
+        if (lingering.length > 0) {
+          physicalNotices.push(
+            `[workspace] Possible leftover scratch/backup file(s) created during this session remain in workspace: ${summarizePaths(lingering)}.`,
+          );
+        }
+      }
+
+      if (physicalNotices.length > 0) {
+        physicalSettlementRemindersEmitted += 1;
+        remindersEmitted += 1;
+        return physicalNotices.join("\n");
+      }
+    }
     return null;
   };
 
@@ -891,6 +1215,7 @@ export function createStaleVerificationTracker() {
     observeToolCall,
     observeToolResult,
     observeShellWorkspaceMutations,
+    observeSessionCreatedScratchFile,
     checkBeforeSettle,
     getDeliverySnapshot,
   };

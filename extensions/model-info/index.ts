@@ -340,6 +340,32 @@ export default function modelInfo(pi: ExtensionAPI) {
   const pendingShellStartMutationSeq = new Map<string, number>();
   const activeNestedShellByRoot = new Map<string, Map<string, string>>();
   const turn0NestedTimeoutsByRoot = new Map<string, Map<string, string>>();
+  const turn0NestedVerifStateByRoot = new Map<
+    string,
+    {
+      passedScopes: Set<string>;
+      failedScopes: Set<string>;
+      hasMutationError: boolean;
+      dirtyAfterLastPass: boolean;
+    }
+  >();
+  const getOrCreateNestedVerifState = (rootId: string) => {
+    let entry = turn0NestedVerifStateByRoot.get(rootId);
+    if (!entry) {
+      entry = {
+        passedScopes: new Set(),
+        failedScopes: new Set(),
+        hasMutationError: false,
+        dirtyAfterLastPass: false,
+      };
+      turn0NestedVerifStateByRoot.set(rootId, entry);
+    }
+    return entry;
+  };
+  const sessionEditedRangesByRelPath = new Map<
+    string,
+    Array<readonly [number, number]>
+  >();
   const inFlightMutatingShellCallIds = new Set<string>();
   const overlappingShellCallIds = new Set<string>();
   const turnCallAncestry = new Map<
@@ -493,6 +519,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     pendingShellStartMutationSeq.clear();
     activeNestedShellByRoot.clear();
     turn0NestedTimeoutsByRoot.clear();
+    turn0NestedVerifStateByRoot.clear();
     inFlightMutatingShellCallIds.clear();
     overlappingShellCallIds.clear();
     turnCallAncestry.clear();
@@ -505,6 +532,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0NestedShellEnvProbeCountByRoot.clear();
     fileDriftByAbsPath.clear();
     sessionMutatedAbsPaths.clear();
+    sessionEditedRangesByRelPath.clear();
     emittedGitIgnoredPaths.clear();
     emittedShellManifestFacts = false;
     pendingEditPaths.clear();
@@ -566,6 +594,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       !event.systemPromptOptions.customPrompt &&
       event.systemPromptOptions.forceSystemPrompt === undefined
     ) {
+      externalDeadline ??= resolveExternalDeadline();
       // Compact Pi's verbose built-in SDK docs section for BOTH parent and child sessions
       // (saves ~330 tokens/turn on every ordinary repo while preserving exact docs discovery path).
       if (
@@ -654,7 +683,9 @@ export default function modelInfo(pi: ExtensionAPI) {
         if (!frozenWorkspaceMap || frozenWorkspaceMap.cwd !== ctx.cwd) {
           frozenWorkspaceMap = {
             cwd: ctx.cwd,
-            value: buildWorkspaceMap(ctx.cwd),
+            value: buildWorkspaceMap(ctx.cwd, {
+              includeEnvSummary: true,
+            }),
           };
         }
         if (frozenWorkspaceMap.value) {
@@ -684,6 +715,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     pendingShellStartMutationSeq.clear();
     activeNestedShellByRoot.clear();
     turn0NestedTimeoutsByRoot.clear();
+    turn0NestedVerifStateByRoot.clear();
     inFlightMutatingShellCallIds.clear();
     overlappingShellCallIds.clear();
     turnCallAncestry.clear();
@@ -1047,11 +1079,75 @@ export default function modelInfo(pi: ExtensionAPI) {
       sessionMutatedAbsPaths.add(editPath.absPath);
       if (ctx?.cwd) {
         workspaceMutationProbe?.syncKnownPath(ctx.cwd, editPath.rawPath);
+        const relNorm = path
+          .relative(ctx.cwd, editPath.absPath)
+          .split(path.sep)
+          .join("/");
+        if (relNorm && !relNorm.startsWith("..") && !path.isAbsolute(relNorm)) {
+          if (event.toolName === "write") {
+            const writtenContent = (
+              event.input as { content?: unknown } | undefined
+            )?.content;
+            if (typeof writtenContent === "string") {
+              const lineCount = Math.max(1, writtenContent.split("\n").length);
+              if (
+                sessionEditedRangesByRelPath.has(relNorm) ||
+                sessionEditedRangesByRelPath.size < 64
+              ) {
+                sessionEditedRangesByRelPath.set(relNorm, [[1, lineCount]]);
+              }
+            } else {
+              sessionEditedRangesByRelPath.delete(relNorm);
+            }
+          } else if (hunks.length > 0) {
+            const editDiagMod = getEditDiagnostics();
+            const changedSpans =
+              editDiagMod.parseUnifiedPatchChangedLineSpans(patchText);
+            const fallbackSpans: Array<[number, number]> =
+              changedSpans.length > 0
+                ? changedSpans
+                : hunks.map((h) => [
+                    Math.max(1, h.newStart),
+                    Math.max(1, h.newStart + Math.max(0, h.newCount - 1)),
+                  ]);
+            const existing = sessionEditedRangesByRelPath.get(relNorm) ?? [];
+            const nextRanges = editDiagMod.rebaseEditedLineRanges(
+              existing,
+              hunks,
+              fallbackSpans,
+              16,
+            );
+            if (
+              nextRanges.length > 0 &&
+              (sessionEditedRangesByRelPath.has(relNorm) ||
+                sessionEditedRangesByRelPath.size < 64)
+            ) {
+              sessionEditedRangesByRelPath.set(relNorm, nextRanges);
+            }
+          }
+        }
+      }
+      if (isNested) {
+        const nestedVerif = getOrCreateNestedVerifState(rootToolCallId);
+        nestedVerif.dirtyAfterLastPass = true;
+        nestedVerif.passedScopes.clear();
       }
       const nextTurnCount =
         (turnEditCountByPath.get(editPath.absPath) ?? 0) + 1;
       turnEditCountByPath.set(editPath.absPath, nextTurnCount);
       const baseline = turnEditBaselines.get(editPath.absPath)?.baseline;
+      if (baseline?.isNewFile === true && ctx?.cwd) {
+        const relScratch = path
+          .relative(ctx.cwd, editPath.absPath)
+          .split(path.sep)
+          .join("/");
+        if (relScratch && !relScratch.startsWith("..")) {
+          staleVerification.observeSessionCreatedScratchFile(
+            relScratch,
+            ctx.cwd,
+          );
+        }
+      }
       if (baseline) {
         turn0LatestMutationByPath.set(editPath.absPath, {
           toolCallId: event.toolCallId,
@@ -1074,6 +1170,12 @@ export default function modelInfo(pi: ExtensionAPI) {
       for (const nestedFailed of turn0NestedFailedEditsByRoot.values()) {
         nestedFailed.delete(editPath.absPath);
       }
+    } else if (
+      (event.toolName === "edit" || event.toolName === "write") &&
+      event.isError &&
+      isNested
+    ) {
+      getOrCreateNestedVerifState(rootToolCallId).hasMutationError = true;
     } else if (event.toolName === "agent" && !event.isError && ctx?.cwd) {
       const details = event.details as
         | {
@@ -1101,6 +1203,13 @@ export default function modelInfo(pi: ExtensionAPI) {
             const abs = path.resolve(baseDir, tp);
             fileDriftByAbsPath.delete(abs);
             sessionMutatedAbsPaths.add(abs);
+            const relNorm = path
+              .relative(ctx.cwd, abs)
+              .split(path.sep)
+              .join("/");
+            if (relNorm && !relNorm.startsWith("..")) {
+              sessionEditedRangesByRelPath.delete(relNorm);
+            }
             workspaceMutationProbe?.syncKnownPath(ctx.cwd, abs);
           }
         }
@@ -1189,23 +1298,47 @@ export default function modelInfo(pi: ExtensionAPI) {
       shellDiff && !passedPureVerification
         ? [...shellDiff.changedPaths, ...shellDiff.deletedPaths]
         : [];
-    if (allShellMutatedPaths.length > 0 && ctx?.cwd) {
+    const hasShellArtifacts =
+      shellDiff !== undefined &&
+      (shellDiff.artifactChangedPaths.length > 0 ||
+        shellDiff.artifactDeletedPaths.length > 0);
+    if ((allShellMutatedPaths.length > 0 || hasShellArtifacts) && ctx?.cwd) {
       for (const rel of allShellMutatedPaths) {
         sessionMutatedAbsPaths.add(path.resolve(ctx.cwd, rel));
+        sessionEditedRangesByRelPath.delete(rel);
       }
-      if (hasTailVerification && !wasOverlappingShell) {
-        // Reconcile preceding compound edits BEFORE the tail verification result
-        // (whether passed or failed) so thrash-sensor attributes the mutation first.
-        thrashSensor.observeShellMutations(allShellMutatedPaths);
-        thrashSensor.observeToolResult(event, verificationEvidence);
+      if (
+        allShellMutatedPaths.length > 0 &&
+        isNested &&
+        !verificationCoversCompound
+      ) {
+        const nestedVerif = getOrCreateNestedVerifState(rootToolCallId);
+        nestedVerif.dirtyAfterLastPass = true;
+        nestedVerif.passedScopes.clear();
+      }
+      if (allShellMutatedPaths.length > 0) {
+        if (hasTailVerification && !wasOverlappingShell) {
+          // Reconcile preceding compound edits BEFORE the tail verification result
+          // (whether passed or failed) so thrash-sensor attributes the mutation first.
+          thrashSensor.observeShellMutations(allShellMutatedPaths);
+          thrashSensor.observeToolResult(event, verificationEvidence);
+        } else {
+          thrashSensor.observeToolResult(event, verificationEvidence);
+          thrashSensor.observeShellMutations(allShellMutatedPaths);
+        }
       } else {
         thrashSensor.observeToolResult(event, verificationEvidence);
-        thrashSensor.observeShellMutations(allShellMutatedPaths);
       }
       staleVerification.observeShellWorkspaceMutations(
-        shellDiff!.changedPaths,
+        allShellMutatedPaths.length > 0 ? shellDiff!.changedPaths : [],
         {
-          deletedPaths: shellDiff!.deletedPaths,
+          createdPaths:
+            allShellMutatedPaths.length > 0 ? shellDiff!.createdPaths : [],
+          deletedPaths:
+            allShellMutatedPaths.length > 0 ? shellDiff!.deletedPaths : [],
+          artifactChangedPaths: shellDiff!.artifactChangedPaths,
+          artifactDeletedPaths: shellDiff!.artifactDeletedPaths,
+          cwd: ctx.cwd,
           withinPassingVerification: verificationCoversCompound,
           toolCallId: event.toolCallId,
           tailVerificationSegments,
@@ -1444,6 +1577,7 @@ export default function modelInfo(pi: ExtensionAPI) {
               rawOutput: extractToolOutputText(event) ?? "",
               mutatedAbsPaths: sessionMutatedAbsPaths,
               alreadyEmittedManifestFacts: emittedShellManifestFacts,
+              sessionEditedRangesByRelPath,
             },
           );
           if (envDiag.emittedManifestFacts) {
@@ -1458,14 +1592,35 @@ export default function modelInfo(pi: ExtensionAPI) {
         ]
           .filter(Boolean)
           .join("\n");
+        const nestedVerifState =
+          event.toolName === "codemode"
+            ? turn0NestedVerifStateByRoot.get(event.toolCallId)
+            : undefined;
+        const effectiveVerificationOutcome =
+          verificationEvidence?.outcome ??
+          (event.toolName === "codemode" && nestedVerifState
+            ? !event.isError &&
+              nestedVerifState.passedScopes.size > 0 &&
+              nestedVerifState.failedScopes.size === 0 &&
+              !nestedVerifState.hasMutationError &&
+              !nestedVerifState.dirtyAfterLastPass &&
+              (turn0NestedNonZeroShellByRoot.get(event.toolCallId)?.size ??
+                0) === 0 &&
+              (turn0NestedTimeoutsByRoot.get(event.toolCallId)?.size ?? 0) === 0
+              ? ("passed" as const)
+              : nestedVerifState.failedScopes.size > 0 ||
+                  nestedVerifState.hasMutationError
+                ? ("failed" as const)
+                : undefined
+            : undefined);
         turn0ShellObservations.set(event.toolCallId, {
           isError: Boolean(event.isError),
           ...(exitCode !== undefined ? { exitCode } : {}),
           ...(rescuedHeadBlock ? { rescuedHeadBlock } : {}),
           ...(fullOutputPath ? { fullOutputPath } : {}),
           ...(combinedNotice ? { verificationNotice: combinedNotice } : {}),
-          ...(verificationEvidence
-            ? { verificationOutcome: verificationEvidence.outcome }
+          ...(effectiveVerificationOutcome
+            ? { verificationOutcome: effectiveVerificationOutcome }
             : {}),
         });
       } else if (
@@ -1483,6 +1638,35 @@ export default function modelInfo(pi: ExtensionAPI) {
             : null) ??
           shellCmd?.trim() ??
           event.toolCallId;
+        const nestedVerif = getOrCreateNestedVerifState(rootToolCallId);
+        if (verificationEvidence) {
+          if (
+            verificationEvidence.outcome === "passed" &&
+            !event.isError &&
+            (exitCode === undefined || exitCode === 0)
+          ) {
+            nestedVerif.failedScopes.delete(shellScopeKey);
+            nestedVerif.passedScopes.add(shellScopeKey);
+            nestedVerif.dirtyAfterLastPass = false;
+          } else {
+            nestedVerif.passedScopes.delete(shellScopeKey);
+            nestedVerif.failedScopes.add(shellScopeKey);
+          }
+        } else if (!event.isError && exitCode === 0) {
+          nestedVerif.failedScopes.delete(shellScopeKey);
+        } else if (
+          event.isError ||
+          (exitCode !== undefined &&
+            exitCode !== 0 &&
+            !isBenignBooleanProbeExit1(
+              shellCmd,
+              event.toolName,
+              exitCode,
+              extractToolOutputText(event) ?? "",
+            ))
+        ) {
+          nestedVerif.failedScopes.add(shellScopeKey);
+        }
         if (
           shellCmd &&
           getWorkspaceMutationProbeModule().shellCommandMayMutate(
@@ -1596,6 +1780,7 @@ export default function modelInfo(pi: ExtensionAPI) {
                 rawOutput: extractToolOutputText(event) ?? "",
                 mutatedAbsPaths: sessionMutatedAbsPaths,
                 alreadyEmittedManifestFacts: emittedShellManifestFacts,
+                sessionEditedRangesByRelPath,
               });
             if (envDiag.notice) {
               let byScope = turn0NestedShellEnvByRoot.get(rootToolCallId);
@@ -2007,6 +2192,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       turn0NestedShellEnvByRoot.clear();
       turn0NestedNonZeroShellByRoot.clear();
       turn0NestedTimeoutsByRoot.clear();
+      turn0NestedVerifStateByRoot.clear();
       activeNestedShellByRoot.clear();
       pendingShellStartMutationSeq.clear();
       turn0NestedShellEnvProbeCountByRoot.clear();
@@ -2117,7 +2303,6 @@ export default function modelInfo(pi: ExtensionAPI) {
 
   pi.on("session_before_tree", (event, ctx) => {
     pendingBranchLessons = undefined;
-    frozenWorkspaceMap = undefined;
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
     const prep = event?.preparation;
@@ -2151,14 +2336,12 @@ export default function modelInfo(pi: ExtensionAPI) {
           "abort",
           () => {
             pendingBranchLessons = undefined;
-            frozenWorkspaceMap = undefined;
           },
           { once: true },
         );
       }
     } catch {
       pendingBranchLessons = undefined;
-      frozenWorkspaceMap = undefined;
     }
     return undefined;
   });
@@ -2182,6 +2365,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     pendingShellStartMutationSeq.clear();
     activeNestedShellByRoot.clear();
     turn0NestedTimeoutsByRoot.clear();
+    turn0NestedVerifStateByRoot.clear();
     inFlightMutatingShellCallIds.clear();
     overlappingShellCallIds.clear();
     turnCallAncestry.clear();
@@ -2191,6 +2375,8 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0NestedNonZeroShellByRoot.clear();
     turn0NestedShellEnvProbeCountByRoot.clear();
     fileDriftByAbsPath.clear();
+    sessionMutatedAbsPaths.clear();
+    sessionEditedRangesByRelPath.clear();
     cachedLedger = undefined;
     cachedBranchLessons.clear();
     try {
@@ -2345,11 +2531,17 @@ export default function modelInfo(pi: ExtensionAPI) {
       ? Math.max(0, externalDeadline.deadlineMonoMs - performance.now())
       : null;
     const pacingAtSettle = resourceMeter.getPacingSnapshot();
+    const isProjectTrusted =
+      typeof ctx?.isProjectTrusted === "function"
+        ? ctx.isProjectTrusted() === true
+        : false;
     const notice = staleVerification.checkBeforeSettle({
       allowUnexecutedFallback: !isChild,
       allowStaleScopeReminder: !isChild,
       remainingMs: remainingMsAtSettle,
       p75TurnMs: pacingAtSettle.p75TurnMs,
+      cwd: ctx.cwd,
+      isProjectTrusted,
     });
     if (!notice) return undefined;
     return {
@@ -2405,6 +2597,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     pendingShellStartMutationSeq.clear();
     activeNestedShellByRoot.clear();
     turn0NestedTimeoutsByRoot.clear();
+    turn0NestedVerifStateByRoot.clear();
     inFlightMutatingShellCallIds.clear();
     overlappingShellCallIds.clear();
     turnCallAncestry.clear();
@@ -2417,6 +2610,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0NestedShellEnvProbeCountByRoot.clear();
     fileDriftByAbsPath.clear();
     sessionMutatedAbsPaths.clear();
+    sessionEditedRangesByRelPath.clear();
     emittedGitIgnoredPaths.clear();
     emittedShellManifestFacts = false;
     pendingEditPaths.clear();

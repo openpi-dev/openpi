@@ -1056,7 +1056,10 @@ export function projectTurn0ShellOutput(options: {
     toolName === "grep" ? [] : detectCanonicalPassingTestUnits(lines);
   const fastTestMode =
     rawText.length >= MIN_TURN0_TEST_PROJECTION_CHARS &&
-    detectedPassUnits.length >= MIN_PASS_UNITS_FOR_FAST_GATE;
+    detectedPassUnits.length >= MIN_PASS_UNITS_FOR_FAST_GATE &&
+    observation?.isError !== true &&
+    observation?.verificationOutcome !== "failed" &&
+    (toolName !== "codemode" || observation?.verificationOutcome === "passed");
   const monsterClipMode =
     clippedLineCount > 0 && monsterSavedChars >= MIN_MONSTER_LINE_SAVED_CHARS;
 
@@ -1641,6 +1644,10 @@ export function diagnoseShellFailureEnvironment(options: {
   readonly rawOutput: string;
   readonly mutatedAbsPaths: ReadonlySet<string>;
   readonly alreadyEmittedManifestFacts: boolean;
+  readonly sessionEditedRangesByRelPath?: ReadonlyMap<
+    string,
+    ReadonlyArray<readonly [number, number]>
+  >;
 }): {
   readonly notice?: string;
   readonly emittedManifestFacts?: boolean;
@@ -1721,6 +1728,7 @@ export function diagnoseShellFailureEnvironment(options: {
       cwd,
       rawOutput,
       mutatedAbsPaths,
+      options.sessionEditedRangesByRelPath,
     );
     if (attribution) {
       notes.push(attribution);
@@ -1848,6 +1856,10 @@ function attributeFailureFramesToEditedLines(
   cwd: string,
   rawOutput: string,
   mutatedAbsPaths: ReadonlySet<string>,
+  sessionEditedRangesByRelPath?: ReadonlyMap<
+    string,
+    ReadonlyArray<readonly [number, number]>
+  >,
 ): string | null {
   if (mutatedAbsPaths.size === 0 || rawOutput.length === 0) return null;
   const scanText =
@@ -1915,6 +1927,8 @@ function attributeFailureFramesToEditedLines(
     8,
   );
   let diffOut = "";
+  let gitDiffSucceeded = false;
+  let gitErrorReason: "not_repo" | "no_head" | "other" | null = null;
   try {
     diffOut = execFileSync(
       "git",
@@ -1934,44 +1948,145 @@ function attributeFailureFramesToEditedLines(
         encoding: "utf8",
         timeout: 120,
         maxBuffer: 256 * 1024,
-        stdio: ["ignore", "pipe", "ignore"],
+        stdio: ["ignore", "pipe", "pipe"],
       },
     );
-  } catch {
-    return null;
-  }
-  if (!diffOut) return null;
-
-  const editedRangesByFile = new Map<string, Array<[number, number]>>();
-  let currentFile: string | null = null;
-  for (const line of diffOut.split("\n")) {
-    if (line.startsWith("+++ b/")) {
-      currentFile = line.slice(6).trim();
-      continue;
+    gitDiffSucceeded = true;
+  } catch (err) {
+    gitDiffSucceeded = false;
+    const stderr = String(
+      (err as { stderr?: unknown } | undefined)?.stderr ?? "",
+    );
+    if (/not a git repository/iu.test(stderr)) {
+      gitErrorReason = "not_repo";
+    } else if (
+      /unknown revision|bad revision|ambiguous argument 'HEAD'/iu.test(stderr)
+    ) {
+      gitErrorReason = "no_head";
+    } else {
+      gitErrorReason = "other";
     }
-    if (currentFile && line.startsWith("@@ ")) {
-      DIFF_NEW_RANGE_RE.lastIndex = 0;
-      const hm = DIFF_NEW_RANGE_RE.exec(line);
-      if (hm) {
-        const start = Number(hm[1]);
-        const count = hm[2] !== undefined ? Number(hm[2]) : 1;
-        const end = start + Math.max(0, count - 1);
-        let list = editedRangesByFile.get(currentFile);
-        if (!list) {
-          list = [];
-          editedRangesByFile.set(currentFile, list);
-        }
-        list.push([Math.max(1, start - 3), end + 3]);
+  }
+
+  const matchInMemoryFallback = (
+    frames: ReadonlyArray<{ readonly rel: string; readonly line: number }>,
+  ): string | null => {
+    if (
+      !sessionEditedRangesByRelPath ||
+      sessionEditedRangesByRelPath.size === 0
+    ) {
+      return null;
+    }
+    for (const frame of frames) {
+      const ranges = sessionEditedRangesByRelPath.get(frame.rel);
+      if (!ranges) continue;
+      if (ranges.some(([lo, hi]) => frame.line >= lo && frame.line <= hi)) {
+        return `${EDIT_ATTRIBUTION_MARKER} failing frame ${frame.rel}:${frame.line} overlaps session-edited lines`;
+      }
+      if (
+        ranges.some(([lo, hi]) => frame.line >= lo - 2 && frame.line <= hi + 2)
+      ) {
+        return `${EDIT_ATTRIBUTION_MARKER} failing frame ${frame.rel}:${frame.line} is near session-edited lines`;
       }
     }
+    return null;
+  };
+
+  if (gitDiffSucceeded) {
+    if (diffOut) {
+      const editedRangesByFile = new Map<string, Array<[number, number]>>();
+      let currentFile: string | null = null;
+      for (const line of diffOut.split("\n")) {
+        if (line.startsWith("+++ b/")) {
+          currentFile = line.slice(6).trim();
+          continue;
+        }
+        if (currentFile && line.startsWith("@@ ")) {
+          DIFF_NEW_RANGE_RE.lastIndex = 0;
+          const hm = DIFF_NEW_RANGE_RE.exec(line);
+          if (hm) {
+            const start = Number(hm[1]);
+            const count = hm[2] !== undefined ? Number(hm[2]) : 1;
+            const end = start + Math.max(0, count - 1);
+            let list = editedRangesByFile.get(currentFile);
+            if (!list) {
+              list = [];
+              editedRangesByFile.set(currentFile, list);
+            }
+            list.push([Math.max(1, start), Math.max(start, end)]);
+          }
+        }
+      }
+
+      for (const frame of candidateFrames) {
+        const ranges = editedRangesByFile.get(frame.rel);
+        if (!ranges) continue;
+        if (ranges.some(([lo, hi]) => frame.line >= lo && frame.line <= hi)) {
+          return `${EDIT_ATTRIBUTION_MARKER} failing frame ${frame.rel}:${frame.line} overlaps lines changed vs HEAD`;
+        }
+        if (
+          ranges.some(
+            ([lo, hi]) => frame.line >= lo - 2 && frame.line <= hi + 2,
+          )
+        ) {
+          return `${EDIT_ATTRIBUTION_MARKER} failing frame ${frame.rel}:${frame.line} is near lines changed vs HEAD`;
+        }
+      }
+    }
+
+    // Tracked files clean vs HEAD (e.g. reverted) must NOT fall back to stale
+    // in-memory edit ranges. Only allow per-file fallback for provably untracked
+    // workspace files that have in-memory session edits.
+    if (sessionEditedRangesByRelPath && sessionEditedRangesByRelPath.size > 0) {
+      const candidateUntrackedCheck = candidateFrames.filter((f) =>
+        sessionEditedRangesByRelPath.has(f.rel),
+      );
+      if (candidateUntrackedCheck.length > 0) {
+        try {
+          const uniqueRels = [
+            ...new Set(candidateUntrackedCheck.map((f) => f.rel)),
+          ];
+          const statusOut = execFileSync(
+            "git",
+            [
+              "status",
+              "--porcelain=v1",
+              "--untracked-files=all",
+              "--",
+              ...uniqueRels,
+            ],
+            {
+              cwd,
+              encoding: "utf8",
+              timeout: 100,
+              maxBuffer: 64 * 1024,
+              stdio: ["ignore", "pipe", "ignore"],
+            },
+          );
+          const untrackedRels = new Set<string>();
+          for (const line of statusOut.split("\n")) {
+            if (line.startsWith("?? ")) {
+              untrackedRels.add(line.slice(3).trim().replace(/^"|"$/gu, ""));
+            }
+          }
+          if (untrackedRels.size > 0) {
+            const untrackedFrames = candidateUntrackedCheck.filter((f) =>
+              untrackedRels.has(f.rel),
+            );
+            const fallbackHit = matchInMemoryFallback(untrackedFrames);
+            if (fallbackHit) return fallbackHit;
+          }
+        } catch {
+          // Fail closed on git status error.
+        }
+      }
+    }
+    return null;
   }
 
-  for (const frame of candidateFrames) {
-    const ranges = editedRangesByFile.get(frame.rel);
-    if (!ranges) continue;
-    if (ranges.some(([lo, hi]) => frame.line >= lo && frame.line <= hi)) {
-      return `${EDIT_ATTRIBUTION_MARKER} failing frame ${frame.rel}:${frame.line} overlaps lines changed vs HEAD`;
-    }
+  // Only activate full in-memory fallback when proven non-Git or commitless repo (never on Git timeout/overflow).
+  if (gitErrorReason === "not_repo" || gitErrorReason === "no_head") {
+    return matchInMemoryFallback(candidateFrames);
   }
   return null;
 }

@@ -1361,21 +1361,40 @@ export function planTurnEndContextFolding(options: {
                   original as unknown as {
                     nestedCalls?: {
                       complete?: unknown;
-                      calls?: ReadonlyArray<{ name?: unknown }>;
+                      calls?: ReadonlyArray<{
+                        name?: unknown;
+                        status?: unknown;
+                      }>;
                     };
                   }
                 ).nestedCalls
               : undefined;
+          // Allow proven-successful edit/write alongside bash/powershell/grep in Turn-0
+          // flood projection while preserving failed/unfinished mutations and deliberate
+          // `tools.read` outputs 100% verbatim.
           const isProvenShellOrGrepOnlyCodemode =
             originalNestedCalls?.complete === true &&
             Array.isArray(originalNestedCalls.calls) &&
             originalNestedCalls.calls.length > 0 &&
-            originalNestedCalls.calls.every(
+            originalNestedCalls.calls.some(
               (call) =>
                 call?.name === "bash" ||
                 call?.name === "powershell" ||
                 call?.name === "grep",
-            );
+            ) &&
+            originalNestedCalls.calls.every((call) => {
+              if (
+                call?.name === "bash" ||
+                call?.name === "powershell" ||
+                call?.name === "grep"
+              ) {
+                return call.status !== "unfinished";
+              }
+              if (call?.name === "edit" || call?.name === "write") {
+                return call.status === "ok";
+              }
+              return false;
+            });
           const canProjectCodemode =
             isProvenShellOrGrepOnlyCodemode &&
             !hasMarker &&
@@ -1394,6 +1413,9 @@ export function planTurnEndContextFolding(options: {
           ) {
             const cmObs: Turn0ShellObservation = {
               isError: Boolean(msg.isError),
+              ...(cmShellObs?.verificationOutcome !== undefined
+                ? { verificationOutcome: cmShellObs.verificationOutcome }
+                : {}),
             };
             const stage1Probe = projectTurn0ShellOutput({
               rawText: cmSplit.body,

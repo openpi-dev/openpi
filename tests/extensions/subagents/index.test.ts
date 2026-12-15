@@ -1404,6 +1404,41 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
         "git_diff",
         "git_log",
       ]);
+
+      // Single-turn synchronous spawn(wait: true) delivers full wait contract (op="wait", results[].completion, spawned=true)
+      const syncSpawn = (await tools.get("agent")!.execute(
+        "spawn-sync",
+        {
+          op: "spawn",
+          prompt: "inspect synchronously",
+          name: "sync-check",
+          wait: true,
+        },
+        undefined,
+        undefined,
+        ctx,
+      )) as {
+        content: [{ text: string }];
+        details: {
+          op: string;
+          spawned?: boolean;
+          id?: string;
+          results?: Array<{
+            id: string;
+            status?: string;
+            completion?: unknown;
+          }>;
+        };
+      };
+      assert.equal(syncSpawn.details.op, "wait");
+      assert.equal(syncSpawn.details.spawned, true);
+      assert.equal(syncSpawn.details.results?.length, 1);
+      assert.equal(syncSpawn.details.results?.[0]?.id, syncSpawn.details.id);
+      assert.equal(syncSpawn.details.results?.[0]?.status, "error");
+      assert.ok(syncSpawn.details.results?.[0]?.completion);
+      assert.match(syncSpawn.content[0]!.text, /failed/);
+      assert.match(syncSpawn.content[0]!.text, /intercom boundary verified/);
+      assert.equal(prompts, 4);
     } finally {
       await hooks.get("session_shutdown")?.({}, ctx);
       __setSubagentTestBackends(undefined);

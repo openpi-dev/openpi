@@ -33,6 +33,12 @@ const UNICODE_SPACES_RE = /[\u00A0\u2000-\u200B\u202F\u205F\u3000]/gu;
 const DEFAULT_MAX_DEPTH = 5;
 const DEFAULT_MAX_FILES = 2_000;
 const DEFAULT_MAX_SCAN_MS = 8;
+const ARTIFACT_OUTPUT_DIRS = new Set(["dist", "build", "out"]);
+const ARTIFACT_OUTPUT_FILE_RE =
+  /\.(?:js|mjs|cjs|ts|css|map|wasm|json|o|so|a|dylib)$/iu;
+const STANDALONE_COMPILED_ARTIFACT_RE = /\.(?:o|so|a|dylib|wasm)$/iu;
+const MAX_ARTIFACT_FILES = 150;
+const MAX_ARTIFACT_DEPTH = 2;
 
 // Strictly side-effect-free POSIX inspection commands (no `env`, `sed`, `sort`,
 // or other commands capable of delegating execution or writing output files).
@@ -473,16 +479,22 @@ interface FileMeta {
 
 interface WorkspaceSnapshot {
   readonly files: Map<string, FileMeta>;
+  readonly artifacts: Map<string, FileMeta>;
   /** Directories whose full direct entry list was scanned before any budget stop. */
   readonly coveredDirs: Set<string>;
   /** Directories observed to exist at scan time (even if skipped or partially scanned). */
   readonly seenDirs: Set<string>;
+  readonly artifactCoveredDirs: Set<string>;
+  readonly artifactSeenDirs: Set<string>;
   readonly complete: boolean;
 }
 
 export interface WorkspaceMutationDiff {
   readonly changedPaths: readonly string[];
+  readonly createdPaths: readonly string[];
   readonly deletedPaths: readonly string[];
+  readonly artifactChangedPaths: readonly string[];
+  readonly artifactDeletedPaths: readonly string[];
   readonly coverage: "complete" | "partial";
 }
 
@@ -522,6 +534,97 @@ function normalizePiInputPath(rawPath: string): string {
   return cleaned;
 }
 
+function wasArtifactAbsenceCoveredBySnapshot(
+  relPath: string,
+  snapshot: WorkspaceSnapshot,
+): boolean {
+  let dir = parentDirOf(relPath);
+  while (true) {
+    if (snapshot.artifactCoveredDirs.has(dir) || snapshot.coveredDirs.has(dir))
+      return true;
+    if (snapshot.artifactSeenDirs.has(dir) || snapshot.seenDirs.has(dir))
+      return false;
+    if (dir === "") return false;
+    dir = parentDirOf(dir);
+  }
+}
+
+function scanArtifactSubtree(
+  rootArtifactDir: string,
+  rootRelPrefix: string,
+  artifacts: Map<string, FileMeta>,
+  artifactCoveredDirs: Set<string>,
+  artifactSeenDirs: Set<string>,
+  deadlineMs: number,
+) {
+  type ArtItem = {
+    readonly dir: string;
+    readonly relPrefix: string;
+    readonly depth: number;
+  };
+  const queue: ArtItem[] = [
+    { dir: rootArtifactDir, relPrefix: rootRelPrefix, depth: 0 },
+  ];
+  let head = 0;
+  artifactSeenDirs.add(rootRelPrefix);
+  while (head < queue.length) {
+    if (artifacts.size >= MAX_ARTIFACT_FILES || performance.now() >= deadlineMs)
+      break;
+    const item = queue[head++]!;
+    if (item.depth > MAX_ARTIFACT_DEPTH) continue;
+    let dirents: fs.Dirent[];
+    try {
+      dirents = fs.readdirSync(item.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    let dirComplete = true;
+    for (let i = 0; i < dirents.length; i++) {
+      if (
+        artifacts.size >= MAX_ARTIFACT_FILES ||
+        ((i & 15) === 0 && performance.now() >= deadlineMs)
+      ) {
+        dirComplete = false;
+        break;
+      }
+      const entry = dirents[i]!;
+      if (entry.isSymbolicLink()) continue;
+      const rel = `${item.relPrefix}/${entry.name}`;
+      if (entry.isDirectory()) {
+        if (IGNORED_DIRS.has(entry.name)) continue;
+        artifactSeenDirs.add(rel);
+        if (item.depth < MAX_ARTIFACT_DEPTH) {
+          queue.push({
+            dir: path.join(item.dir, entry.name),
+            relPrefix: rel,
+            depth: item.depth + 1,
+          });
+        }
+        continue;
+      }
+      if (!entry.isFile() || !ARTIFACT_OUTPUT_FILE_RE.test(entry.name))
+        continue;
+      try {
+        const st = fs.lstatSync(path.join(item.dir, entry.name), {
+          bigint: true,
+        });
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        artifacts.set(rel, {
+          size: st.size,
+          mtimeNs: st.mtimeNs,
+          ctimeNs: st.ctimeNs,
+          ino: st.ino,
+        });
+      } catch {
+        dirComplete = false;
+      }
+    }
+    if (dirComplete) {
+      artifactCoveredDirs.add(item.relPrefix);
+    }
+  }
+}
+
 function scanWorkspaceManifest(
   rootDir: string,
   options?: {
@@ -535,8 +638,15 @@ function scanWorkspaceManifest(
   const maxScanMs = options?.maxScanMs ?? DEFAULT_MAX_SCAN_MS;
   const deadlineMs = performance.now() + maxScanMs;
   const files = new Map<string, FileMeta>();
+  const artifacts = new Map<string, FileMeta>();
   const coveredDirs = new Set<string>();
   const seenDirs = new Set<string>([""]);
+  const artifactCoveredDirs = new Set<string>();
+  const artifactSeenDirs = new Set<string>();
+  const pendingArtifactDirs: Array<{
+    readonly dir: string;
+    readonly relPrefix: string;
+  }> = [];
   let budgetExhausted = false;
   let skippedSubtrees = false;
 
@@ -613,7 +723,15 @@ function scanWorkspaceManifest(
       if (entry.isSymbolicLink()) continue;
       const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(entry.name)) continue;
+        if (IGNORED_DIRS.has(entry.name)) {
+          if (depth <= 2 && ARTIFACT_OUTPUT_DIRS.has(entry.name)) {
+            pendingArtifactDirs.push({
+              dir: path.join(dir, entry.name),
+              relPrefix: rel,
+            });
+          }
+          continue;
+        }
         seenDirs.add(rel);
         const childPriority =
           priority || (depth === 0 && PRIORITY_SOURCE_DIRS.has(entry.name));
@@ -626,7 +744,29 @@ function scanWorkspaceManifest(
         continue;
       }
       if (!entry.isFile()) continue;
-      if (IGNORED_FILE_RE.test(rel)) continue;
+      if (IGNORED_FILE_RE.test(rel)) {
+        if (
+          STANDALONE_COMPILED_ARTIFACT_RE.test(rel) &&
+          artifacts.size < MAX_ARTIFACT_FILES
+        ) {
+          try {
+            const st = fs.lstatSync(path.join(dir, entry.name), {
+              bigint: true,
+            });
+            if (!st.isSymbolicLink() && st.isFile()) {
+              artifacts.set(rel, {
+                size: st.size,
+                mtimeNs: st.mtimeNs,
+                ctimeNs: st.ctimeNs,
+                ino: st.ino,
+              });
+            }
+          } catch {
+            // Ignore unreadable compiled output.
+          }
+        }
+        continue;
+      }
       if (isOverBudget()) {
         dirEntriesComplete = false;
         break;
@@ -658,10 +798,29 @@ function scanWorkspaceManifest(
       }
     }
   }
+  for (const artDir of pendingArtifactDirs) {
+    if (
+      artifacts.size >= MAX_ARTIFACT_FILES ||
+      performance.now() >= deadlineMs
+    ) {
+      break;
+    }
+    scanArtifactSubtree(
+      artDir.dir,
+      artDir.relPrefix,
+      artifacts,
+      artifactCoveredDirs,
+      artifactSeenDirs,
+      deadlineMs,
+    );
+  }
   return {
     files,
+    artifacts,
     coveredDirs,
     seenDirs,
+    artifactCoveredDirs,
+    artifactSeenDirs,
     complete: !budgetExhausted && !skippedSubtrees,
   };
 }
@@ -707,6 +866,32 @@ export function createWorkspaceMutationProbe(options?: {
     if (!rel || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) {
       return;
     }
+    const segments = rel.split("/");
+    const inArtifactDir = segments.some(
+      (seg, idx) => idx < segments.length - 1 && ARTIFACT_OUTPUT_DIRS.has(seg),
+    );
+    const isStandaloneArtifact = STANDALONE_COMPILED_ARTIFACT_RE.test(rel);
+    if (inArtifactDir || isStandaloneArtifact) {
+      try {
+        const st = fs.lstatSync(abs, { bigint: true });
+        if (!st.isSymbolicLink() && st.isFile()) {
+          baseline.artifacts.set(rel, {
+            size: st.size,
+            mtimeNs: st.mtimeNs,
+            ctimeNs: st.ctimeNs,
+            ino: st.ino,
+          });
+          let dir = parentDirOf(rel);
+          while (dir) {
+            baseline.artifactSeenDirs.add(dir);
+            dir = parentDirOf(dir);
+          }
+        }
+      } catch {
+        baseline.artifacts.delete(rel);
+      }
+      return;
+    }
     if (IGNORED_FILE_RE.test(rel)) return;
     try {
       const st = fs.lstatSync(abs, { bigint: true });
@@ -734,13 +919,17 @@ export function createWorkspaceMutationProbe(options?: {
       ensureBaseline(resolved);
       return {
         changedPaths: [],
+        createdPaths: [],
         deletedPaths: [],
+        artifactChangedPaths: [],
+        artifactDeletedPaths: [],
         coverage: baseline?.complete ? "complete" : "partial",
       };
     }
     const prev = baseline;
     const next = scanWorkspaceManifest(resolved, options);
     const changed: string[] = [];
+    const created: string[] = [];
 
     for (const [rel, meta] of next.files) {
       const prevMeta = prev.files.get(rel);
@@ -755,6 +944,7 @@ export function createWorkspaceMutationProbe(options?: {
         }
       } else if (wasAbsenceCoveredBySnapshot(rel, prev)) {
         changed.push(rel);
+        created.push(rel);
       }
     }
 
@@ -765,11 +955,41 @@ export function createWorkspaceMutationProbe(options?: {
       }
     }
 
+    const artifactChanged: string[] = [];
+    for (const [rel, meta] of next.artifacts) {
+      const prevMeta = prev.artifacts.get(rel);
+      if (prevMeta) {
+        if (
+          prevMeta.size !== meta.size ||
+          prevMeta.mtimeNs !== meta.mtimeNs ||
+          prevMeta.ctimeNs !== meta.ctimeNs ||
+          prevMeta.ino !== meta.ino
+        ) {
+          artifactChanged.push(rel);
+        }
+      } else if (wasArtifactAbsenceCoveredBySnapshot(rel, prev)) {
+        artifactChanged.push(rel);
+      }
+    }
+
+    const artifactDeleted: string[] = [];
+    for (const rel of prev.artifacts.keys()) {
+      if (
+        !next.artifacts.has(rel) &&
+        wasArtifactAbsenceCoveredBySnapshot(rel, next)
+      ) {
+        artifactDeleted.push(rel);
+      }
+    }
+
     const coverage = prev.complete && next.complete ? "complete" : "partial";
     baseline = next;
     return {
       changedPaths: changed,
+      createdPaths: created,
       deletedPaths: deleted,
+      artifactChangedPaths: artifactChanged,
+      artifactDeletedPaths: artifactDeleted,
       coverage,
     };
   };

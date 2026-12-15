@@ -1221,6 +1221,114 @@ export function parseUnifiedPatchHunks(patch: unknown): UnifiedHunkSpan[] {
   return out;
 }
 
+const SINGLE_UNIFIED_HUNK_LINE_RE =
+  /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/u;
+
+/** Extract tight new-file changed-line spans from a unified diff body (excluding unchanged context lines). */
+export function parseUnifiedPatchChangedLineSpans(
+  patch: unknown,
+): Array<[number, number]> {
+  if (typeof patch !== "string" || !patch.includes("@@")) return [];
+  const changedLines: number[] = [];
+  let inHunk = false;
+  let curNew = 0;
+  for (const line of patch.split("\n")) {
+    const hm = SINGLE_UNIFIED_HUNK_LINE_RE.exec(line);
+    if (hm) {
+      inHunk = true;
+      curNew = Number(hm[3]);
+      continue;
+    }
+    if (!inHunk) continue;
+    if (line.startsWith("+") && !line.startsWith("+++")) {
+      changedLines.push(Math.max(1, curNew));
+      curNew += 1;
+    } else if (line.startsWith("-") && !line.startsWith("---")) {
+      changedLines.push(Math.max(1, curNew));
+    } else if (line.startsWith(" ")) {
+      curNew += 1;
+    } else if (line.startsWith("\\")) {
+      // "\ No newline at end of file" does not advance line counters.
+    } else {
+      inHunk = false;
+    }
+  }
+  if (changedLines.length === 0) return [];
+  changedLines.sort((a, b) => a - b);
+  const spans: Array<[number, number]> = [];
+  let lo = changedLines[0]!;
+  let hi = lo;
+  for (let i = 1; i < changedLines.length; i++) {
+    const ln = changedLines[i]!;
+    if (ln <= hi + 1) {
+      hi = Math.max(hi, ln);
+    } else {
+      spans.push([lo, hi]);
+      lo = ln;
+      hi = ln;
+    }
+  }
+  spans.push([lo, hi]);
+  return spans;
+}
+
+/** Rebase previously tracked changed-line spans through subsequent unified-diff hunks and merge new changed spans. */
+export function rebaseEditedLineRanges(
+  existing: ReadonlyArray<readonly [number, number]>,
+  hunks: readonly UnifiedHunkSpan[],
+  newChangedSpans: ReadonlyArray<readonly [number, number]>,
+  maxSpans = 16,
+): Array<[number, number]> {
+  const rebased: Array<[number, number]> = [];
+  for (const [origLo, origHi] of existing) {
+    let shiftLo = 0;
+    let shiftHi = 0;
+    let invalidated = false;
+    for (const h of hunks) {
+      const oldLo = h.oldStart;
+      const oldHi = h.oldStart + Math.max(0, h.oldCount - 1);
+      const delta = h.newCount - h.oldCount;
+      if (h.oldCount === 0) {
+        // Pure insertion after line `h.oldStart`.
+        if (h.oldStart < origLo) shiftLo += delta;
+        if (h.oldStart < origHi) shiftHi += delta;
+      } else if (oldHi < origLo) {
+        shiftLo += delta;
+        shiftHi += delta;
+      } else if (oldLo > origHi) {
+        // Hunk strictly after this span; no shift.
+      } else {
+        // Hunk overlaps this prior span; newChangedSpans will cover the updated edit.
+        invalidated = true;
+        break;
+      }
+    }
+    if (!invalidated) {
+      const nextLo = Math.max(1, origLo + shiftLo);
+      const nextHi = Math.max(nextLo, origHi + shiftHi);
+      rebased.push([nextLo, nextHi]);
+    }
+  }
+  for (const [lo, hi] of newChangedSpans) {
+    rebased.push([Math.max(1, lo), Math.max(lo, hi)]);
+  }
+  if (rebased.length === 0) return [];
+  rebased.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: Array<[number, number]> = [rebased[0]!];
+  for (let i = 1; i < rebased.length; i++) {
+    const [lo, hi] = rebased[i]!;
+    const prev = merged[merged.length - 1]!;
+    if (lo <= prev[1] + 1) {
+      prev[1] = Math.max(prev[1], hi);
+    } else {
+      merged.push([lo, hi]);
+    }
+  }
+  return merged.length > maxSpans
+    ? merged.slice(merged.length - maxSpans)
+    : merged;
+}
+
 export function diagnoseTurnEndPostEdit(
   obs: Turn0SuccessfulMutationObservation,
   cwd: string,
