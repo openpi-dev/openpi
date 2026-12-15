@@ -25,6 +25,11 @@ import {
 import { URL } from "node:url";
 import { promisify } from "node:util";
 import {
+  brotliCompressSync,
+  constants as zlibConstants,
+  gzipSync,
+} from "node:zlib";
+import {
   runWebCapabilityAction,
   subscribeWebCapabilities,
   type WebCapabilityActionRequest,
@@ -120,10 +125,23 @@ type CachedStaticAsset = {
   ctimeNs: bigint;
   body: Buffer;
   etag: string;
+  brBody?: Buffer;
+  brEtag?: string;
+  gzipBody?: Buffer;
+  gzipEtag?: string;
 };
 
+const MIN_COMPRESS_ASSET_BYTES = 1_024;
 const staticAssetCache = new Map<string, CachedStaticAsset>();
 let staticAssetCacheBytes = 0;
+
+function cachedStaticAssetBytes(entry: CachedStaticAsset): number {
+  return (
+    entry.body.byteLength +
+    (entry.brBody?.byteLength ?? 0) +
+    (entry.gzipBody?.byteLength ?? 0)
+  );
+}
 
 function sameStaticAssetIdentity(
   left: Pick<CachedStaticAsset, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs">,
@@ -142,7 +160,96 @@ function deleteStaticAssetCacheEntry(file: string) {
   const existing = staticAssetCache.get(file);
   if (!existing) return;
   staticAssetCache.delete(file);
-  staticAssetCacheBytes -= existing.body.byteLength;
+  staticAssetCacheBytes -= cachedStaticAssetBytes(existing);
+}
+
+function negotiateStaticEncoding(
+  header: string | string[] | undefined,
+): "br" | "gzip" | null {
+  if (!header) return null;
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  let brQ = 0;
+  let gzipQ = 0;
+  for (const part of raw.split(",")) {
+    const pieces = part.trim().split(";");
+    const token = pieces[0]?.trim().toLowerCase();
+    if (token !== "br" && token !== "gzip") continue;
+    let q = 1;
+    for (let i = 1; i < pieces.length; i++) {
+      const m = /^q\s*=\s*([0-9.]+)$/iu.exec(pieces[i]!.trim());
+      if (m) {
+        const parsed = Number(m[1]);
+        if (Number.isFinite(parsed)) q = parsed;
+      }
+    }
+    if (token === "br") brQ = Math.max(brQ, q);
+    else gzipQ = Math.max(gzipQ, q);
+  }
+  if (brQ > 0 && brQ >= gzipQ) return "br";
+  if (gzipQ > 0) return "gzip";
+  return null;
+}
+
+function resolveStaticRepresentation(
+  file: string,
+  asset: CachedStaticAsset,
+  acceptEncoding: string | string[] | undefined,
+): { readonly body: Buffer; readonly etag: string; readonly encoding: "br" | "gzip" | null } {
+  const encoding =
+    asset.body.byteLength >= MIN_COMPRESS_ASSET_BYTES
+      ? negotiateStaticEncoding(acceptEncoding)
+      : null;
+  if (encoding === "br") {
+    if (!asset.brBody) {
+      const compressed = brotliCompressSync(asset.body, {
+        params: {
+          [zlibConstants.BROTLI_PARAM_QUALITY]: 4,
+          [zlibConstants.BROTLI_PARAM_SIZE_HINT]: asset.body.byteLength,
+        },
+      });
+      if (compressed.byteLength < asset.body.byteLength) {
+        asset.brBody = compressed;
+        asset.brEtag = `"${asset.etag.slice(1, -1)}-br"`;
+        if (staticAssetCache.get(file) === asset) {
+          staticAssetCacheBytes += compressed.byteLength;
+          while (
+            staticAssetCache.size > 1 &&
+            staticAssetCacheBytes > STATIC_ASSET_CACHE_MAX_BYTES
+          ) {
+            const oldest = staticAssetCache.keys().next().value;
+            if (oldest === undefined || oldest === file) break;
+            deleteStaticAssetCacheEntry(oldest);
+          }
+        }
+      }
+    }
+    if (asset.brBody && asset.brEtag) {
+      return { body: asset.brBody, etag: asset.brEtag, encoding: "br" };
+    }
+  } else if (encoding === "gzip") {
+    if (!asset.gzipBody) {
+      const compressed = gzipSync(asset.body, { level: 6 });
+      if (compressed.byteLength < asset.body.byteLength) {
+        asset.gzipBody = compressed;
+        asset.gzipEtag = `"${asset.etag.slice(1, -1)}-gzip"`;
+        if (staticAssetCache.get(file) === asset) {
+          staticAssetCacheBytes += compressed.byteLength;
+          while (
+            staticAssetCache.size > 1 &&
+            staticAssetCacheBytes > STATIC_ASSET_CACHE_MAX_BYTES
+          ) {
+            const oldest = staticAssetCache.keys().next().value;
+            if (oldest === undefined || oldest === file) break;
+            deleteStaticAssetCacheEntry(oldest);
+          }
+        }
+      }
+    }
+    if (asset.gzipBody && asset.gzipEtag) {
+      return { body: asset.gzipBody, etag: asset.gzipEtag, encoding: "gzip" };
+    }
+  }
+  return { body: asset.body, etag: asset.etag, encoding: null };
 }
 
 async function loadStaticAsset(file: string): Promise<CachedStaticAsset> {
@@ -988,9 +1095,15 @@ export class WebHost {
         });
       const file = url.pathname.slice(1);
       const asset = await loadStaticAsset(file);
-      if (ifNoneMatchMatches(request.headers["if-none-match"], asset.etag)) {
+      const rep = resolveStaticRepresentation(
+        file,
+        asset,
+        request.headers["accept-encoding"],
+      );
+      if (ifNoneMatchMatches(request.headers["if-none-match"], rep.etag)) {
         response.writeHead(304, {
-          ETag: asset.etag,
+          ETag: rep.etag,
+          Vary: "Accept-Encoding",
           "Cache-Control": "no-cache",
         });
         response.end();
@@ -1002,11 +1115,13 @@ export class WebHost {
           : file.endsWith(".svg")
             ? "image/svg+xml; charset=utf-8"
             : "text/javascript; charset=utf-8",
-        "Content-Length": asset.body.byteLength,
-        ETag: asset.etag,
+        "Content-Length": rep.body.byteLength,
+        ETag: rep.etag,
+        Vary: "Accept-Encoding",
+        ...(rep.encoding ? { "Content-Encoding": rep.encoding } : {}),
         "Cache-Control": "no-cache",
       });
-      response.end(asset.body);
+      response.end(rep.body);
       return;
     }
     if (!this.authorized(request))
