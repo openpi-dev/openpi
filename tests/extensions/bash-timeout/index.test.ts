@@ -3,6 +3,8 @@ import test from "node:test";
 import bashTimeout, {
   BASH_TIMEOUT_NOTE,
   DEFAULT_BASH_TIMEOUT_SECONDS,
+  DEFAULT_HEADLESS_CODEMODE_TIMEOUT_MS,
+  formatDeadlineClampedTimeoutNote,
 } from "../../../extensions/bash-timeout/index.ts";
 
 function harness() {
@@ -121,4 +123,111 @@ test("nested bash calls (codemode) do not append prose to timed-out results", ()
     parentToolCallId: "tc-cm",
   });
   assert.equal(result, undefined);
+});
+
+test("injects bounded timeout_ms into headless codemode without overriding explicit @options", () => {
+  const h = harness();
+  const cmEvent = {
+    type: "tool_call",
+    toolName: "codemode",
+    toolCallId: "cm-1",
+    input: { code: "return 42;" },
+  };
+  h.toolCall(cmEvent, { mode: "json" });
+  assert.equal(
+    cmEvent.input.code,
+    `// @options: {"timeout_ms":${DEFAULT_HEADLESS_CODEMODE_TIMEOUT_MS}}\nreturn 42;`,
+  );
+
+  // Explicit @options header is preserved verbatim.
+  const explicit = {
+    type: "tool_call",
+    toolName: "codemode",
+    toolCallId: "cm-2",
+    input: { code: '// @options: {"timeout_ms":90000}\nreturn 1;' },
+  };
+  h.toolCall(explicit, { mode: "json" });
+  assert.equal(
+    explicit.input.code,
+    '// @options: {"timeout_ms":90000}\nreturn 1;',
+  );
+});
+
+test("clamps bash and codemode timeouts against an external deadline with safety reserve", () => {
+  const prev = process.env.OPENPI_TIME_BUDGET_SEC;
+  process.env.OPENPI_TIME_BUDGET_SEC = "90";
+  try {
+    const h = harness();
+    // 90s budget - 45s reserve = 45s cap (clamps even a model-supplied 300s timeout).
+    const bashEvent = bashCall("tc-dl", 300);
+    h.toolCall(bashEvent, { mode: "print" });
+    assert.ok(
+      typeof bashEvent.input.timeout === "number" &&
+        bashEvent.input.timeout >= 40 &&
+        bashEvent.input.timeout <= 45,
+      `expected clamped timeout ~45s, got ${bashEvent.input.timeout}`,
+    );
+
+    const cmEvent = {
+      type: "tool_call",
+      toolName: "codemode",
+      toolCallId: "cm-dl",
+      input: { code: "return 1;" },
+    };
+    h.toolCall(cmEvent, { mode: "json" });
+    assert.match(
+      cmEvent.input.code,
+      /^\/\/ @options: \{"timeout_ms":4[0-5]000\}\n/,
+    );
+
+    // Existing @options header without timeout_ms or with oversized timeout_ms is still clamped.
+    const existingOpts = {
+      type: "tool_call",
+      toolName: "codemode",
+      toolCallId: "cm-dl-opts",
+      input: {
+        code: '// @options: {"max_output_tokens":4000,"timeout_ms":300000}\nreturn 2;',
+      },
+    };
+    h.toolCall(existingOpts, { mode: "json" });
+    assert.match(
+      existingOpts.input.code,
+      /^\/\/ @options: \{"max_output_tokens":4000,"timeout_ms":4[0-5]000\}\nreturn 2;$/,
+    );
+
+    // Clamped bash timeout reports the actual clamped duration instead of the 120s default note.
+    const clampedSec = bashEvent.input.timeout as number;
+    const clampedResult = h.toolResult(
+      bashResult(
+        "tc-dl",
+        `partial\nCommand timed out after ${clampedSec} seconds`,
+        true,
+      ),
+    ) as { content: { text: string }[] } | undefined;
+    assert.equal(
+      clampedResult?.content[1]?.text,
+      formatDeadlineClampedTimeoutNote(clampedSec),
+    );
+  } finally {
+    if (prev === undefined) delete process.env.OPENPI_TIME_BUDGET_SEC;
+    else process.env.OPENPI_TIME_BUDGET_SEC = prev;
+  }
+
+  // Remaining time below 10s never grants a floor exceeding remaining budget.
+  const prevAt = process.env.OPENPI_DEADLINE_AT_MS;
+  process.env.OPENPI_DEADLINE_AT_MS = String(Date.now() + 5_000);
+  try {
+    const hShort = harness();
+    const shortBash = bashCall("tc-short");
+    hShort.toolCall(shortBash, { mode: "print" });
+    assert.ok(
+      typeof shortBash.input.timeout === "number" &&
+        shortBash.input.timeout >= 1 &&
+        shortBash.input.timeout <= 4,
+      `expected short timeout <= 4s, got ${shortBash.input.timeout}`,
+    );
+  } finally {
+    if (prevAt === undefined) delete process.env.OPENPI_DEADLINE_AT_MS;
+    else process.env.OPENPI_DEADLINE_AT_MS = prevAt;
+  }
 });

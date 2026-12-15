@@ -1314,6 +1314,7 @@ export default function (
   const agentTool = defineTool({
     name: "agent",
     label: "Subagent",
+    exposure: "model-only",
     ...initialAgentSurface,
     promptSnippet: SUBAGENT_SPAWN_PROMPT_SNIPPET,
     promptGuidelines: SUBAGENT_SPAWN_PROMPT_GUIDELINES,

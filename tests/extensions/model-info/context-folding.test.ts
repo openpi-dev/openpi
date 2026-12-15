@@ -12,6 +12,8 @@ import {
   planTurnEndContextFolding,
 } from "../../../extensions/model-info/context-folding.ts";
 import {
+  DIAGNOSTIC_SOURCE_FRAME_MARKER,
+  extractDiagnosticSourceFrames,
   GROUPED_LINES_MARKER,
   PROJECTED_OUTPUT_MARKER,
 } from "../../../extensions/model-info/output-projection.ts";
@@ -1082,5 +1084,57 @@ test("Turn-0 codemode projects proven shell floods (including Script failed) whi
       currentTurnToolResultIds: new Set(["cm-read"]),
     });
     assert.deepEqual(plan.edits, []);
+  }
+});
+
+test("Turn-0 diagnostic source frame pins failing workspace lines, skips already-read files, and refuses workspace escapes", async () => {
+  const fs = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "openpi-diag-frame-"));
+  const outside = await fs.mkdtemp(path.join(os.tmpdir(), "openpi-outside-"));
+  try {
+    const srcPath = path.join(root, "solver.cpp");
+    const lines = Array.from(
+      { length: 20 },
+      (_, i) => `int x${i + 1} = ${i + 1};`,
+    );
+    lines[11] = "int broken = missing_var;";
+    await fs.writeFile(srcPath, `${lines.join("\n")}\n`, "utf8");
+    const outsideFile = path.join(outside, "secret.py");
+    await fs.writeFile(outsideFile, "SECRET = 1\n", "utf8");
+
+    // 1. Failing bash C++ error pins L7..L17 with marker on L12.
+    const framed = extractDiagnosticSourceFrames({
+      rawText:
+        "solver.cpp:12:14: error: 'missing_var' was not declared in this scope",
+      cwd: root,
+    });
+    assert.ok(framed);
+    assert.ok(framed.startsWith(DIAGNOSTIC_SOURCE_FRAME_MARKER));
+    assert.match(framed, /--- solver\.cpp \(L7\.\.L17\) ---/);
+    assert.match(framed, /> L12: int broken = missing_var;/);
+
+    // 2. Already-read file in the same turn is skipped (no redundant echo).
+    assert.equal(
+      extractDiagnosticSourceFrames({
+        rawText: "solver.cpp:12:14: error: undeclared",
+        cwd: root,
+        alreadyReadAbsPaths: new Set([srcPath]),
+      }),
+      null,
+    );
+
+    // 3. Outside-workspace file path is rejected fail-closed.
+    assert.equal(
+      extractDiagnosticSourceFrames({
+        rawText: `File "${outsideFile}", line 1, in <module>`,
+        cwd: root,
+      }),
+      null,
+    );
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(outside, { recursive: true, force: true });
   }
 });

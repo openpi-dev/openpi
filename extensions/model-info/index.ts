@@ -1150,6 +1150,7 @@ export default function modelInfo(pi: ExtensionAPI) {
           : ["read"];
       const canReadWorkspaceFiles =
         activeTools.includes("read") || activeTools.includes("codemode");
+      const hasVerifiedReadAuthority = activeTools.includes("read");
       const piCodemodeMode =
         typeof pi.getSettings === "function"
           ? (pi.getSettings() as { codemode?: { mode?: unknown } } | undefined)
@@ -1283,6 +1284,7 @@ export default function modelInfo(pi: ExtensionAPI) {
               currentTurnToolResultIds: new Set(event.toolResultEntryIds),
               alreadyEditedTargetIds: editedIds,
               canReadWorkspaceFiles,
+              hasVerifiedReadAuthority,
               turn0ShellObservations,
               turn0FailedEdits,
               turn0PostEditMutations,
