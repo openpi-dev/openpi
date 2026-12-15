@@ -1333,6 +1333,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       const remainingMs = externalDeadline
         ? Math.max(0, externalDeadline.deadlineMonoMs - nowMono)
         : null;
+      const deliverySnapshot = staleVerification.getDeliverySnapshot();
       const meterLine = resourceMeter.observe({
         contextTokens: adjustedContextTokens,
         contextWindow: state.contextWindow,
@@ -1343,6 +1344,8 @@ export default function modelInfo(pi: ExtensionAPI) {
         remainingMs,
         lastTurnMs,
         deadlineBudgetMs: externalDeadline?.budgetMs ?? null,
+        workspaceMutationCount: deliverySnapshot.workspaceMutationCount,
+        sawScratchActivity: deliverySnapshot.sawScratchActivity,
       });
 
       const thrashLine = thrashSensor.evaluateAtTurnEnd({
@@ -1634,6 +1637,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     const notice = staleVerification.checkBeforeSettle({
       allowUnexecutedFallback: !isChild,
       allowStaleScopeReminder: !isChild,
+      allowAdequacyChallenge: !isChild,
     });
     if (!notice) return undefined;
     return {

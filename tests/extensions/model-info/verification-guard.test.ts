@@ -560,3 +560,73 @@ test("wave R: stale-scope reminder stays silent when the same kind, a wildcard c
     "a test path containing 'verify' must not act as a wildcard check clearing typecheck",
   );
 });
+
+test("wave X.2: adequacy challenge catches filtered verification and scratch-only /tmp execution without flagging unfiltered suites or log redirects", () => {
+  // 1. Filtered test run (-k / ::case) triggers once; unfiltered run stays silent.
+  const filtered = runStaleScopeScript([
+    { edit: "src/compaction.py" },
+    {
+      bash: "pytest tests/test_compaction.py -k basic",
+      exitCode: 0,
+      output: "1 passed in 0.1s",
+    },
+  ]);
+  assert.equal(
+    filtered.checkBeforeSettle({ allowAdequacyChallenge: false }),
+    null,
+    "bound children suppress adequacy challenge",
+  );
+  assert.match(
+    filtered.checkBeforeSettle() ?? "",
+    /filtered\/narrow check.*src\/compaction\.py/,
+  );
+  assert.equal(filtered.checkBeforeSettle(), null, "fires at most once");
+
+  const unfiltered = runStaleScopeScript([
+    { edit: "src/compaction.py" },
+    { bash: "pytest", exitCode: 0, output: "12 passed in 1.2s" },
+  ]);
+  assert.equal(unfiltered.checkBeforeSettle(), null);
+
+  // 2. Scratch-only /tmp driver execution triggers once; log redirection (> /tmp/out.log) is NOT scratch-only.
+  const scratchOnly = runStaleScopeScript([
+    { edit: "solution.cpp" },
+    {
+      bash: "g++ -O3 solution.cpp /tmp/gauss.cpp -o /tmp/gauss && /tmp/gauss",
+      exitCode: 0,
+      output: "relative mse 1e-24",
+    },
+  ]);
+  assert.match(
+    scratchOnly.checkBeforeSettle() ?? "",
+    /scratch\/tmp command.*solution\.cpp/,
+  );
+  assert.equal(scratchOnly.checkBeforeSettle(), null);
+
+  const logRedirect = runStaleScopeScript([
+    { edit: "solution.cpp" },
+    {
+      bash: "make -C /app -j2 test > /tmp/make.log 2>&1; rc=$?; tail -n 20 /tmp/make.log; exit $rc",
+      exitCode: 0,
+      output: "5 passed",
+    },
+  ]);
+  assert.equal(logRedirect.checkBeforeSettle(), null);
+
+  // 3. Delivery snapshot distinguishes scratch /tmp writes from real workspace writes.
+  const scratchWrite = createStaleVerificationTracker();
+  scratchWrite.observeToolCall({
+    toolCallId: "sw1",
+    toolName: "write",
+    input: { path: "/tmp/probe.py" },
+  });
+  scratchWrite.observeToolResult({
+    toolCallId: "sw1",
+    toolName: "write",
+    isError: false,
+  });
+  assert.deepEqual(scratchWrite.getDeliverySnapshot(), {
+    workspaceMutationCount: 0,
+    sawScratchActivity: true,
+  });
+});

@@ -98,13 +98,42 @@ export function resolveExternalDeadline(
 
 export function deadlineRemainingThresholdsMs(
   budgetMs: number | null,
+  p75TurnMs?: number | null,
 ): readonly [number, number] {
-  if (budgetMs !== null && Number.isFinite(budgetMs) && budgetMs > 0) {
-    const first = Math.min(180_000, Math.round(budgetMs * 0.3));
-    const second = Math.min(75_000, Math.round(budgetMs * 0.125));
-    return [first, second];
+  const hasBudget =
+    budgetMs !== null && Number.isFinite(budgetMs) && budgetMs > 0;
+  const baseFirst = hasBudget
+    ? Math.min(180_000, Math.round(budgetMs * 0.3))
+    : DEFAULT_DEADLINE_REMAINING_THRESHOLDS_MS[0];
+  const baseSecond = hasBudget
+    ? Math.min(75_000, Math.round(budgetMs * 0.125))
+    : DEFAULT_DEADLINE_REMAINING_THRESHOLDS_MS[1];
+  if (
+    p75TurnMs !== null &&
+    p75TurnMs !== undefined &&
+    Number.isFinite(p75TurnMs) &&
+    p75TurnMs > 0
+  ) {
+    const maxFirst = hasBudget ? Math.round(budgetMs * 0.55) : 300_000;
+    const maxSecond = hasBudget ? Math.round(budgetMs * 0.28) : 150_000;
+    const first = Math.max(
+      baseFirst,
+      Math.min(Math.round(p75TurnMs * 3.5), maxFirst),
+    );
+    const second = Math.max(
+      baseSecond,
+      Math.min(Math.round(p75TurnMs * 1.8), maxSecond),
+    );
+    return [first, Math.min(second, first)];
   }
-  return DEFAULT_DEADLINE_REMAINING_THRESHOLDS_MS;
+  return [baseFirst, baseSecond];
+}
+
+function computeP75(samples: readonly number[]): number | null {
+  if (samples.length < 2) return null;
+  const sorted = [...samples].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.75) - 1);
+  return sorted[idx] ?? null;
 }
 
 const CHARS_PER_ESTIMATED_TOKEN = 4;
@@ -141,6 +170,10 @@ export interface ResourceMeterObservationInput {
   readonly remainingMs?: number | null;
   readonly lastTurnMs?: number | null;
   readonly deadlineBudgetMs?: number | null;
+  /** Number of non-scratch workspace file mutations observed so far in this run. */
+  readonly workspaceMutationCount?: number;
+  /** True when scratch/tmp writes or executions have been observed in this run. */
+  readonly sawScratchActivity?: boolean;
 }
 
 export function formatResourceMeterLine(input: {
@@ -152,6 +185,9 @@ export function formatResourceMeterLine(input: {
   readonly elapsedMs: number | null;
   readonly remainingMs?: number | null;
   readonly lastTurnMs?: number | null;
+  readonly estRemainingRounds?: number | null;
+  readonly p75TurnMs?: number | null;
+  readonly zeroWorkspaceWritesWithScratch?: boolean;
 }) {
   const parts: string[] = [];
   if (input.estimatedTokens !== null) {
@@ -193,9 +229,21 @@ export function formatResourceMeterLine(input: {
     input.remainingMs !== undefined &&
     Number.isFinite(input.remainingMs)
   ) {
-    parts.push(
-      `remaining ${input.remainingMs <= 0 ? "0s" : formatTurnDuration(input.remainingMs)}`,
-    );
+    const remLabel =
+      input.remainingMs <= 0 ? "0s" : formatTurnDuration(input.remainingMs);
+    if (
+      input.estRemainingRounds !== null &&
+      input.estRemainingRounds !== undefined &&
+      input.p75TurnMs !== null &&
+      input.p75TurnMs !== undefined &&
+      input.p75TurnMs >= 5_000
+    ) {
+      parts.push(
+        `remaining ${remLabel} (~${input.estRemainingRounds} rounds at ~${formatTurnDuration(input.p75TurnMs)}/round)`,
+      );
+    } else {
+      parts.push(`remaining ${remLabel}`);
+    }
   }
   if (
     input.lastTurnMs !== null &&
@@ -205,25 +253,52 @@ export function formatResourceMeterLine(input: {
   ) {
     parts.push(`last turn ${formatTurnDuration(input.lastTurnMs)}`);
   }
+  if (input.zeroWorkspaceWritesWithScratch) {
+    parts.push(
+      "0 non-/tmp workspace writes observed (recent activity used /tmp)",
+    );
+  }
   return `[resources] ${parts.join(" · ")}`;
 }
+
+const MAX_TURN_DURATION_SAMPLES = 6;
+const ZERO_DELIVERABLE_ALERT_MIN_TURN_INDEX = 6;
+const ZERO_DELIVERABLE_ALERT_MIN_ELAPSED_MS = 180_000;
+const ROUND_RESERVE_MS = 45_000;
 
 export function createResourceMeterTracker() {
   let crossedPercent = new Set<number>();
   let crossedTokens = new Set<number>();
-  let crossedDeadlineMs = new Set<number>();
+  let crossedDeadlineTiers = new Set<number>();
+  let emittedZeroDeliverableAlert = false;
+  let recentTurnDurationsMs: number[] = [];
 
   const reset = () => {
     crossedPercent = new Set();
     crossedTokens = new Set();
-    crossedDeadlineMs = new Set();
+    crossedDeadlineTiers = new Set();
+    emittedZeroDeliverableAlert = false;
+    recentTurnDurationsMs = [];
   };
 
   const resetDeadline = () => {
-    crossedDeadlineMs = new Set();
+    crossedDeadlineTiers = new Set();
   };
 
   const observe = (input: ResourceMeterObservationInput): string | null => {
+    if (
+      input.lastTurnMs !== null &&
+      input.lastTurnMs !== undefined &&
+      Number.isFinite(input.lastTurnMs) &&
+      input.lastTurnMs >= 1_000
+    ) {
+      recentTurnDurationsMs.push(input.lastTurnMs);
+      if (recentTurnDurationsMs.length > MAX_TURN_DURATION_SAMPLES) {
+        recentTurnDurationsMs.shift();
+      }
+    }
+    const p75TurnMs = computeP75(recentTurnDurationsMs);
+
     const hasContextTokens =
       input.contextTokens !== null &&
       Number.isFinite(input.contextTokens) &&
@@ -232,6 +307,7 @@ export function createResourceMeterTracker() {
       ? input.contextTokens + Math.max(0, input.toolResultsTokens ?? 0)
       : null;
     let triggered = false;
+    let deadlineTriggered = false;
 
     if (estimatedTokens !== null) {
       if (input.contextWindow > 0) {
@@ -255,23 +331,45 @@ export function createResourceMeterTracker() {
       }
     }
 
+    let estRemainingRounds: number | null = null;
     if (
       input.remainingMs !== null &&
       input.remainingMs !== undefined &&
       Number.isFinite(input.remainingMs)
     ) {
+      if (p75TurnMs !== null && p75TurnMs > 0) {
+        const reserve = Math.min(ROUND_RESERVE_MS, input.remainingMs * 0.25);
+        estRemainingRounds = Math.max(
+          0,
+          Math.floor((input.remainingMs - reserve) / p75TurnMs),
+        );
+      }
       const thresholds = deadlineRemainingThresholdsMs(
         input.deadlineBudgetMs ?? null,
+        p75TurnMs,
       );
-      for (const threshold of thresholds) {
-        if (
-          input.remainingMs <= threshold &&
-          !crossedDeadlineMs.has(threshold)
-        ) {
-          crossedDeadlineMs.add(threshold);
+      for (let tier = 0; tier < thresholds.length; tier++) {
+        const threshold = thresholds[tier]!;
+        if (input.remainingMs <= threshold && !crossedDeadlineTiers.has(tier)) {
+          crossedDeadlineTiers.add(tier);
           triggered = true;
+          deadlineTriggered = true;
         }
       }
+    }
+
+    const zeroWorkspaceWritesWithScratch =
+      input.workspaceMutationCount === 0 && input.sawScratchActivity === true;
+    if (
+      zeroWorkspaceWritesWithScratch &&
+      !emittedZeroDeliverableAlert &&
+      input.turnIndex >= ZERO_DELIVERABLE_ALERT_MIN_TURN_INDEX &&
+      input.elapsedMs !== null &&
+      Number.isFinite(input.elapsedMs) &&
+      input.elapsedMs >= ZERO_DELIVERABLE_ALERT_MIN_ELAPSED_MS
+    ) {
+      emittedZeroDeliverableAlert = true;
+      triggered = true;
     }
 
     if (!triggered) return null;
@@ -285,6 +383,11 @@ export function createResourceMeterTracker() {
       elapsedMs: input.elapsedMs,
       remainingMs: input.remainingMs,
       lastTurnMs: input.lastTurnMs,
+      estRemainingRounds,
+      p75TurnMs,
+      zeroWorkspaceWritesWithScratch:
+        zeroWorkspaceWritesWithScratch &&
+        (deadlineTriggered || emittedZeroDeliverableAlert),
     });
   };
 

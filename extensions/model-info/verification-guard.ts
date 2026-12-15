@@ -16,7 +16,29 @@ const SCRATCH_REPRO_PATH_RE =
 const ENV_ASSIGNMENT_PREFIX_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/u;
 
 const ANCHORED_VERIFICATION_SEGMENT_RE =
-  /^(?:(?:bun|npm|pnpm|yarn)\s+(?:(?:test|check|typecheck|lint|verify)(?=\s|$)|run\s+(?:test|check|typecheck|lint|verify)(?::\S+)?(?=\s|$))|(?:npx|bunx|pnpm\s+exec|yarn(?:\s+exec)?)\s+(?:vitest|jest|tsc|biome|eslint|playwright|mocha|karma)(?=\s|$)|python(?:3)?\s+(?:-m\s+(?:pytest|mypy|unittest)|(?:\.\/)?tests\/runtests\.py)(?=\s|$)|(?:\.\/)?tests\/runtests\.py(?=\s|$)|(?:uv|poetry)\s+run\s+(?:pytest|mypy|ruff)(?=\s|$)|(?:vitest|jest|pytest|py\.test|eslint|mypy|pyright)(?=\s|$)|cargo\s+(?:test|check|clippy)(?=\s|$)|go\s+(?:test|vet)(?=\s|$)|node\s+(?:[^\n]*\s)?--test(?=\s|$)|tsc(?:\s+[^\n]*)?\s+(?:--noEmit|-p|--build)(?=\s|$)|biome\s+(?:check|lint|ci)(?=\s|$)|ruff\s+check(?=\s|$)|make\s+(?:test|check)(?=\s|$))/u;
+  /^(?:(?:bun|npm|pnpm|yarn)\s+(?:(?:test|check|typecheck|lint|verify)(?=\s|$)|run\s+(?:test|check|typecheck|lint|verify)(?::\S+)?(?=\s|$))|(?:npx|bunx|pnpm\s+exec|yarn(?:\s+exec)?)\s+(?:vitest|jest|tsc|biome|eslint|playwright|mocha|karma)(?=\s|$)|python(?:3)?\s+(?:-m\s+(?:pytest|mypy|unittest)|(?:\.\/)?tests\/runtests\.py)(?=\s|$)|(?:\.\/)?tests\/runtests\.py(?=\s|$)|(?:uv|poetry)\s+run\s+(?:pytest|mypy|ruff)(?=\s|$)|(?:vitest|jest|pytest|py\.test|eslint|mypy|pyright)(?=\s|$)|cargo\s+(?:test|check|clippy)(?=\s|$)|go\s+(?:test|vet)(?=\s|$)|node\s+(?:[^\n]*\s)?--test(?=\s|$)|tsc(?:\s+[^\n]*)?\s+(?:--noEmit|-p|--build)(?=\s|$)|biome\s+(?:check|lint|ci)(?=\s|$)|ruff\s+check(?=\s|$)|make(?:\s+(?:-[A-Za-z](?:\s+\S+)?|-j\d*|[A-Za-z_][A-Za-z0-9_]*=\S+))*\s+(?:test|check)(?=\s|$))/u;
+
+const TMP_LOG_REDIRECT_RE =
+  /(?:\d?>{1,2}\s*|\btee\s+(?:-a\s+)?)(?:\/(?:private\/)?tmp|\/var\/tmp)\/\S+/gu;
+const TMP_PATH_REF_RE =
+  /(?:^|[\s"'=:(])(?:\/(?:private\/)?tmp|\/var\/tmp)\/\S+/u;
+const FILTERED_VERIFICATION_RE =
+  /(?:\s(?:-k|-t|--test-name-pattern|--grep|--exact)(?:\s+|=)\S|\S::[A-Za-z0-9_]+|\bgo\s+test\b[^\n;|&]*\s-run(?:\s+|=)\S)/u;
+
+export function isScratchOnlyShellCommand(
+  command: string | undefined,
+): boolean {
+  if (!command) return false;
+  const withoutLogRedirects = command.replace(TMP_LOG_REDIRECT_RE, " ");
+  return TMP_PATH_REF_RE.test(withoutLogRedirects);
+}
+
+export function isFilteredVerificationCommand(
+  command: string | undefined,
+): boolean {
+  if (!command) return false;
+  return FILTERED_VERIFICATION_RE.test(command);
+}
 
 /**
  * Splits a shell command into top-level `;` / `\n` clauses and returns the
@@ -375,6 +397,12 @@ export function createStaleVerificationTracker() {
   // Unlike `mutatedPaths`, never pruned by a passing check of another kind.
   let pathSeqHistory = new Map<string, number>();
   let staleScopeRemindersEmitted = 0;
+  let workspaceMutationCount = 0;
+  let sawScratchActivity = false;
+  let executedNonScratchUpToMutationSeq = 0;
+  let lastScratchOnlyCommand: string | null = null;
+  let unfilteredVerificationPassedUpToSeq = 0;
+  let adequacyRemindersEmitted = 0;
 
   const recordScope = (
     command: string,
@@ -415,6 +443,12 @@ export function createStaleVerificationTracker() {
     wildcardAttemptedSeq = -1;
     pathSeqHistory = new Map();
     staleScopeRemindersEmitted = 0;
+    workspaceMutationCount = 0;
+    sawScratchActivity = false;
+    executedNonScratchUpToMutationSeq = 0;
+    lastScratchOnlyCommand = null;
+    unfilteredVerificationPassedUpToSeq = 0;
+    adequacyRemindersEmitted = 0;
   };
 
   const observeToolCall = (event: {
@@ -478,7 +512,16 @@ export function createStaleVerificationTracker() {
     if (event.toolName === "edit" || event.toolName === "write") {
       if (event.isError) return;
       const targetPath = pending?.path;
+      const isScratchPath =
+        targetPath !== undefined &&
+        SCRATCH_REPRO_PATH_RE.test(targetPath.trim());
+      if (isScratchPath) {
+        sawScratchActivity = true;
+      }
       if (targetPath !== undefined && !isCodeOrConfigPath(targetPath)) return;
+      if (!isScratchPath) {
+        workspaceMutationCount += 1;
+      }
       mutationSeq += 1;
       if (isL1ExecutableCodeOrConfigPath(targetPath)) {
         unexecutedEditMutationSeq = mutationSeq;
@@ -517,6 +560,7 @@ export function createStaleVerificationTracker() {
         ) {
           return;
         }
+        workspaceMutationCount += 1;
         mutationSeq += 1;
         if (touched.length > 0) {
           for (const p of touched) {
@@ -573,6 +617,18 @@ export function createStaleVerificationTracker() {
       if (exitCode !== undefined) {
         sawShellExecution = true;
         executedUpToMutationSeq = Math.max(executedUpToMutationSeq, coveredSeq);
+        const scratchOnly = isScratchOnlyShellCommand(command);
+        if (scratchOnly) {
+          sawScratchActivity = true;
+          if (typeof command === "string") {
+            lastScratchOnlyCommand = summarizeCommand(command);
+          }
+        } else {
+          executedNonScratchUpToMutationSeq = Math.max(
+            executedNonScratchUpToMutationSeq,
+            coveredSeq,
+          );
+        }
       }
       const verifClass = classifyVerificationCommand(command);
       if (!verifClass.isVerification || typeof command !== "string") return;
@@ -599,6 +655,12 @@ export function createStaleVerificationTracker() {
       if (evidence.outcome === "passed") {
         hasPassingVerification = true;
         verifiedUpToMutationSeq = Math.max(verifiedUpToMutationSeq, coveredSeq);
+        if (!isFilteredVerificationCommand(command)) {
+          unfilteredVerificationPassedUpToSeq = Math.max(
+            unfilteredVerificationPassedUpToSeq,
+            coveredSeq,
+          );
+        }
         lastVerificationCommand = summarizeCommand(command);
         for (const [label, seq] of mutatedPaths) {
           if (seq <= verifiedUpToMutationSeq) mutatedPaths.delete(label);
@@ -610,6 +672,7 @@ export function createStaleVerificationTracker() {
   const checkBeforeSettle = (options?: {
     readonly allowUnexecutedFallback?: boolean;
     readonly allowStaleScopeReminder?: boolean;
+    readonly allowAdequacyChallenge?: boolean;
   }): string | null => {
     if (
       sawTerminatingStructuredOutput ||
@@ -703,13 +766,55 @@ export function createStaleVerificationTracker() {
         return `[verification] ${staleLabels} passed earlier but was not re-run after later edits to ${filesLabel}; only ${coveringLabel} ran after them. Re-run it before finishing if those edits can affect it.`;
       }
     }
+    // 4. Wave X.2 evidence-adequacy challenge (at most once per prompt):
+    // catches (a) narrow/filtered verification without broader coverage and
+    // (b) post-edit execution that only ran scratch/tmp drivers or probes.
+    if (
+      options?.allowAdequacyChallenge !== false &&
+      adequacyRemindersEmitted < 1 &&
+      latestExec > 0
+    ) {
+      const execFiles = [...pathSeqHistory]
+        .filter(([, seq]) => seq > 0)
+        .filter(([label]) => isL1ExecutableCodeOrConfigPath(label))
+        .map(([label]) => label);
+      const filesLabel =
+        execFiles.length > 0 ? summarizePaths(execFiles) : "workspace files";
+
+      if (
+        hasPassingVerification &&
+        verifiedUpToMutationSeq >= latestExec &&
+        unfilteredVerificationPassedUpToSeq < latestExec
+      ) {
+        adequacyRemindersEmitted = 1;
+        remindersEmitted += 1;
+        const cmdLabel = lastVerificationCommand ?? "filtered check";
+        return `[verification] Only a filtered/narrow check (\`${cmdLabel}\`) passed after modifying ${filesLabel}. Before finishing, verify broader/unfiltered coverage and boundary cases if available.`;
+      }
+      if (
+        verifiedUpToMutationSeq < latestExec &&
+        executedUpToMutationSeq >= latestExec &&
+        executedNonScratchUpToMutationSeq < latestExec
+      ) {
+        adequacyRemindersEmitted = 1;
+        remindersEmitted += 1;
+        const cmdLabel = lastScratchOnlyCommand ?? "scratch command";
+        return `[verification] Post-edit execution only ran a scratch/tmp command (\`${cmdLabel}\`); modified ${filesLabel} has not been verified directly against workspace targets or real inputs. Verify against the real target/inputs and edge cases before finishing.`;
+      }
+    }
     return null;
   };
+
+  const getDeliverySnapshot = () => ({
+    workspaceMutationCount,
+    sawScratchActivity,
+  });
 
   return {
     reset,
     observeToolCall,
     observeToolResult,
     checkBeforeSettle,
+    getDeliverySnapshot,
   };
 }

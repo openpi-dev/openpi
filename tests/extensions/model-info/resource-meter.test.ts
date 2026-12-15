@@ -266,7 +266,7 @@ test("deadline-aware resource meter fires sparsely at remaining thresholds even 
   });
   assert.equal(
     firstAlert,
-    "[resources] turn 12 · cached 98% · branch ~$0.25 · elapsed 7m07s · remaining 2m53s · last turn 46s",
+    "[resources] turn 12 · cached 98% · branch ~$0.25 · elapsed 7m07s · remaining 2m53s (~2 rounds at ~46s/round) · last turn 46s",
   );
 
   // Subsequent turn still above 75s stays silent (no repeat spam).
@@ -314,4 +314,43 @@ test("deadline-aware resource meter fires sparsely at remaining thresholds even 
     deadlineBudgetMs: 600_000,
   });
   assert.ok(nextRunAlert?.includes("remaining 2m50s"));
+});
+
+test("wave X.2: speed-adaptive pacing widens slow-turn deadline alerts and reports zero workspace writes with /tmp activity", () => {
+  const tracker = createResourceMeterTracker();
+  // Pure read-only long run (sawScratchActivity=false) never emits zero-write scratch notice.
+  assert.equal(
+    tracker.observe({
+      contextTokens: 20_000,
+      contextWindow: 400_000,
+      turnIndex: 8,
+      cachePercent: 97,
+      cost: 0,
+      elapsedMs: 220_000,
+      lastTurnMs: 65_000,
+      workspaceMutationCount: 0,
+      sawScratchActivity: false,
+    }),
+    null,
+  );
+
+  // Slow-turn run (P75 = 65s) with /tmp scratch activity widens 600s early threshold (3.5 * 65s = 227.5s > 180s).
+  const slowEarly = tracker.observe({
+    contextTokens: 30_000,
+    contextWindow: 400_000,
+    turnIndex: 9,
+    cachePercent: 98,
+    cost: 0,
+    elapsedMs: 390_000,
+    remainingMs: 210_000,
+    lastTurnMs: 65_000,
+    deadlineBudgetMs: 600_000,
+    workspaceMutationCount: 0,
+    sawScratchActivity: true,
+  });
+  assert.ok(slowEarly?.includes("remaining 3m30s (~2 rounds at ~1m05s/round)"));
+  assert.ok(
+    slowEarly?.includes("0 non-/tmp workspace writes observed"),
+    `expected zero-write scratch fact, got: ${slowEarly}`,
+  );
 });
