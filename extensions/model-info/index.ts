@@ -21,6 +21,8 @@ import {
   MODEL_INFO_CHANNEL,
   REFRESH_CHANNEL,
 } from "../shared/dashboard-state.ts";
+import { applyResponsePreferencesToPayload } from "../shared/response-preferences.ts";
+import { loadSetupConfig } from "../shared/setup-config.ts";
 import {
   CACHE_DIAGNOSTICS_CHANNEL,
   type CacheTurnIdentity,
@@ -579,6 +581,17 @@ export default function modelInfo(pi: ExtensionAPI) {
     refresh(ctx);
   });
 
+  // Propagate saved response preferences (e.g. reasoningSummary: "none") to
+  // in-process child sessions, where the parent-only `setup` extension is excluded.
+  pi.on("before_provider_request", (event, ctx) => {
+    if (!isBoundChildSessionManager(ctx.sessionManager)) return;
+    return applyResponsePreferencesToPayload(
+      event.payload,
+      ctx.model,
+      loadSetupConfig().response,
+    );
+  });
+
   pi.on("before_agent_start", (event, ctx) => {
     staleVerification.reset();
     thrashSensor.reset();
@@ -616,33 +629,43 @@ export default function modelInfo(pi: ExtensionAPI) {
           { cwd: ctx.cwd, prompt: triggerPrompt },
         );
       }
-      // Omit OpenPI's bundled `workflows` skill when the `workflow` tool is inactive
-      // (default `workflows.enabled: false`) so Turn 1 stays lean and models do not
-      // spend turns reading an unusable skill.
+      // Omit OpenPI's bundled orchestration skills (`workflows`, `subagents`) when
+      // their backing tools (`workflow`, `agent`) are inactive so Turn 1 stays lean
+      // and models do not spend turns reading an unusable skill.
       const selectedToolsForSkills = event.systemPromptOptions.selectedTools;
       if (
         OPENPI_BUNDLED_SKILLS_ROOT &&
         Array.isArray(selectedToolsForSkills) &&
-        !selectedToolsForSkills.includes("workflow") &&
         Array.isArray(event.systemPromptOptions.skills) &&
         event.systemPromptOptions.skills.length > 0
       ) {
-        const bundledWorkflowsSkill = path.join(
-          OPENPI_BUNDLED_SKILLS_ROOT,
-          "workflows",
-          "SKILL.md",
-        );
-        event.systemPromptOptions.skills =
-          event.systemPromptOptions.skills.filter((skill) => {
-            if (skill.name !== "workflows" || !skill.filePath) return true;
-            try {
-              return (
-                fs.realpathSync.native(skill.filePath) !== bundledWorkflowsSkill
-              );
-            } catch {
-              return true;
-            }
-          });
+        const omitWorkflowsSkill = !selectedToolsForSkills.includes("workflow");
+        const omitSubagentsSkill = !selectedToolsForSkills.includes("agent");
+        if (omitWorkflowsSkill || omitSubagentsSkill) {
+          const omittedSkillPaths = new Map<string, string>();
+          if (omitWorkflowsSkill) {
+            omittedSkillPaths.set(
+              "workflows",
+              path.join(OPENPI_BUNDLED_SKILLS_ROOT, "workflows", "SKILL.md"),
+            );
+          }
+          if (omitSubagentsSkill) {
+            omittedSkillPaths.set(
+              "subagents",
+              path.join(OPENPI_BUNDLED_SKILLS_ROOT, "subagents", "SKILL.md"),
+            );
+          }
+          event.systemPromptOptions.skills =
+            event.systemPromptOptions.skills.filter((skill) => {
+              const targetPath = omittedSkillPaths.get(skill.name);
+              if (!targetPath || !skill.filePath) return true;
+              try {
+                return fs.realpathSync.native(skill.filePath) !== targetPath;
+              } catch {
+                return true;
+              }
+            });
+        }
       }
       // Compact pure OpenPI bundled skills into a single root-anchored directory
       // (saves ~150 tokens/turn while falling back to native Pi XML if any third-party/project skill is present).

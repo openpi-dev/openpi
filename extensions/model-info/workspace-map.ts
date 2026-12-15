@@ -370,37 +370,6 @@ function isRunnableLocalBinary(targetPath: string): boolean {
   }
 }
 
-const CURATED_PY_PACKAGES: ReadonlyMap<string, string> = new Map([
-  ["numpy", "numpy"],
-  ["scipy", "scipy"],
-  ["pandas", "pandas"],
-  ["pulp", "pulp"],
-  ["ortools", "ortools"],
-  ["cvxpy", "cvxpy"],
-  ["z3_solver", "z3"],
-  ["sympy", "sympy"],
-  ["networkx", "networkx"],
-  ["rdflib", "rdflib"],
-  ["lxml", "lxml"],
-  ["beautifulsoup4", "bs4"],
-  ["playwright", "playwright"],
-  ["fastapi", "fastapi"],
-  ["flask", "flask"],
-  ["django", "django"],
-  ["sqlalchemy", "sqlalchemy"],
-  ["pytest", "pytest"],
-  ["cryptography", "cryptography"],
-  ["pycryptodome", "pycryptodome"],
-  ["torch", "torch"],
-  ["scikit_learn", "sklearn"],
-  ["pydantic", "pydantic"],
-  ["polars", "polars"],
-  ["duckdb", "duckdb"],
-  ["cython", "cython"],
-  ["numba", "numba"],
-]);
-
-const MAX_DIST_INFO_SCAN = 300;
 const MAX_LIB_SCAN_ENTRIES = 128;
 const PY_PROMPT_HINT_RE =
   /\b(?:python3?|pytest|fastapi|rdflib|scipy|pulp|ortools|numpy|pandas|playwright|lxml|beautifulsoup)\b|\.py\b/iu;
@@ -530,53 +499,6 @@ function scanPythonLibVersionDir(
   };
 }
 
-function scanCuratedDistInfoPackages(
-  siteDirs: readonly string[],
-  containedRootReal?: string,
-): string[] {
-  const found: string[] = [];
-  const seen = new Set<string>();
-  for (const siteDir of siteDirs) {
-    if (
-      containedRootReal !== undefined &&
-      !isContainedNonSymlinkEnvDir(containedRootReal, siteDir)
-    ) {
-      continue;
-    }
-    let dir: fs.Dir | undefined;
-    try {
-      dir = fs.opendirSync(siteDir);
-      let scanned = 0;
-      let entry: fs.Dirent | null;
-      while ((entry = dir.readSync()) !== null) {
-        scanned += 1;
-        if (scanned > MAX_DIST_INFO_SCAN) break;
-        const name = entry.name;
-        if (!name.endsWith(".dist-info") && !name.endsWith(".egg-info")) {
-          continue;
-        }
-        const rawPkg = name.split("-", 1)[0] ?? "";
-        const normPkg = rawPkg.toLowerCase().replace(/[-_.]+/gu, "_");
-        const label = CURATED_PY_PACKAGES.get(normPkg);
-        if (label && !seen.has(label)) {
-          seen.add(label);
-          found.push(label);
-          if (found.length >= 8) return found;
-        }
-      }
-    } catch {
-      // Ignore unreadable package dirs.
-    } finally {
-      try {
-        dir?.closeSync();
-      } catch {
-        // Ignore close errors.
-      }
-    }
-  }
-  return found;
-}
-
 function detectContainedLocalVenvPython(cwd: string): {
   readonly version: { readonly major: number; readonly minor: number };
   readonly siteDir: string | null;
@@ -691,7 +613,6 @@ function buildPythonEnvParts(
   prompt?: string,
   options?: {
     readonly systemBinCandidates?: readonly string[];
-    readonly systemSiteDirs?: readonly string[];
   },
 ): string[] {
   if (!isWorkspacePythonRelevant(cwd, topEntries, prompt)) return [];
@@ -715,45 +636,9 @@ function buildPythonEnvParts(
     parts.push(`py=${sysVersion.major}.${sysVersion.minor}`);
   }
 
-  // Keep virtualenv and system package inventories strictly separate so isolated
-  // virtualenvs never falsely advertise system-only packages as importable together.
-  if (localVenv) {
-    if (localVenv.siteDir) {
-      const venvPkgs = scanCuratedDistInfoPackages(
-        [localVenv.siteDir],
-        localVenv.realCwd,
-      );
-      if (venvPkgs.length > 0) {
-        parts.push(`venv_pkgs=${venvPkgs.join(",")}`);
-      }
-    }
-    return parts;
-  }
-
-  const sysSiteDirs: string[] = [];
-  if (options?.systemSiteDirs) {
-    sysSiteDirs.push(...options.systemSiteDirs);
-  } else if (sysVersion) {
-    const vTag = `python${sysVersion.major}.${sysVersion.minor}`;
-    for (const candidate of [
-      `/usr/local/lib/${vTag}/site-packages`,
-      `/usr/lib/${vTag}/dist-packages`,
-      "/usr/lib/python3/dist-packages",
-      `/usr/lib/${vTag}/site-packages`,
-    ]) {
-      try {
-        if (fs.statSync(candidate).isDirectory()) sysSiteDirs.push(candidate);
-      } catch {
-        // Not present.
-      }
-    }
-  }
-  if (sysSiteDirs.length > 0) {
-    const pkgs = scanCuratedDistInfoPackages(sysSiteDirs);
-    if (pkgs.length > 0) {
-      parts.push(`py_pkgs=${pkgs.join(",")}`);
-    }
-  }
+  // Report only exact interpreter minor versions (never truncated package
+  // whitelists, which can mislead models into assuming omitted domain packages
+  // are unavailable).
   return parts;
 }
 
@@ -763,7 +648,6 @@ function buildCompactEnvLine(
   prompt?: string,
   envProbeOptions?: {
     readonly systemBinCandidates?: readonly string[];
-    readonly systemSiteDirs?: readonly string[];
   },
 ): string | null {
   const parts: string[] = [];
@@ -839,7 +723,6 @@ export function buildWorkspaceMap(
     readonly includeEnvSummary?: boolean;
     readonly prompt?: string;
     readonly systemBinCandidates?: readonly string[];
-    readonly systemSiteDirs?: readonly string[];
   },
 ): string | null {
   if (!cwd) return null;
@@ -1222,9 +1105,6 @@ export function buildWorkspaceMap(
       ? buildCompactEnvLine(cwd, visible, options?.prompt, {
           ...(options?.systemBinCandidates
             ? { systemBinCandidates: options.systemBinCandidates }
-            : {}),
-          ...(options?.systemSiteDirs
-            ? { systemSiteDirs: options.systemSiteDirs }
             : {}),
         })
       : null;

@@ -4,59 +4,42 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import { probeDeliverableInvariants } from "../../../extensions/model-info/deliverable-probe.ts";
+import modelInfoExtension from "../../../extensions/model-info/index.ts";
 import { createStaleVerificationTracker } from "../../../extensions/model-info/verification-guard.ts";
 import { buildWorkspaceMap } from "../../../extensions/model-info/workspace-map.ts";
+import {
+  applyResponsePreferencesToPayload,
+  createChildResponsePreferencesExtension,
+} from "../../../extensions/shared/response-preferences.ts";
 
-test("Wave AH-1: Turn-0 # Env: reports pure-FS Python version & curated preinstalled packages without subprocesses and skips pure JS repos", () => {
+test("Wave AH-2: Turn-0 # Env: reports exact pure-FS Python version without truncated package whitelists and skips pure JS repos", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-ah-env-"));
   const fakeSys = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-ah-sys-"));
   try {
-    // Fake system python3 -> python3.12 symlink + curated site-packages
+    // Fake system python3 -> python3.12 symlink
     const fakeBinDir = path.join(fakeSys, "bin");
-    const fakeSiteDir = path.join(fakeSys, "site-packages");
     fs.mkdirSync(fakeBinDir, { recursive: true });
-    fs.mkdirSync(fakeSiteDir, { recursive: true });
     const py312Bin = path.join(fakeBinDir, "python3.12");
     fs.writeFileSync(py312Bin, "#!/bin/sh\n");
     const py3Link = path.join(fakeBinDir, "python3");
     fs.symlinkSync("python3.12", py3Link);
-    for (const dist of [
-      "beautifulsoup4-4.13.4.dist-info",
-      "lxml-6.1.1.dist-info",
-      "scipy-1.14.0.dist-info",
-      "PuLP-2.9.0.dist-info",
-      "pip-25.0.1.dist-info",
-      "setuptools-75.0.0.dist-info",
-    ]) {
-      fs.mkdirSync(path.join(fakeSiteDir, dist), { recursive: true });
-    }
 
-    // 1. Python workspace exposes py=3.12 and curated py_pkgs (excluding pip/setuptools noise)
+    // 1. Python workspace exposes exact py=3.12 without misleading truncated py_pkgs lists
     const pyWs = path.join(dir, "py-ws");
     fs.mkdirSync(pyWs, { recursive: true });
     fs.writeFileSync(path.join(pyWs, "filter.py"), "def clean(x): return x\n");
     const pyMap = buildWorkspaceMap(pyWs, {
       includeEnvSummary: true,
       systemBinCandidates: [py3Link],
-      systemSiteDirs: [fakeSiteDir],
     });
     assert.ok(pyMap, "expected workspace map");
     assert.ok(pyMap.includes("py=3.12"), `expected py=3.12 in:\n${pyMap}`);
     assert.ok(
-      pyMap.includes("py_pkgs=") &&
-        pyMap.includes("bs4") &&
-        pyMap.includes("lxml") &&
-        pyMap.includes("scipy") &&
-        pyMap.includes("pulp"),
-      `expected curated py_pkgs in:\n${pyMap}`,
-    );
-    assert.ok(
-      !pyMap.includes("setuptools"),
-      `must not include pip/setuptools noise:\n${pyMap}`,
+      !pyMap.includes("py_pkgs=") && !pyMap.includes("venv_pkgs="),
+      `must not emit truncated package whitelists:\n${pyMap}`,
     );
 
     // 2. Local .venv with different minor version reports py=venv:3.11,sys:3.12
-    //    and keeps venv_pkgs strictly separate from system site-packages!
     const venvSite = path.join(
       pyWs,
       ".venv",
@@ -64,19 +47,15 @@ test("Wave AH-1: Turn-0 # Env: reports pure-FS Python version & curated preinsta
       "python3.11",
       "site-packages",
     );
-    fs.mkdirSync(path.join(venvSite, "rdflib-7.0.0.dist-info"), {
-      recursive: true,
-    });
+    fs.mkdirSync(venvSite, { recursive: true });
     const dualMap = buildWorkspaceMap(pyWs, {
       includeEnvSummary: true,
       systemBinCandidates: [py3Link],
-      systemSiteDirs: [fakeSiteDir],
     });
     assert.ok(
       dualMap?.includes("py=venv:3.11,sys:3.12") &&
-        dualMap.includes("venv_pkgs=rdflib") &&
-        !dualMap.includes("scipy"),
-      `expected separated venv_pkgs without system leak:\n${dualMap}`,
+        !dualMap.includes("venv_pkgs="),
+      `expected py=venv:3.11,sys:3.12 without truncated venv_pkgs:\n${dualMap}`,
     );
 
     // 2b. Symlinked descendant `.venv/lib` pointing outside workspace MUST be rejected (P1)
@@ -84,23 +63,16 @@ test("Wave AH-1: Turn-0 # Env: reports pure-FS Python version & curated preinsta
     fs.mkdirSync(path.join(symWs, ".venv"), { recursive: true });
     fs.writeFileSync(path.join(symWs, "app.py"), "x = 1\n");
     const outsideLib = path.join(fakeSys, "outside-lib");
-    fs.mkdirSync(
-      path.join(
-        outsideLib,
-        "python3.11",
-        "site-packages",
-        "torch-2.5.0.dist-info",
-      ),
-      { recursive: true },
-    );
+    fs.mkdirSync(path.join(outsideLib, "python3.11", "site-packages"), {
+      recursive: true,
+    });
     fs.symlinkSync(outsideLib, path.join(symWs, ".venv", "lib"));
     const symMap = buildWorkspaceMap(symWs, {
       includeEnvSummary: true,
       systemBinCandidates: [py3Link],
-      systemSiteDirs: [fakeSiteDir],
     });
     assert.ok(
-      symMap && !symMap.includes("torch") && !symMap.includes("venv:3.11"),
+      symMap && !symMap.includes("venv:3.11"),
       `symlinked .venv/lib escaped containment:\n${symMap}`,
     );
 
@@ -115,7 +87,6 @@ test("Wave AH-1: Turn-0 # Env: reports pure-FS Python version & curated preinsta
     const hugeMap = buildWorkspaceMap(hugeLibWs, {
       includeEnvSummary: true,
       systemBinCandidates: [py3Link],
-      systemSiteDirs: [fakeSiteDir],
     });
     assert.ok(hugeMap && !hugeMap.includes("venv:"));
 
@@ -130,7 +101,6 @@ test("Wave AH-1: Turn-0 # Env: reports pure-FS Python version & curated preinsta
     const jsMap = buildWorkspaceMap(jsWs, {
       includeEnvSummary: true,
       systemBinCandidates: [py3Link],
-      systemSiteDirs: [fakeSiteDir],
     });
     assert.ok(jsMap?.includes("scripts=test"));
     assert.ok(
@@ -141,6 +111,129 @@ test("Wave AH-1: Turn-0 # Env: reports pure-FS Python version & curated preinsta
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(fakeSys, { recursive: true, force: true });
   }
+});
+
+test("Wave AH-2: child response-preferences extension propagates reasoningSummary:none and verbosity while preserving default", () => {
+  const model = {
+    api: "openai-codex-responses",
+    id: "gpt-6.3-astra",
+    reasoning: true,
+  };
+  const basePayload = {
+    model: "gpt-6.3-astra",
+    reasoning: { effort: "medium", summary: "auto" },
+    text: { verbosity: "low" },
+  };
+
+  assert.equal(
+    applyResponsePreferencesToPayload(basePayload, model, {
+      verbosity: "default",
+      reasoningSummary: "default",
+    }),
+    undefined,
+  );
+
+  let handler:
+    | ((event: { payload: unknown }, ctx: { model: typeof model }) => unknown)
+    | undefined;
+  const fakePi = {
+    on(name: string, fn: typeof handler) {
+      if (name === "before_provider_request") handler = fn;
+    },
+  };
+  createChildResponsePreferencesExtension(() => ({
+    verbosity: "medium",
+    reasoningSummary: "none",
+  }))(fakePi as never);
+  assert.ok(handler, "expected before_provider_request handler");
+  const rewritten = handler({ payload: basePayload }, { model }) as Record<
+    string,
+    unknown
+  >;
+  assert.deepEqual(rewritten.reasoning, { effort: "medium" });
+  assert.deepEqual(rewritten.text, { verbosity: "medium" });
+});
+
+test("Wave AH-2: model-info omits bundled subagents skill when agent tool is excluded", () => {
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const fakePi = {
+    on(name: string, fn: (...args: unknown[]) => unknown) {
+      handlers.set(name, fn);
+    },
+    events: {
+      on() {},
+      emit() {},
+    },
+    registerMessageRenderer() {},
+    registerCommand() {},
+    getActiveTools: () => ["codemode"],
+    getSettings: () => ({ codemode: { mode: "only" } }),
+    appendEntry() {},
+    sendMessage() {},
+  };
+  modelInfoExtension(fakePi as never);
+  const beforeStart = handlers.get("before_agent_start");
+  assert.ok(beforeStart, "expected before_agent_start handler");
+
+  const repoRoot = path.resolve(
+    path.dirname(new URL(import.meta.url).pathname),
+    "../../..",
+  );
+  const skills = [
+    {
+      name: "subagents",
+      description: "Subagents",
+      filePath: path.join(repoRoot, "skills", "subagents", "SKILL.md"),
+    },
+    {
+      name: "semantic-navigation",
+      description: "Semantic",
+      filePath: path.join(
+        repoRoot,
+        "skills",
+        "semantic-navigation",
+        "SKILL.md",
+      ),
+    },
+  ];
+  const event = {
+    prompt: "fix bug",
+    systemPrompt: "",
+    systemPromptOptions: {
+      selectedTools: ["codemode"],
+      skills: [...skills],
+      sections: {} as Record<string, string | undefined>,
+    },
+  };
+  beforeStart(event, { cwd: repoRoot, mode: "json" });
+  const renderedSkills = event.systemPromptOptions.sections.skills ?? "";
+  assert.ok(
+    renderedSkills.includes("semantic-navigation") &&
+      !renderedSkills.includes("subagents"),
+    `expected semantic-navigation without subagents in compacted skills section:\n${renderedSkills}`,
+  );
+  // Also verify parent-session before_provider_request is a no-op in model-info (only bound children run it)
+  const beforeReq = handlers.get("before_provider_request");
+  assert.ok(beforeReq, "expected child before_provider_request handler");
+  assert.equal(
+    beforeReq(
+      {
+        payload: {
+          model: "gpt-6.3-astra",
+          reasoning: { effort: "medium", summary: "auto" },
+        },
+      },
+      {
+        sessionManager: {},
+        model: {
+          api: "openai-codex-responses",
+          id: "gpt-6.3-astra",
+          reasoning: true,
+        },
+      },
+    ),
+    undefined,
+  );
 });
 
 test("Wave AH-1: deliverable-probe catches Python 3.12 private/removed stdlib imports without starving structured data deliverables", () => {

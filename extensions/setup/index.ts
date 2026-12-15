@@ -17,6 +17,7 @@ import {
   WEB_ACCESS_PACKAGE,
 } from "../shared/web-access.ts";
 import { restorePlanModeState } from "../plan-mode/persisted-state.ts";
+import { applyResponsePreferencesToPayload } from "../shared/response-preferences.ts";
 import { applySetupConfiguration } from "../shared/setup-apply.ts";
 import {
   applyFooterConfig,
@@ -360,9 +361,6 @@ export function buildSetupNoopClosureText() {
 export const CONFIGURE_MY_PI_SETUP_TOOL_NAME = "configure_my_pi_setup";
 const SETUP_REQUEST_CUSTOM_TYPE = "openpi-setup-request";
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 type SetupEpisode = "idle" | "armed" | "active";
 
 function showConfigureTool(pi: ExtensionAPI) {
@@ -381,40 +379,13 @@ function hideConfigureTool(pi: ExtensionAPI) {
 export default function openPiSetup(pi: ExtensionAPI) {
   // Setup is already parent-only. Keep preferences at Pi's request seam,
   // without another provider or a wider child capability surface.
-  pi.on("before_provider_request", (event, ctx) => {
-    const model = ctx.model;
-    const payload = event.payload;
-    if (
-      !model ||
-      (model.api !== "openai-responses" &&
-        model.api !== "openai-codex-responses") ||
-      !isRecord(payload) ||
-      payload.model !== model.id
-    )
-      return;
-    const { verbosity, reasoningSummary } = loadSetupConfig().response;
-    let result = payload;
-    if (verbosity !== "default") {
-      result = {
-        ...result,
-        text: {
-          ...(isRecord(payload.text) ? payload.text : {}),
-          verbosity,
-        },
-      };
-    }
-    if (
-      reasoningSummary !== "default" &&
-      model.reasoning &&
-      isRecord(payload.reasoning)
-    ) {
-      const reasoning = { ...payload.reasoning };
-      if (reasoningSummary === "none") delete reasoning.summary;
-      else reasoning.summary = reasoningSummary;
-      result = { ...result, reasoning };
-    }
-    return result === payload ? undefined : result;
-  });
+  pi.on("before_provider_request", (event, ctx) =>
+    applyResponsePreferencesToPayload(
+      event.payload,
+      ctx.model,
+      loadSetupConfig().response,
+    ),
+  );
   // Pi invokes message renderers only from its interactive TUI. RPC/JSON
   // serialize raw messages, and HTML export renders stored content separately.
   pi.registerMessageRenderer(
