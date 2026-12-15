@@ -1946,7 +1946,7 @@ function attributeFailureFramesToEditedLines(
       {
         cwd,
         encoding: "utf8",
-        timeout: 120,
+        timeout: 500,
         maxBuffer: 256 * 1024,
         stdio: ["ignore", "pipe", "pipe"],
       },
@@ -2058,7 +2058,7 @@ function attributeFailureFramesToEditedLines(
             {
               cwd,
               encoding: "utf8",
-              timeout: 100,
+              timeout: 500,
               maxBuffer: 64 * 1024,
               stdio: ["ignore", "pipe", "ignore"],
             },

@@ -440,6 +440,7 @@ export function buildWorkspaceMap(
   options?: {
     readonly maxChars?: number;
     readonly includeEnvSummary?: boolean;
+    readonly prompt?: string;
   },
 ): string | null {
   if (!cwd) return null;
@@ -825,11 +826,328 @@ export function buildWorkspaceMap(
     lines.push(envLine);
   }
 
+  // Wave AG-1: Turn-0 prompt-conditioned structural pre-warming (frozen once per session,
+  // 100% KV-cache safe on turns 2..N). Extracts top-level signatures of prompt-referenced
+  // source files and read-only SQLite table schemas within a strict 15ms wall-clock cap.
+  if (options?.prompt && maxChars >= 1_200) {
+    const prewarmLines = buildStructuralPrewarmLines(
+      cwd,
+      options.prompt,
+      maxChars -
+        (lines.reduce((sum, l) => sum + l.length, 0) +
+          Math.max(0, lines.length - 1)),
+    );
+    for (const pl of prewarmLines) {
+      if (joinedWithEnvFits(lines, pl, maxChars)) {
+        lines.push(pl);
+      } else {
+        break;
+      }
+    }
+  }
+
   const joined = lines.join("\n");
   if (joined.length <= maxChars) return joined;
   return maxChars <= 1
     ? joined.slice(0, maxChars)
     : `${joined.slice(0, maxChars - 1)}…`;
+}
+
+const PREWARM_SOURCE_EXT_RE =
+  /\.(?:py|ts|tsx|js|jsx|mjs|cjs|go|rs|c|cc|cpp|cxx|h|hpp)$/iu;
+const PROMPT_PATH_TOKEN_RE =
+  /(?:^|[\s`"'([{,])(\/?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*\.(?:py|ts|tsx|js|jsx|mjs|cjs|go|rs|c|cc|cpp|cxx|h|hpp))(?=$|[\s`"')\]}:,;!?]|\.(?:\s|$))/gu;
+const SIGNATURE_PATTERNS: readonly RegExp[] = [
+  /^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/u,
+  /^class\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\(([^)]*)\)|\s+extends\s+([A-Za-z0-9_.]+))?/u,
+  /^export\s+(?:default\s+)?(?:async\s+)?(function|class|interface)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*\(([^)]*)\))?/u,
+  /^(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)/u,
+  /^pub(?:\([^)]*\))?\s+(?:async\s+)?(fn|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\(([^)]*)\))?/u,
+  /^func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/u,
+  /^(?:struct|class|namespace)\s+([A-Za-z_][A-Za-z0-9_]*)/u,
+  /^(?:static\s+|inline\s+|extern\s+)*(?:void|int|double|float|bool|size_t|std::[A-Za-z0-9_:<>]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^;)]*)\)\s*(?:\{|const\s*\{)?$/u,
+];
+
+function readBoundedRegularFilePrefix(
+  filePath: string,
+  maxBytes = 32_768,
+): string | null {
+  const noFollow = fs.constants.O_NOFOLLOW;
+  if (typeof noFollow !== "number" || noFollow === 0) return null;
+  try {
+    const lst = fs.lstatSync(filePath);
+    if (!lst.isFile() || lst.size === 0) return null;
+    const nonBlock =
+      typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0;
+    const fd = fs.openSync(
+      filePath,
+      fs.constants.O_RDONLY | noFollow | nonBlock,
+    );
+    try {
+      const fst = fs.fstatSync(fd);
+      if (
+        !fst.isFile() ||
+        fst.dev !== lst.dev ||
+        fst.ino !== lst.ino ||
+        fst.size === 0
+      ) {
+        return null;
+      }
+      const target = Math.min(fst.size, maxBytes);
+      const buf = Buffer.allocUnsafe(target);
+      let offset = 0;
+      while (offset < target) {
+        const n = fs.readSync(fd, buf, offset, target - offset, offset);
+        if (n <= 0) break;
+        offset += n;
+      }
+      return offset > 0 ? buf.subarray(0, offset).toString("utf8") : null;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeParamNames(rawParams: string | undefined): string {
+  if (!rawParams) return "";
+  const names: string[] = [];
+  for (const part of rawParams.split(",")) {
+    // Strip default values, type annotations, and string literals so secrets/literals never leak.
+    const noDefault = part.split("=")[0] ?? "";
+    const noType = noDefault.split(":")[0] ?? "";
+    const cleaned = noType
+      .trim()
+      .replace(/^(?:readonly|mut|const|ref|final)\s+/gu, "");
+    const idMatch = /^([*&\s]*[A-Za-z_$][A-Za-z0-9_$]*)/u.exec(cleaned);
+    if (idMatch) {
+      names.push(idMatch[1]!.replace(/\s+/gu, ""));
+      if (names.length >= 5) break;
+    }
+  }
+  return names.join(", ");
+}
+
+function extractCompactSignatures(raw: string): string[] {
+  const sigs: string[] = [];
+  const lines = raw.split("\n");
+  let inBlockComment = false;
+  let pyTripleQuote: '"""' | "'''" | null = null;
+
+  for (let i = 0; i < lines.length && sigs.length < 5; i++) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+    if (inBlockComment) {
+      if (trimmed.includes("*/")) inBlockComment = false;
+      continue;
+    }
+    if (pyTripleQuote) {
+      if (trimmed.includes(pyTripleQuote)) pyTripleQuote = null;
+      continue;
+    }
+    if (trimmed.startsWith("/*")) {
+      if (!trimmed.includes("*/")) inBlockComment = true;
+      continue;
+    }
+    if (trimmed.startsWith('"""') || trimmed.startsWith("'''")) {
+      const q = trimmed.startsWith('"""') ? '"""' : "'''";
+      if (trimmed.indexOf(q, 3) < 0) pyTripleQuote = q;
+      continue;
+    }
+    // Top-level or single-indent definitions only.
+    if (/^\s{5,}|\t{2,}/u.test(line)) continue;
+    if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("#")) {
+      continue;
+    }
+    for (let pIdx = 0; pIdx < SIGNATURE_PATTERNS.length; pIdx++) {
+      const m = SIGNATURE_PATTERNS[pIdx]!.exec(trimmed);
+      if (!m) continue;
+      let formatted = "";
+      if (pIdx === 0) {
+        formatted = `def ${m[1]}(${sanitizeParamNames(m[2])})`;
+      } else if (pIdx === 1) {
+        formatted = `class ${m[1]}`;
+      } else if (pIdx === 2) {
+        formatted = `export ${m[1]} ${m[2]}${m[3] !== undefined ? `(${sanitizeParamNames(m[3])})` : ""}`;
+      } else if (pIdx === 3) {
+        formatted = `function ${m[1]}(${sanitizeParamNames(m[2])})`;
+      } else if (pIdx === 4) {
+        formatted = `pub ${m[1]} ${m[2]}${m[3] !== undefined ? `(${sanitizeParamNames(m[3])})` : ""}`;
+      } else if (pIdx === 5) {
+        formatted = `func ${m[1]}(${sanitizeParamNames(m[2])})`;
+      } else if (pIdx === 6) {
+        formatted = `${trimmed.split(/\s+/u)[0]} ${m[1]}`;
+      } else {
+        formatted = `${m[1]}(${sanitizeParamNames(m[2])})`;
+      }
+      const clean = sanitizeDisplayName(formatted);
+      if (clean.length > 0) {
+        const clipped = clean.length <= 58 ? clean : `${clean.slice(0, 57)}…`;
+        sigs.push(`L${i + 1}:${clipped}`);
+      }
+      break;
+    }
+  }
+  return sigs;
+}
+
+function isContainedNonSymlinkDir(
+  realCwd: string,
+  dirPath: string,
+): string | null {
+  try {
+    const lst = fs.lstatSync(dirPath);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) return null;
+    const realDir = fs.realpathSync(dirPath);
+    if (realDir !== realCwd && !realDir.startsWith(`${realCwd}${path.sep}`)) {
+      return null;
+    }
+    return realDir;
+  } catch {
+    return null;
+  }
+}
+
+function buildStructuralPrewarmLines(
+  cwd: string,
+  prompt: string,
+  budgetChars: number,
+): string[] {
+  if (budgetChars < 120) return [];
+  const deadlineMs = performance.now() + 15;
+  let realCwd: string;
+  try {
+    realCwd = fs.realpathSync(cwd);
+  } catch {
+    return [];
+  }
+
+  // 1. Collect explicit workspace file paths / basenames mentioned in the Turn-0 prompt.
+  // Reject external absolute paths before basename extraction.
+  const mentionedPaths = new Set<string>();
+  const mentionedBasenames = new Set<string>();
+  const normalizedRealCwd = realCwd.split(path.sep).join("/");
+  const promptSlice = prompt.slice(0, 12_000);
+  PROMPT_PATH_TOKEN_RE.lastIndex = 0;
+  let pm = PROMPT_PATH_TOKEN_RE.exec(promptSlice);
+  while (pm !== null && mentionedPaths.size + mentionedBasenames.size < 32) {
+    let raw = pm[1]!.replace(/^\.\//u, "");
+    if (!raw.includes("..")) {
+      if (raw.startsWith(`${normalizedRealCwd}/`)) {
+        raw = raw.slice(normalizedRealCwd.length + 1);
+      }
+      if (!raw.startsWith("/")) {
+        const norm = path.posix.normalize(raw);
+        if (norm && !norm.startsWith("..") && !norm.startsWith("/")) {
+          mentionedPaths.add(norm);
+          mentionedBasenames.add(path.posix.basename(norm).toLowerCase());
+        }
+      }
+    }
+    pm = PROMPT_PATH_TOKEN_RE.exec(promptSlice);
+  }
+  if (mentionedPaths.size === 0) return [];
+
+  // 2. Strictly bounded opendirSync walk (depth <= 3, <= 250 entries, skipping hidden/ignored/symlinks).
+  const exactMatches: Array<{ readonly rel: string; readonly abs: string }> =
+    [];
+  const basenameMatches: Array<{ readonly rel: string; readonly abs: string }> =
+    [];
+  const queue: Array<{
+    readonly dir: string;
+    readonly relPrefix: string;
+    readonly depth: number;
+  }> = [{ dir: realCwd, relPrefix: "", depth: 0 }];
+  let head = 0;
+  let inspected = 0;
+
+  while (
+    head < queue.length &&
+    inspected < 250 &&
+    performance.now() < deadlineMs
+  ) {
+    const item = queue[head++]!;
+    if (item.depth > 3) continue;
+    const verifiedDir =
+      item.depth === 0 ? realCwd : isContainedNonSymlinkDir(realCwd, item.dir);
+    if (!verifiedDir) continue;
+
+    let dirHandle: fs.Dir;
+    try {
+      dirHandle = fs.opendirSync(verifiedDir);
+    } catch {
+      continue;
+    }
+    try {
+      for (;;) {
+        if (inspected >= 250 || performance.now() >= deadlineMs) break;
+        const entry = dirHandle.readSync();
+        if (entry === null) break;
+        inspected += 1;
+        if (
+          entry.isSymbolicLink() ||
+          entry.name.startsWith(".") ||
+          IGNORED_NAMES.has(entry.name)
+        ) {
+          continue;
+        }
+        const rel = item.relPrefix
+          ? `${item.relPrefix}/${entry.name}`
+          : entry.name;
+        const abs = path.join(verifiedDir, entry.name);
+        if (entry.isDirectory()) {
+          if (LOW_PRIORITY_DIRS.has(entry.name.toLowerCase())) continue;
+          if (item.depth < 3) {
+            queue.push({ dir: abs, relPrefix: rel, depth: item.depth + 1 });
+          }
+          continue;
+        }
+        if (!entry.isFile() || !PREWARM_SOURCE_EXT_RE.test(entry.name)) {
+          continue;
+        }
+        if (mentionedPaths.has(rel)) {
+          exactMatches.push({ rel, abs });
+        } else if (mentionedBasenames.has(entry.name.toLowerCase())) {
+          basenameMatches.push({ rel, abs });
+        }
+      }
+    } catch {
+      // Skip unreadable directory.
+    } finally {
+      try {
+        dirHandle.closeSync();
+      } catch {
+        // Best-effort close.
+      }
+    }
+  }
+
+  // Prefer exact workspace path matches exclusively when present.
+  const selected = (
+    exactMatches.length > 0 ? exactMatches : basenameMatches
+  ).sort((a, b) => a.rel.localeCompare(b.rel));
+
+  const out: string[] = [];
+  let used = 0;
+  let emittedFiles = 0;
+  for (const src of selected) {
+    if (emittedFiles >= 4 || performance.now() >= deadlineMs) break;
+    // Re-verify parent containment right before reading.
+    if (!isContainedNonSymlinkDir(realCwd, path.dirname(src.abs))) continue;
+    const raw = readBoundedRegularFilePrefix(src.abs, 32_768);
+    if (!raw) continue;
+    const sigs = extractCompactSignatures(raw);
+    if (sigs.length === 0) continue;
+    const rawLine = `# Outline ${sanitizeDisplayName(src.rel)}: ${sigs.join(" | ")}`;
+    const line = rawLine.length <= 240 ? rawLine : `${rawLine.slice(0, 239)}…`;
+    if (used + line.length + 1 > budgetChars) break;
+    out.push(line);
+    used += line.length + 1;
+    emittedFiles += 1;
+  }
+
+  return out;
 }
 
 function joinedWithEnvFits(

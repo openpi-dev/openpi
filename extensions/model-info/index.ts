@@ -21,7 +21,6 @@ import {
   MODEL_INFO_CHANNEL,
   REFRESH_CHANNEL,
 } from "../shared/dashboard-state.ts";
-import { loadSetupConfig } from "../shared/setup-config.ts";
 import {
   CACHE_DIAGNOSTICS_CHANNEL,
   type CacheTurnIdentity,
@@ -652,6 +651,14 @@ export default function modelInfo(pi: ExtensionAPI) {
         selectedToolsForSkills.includes("read") ||
         selectedToolsForSkills.includes("bash") ||
         selectedToolsForSkills.includes("codemode");
+      const hasSourceReadAuthority =
+        !Array.isArray(selectedToolsForSkills) ||
+        selectedToolsForSkills.includes("read") ||
+        selectedToolsForSkills.includes("codemode");
+      const isHeadlessWithAgent =
+        (ctx?.mode === "print" || ctx?.mode === "json") &&
+        (!Array.isArray(selectedToolsForSkills) ||
+          selectedToolsForSkills.includes("agent"));
       if (
         hasSkillReader &&
         event.systemPromptOptions.sections &&
@@ -667,9 +674,23 @@ export default function modelInfo(pi: ExtensionAPI) {
           event.systemPromptOptions.sections.skills = compactSkills;
         }
       }
-      // Wave X.3 / AD-1: Freeze a compact depth-2 workspace map once per trusted session
-      // (both parent and trusted child sessions) so subagents skip Turn-1 blind ls/find
-      // while remaining 100% KV-cache safe.
+      if (
+        isHeadlessWithAgent &&
+        Array.isArray(event.systemPromptOptions.promptGuidelines)
+      ) {
+        const headlessGuideline =
+          'Headless mode: background agent spawns do not outlive your final answer; pass wait: true on agent({ op: "spawn", prompt: "...", wait: true }) to wait inline.';
+        if (
+          !event.systemPromptOptions.promptGuidelines.includes(
+            headlessGuideline,
+          )
+        ) {
+          event.systemPromptOptions.promptGuidelines.push(headlessGuideline);
+        }
+      }
+      // Wave X.3 / AD-1 / AG-1: Freeze a compact depth-2 workspace map once per trusted session
+      // (only pre-warming prompt-referenced code outlines when the session holds read authority)
+      // while remaining 100% KV-cache safe across turns 2..N.
       const isProjectTrusted =
         typeof ctx?.isProjectTrusted === "function"
           ? ctx.isProjectTrusted() === true
@@ -681,10 +702,17 @@ export default function modelInfo(pi: ExtensionAPI) {
         event.systemPromptOptions.sections.workspace_map === undefined
       ) {
         if (!frozenWorkspaceMap || frozenWorkspaceMap.cwd !== ctx.cwd) {
+          const turn0Prompt =
+            hasSourceReadAuthority &&
+            "prompt" in event &&
+            typeof event.prompt === "string"
+              ? event.prompt
+              : undefined;
           frozenWorkspaceMap = {
             cwd: ctx.cwd,
             value: buildWorkspaceMap(ctx.cwd, {
               includeEnvSummary: true,
+              ...(turn0Prompt ? { prompt: turn0Prompt, maxChars: 2_200 } : {}),
             }),
           };
         }
@@ -1136,16 +1164,19 @@ export default function modelInfo(pi: ExtensionAPI) {
         (turnEditCountByPath.get(editPath.absPath) ?? 0) + 1;
       turnEditCountByPath.set(editPath.absPath, nextTurnCount);
       const baseline = turnEditBaselines.get(editPath.absPath)?.baseline;
-      if (baseline?.isNewFile === true && ctx?.cwd) {
-        const relScratch = path
+      if (ctx?.cwd) {
+        const relMut = path
           .relative(ctx.cwd, editPath.absPath)
           .split(path.sep)
           .join("/");
-        if (relScratch && !relScratch.startsWith("..")) {
-          staleVerification.observeSessionCreatedScratchFile(
-            relScratch,
-            ctx.cwd,
-          );
+        if (relMut && !relMut.startsWith("..") && !path.isAbsolute(relMut)) {
+          if (baseline?.isNewFile === true) {
+            staleVerification.observeSessionCreatedScratchFile(relMut, ctx.cwd);
+          }
+          staleVerification.observeSessionDeliverable(relMut, {
+            created: baseline?.isNewFile === true,
+            cwd: ctx.cwd,
+          });
         }
       }
       if (baseline) {
@@ -1209,6 +1240,10 @@ export default function modelInfo(pi: ExtensionAPI) {
               .join("/");
             if (relNorm && !relNorm.startsWith("..")) {
               sessionEditedRangesByRelPath.delete(relNorm);
+              staleVerification.observeSessionDeliverable(relNorm, {
+                created: false,
+                cwd: ctx.cwd,
+              });
             }
             workspaceMutationProbe?.syncKnownPath(ctx.cwd, abs);
           }
@@ -1975,17 +2010,6 @@ export default function modelInfo(pi: ExtensionAPI) {
           : ["read"];
       const canReadWorkspaceFiles =
         activeTools.includes("read") || activeTools.includes("codemode");
-      const piCodemodeMode =
-        typeof pi.getSettings === "function"
-          ? (pi.getSettings() as { codemode?: { mode?: unknown } } | undefined)
-              ?.codemode?.mode
-          : undefined;
-      const isCodemodeOnly =
-        activeTools.includes("codemode") &&
-        (piCodemodeMode === "only" || !activeTools.includes("read"));
-      const canUseAgentTool =
-        !isBoundChildSessionManager(ctx.sessionManager) &&
-        activeTools.includes("agent");
 
       const modelCost = (
         ctx.model as
@@ -2223,12 +2247,6 @@ export default function modelInfo(pi: ExtensionAPI) {
 
       const thrashLine = thrashSensor.evaluateAtTurnEnd({
         turnIndex: event.turnIndex,
-        canUseAgentTool,
-        codemodeOnly: isCodemodeOnly,
-        currentModelKey: modelKey,
-        getRoleModels: canUseAgentTool
-          ? () => loadSetupConfig().subagents.roleModels
-          : undefined,
       });
 
       if (folding.edits.length > 0 || meterLine || thrashLine) {

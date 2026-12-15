@@ -81,7 +81,7 @@ export function createAgentToolSurface(
       id: Type.Optional(Type.String()),
       text: Type.Optional(Type.String()),
       ids: Type.Optional(Type.Array(Type.String(), { maxItems: 64 })),
-      wait: Type.Optional(Type.Boolean()),
+      wait: Type.Optional(Type.Boolean({ description: "Wait inline." })),
       wait_mode: Type.Optional(
         Type.Enum(["all", "any"] as const, { type: "string" }),
       ),

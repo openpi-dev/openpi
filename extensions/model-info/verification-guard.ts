@@ -1,6 +1,11 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
+  type DeliverableCandidate,
+  isApplicableDeliverablePath,
+  probeDeliverableInvariants,
+} from "./deliverable-probe.ts";
+import {
   analyzeVerificationExecution,
   classifyVerificationKind,
   type VerificationEvidence,
@@ -363,6 +368,8 @@ function summarizePaths(paths: readonly string[]) {
 
 const DATA_ONLY_EXT_RE =
   /\.(?:csv|tsv|log|jsonl|parquet|sqlite|db|bin|npy|npz|pt|pth|ckpt|safetensors)$/iu;
+const GENERATED_DATA_JSON_PATH_RE =
+  /(?:^|[\\/])(?:output|outputs|results?|reports?|artifacts?)[\\/].+\.json$/iu;
 
 interface PendingToolInput {
   readonly toolName: string;
@@ -375,7 +382,11 @@ export function isL1ExecutableCodeOrConfigPath(
   rawPath: string | undefined,
 ): boolean {
   if (!rawPath || !isCodeOrConfigPath(rawPath)) return false;
-  return !DATA_ONLY_EXT_RE.test(rawPath.trim());
+  const trimmed = rawPath.trim();
+  return (
+    !DATA_ONLY_EXT_RE.test(trimmed) &&
+    !GENERATED_DATA_JSON_PATH_RE.test(trimmed)
+  );
 }
 
 const DERIVED_ARTIFACT_PATH_RE =
@@ -538,6 +549,7 @@ export function createStaleVerificationTracker() {
     string,
     { readonly dev?: bigint; readonly ino?: bigint }
   >();
+  let sessionDeliverablesByRel = new Map<string, DeliverableCandidate>();
   let physicalSettlementRemindersEmitted = 0;
   let lastCallVerification: {
     readonly toolCallId: string;
@@ -591,6 +603,7 @@ export function createStaleVerificationTracker() {
     sessionArtifactsByRel = new Map();
     causalSourceHistory = new Map();
     sessionCreatedScratchRels = new Map();
+    sessionDeliverablesByRel = new Map();
     physicalSettlementRemindersEmitted = 0;
     lastCallVerification = null;
   };
@@ -665,6 +678,21 @@ export function createStaleVerificationTracker() {
         workspaceMutationCount += 1;
       }
       const normRel = normalizeWorkspaceRelPath(targetPath);
+      if (
+        normRel &&
+        !isScratchPath &&
+        !isWorkspaceScratchFilePath(normRel) &&
+        isApplicableDeliverablePath(normRel, false)
+      ) {
+        const prev = sessionDeliverablesByRel.get(normRel);
+        if (prev || sessionDeliverablesByRel.size < 32) {
+          sessionDeliverablesByRel.set(normRel, {
+            created: prev?.created === true,
+            ...(prev?.dev !== undefined ? { dev: prev.dev } : {}),
+            ...(prev?.ino !== undefined ? { ino: prev.ino } : {}),
+          });
+        }
+      }
       const isArtifact = normRel !== null && isDerivedArtifactPath(normRel);
       if (isArtifact) {
         mutationSeq += 1;
@@ -856,10 +884,30 @@ export function createStaleVerificationTracker() {
     const codeDeliverables: string[] = [];
     const observedArtifacts: string[] = [];
     let totalWorkspaceChanges = 0;
+    const createdSet = new Set<string>();
+    for (const raw of options?.createdPaths ?? []) {
+      const trimmed = normalizeWorkspaceRelPath(raw);
+      if (!trimmed) continue;
+      createdSet.add(trimmed);
+      if (isWorkspaceScratchFilePath(trimmed)) {
+        observeSessionCreatedScratchFile(trimmed, options?.cwd);
+      } else {
+        observeSessionDeliverable(trimmed, {
+          created: true,
+          cwd: options?.cwd,
+        });
+      }
+    }
     for (const raw of changedPaths) {
       const trimmed = normalizeWorkspaceRelPath(raw);
       if (!trimmed) continue;
       if (SCRATCH_REPRO_PATH_RE.test(trimmed)) continue;
+      if (!createdSet.has(trimmed)) {
+        observeSessionDeliverable(trimmed, {
+          created: false,
+          cwd: options?.cwd,
+        });
+      }
       totalWorkspaceChanges += 1;
       if (isDerivedArtifactPath(trimmed)) {
         observedArtifacts.push(trimmed);
@@ -867,22 +915,24 @@ export function createStaleVerificationTracker() {
       }
       if (DOC_ONLY_PATH_RE.test(trimmed)) continue;
       if (DATA_ONLY_EXT_RE.test(trimmed)) continue;
+      if (GENERATED_DATA_JSON_PATH_RE.test(trimmed)) continue;
       codeDeliverables.push(trimmed);
     }
     for (const raw of options?.artifactChangedPaths ?? []) {
       const trimmed = normalizeWorkspaceRelPath(raw);
       if (trimmed && isDerivedArtifactPath(trimmed)) {
         observedArtifacts.push(trimmed);
+        observeSessionDeliverable(trimmed, {
+          created: false,
+          cwd: options?.cwd,
+        });
       }
     }
     for (const raw of options?.artifactDeletedPaths ?? []) {
       const trimmed = normalizeWorkspaceRelPath(raw);
-      if (trimmed) sessionArtifactsByRel.delete(trimmed);
-    }
-    for (const raw of options?.createdPaths ?? []) {
-      const trimmed = normalizeWorkspaceRelPath(raw);
-      if (trimmed && isWorkspaceScratchFilePath(trimmed)) {
-        observeSessionCreatedScratchFile(trimmed, options?.cwd);
+      if (trimmed) {
+        sessionArtifactsByRel.delete(trimmed);
+        sessionDeliverablesByRel.delete(trimmed);
       }
     }
     for (const raw of options?.deletedPaths ?? []) {
@@ -891,10 +941,12 @@ export function createStaleVerificationTracker() {
       sessionArtifactsByRel.delete(trimmed);
       causalSourceHistory.delete(trimmed);
       sessionCreatedScratchRels.delete(trimmed);
+      sessionDeliverablesByRel.delete(trimmed);
       if (SCRATCH_REPRO_PATH_RE.test(trimmed)) continue;
       totalWorkspaceChanges += 1;
       if (DOC_ONLY_PATH_RE.test(trimmed)) continue;
       if (DATA_ONLY_EXT_RE.test(trimmed)) continue;
+      if (GENERATED_DATA_JSON_PATH_RE.test(trimmed)) continue;
       codeDeliverables.push(trimmed);
     }
     if (totalWorkspaceChanges > 0) {
@@ -974,6 +1026,42 @@ export function createStaleVerificationTracker() {
       for (const [label, seq] of mutatedPaths) {
         if (seq <= verifiedUpToMutationSeq) mutatedPaths.delete(label);
       }
+    }
+  };
+
+  const observeSessionDeliverable = (
+    rawPath: string,
+    options?: { readonly created?: boolean; readonly cwd?: string },
+  ) => {
+    let clean = normalizeWorkspaceRelPath(rawPath);
+    if (!clean && options?.cwd) {
+      const abs = path.resolve(options.cwd, rawPath.trim().replace(/^@+/u, ""));
+      const rel = path.relative(options.cwd, abs).split(path.sep).join("/");
+      clean = normalizeWorkspaceRelPath(rel);
+    }
+    if (!clean || isWorkspaceScratchFilePath(clean)) return;
+    const isCreated = options?.created === true;
+    if (!isApplicableDeliverablePath(clean, isCreated)) return;
+    const prev = sessionDeliverablesByRel.get(clean);
+    if (!prev && sessionDeliverablesByRel.size >= 32) {
+      // Evict oldest entry so recent deliverables are never starved.
+      const oldest = sessionDeliverablesByRel.keys().next().value;
+      if (oldest !== undefined) sessionDeliverablesByRel.delete(oldest);
+    }
+    if (options?.cwd) {
+      const safe = resolveSafeWorkspaceFile(options.cwd, clean);
+      if (!safe) return;
+      sessionDeliverablesByRel.set(safe.rel, {
+        created: prev?.created === true || isCreated,
+        dev: safe.dev,
+        ino: safe.ino,
+      });
+    } else {
+      sessionDeliverablesByRel.set(clean, {
+        created: prev?.created === true || isCreated,
+        ...(prev?.dev !== undefined ? { dev: prev.dev } : {}),
+        ...(prev?.ino !== undefined ? { ino: prev.ino } : {}),
+      });
     }
   };
 
@@ -1196,6 +1284,18 @@ export function createStaleVerificationTracker() {
         }
       }
 
+      if (sessionDeliverablesByRel.size > 0) {
+        const anomalies = probeDeliverableInvariants(
+          cwd,
+          sessionDeliverablesByRel,
+        );
+        if (anomalies.length > 0) {
+          physicalNotices.push(
+            `[workspace] Deliverable invariant issue(s) detected: ${anomalies.join("; ")}.`,
+          );
+        }
+      }
+
       if (physicalNotices.length > 0) {
         physicalSettlementRemindersEmitted += 1;
         remindersEmitted += 1;
@@ -1216,6 +1316,7 @@ export function createStaleVerificationTracker() {
     observeToolResult,
     observeShellWorkspaceMutations,
     observeSessionCreatedScratchFile,
+    observeSessionDeliverable,
     checkBeforeSettle,
     getDeliverySnapshot,
   };
