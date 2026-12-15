@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -604,11 +605,106 @@ function createEphemeralChildSettings(
   return SettingsManager.fromStorage(storage, { projectTrusted });
 }
 
+interface ChildSettingsCacheEntry {
+  readonly watchedFiles: ReadonlyArray<{
+    readonly path: string;
+    readonly sig: string;
+  }>;
+  readonly globalJson: string;
+  readonly projectJson: string;
+}
+
+const childSettingsCache = new Map<string, ChildSettingsCacheEntry>();
+
+function statFileSignature(filePath: string): string {
+  try {
+    const st = statSync(filePath);
+    const real = realpathSync.native(filePath);
+    return `${real}:${st.ino}:${st.size}:${st.mtimeMs}`;
+  } catch {
+    return "missing";
+  }
+}
+
+function collectWatchedSettingsFiles(
+  cwd: string,
+  agentDir: string,
+  sourceSettings: SettingsManager,
+): string[] | null {
+  const watched = new Set<string>([
+    path.join(agentDir, "settings.json"),
+    path.join(cwd, ".pi", "settings.json"),
+  ]);
+  const inspectPackages = (
+    pkgs: readonly unknown[] | undefined,
+    baseDir: string,
+  ): boolean => {
+    if (!pkgs) return true;
+    for (const entry of pkgs) {
+      const source =
+        typeof entry === "string"
+          ? entry
+          : entry &&
+              typeof entry === "object" &&
+              typeof (entry as { source?: unknown }).source === "string"
+            ? (entry as { source: string }).source
+            : undefined;
+      if (!source) return false;
+      // Only cache local filesystem packages where package.json stat proves identity;
+      // npm/git specs bypass the cache (fail closed).
+      if (
+        source.startsWith(".") ||
+        source.startsWith("/") ||
+        source.startsWith("~")
+      ) {
+        const resolved = source.startsWith("~")
+          ? path.join(homedir(), source.slice(1))
+          : path.resolve(baseDir, source);
+        watched.add(path.join(resolved, "package.json"));
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (
+    !inspectPackages(sourceSettings.getGlobalSettings().packages, agentDir) ||
+    !inspectPackages(
+      sourceSettings.getProjectSettings().packages,
+      path.join(cwd, ".pi"),
+    )
+  ) {
+    return null;
+  }
+  return [...watched];
+}
+
 async function createChildSettingsManager(options: {
   cwd: string;
   agentDir: string;
   projectTrusted: boolean;
 }) {
+  const cacheKey = `${options.cwd}\0${options.agentDir}\0${options.projectTrusted ? "1" : "0"}`;
+  const cached = childSettingsCache.get(cacheKey);
+  if (
+    cached &&
+    cached.watchedFiles.every((w) => statFileSignature(w.path) === w.sig)
+  ) {
+    const contents = {
+      global: cached.globalJson,
+      project: cached.projectJson,
+    };
+    const storage: Parameters<typeof SettingsManager.fromStorage>[0] = {
+      withLock(scope, update) {
+        const next = update(contents[scope]);
+        if (next !== undefined) contents[scope] = next;
+      },
+    };
+    return SettingsManager.fromStorage(storage, {
+      projectTrusted: options.projectTrusted,
+    });
+  }
+
   const sourceSettings = SettingsManager.create(options.cwd, options.agentDir, {
     projectTrusted: options.projectTrusted,
   });
@@ -627,12 +723,32 @@ async function createChildSettingsManager(options: {
     agentDir: options.agentDir,
   });
 
-  return createEphemeralChildSettings(
+  const watchedPaths = collectWatchedSettingsFiles(
+    options.cwd,
+    options.agentDir,
+    sourceSettings,
+  );
+  const manager = createEphemeralChildSettings(
     sourceSettings,
     blockedSources,
     openPiSources,
     options.projectTrusted,
   );
+  if (watchedPaths) {
+    if (childSettingsCache.size >= 32) {
+      const oldestKey = childSettingsCache.keys().next().value;
+      if (oldestKey !== undefined) childSettingsCache.delete(oldestKey);
+    }
+    childSettingsCache.set(cacheKey, {
+      watchedFiles: watchedPaths.map((p) => ({
+        path: p,
+        sig: statFileSignature(p),
+      })),
+      globalJson: JSON.stringify(manager.getGlobalSettings()),
+      projectJson: JSON.stringify(manager.getProjectSettings()),
+    });
+  }
+  return manager;
 }
 
 /**

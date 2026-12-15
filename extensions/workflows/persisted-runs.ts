@@ -93,10 +93,17 @@ export function readPersistedWorkflowDetails(
   runId: string,
   options: ReadPersistedRunOptions = {},
 ): WorkflowDetails | undefined {
-  const details = normalizeReadRecord(
-    runId,
-    readPersistedWorkflowRecord(runId),
-  );
+  const raw = readPersistedWorkflowRecord(runId);
+  if (
+    options.sessionId !== undefined &&
+    typeof raw === "object" &&
+    raw !== null &&
+    typeof (raw as { sessionId?: unknown }).sessionId === "string" &&
+    (raw as { sessionId: string }).sessionId !== options.sessionId
+  ) {
+    return undefined;
+  }
+  const details = normalizeReadRecord(runId, raw);
   if (!details) return undefined;
   if (
     options.sessionId !== undefined &&
