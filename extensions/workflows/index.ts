@@ -104,6 +104,18 @@ import {
   resolveWorkflowLaunchMode,
   waitForWorkflowCompletion,
 } from "./coordinator.ts";
+import {
+  listPersistedRunIds,
+  readPersistedWorkflowDetails,
+  recoverStaleWorkflowDetails,
+  sessionWorkflowRunIds,
+  showWorkflowDashboard,
+} from "./dashboard.ts";
+import {
+  inheritedChildToolAllowlist,
+  resolveStandaloneChildProjectTrust,
+  waitBounded,
+} from "../shared/child-session.ts";
 
 const WORKFLOWS_MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const workflowsModuleRequire =
@@ -112,18 +124,6 @@ const workflowsModuleRequire =
     : createRequire(import.meta.url);
 const requireWorkflowsLocal = (relPath: string) =>
   workflowsModuleRequire(path.resolve(WORKFLOWS_MODULE_DIR, relPath));
-
-let cachedChildSession: typeof import("../shared/child-session.ts") | undefined;
-const getChildSession = () =>
-  (cachedChildSession ??= requireWorkflowsLocal(
-    "../shared/child-session.ts",
-  ) as typeof import("../shared/child-session.ts"));
-const inheritedChildToolAllowlist: typeof import("../shared/child-session.ts")["inheritedChildToolAllowlist"] =
-  (...args) => getChildSession().inheritedChildToolAllowlist(...args);
-const resolveStandaloneChildProjectTrust: typeof import("../shared/child-session.ts")["resolveStandaloneChildProjectTrust"] =
-  (...args) => getChildSession().resolveStandaloneChildProjectTrust(...args);
-const waitBounded: typeof import("../shared/child-session.ts")["waitBounded"] =
-  (...args) => getChildSession().waitBounded(...args);
 
 let cachedWfWorktree: typeof import("../shared/worktree.ts") | undefined;
 const getWfWorktree = () =>
@@ -154,22 +154,6 @@ const persistWorkflowJson: typeof import("./artifacts.ts")["persistWorkflowJson"
   (...args) => getArtifacts().persistWorkflowJson(...args);
 const persistWorkflowTerminalState: typeof import("./artifacts.ts")["persistWorkflowTerminalState"] =
   (...args) => getArtifacts().persistWorkflowTerminalState(...args);
-
-let cachedDashboard: typeof import("./dashboard.ts") | undefined;
-const getDashboard = () =>
-  (cachedDashboard ??= requireWorkflowsLocal(
-    "./dashboard.ts",
-  ) as typeof import("./dashboard.ts"));
-const listPersistedRunIds: typeof import("./dashboard.ts")["listPersistedRunIds"] =
-  (...args) => getDashboard().listPersistedRunIds(...args);
-const readPersistedWorkflowDetails: typeof import("./dashboard.ts")["readPersistedWorkflowDetails"] =
-  (...args) => getDashboard().readPersistedWorkflowDetails(...args);
-const recoverStaleWorkflowDetails: typeof import("./dashboard.ts")["recoverStaleWorkflowDetails"] =
-  (...args) => getDashboard().recoverStaleWorkflowDetails(...args);
-const sessionWorkflowRunIds: typeof import("./dashboard.ts")["sessionWorkflowRunIds"] =
-  (...args) => getDashboard().sessionWorkflowRunIds(...args);
-const showWorkflowDashboard: typeof import("./dashboard.ts")["showWorkflowDashboard"] =
-  (...args) => getDashboard().showWorkflowDashboard(...args);
 import { createWorkflowHandoffRegistry } from "./handoff.ts";
 import {
   classifyInterruptedInvocation,

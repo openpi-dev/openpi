@@ -371,33 +371,20 @@ function visibleDedupAnchor(
     return match[1];
 }
 
-const pureTextArrayCache = new WeakMap<
-  readonly unknown[],
-  { readonly length: number; readonly text: string | null }
->();
-
 function extractPureText(content: unknown): string | null {
   if (typeof content === "string") return content;
   if (!Array.isArray(content) || content.length === 0) return null;
-  const cached = pureTextArrayCache.get(content);
-  if (cached && cached.length === content.length) return cached.text;
   const chunks: string[] = [];
   for (const part of content) {
-    if (!part || typeof part !== "object") {
-      pureTextArrayCache.set(content, { length: content.length, text: null });
-      return null;
-    }
+    if (!part || typeof part !== "object") return null;
     const typed = part as { type?: unknown; text?: unknown };
     if (typed.type !== "text" || typeof typed.text !== "string") {
       // Never fold tool results carrying images or non-text blocks.
-      pureTextArrayCache.set(content, { length: content.length, text: null });
       return null;
     }
     chunks.push(typed.text);
   }
-  const joined = chunks.join("\n");
-  pureTextArrayCache.set(content, { length: content.length, text: joined });
-  return joined;
+  return chunks.join("\n");
 }
 
 const singleMessageTokenCache = new WeakMap<
@@ -1687,9 +1674,13 @@ export function planTurnEndContextFolding(options: {
     if (
       typeof cacheReadCostRatio === "number" &&
       Number.isFinite(cacheReadCostRatio) &&
-      cacheReadCostRatio > 0 &&
+      cacheReadCostRatio >= 0 &&
       cacheReadCostRatio < 1
     ) {
+      // When cached prompt reads are explicitly free (r === 0), rewriting an
+      // already-cached historical suffix never pays back in token cost; only
+      // context-pressure compaction should rewrite history.
+      if (cacheReadCostRatio === 0) return false;
       const replacementTokens = batch.reduce(
         (sum, c) =>
           sum + Math.ceil(c.replacementText.length / CHARS_PER_ESTIMATED_TOKEN),

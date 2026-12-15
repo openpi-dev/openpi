@@ -11,6 +11,7 @@ import {
   isCodeOrConfigPath,
   isVerificationCommand,
 } from "./verification-guard.ts";
+import { sanitizeDisplayName } from "./workspace-map.ts";
 
 export const THRASH_SENSOR_CUSTOM_TYPE = "openpi-thrash-sensor";
 const MAX_THRASH_NUDGES_PER_RUN = 2;
@@ -340,7 +341,7 @@ export function createThrashSensorTracker() {
       !triggeredByFileChurn
     ) {
       const readHint = options.codemodeOnly ? "`tools.read`" : "`read`";
-      return `[thrash-sensor] Observed ${failedEditHotspot.count} consecutive failed edits on \`${failedEditHotspot.path}\` (inspect target lines via ${readHint} with offset/limit).`;
+      return `[thrash-sensor] Observed ${failedEditHotspot.count} consecutive failed edits on \`${sanitizeDisplayName(failedEditHotspot.path)}\` (inspect target lines via ${readHint} with offset/limit).`;
     }
 
     const resolvedRoleModels = options.roleModels ?? options.getRoleModels?.();
@@ -361,7 +362,7 @@ export function createThrashSensorTracker() {
         : "";
     const symptom =
       triggeredByFileChurn && churnHotspot
-        ? `${churnHotspot.count} unverified edits on \`${churnHotspot.path}\` with ${consecutiveFailedVerifications} failing check(s)${unchangedNote}`
+        ? `${churnHotspot.count} unverified edits on \`${sanitizeDisplayName(churnHotspot.path)}\` with ${consecutiveFailedVerifications} failing check(s)${unchangedNote}`
         : `${consecutiveFailedVerifications} consecutive verification failures without error reduction${lastFailedVerificationCmd ? ` (\`${lastFailedVerificationCmd}\`)` : ""}${unchangedNote}`;
 
     return `[thrash-sensor] Observed ${symptom}.${heteroCriticFact}`;

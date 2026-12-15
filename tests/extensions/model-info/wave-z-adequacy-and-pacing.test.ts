@@ -4,11 +4,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import { createResourceMeterTracker } from "../../../extensions/model-info/resource-meter.ts";
-import { createStaleVerificationTracker } from "../../../extensions/model-info/verification-guard.ts";
+import {
+  classifyVerificationCommand,
+  createStaleVerificationTracker,
+} from "../../../extensions/model-info/verification-guard.ts";
 import { buildWorkspaceMap } from "../../../extensions/model-info/workspace-map.ts";
 import {
   createWorkspaceMutationProbe,
   isCompoundShellCommand,
+  isVerificationAtTailOfCompound,
   shellCommandMayMutate,
 } from "../../../extensions/model-info/workspace-mutation-probe.ts";
 
@@ -564,14 +568,19 @@ test("wave Z audit regressions: partial-scan soundness, sibling depth resilience
 });
 
 test("wave AA-1: read-only shell skip, compound write+test tracking, count-free C++ adequacy, pre-existing >12 suite check, and 50% mid-budget fast-turn horizon", () => {
-  // 1. Conservative shellCommandMayMutate fast-path
+  // 1. Strict fail-closed shellCommandMayMutate fast-path & tail verification ordering
   assert.equal(
     shellCommandMayMutate("ls -la && git status | head -n 20"),
     false,
   );
   assert.equal(shellCommandMayMutate("rg foo src/ | wc -l"), false);
-  assert.equal(shellCommandMayMutate("sed -n '1,20p' app.py"), false);
-  assert.equal(shellCommandMayMutate("sed -i 's/a/b/' app.py"), true);
+  assert.equal(shellCommandMayMutate("env touch generated.py"), true);
+  assert.equal(shellCommandMayMutate("sort -o output.txt input.txt"), true);
+  assert.equal(shellCommandMayMutate("sed -n '1,20p' app.py"), true);
+  assert.equal(shellCommandMayMutate("sed -Ei 's/a/b/' app.py"), true);
+  assert.equal(shellCommandMayMutate("git diff --output=changes.patch"), true);
+  assert.equal(shellCommandMayMutate("git branch new-branch"), true);
+  assert.equal(shellCommandMayMutate("ls -la", "powershell"), true);
   assert.equal(
     shellCommandMayMutate("cat > src/a.cc <<'EOF'\nint x;\nEOF"),
     true,
@@ -584,23 +593,38 @@ test("wave AA-1: read-only shell skip, compound write+test tracking, count-free 
     ),
     true,
   );
+  const isVerif = (seg: string) =>
+    classifyVerificationCommand(seg).isVerification;
+  assert.equal(
+    isVerificationAtTailOfCompound("cat > src/a.cc && make test", isVerif),
+    true,
+  );
+  assert.equal(
+    isVerificationAtTailOfCompound("pytest && python3 generate.py", isVerif),
+    false,
+  );
 
-  // 2. Deleted file detection + line-count estimate on changed files
+  // 2. Deleted file & whole-directory deletion detection under covered ancestor
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-aa1-"));
   try {
     fs.writeFileSync(path.join(dir, "keep.py"), "a = 1\n");
     fs.writeFileSync(path.join(dir, "drop.py"), "b = 2\n");
+    fs.mkdirSync(path.join(dir, "gone_dir"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "gone_dir", "nested.py"), "c = 3\n");
     const probe = createWorkspaceMutationProbe({ maxScanMs: 500 });
     probe.ensureBaseline(dir);
     fs.unlinkSync(path.join(dir, "drop.py"));
+    fs.rmSync(path.join(dir, "gone_dir"), { recursive: true, force: true });
     fs.writeFileSync(
       path.join(dir, "keep.py"),
       Array.from({ length: 12 }, (_, i) => `a_${i} = ${i}`).join("\n") + "\n",
     );
     const diff = probe.diffAndAdvance(dir);
     assert.deepEqual(diff.changedPaths, ["keep.py"]);
-    assert.deepEqual(diff.deletedPaths, ["drop.py"]);
-    assert.equal(diff.estimatedChangedLines, 12);
+    assert.deepEqual([...diff.deletedPaths].sort(), [
+      "drop.py",
+      "gone_dir/nested.py",
+    ]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -622,7 +646,6 @@ test("wave AA-1: read-only shell skip, compound write+test tracking, count-free 
     content: [{ type: "text", text: "stress reproduction passed" }],
   });
   cpp.observeShellWorkspaceMutations(["src/snapshot_context.cc"], {
-    estimatedLines: 40,
     withinPassingVerification: true,
   });
   const cppNotice = cpp.checkBeforeSettle() ?? "";
@@ -631,6 +654,72 @@ test("wave AA-1: read-only shell skip, compound write+test tracking, count-free 
     /Modified src\/snapshot_context\.cc.*assertion count unknown.*0 new\/updated test files/,
   );
   assert.equal(cpp.checkBeforeSettle(), null);
+
+  // 3b. Filtered compound after unfiltered baseline must NOT inherit unfiltered status or old 25-test count
+  const filtAfterFull = createStaleVerificationTracker();
+  filtAfterFull.observeToolCall({
+    toolCallId: "full0",
+    toolName: "bash",
+    input: { command: "pytest" },
+  });
+  filtAfterFull.observeToolResult({
+    toolCallId: "full0",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+    content: [{ type: "text", text: "25 passed in 0.3s" }],
+  });
+  filtAfterFull.observeToolCall({
+    toolCallId: "f1",
+    toolName: "bash",
+    input: { command: "cat > src/x.py && pytest -k specific_case" },
+  });
+  filtAfterFull.observeToolResult({
+    toolCallId: "f1",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+    content: [{ type: "text", text: "1 passed in 0.05s" }],
+  });
+  filtAfterFull.observeShellWorkspaceMutations(["src/x.py"], {
+    withinPassingVerification: true,
+  });
+  assert.match(
+    filtAfterFull.checkBeforeSettle() ?? "",
+    /filtered\/narrow check.*src\/x\.py/,
+  );
+
+  // 3c. Count-free post-edit check after counted baseline still triggers count-free adequacy
+  const countFreeAfterBaseline = createStaleVerificationTracker();
+  countFreeAfterBaseline.observeToolCall({
+    toolCallId: "base0",
+    toolName: "bash",
+    input: { command: "pytest" },
+  });
+  countFreeAfterBaseline.observeToolResult({
+    toolCallId: "base0",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+    content: [{ type: "text", text: "25 passed in 0.3s" }],
+  });
+  countFreeAfterBaseline.observeShellWorkspaceMutations(["src/core.cc"]);
+  countFreeAfterBaseline.observeToolCall({
+    toolCallId: "mk1",
+    toolName: "bash",
+    input: { command: "make test" },
+  });
+  countFreeAfterBaseline.observeToolResult({
+    toolCallId: "mk1",
+    toolName: "bash",
+    isError: false,
+    details: { exitCode: 0 },
+    content: [{ type: "text", text: "all custom checks ok" }],
+  });
+  assert.match(
+    countFreeAfterBaseline.checkBeforeSettle() ?? "",
+    /assertion count unknown.*0 new\/updated test files/,
+  );
 
   // 4. Pre-existing suite with >12 tests (e.g. 25 passed before & after, 0 new test files) triggers once
   const largePreexisting = createStaleVerificationTracker();

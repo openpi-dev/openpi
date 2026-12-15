@@ -188,8 +188,8 @@ function runWebInForeground(
     const closed = new Promise<void>((resolve) => {
       resolveClosed = resolve;
     });
-    const releaseParentSigint = dependencies.holdParentSigint();
     const sanitizer = new (getTerminalTextMod().TerminalTextSanitizer)();
+    const releaseParentSigint = dependencies.holdParentSigint();
     const captureStderr = (chunk: Buffer | string) => {
       dependencies.writeStderr(chunk);
       stderrTail = boundedUtf8Tail(

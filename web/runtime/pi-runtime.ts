@@ -2903,16 +2903,45 @@ export class PiWebRuntime implements WebRuntimeController {
             ...(key ? { messageKey: key } : {}),
           };
           if (event.type === "message_update" && !(webTraceEnabled && promptTrace)) {
-            // Defer projectMessage until a consumer actually reads `detail.message`
-            // (WebHost coalesces 95%+ of 16ms frame updates without touching it).
-            const rawMessage = event.message;
+            // Capture an immutable event-time shallow snapshot of content blocks
+            // (~0.5us) before deferring the expensive `projectMessage()` pass so
+            // coalesced WebHost frames skip projection while preserving exact
+            // event-time semantics even if Pi mutates streaming blocks in place.
+            const raw = event.message as unknown as Record<string, unknown>;
+            const snapshotMsg: Record<string, unknown> = {};
+            for (const prop of Object.keys(raw)) {
+              if (prop === "content") {
+                const rawContent = raw.content;
+                snapshotMsg.content = Array.isArray(rawContent)
+                  ? rawContent.map((part) => {
+                      if (!part || typeof part !== "object") return part;
+                      const block = part as Record<string, unknown>;
+                      if (
+                        block.arguments &&
+                        typeof block.arguments === "object" &&
+                        !Array.isArray(block.arguments)
+                      ) {
+                        return {
+                          ...block,
+                          arguments: {
+                            ...(block.arguments as Record<string, unknown>),
+                          },
+                        };
+                      }
+                      return { ...block };
+                    })
+                  : rawContent;
+              } else {
+                snapshotMsg[prop] = raw[prop];
+              }
+            }
             const cwdAtEvent = this.cwd;
             let projected: ReturnType<typeof projectMessage> | undefined;
             Object.defineProperty(detail, "message", {
               enumerable: true,
               configurable: true,
               get() {
-                projected ??= projectMessage(rawMessage, (p) =>
+                projected ??= projectMessage(snapshotMsg, (p) =>
                   resolve(cwdAtEvent, p),
                 );
                 return projected;
@@ -2949,8 +2978,20 @@ export class PiWebRuntime implements WebRuntimeController {
           detail.isError = event.isError;
           detail.result = projectMessage({ ...event.result, role: "toolResult", toolName: event.toolName, toolCallId: event.toolCallId, isError: event.isError });
         } else if (event.type === "tool_execution_update") {
-          const rawArgs = event.args;
-          const rawPartial = event.partialResult;
+          const snapArgs =
+            event.args && typeof event.args === "object" && !Array.isArray(event.args)
+              ? { ...(event.args as Record<string, unknown>) }
+              : event.args;
+          const rawPartial = event.partialResult as unknown as Record<string, unknown> | undefined;
+          const rawPartialContent = rawPartial?.content;
+          const snapPartial = rawPartial
+            ? {
+                ...rawPartial,
+                content: Array.isArray(rawPartialContent)
+                  ? rawPartialContent.map((p) => (p && typeof p === "object" ? { ...(p as Record<string, unknown>) } : p))
+                  : rawPartialContent,
+              }
+            : rawPartial;
           const toolName = event.toolName;
           const toolCallId = event.toolCallId;
           let projectedCall: unknown;
@@ -2961,7 +3002,7 @@ export class PiWebRuntime implements WebRuntimeController {
             configurable: true,
             get() {
               if (!hasCall) {
-                projectedCall = projectMessage({ content: [{ type: "toolCall", id: toolCallId, name: toolName, arguments: rawArgs }] }).parts?.[0];
+                projectedCall = projectMessage({ content: [{ type: "toolCall", id: toolCallId, name: toolName, arguments: snapArgs }] }).parts?.[0];
                 hasCall = true;
               }
               return projectedCall;
@@ -2971,7 +3012,7 @@ export class PiWebRuntime implements WebRuntimeController {
             enumerable: true,
             configurable: true,
             get() {
-              projectedResult ??= projectMessage({ ...rawPartial, role: "toolResult", toolName, toolCallId });
+              projectedResult ??= projectMessage({ ...snapPartial, role: "toolResult", toolName, toolCallId });
               return projectedResult;
             },
           });

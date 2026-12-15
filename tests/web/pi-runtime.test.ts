@@ -742,10 +742,10 @@ test("streaming message updates project their content once during a traced promp
       },
     },
   });
-  // Lazy projection avoids reading growing streaming messages until a consumer
-  // materializes `detail.message` (e.g. after WebHost 16ms coalescing), and then
-  // memoizes so repeated reads project content only once.
-  assert.equal(contentReads, 0);
+  // Snapshot reads `content` exactly once at emit time (immutable even if the
+  // producer mutates streaming blocks in place before WebHost flushes), while
+  // memoizing the deferred `projectMessage()` result across repeated reads.
+  assert.equal(contentReads, 1);
   assert.equal(events[0]?.type, "message_update");
   assert.equal(
     (events[0]?.detail?.message as { content?: string }).content,

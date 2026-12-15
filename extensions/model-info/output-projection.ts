@@ -77,9 +77,11 @@ export function persistOffloadedToolOutput(options: {
       fs.writeFileSync(tmp, payloadBuf, { mode: 0o600 });
       fs.renameSync(tmp, target);
 
-      // Amortize directory pruning so saturated offload caches do not perform
-      // 65 synchronous statSync calls on every single offload write.
-      const writes = (offloadWritesSincePruneByDir.get(dir) ?? 0) + 1;
+      // Reconcile directory occupancy on the first write per process so short-lived
+      // processes still enforce the persistent bound, then amortize every 16 writes.
+      const prevWrites = offloadWritesSincePruneByDir.get(dir);
+      const writes =
+        prevWrites === undefined ? OFFLOAD_PRUNE_INTERVAL : prevWrites + 1;
       if (writes >= OFFLOAD_PRUNE_INTERVAL) {
         offloadWritesSincePruneByDir.set(dir, 0);
         const entries = fs

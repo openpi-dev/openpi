@@ -33,9 +33,9 @@ const UNICODE_SPACES_RE = /[\u00A0\u2000-\u200B\u202F\u205F\u3000]/gu;
 const DEFAULT_MAX_DEPTH = 5;
 const DEFAULT_MAX_FILES = 2_000;
 const DEFAULT_MAX_SCAN_MS = 8;
-const MAX_CHANGED_FILE_LINE_COUNT_BYTES = 128 * 1024;
-const MAX_LINE_ESTIMATE_FILES_PER_DIFF = 12;
 
+// Strictly side-effect-free POSIX inspection commands (no `env`, `sed`, `sort`,
+// or other commands capable of delegating execution or writing output files).
 const READ_ONLY_SINGLE_VERBS = new Set([
   "ls",
   "ll",
@@ -53,7 +53,6 @@ const READ_ONLY_SINGLE_VERBS = new Set([
   "id",
   "uname",
   "date",
-  "env",
   "printenv",
   "echo",
   "printf",
@@ -61,7 +60,6 @@ const READ_ONLY_SINGLE_VERBS = new Set([
   "grep",
   "egrep",
   "fgrep",
-  "sort",
   "uniq",
   "cut",
   "tr",
@@ -87,7 +85,6 @@ const READ_ONLY_GIT_SUBCOMMANDS = new Set([
   "log",
   "diff",
   "show",
-  "branch",
   "rev-parse",
   "ls-files",
   "grep",
@@ -97,23 +94,13 @@ const READ_ONLY_GIT_SUBCOMMANDS = new Set([
 ]);
 
 const MUTATING_SHELL_SYNTAX_RE = /(?:>>?|\$\(|`|\btee\b)/u;
-const MUTATING_FIND_FLAGS_RE = /-(?:delete|exec|execdir|ok|okdir|fprint)/u;
+const MUTATING_FIND_FLAGS_RE =
+  /-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)\b/u;
+const GIT_OUTPUT_FLAG_RE = /(?:^|\s)(?:--output(?:=|\s|$)|-o(?:\s|$))/u;
 const ENV_PREFIX_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/u;
 
-/**
- * Conservative fail-closed predicate: returns `false` ONLY when every command
- * segment is provably read-only (no redirections, command substitutions, or
- * mutating verbs), allowing `WorkspaceMutationProbe` to stay O(0) on read-only
- * `bash` exploration while never skipping scans on mutating or compound shells.
- */
-export function shellCommandMayMutate(command: string | undefined): boolean {
-  if (typeof command !== "string") return true;
-  const trimmed = command.trim();
-  if (!trimmed) return false;
-  if (trimmed.includes("\n") || MUTATING_SHELL_SYNTAX_RE.test(trimmed)) {
-    return true;
-  }
-  // Split conservatively on `&&`, `||`, `;`, `|` outside quotes.
+/** Split a single-line POSIX shell command on `&&`, `||`, `;`, `|` outside quotes. Returns `null` on unclosed quotes or background `&`. */
+function splitShellSegments(trimmed: string): string[] | null {
   const segments: string[] = [];
   let cur = "";
   let quote: "'" | '"' | null = null;
@@ -150,53 +137,66 @@ export function shellCommandMayMutate(command: string | undefined): boolean {
       cur = "";
       continue;
     }
-    if (ch === "&") return true; // background job / redirection
+    if (ch === "&") return null;
     cur += ch;
   }
-  if (quote !== null) return true;
+  if (quote !== null) return null;
   if (cur.trim()) segments.push(cur.trim());
-  if (segments.length === 0) return false;
+  return segments;
+}
 
-  for (const rawSeg of segments) {
-    const seg = rawSeg.replace(ENV_PREFIX_RE, "").trim();
-    if (!seg) continue;
-    const tokens = seg.split(/\s+/u);
-    const verb = tokens[0]!;
-    if (verb === "cd") continue;
-    if (READ_ONLY_SINGLE_VERBS.has(verb)) continue;
-    if (verb === "git") {
-      // Skip leading `-C <dir>` / `--no-pager` flags to reach the subcommand.
-      let idx = 1;
-      while (idx < tokens.length) {
-        const tok = tokens[idx]!;
-        if (tok === "-C" || tok === "--git-dir" || tok === "--work-tree") {
-          idx += 2;
-          continue;
-        }
-        if (tok.startsWith("-")) {
-          idx += 1;
-          continue;
-        }
-        break;
+function isReadOnlySegment(rawSeg: string): boolean {
+  const seg = rawSeg.replace(ENV_PREFIX_RE, "").trim();
+  if (!seg) return true;
+  if (MUTATING_SHELL_SYNTAX_RE.test(seg)) return false;
+  const tokens = seg.split(/\s+/u);
+  const verb = tokens[0]!;
+  if (verb === "cd") return true;
+  if (READ_ONLY_SINGLE_VERBS.has(verb)) return true;
+  if (verb === "git") {
+    if (GIT_OUTPUT_FLAG_RE.test(seg)) return false;
+    let idx = 1;
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!;
+      if (tok === "-C" || tok === "--git-dir" || tok === "--work-tree") {
+        idx += 2;
+        continue;
       }
-      const sub = tokens[idx];
-      if (sub && READ_ONLY_GIT_SUBCOMMANDS.has(sub)) continue;
-      return true;
-    }
-    if (verb === "find") {
-      if (MUTATING_FIND_FLAGS_RE.test(seg)) return true;
-      continue;
-    }
-    if (verb === "sed") {
-      // Allow read-only `sed -n '...'` only; reject any `-i` in-place flag.
-      if (tokens.some((t) => /^-[a-z]*i/u.test(t) || t === "--in-place")) {
-        return true;
+      if (tok.startsWith("-")) {
+        idx += 1;
+        continue;
       }
-      continue;
+      break;
     }
-    return true;
+    const sub = tokens[idx];
+    return Boolean(sub && READ_ONLY_GIT_SUBCOMMANDS.has(sub));
+  }
+  if (verb === "find") {
+    return !MUTATING_FIND_FLAGS_RE.test(seg);
   }
   return false;
+}
+
+/**
+ * Conservative fail-closed predicate: returns `false` ONLY for strictly
+ * validated POSIX read-only commands (no PowerShell, no redirections, no
+ * command substitutions, no `env`/`sed`/`sort`/output-capable flags).
+ */
+export function shellCommandMayMutate(
+  command: string | undefined,
+  toolName: "bash" | "powershell" = "bash",
+): boolean {
+  if (toolName !== "bash") return true;
+  if (typeof command !== "string") return true;
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes("\n") || MUTATING_SHELL_SYNTAX_RE.test(trimmed)) {
+    return true;
+  }
+  const segments = splitShellSegments(trimmed);
+  if (!segments) return true;
+  if (segments.length === 0) return false;
+  return segments.some((seg) => !isReadOnlySegment(seg));
 }
 
 /**
@@ -215,9 +215,74 @@ export function isCompoundShellCommand(command: string | undefined): boolean {
     trimmed.includes(";") ||
     trimmed.includes("<<") ||
     /(?:^|[^0-9])>>?(?!&)/u.test(trimmed) ||
-    /\bsed\s+-[a-z]*i/u.test(trimmed) ||
+    /\bsed\s+-[a-zA-Z]*i/u.test(trimmed) ||
     /\btee\b/u.test(trimmed)
   );
+}
+
+/**
+ * Returns true iff the command's final sequential clause ends with a recognized
+ * verification command (and no potentially mutating segment runs after it),
+ * preventing `pytest && python generate.py` from certifying post-test mutations.
+ */
+export function isVerificationAtTailOfCompound(
+  command: string | undefined,
+  isVerificationSegment: (segment: string) => boolean,
+  toolName: "bash" | "powershell" = "bash",
+): boolean {
+  if (toolName !== "bash" || typeof command !== "string") return false;
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  // Split sequentially on unquoted newlines, `;`, and `&&` (preserving order).
+  const clauses: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && i + 1 < trimmed.length) {
+        cur += ch + trimmed[++i]!;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "\n" || ch === ";") {
+      if (cur.trim()) clauses.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    if (ch === "&" && trimmed[i + 1] === "&") {
+      if (cur.trim()) clauses.push(cur.trim());
+      cur = "";
+      i += 1;
+      continue;
+    }
+    cur += ch;
+  }
+  if (quote !== null) return false;
+  if (cur.trim()) clauses.push(cur.trim());
+  if (clauses.length === 0) return false;
+
+  let lastVerifIdx = -1;
+  for (let i = 0; i < clauses.length; i++) {
+    if (isVerificationSegment(clauses[i]!)) {
+      lastVerifIdx = i;
+    }
+  }
+  if (lastVerifIdx < 0) return false;
+  for (let i = lastVerifIdx + 1; i < clauses.length; i++) {
+    if (shellCommandMayMutate(clauses[i]!, toolName)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 interface FileMeta {
@@ -239,7 +304,6 @@ interface WorkspaceSnapshot {
 export interface WorkspaceMutationDiff {
   readonly changedPaths: readonly string[];
   readonly deletedPaths: readonly string[];
-  readonly estimatedChangedLines: number;
   readonly coverage: "complete" | "partial";
 }
 
@@ -248,14 +312,20 @@ function parentDirOf(relPath: string): string {
   return slash < 0 ? "" : relPath.slice(0, slash);
 }
 
-function wasAbsenceCoveredByBaseline(
+/**
+ * Returns true iff `snapshot` provably covered the location of `relPath`,
+ * meaning its absence from `snapshot.files` proves non-existence (either
+ * creation when checking against `prev`, or deletion when checking against
+ * `next`, including whole-directory removal under a covered ancestor).
+ */
+function wasAbsenceCoveredBySnapshot(
   relPath: string,
-  prev: WorkspaceSnapshot,
+  snapshot: WorkspaceSnapshot,
 ): boolean {
   let dir = parentDirOf(relPath);
   while (true) {
-    if (prev.coveredDirs.has(dir)) return true;
-    if (prev.seenDirs.has(dir)) return false;
+    if (snapshot.coveredDirs.has(dir)) return true;
+    if (snapshot.seenDirs.has(dir)) return false;
     if (dir === "") return false;
     dir = parentDirOf(dir);
   }
@@ -271,51 +341,6 @@ function normalizePiInputPath(rawPath: string): string {
     return path.join(os.homedir(), cleaned.slice(2));
   }
   return cleaned;
-}
-
-function estimateChangedFileLines(absPath: string, size: bigint): number {
-  if (size <= 0n || size > BigInt(MAX_CHANGED_FILE_LINE_COUNT_BYTES)) return 0;
-  let fd: number | undefined;
-  try {
-    const noFollow =
-      typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
-    fd = fs.openSync(absPath, fs.constants.O_RDONLY | noFollow);
-    const st = fs.fstatSync(fd);
-    if (
-      !st.isFile() ||
-      st.size === 0 ||
-      st.size > MAX_CHANGED_FILE_LINE_COUNT_BYTES
-    ) {
-      return 0;
-    }
-    const buf = Buffer.allocUnsafe(st.size);
-    let offset = 0;
-    while (offset < st.size) {
-      const n = fs.readSync(fd, buf, offset, st.size - offset, null);
-      if (n <= 0) break;
-      offset += n;
-    }
-    const probeLen = Math.min(offset, 512);
-    for (let i = 0; i < probeLen; i++) {
-      if (buf[i] === 0) return 0; // binary
-    }
-    let lines = 1;
-    for (let i = 0; i < offset; i++) {
-      if (buf[i] === 10) lines += 1;
-    }
-    if (offset > 0 && buf[offset - 1] === 10) lines = Math.max(1, lines - 1);
-    return lines;
-  } catch {
-    return 0;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // Ignore close errors.
-      }
-    }
-  }
 }
 
 function scanWorkspaceManifest(
@@ -417,10 +442,9 @@ function scanWorkspaceManifest(
 
 /**
  * Bounded, pure-Node in-process workspace mutation observer for trusted parent
- * sessions. Detects files created, modified, or deleted by shell commands
- * without spawning `git` or following symlinks, stays zero-cost on read-only
- * commands (`shellCommandMayMutate === false`), and only infers creations or
- * deletions inside provably covered directories.
+ * sessions. Uses pure `lstatSync` metadata (no file opens, no `git` subprocess,
+ * no symlink following), stays zero-cost on strictly read-only bash commands,
+ * and only infers creations or deletions inside provably covered directories.
  */
 export function createWorkspaceMutationProbe(options?: {
   readonly maxDepth?: number;
@@ -485,19 +509,15 @@ export function createWorkspaceMutationProbe(options?: {
       return {
         changedPaths: [],
         deletedPaths: [],
-        estimatedChangedLines: 0,
         coverage: baseline?.complete ? "complete" : "partial",
       };
     }
     const prev = baseline;
     const next = scanWorkspaceManifest(resolved, options);
     const changed: string[] = [];
-    let estimatedChangedLines = 0;
-    let lineCountedFiles = 0;
 
     for (const [rel, meta] of next.files) {
       const prevMeta = prev.files.get(rel);
-      let isChanged = false;
       if (prevMeta) {
         if (
           prevMeta.size !== meta.size ||
@@ -505,26 +525,16 @@ export function createWorkspaceMutationProbe(options?: {
           prevMeta.ctimeNs !== meta.ctimeNs ||
           prevMeta.ino !== meta.ino
         ) {
-          isChanged = true;
+          changed.push(rel);
         }
-      } else if (wasAbsenceCoveredByBaseline(rel, prev)) {
-        isChanged = true;
-      }
-      if (isChanged) {
+      } else if (wasAbsenceCoveredBySnapshot(rel, prev)) {
         changed.push(rel);
-        if (lineCountedFiles < MAX_LINE_ESTIMATE_FILES_PER_DIFF) {
-          lineCountedFiles += 1;
-          estimatedChangedLines += estimateChangedFileLines(
-            path.join(resolved, rel),
-            meta.size,
-          );
-        }
       }
     }
 
     const deleted: string[] = [];
     for (const rel of prev.files.keys()) {
-      if (!next.files.has(rel) && next.coveredDirs.has(parentDirOf(rel))) {
+      if (!next.files.has(rel) && wasAbsenceCoveredBySnapshot(rel, next)) {
         deleted.push(rel);
       }
     }
@@ -534,7 +544,6 @@ export function createWorkspaceMutationProbe(options?: {
     return {
       changedPaths: changed,
       deletedPaths: deleted,
-      estimatedChangedLines,
       coverage,
     };
   };

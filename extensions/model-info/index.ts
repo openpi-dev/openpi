@@ -330,6 +330,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     staleVerification.reset();
     thrashSensor.reset();
     workspaceMutationProbe?.reset();
+    workspaceMutationProbe = undefined;
     verificationDelta.reset();
     pendingShellCommands.clear();
     turnCallAncestry.clear();
@@ -349,7 +350,6 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0LatestMutationByPath.clear();
     pendingBranchLessons = undefined;
     frozenWorkspaceMap = undefined;
-    workspaceMutationProbe?.reset();
     cachedBranchLessons.clear();
     runStartedAt = null;
     externalDeadline = null;
@@ -394,6 +394,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     thrashSensor.reset();
     resourceMeter.resetPromptPacing();
     workspaceMutationProbe?.reset();
+    workspaceMutationProbe = undefined;
     if (
       event.systemPromptOptions &&
       !event.systemPromptOptions.customPrompt &&
@@ -675,7 +676,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         ctx.isProjectTrusted() === true
       ) {
         const probeMod = getWorkspaceMutationProbeModule();
-        if (probeMod.shellCommandMayMutate(cmd)) {
+        if (probeMod.shellCommandMayMutate(cmd, event.toolName)) {
           workspaceMutationProbe ??= probeMod.createWorkspaceMutationProbe();
           workspaceMutationProbe.ensureBaseline(ctx.cwd);
         }
@@ -936,36 +937,65 @@ export default function modelInfo(pi: ExtensionAPI) {
     }
 
     staleVerification.observeToolResult(event, verificationEvidence);
-    thrashSensor.observeToolResult(event, verificationEvidence);
+    let shellDiff:
+      | ReturnType<
+          ReturnType<
+            typeof import("./workspace-mutation-probe.ts")["createWorkspaceMutationProbe"]
+          >["diffAndAdvance"]
+        >
+      | undefined;
+    let passedPureVerification = false;
+    let verificationCoversCompound = false;
     if (
       workspaceMutationProbe &&
       ctx?.cwd &&
-      (event.toolName === "bash" || event.toolName === "powershell")
+      !isBoundChildSessionManager(ctx.sessionManager) &&
+      typeof ctx.isProjectTrusted === "function" &&
+      ctx.isProjectTrusted() === true &&
+      (event.toolName === "bash" || event.toolName === "powershell") &&
+      workspaceMutationProbe.hasBaselineFor(ctx.cwd)
     ) {
       const probeMod = getWorkspaceMutationProbeModule();
-      if (
-        !workspaceMutationProbe.hasBaselineFor(ctx.cwd) ||
-        probeMod.shellCommandMayMutate(shellCmd)
-      ) {
-        // Always advance the baseline on every potentially mutating shell call
-        // (including nested codemode `tools.bash()` and compound write+test
-        // shells) while skipping redundant directory walks on pure read-only cmds.
-        const diff = workspaceMutationProbe.diffAndAdvance(ctx.cwd);
-        const passedPureVerification =
+      if (probeMod.shellCommandMayMutate(shellCmd, event.toolName)) {
+        shellDiff = workspaceMutationProbe.diffAndAdvance(ctx.cwd);
+        passedPureVerification =
           verificationEvidence?.outcome === "passed" &&
           !probeMod.isCompoundShellCommand(shellCmd);
-        if (diff.changedPaths.length > 0 && !passedPureVerification) {
-          for (const rel of diff.changedPaths) {
-            sessionMutatedAbsPaths.add(path.resolve(ctx.cwd, rel));
-          }
-          thrashSensor.observeShellMutations(diff.changedPaths);
-          staleVerification.observeShellWorkspaceMutations(diff.changedPaths, {
-            estimatedLines: diff.estimatedChangedLines,
-            withinPassingVerification:
-              verificationEvidence?.outcome === "passed",
-          });
-        }
+        verificationCoversCompound =
+          verificationEvidence?.outcome === "passed" &&
+          probeMod.isVerificationAtTailOfCompound(
+            shellCmd,
+            (seg) => classifyVerificationCommand(seg).isVerification,
+            event.toolName,
+          );
       }
+    }
+    const allShellMutatedPaths =
+      shellDiff && !passedPureVerification
+        ? [...shellDiff.changedPaths, ...shellDiff.deletedPaths]
+        : [];
+    if (allShellMutatedPaths.length > 0 && ctx?.cwd) {
+      for (const rel of allShellMutatedPaths) {
+        sessionMutatedAbsPaths.add(path.resolve(ctx.cwd, rel));
+      }
+      if (verificationCoversCompound) {
+        // Reconcile preceding compound edits BEFORE the tail verification pass
+        // so the passing verification clears its own compound churn.
+        thrashSensor.observeShellMutations(allShellMutatedPaths);
+        thrashSensor.observeToolResult(event, verificationEvidence);
+      } else {
+        thrashSensor.observeToolResult(event, verificationEvidence);
+        thrashSensor.observeShellMutations(allShellMutatedPaths);
+      }
+      staleVerification.observeShellWorkspaceMutations(
+        shellDiff!.changedPaths,
+        {
+          deletedPaths: shellDiff!.deletedPaths,
+          withinPassingVerification: verificationCoversCompound,
+        },
+      );
+    } else {
+      thrashSensor.observeToolResult(event, verificationEvidence);
     }
     // Observe shell/codemode and failed-edit metadata read-only; never mutate tool_result directly
     // so structuredContent (e.g. codemode), TUI renderers/edit.js deduplication, and raw JSONL remain intact.
@@ -1561,6 +1591,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     pendingBranchLessons = undefined;
     frozenWorkspaceMap = undefined;
     workspaceMutationProbe?.reset();
+    workspaceMutationProbe = undefined;
     const prep = event?.preparation;
     if (
       !prep?.userWantsSummary ||
@@ -1613,6 +1644,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     staleVerification.reset();
     thrashSensor.reset();
     workspaceMutationProbe?.reset();
+    workspaceMutationProbe = undefined;
     verificationDelta.reset();
     pendingShellCommands.clear();
     turnCallAncestry.clear();
@@ -1810,6 +1842,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     staleVerification.reset();
     thrashSensor.reset();
     workspaceMutationProbe?.reset();
+    workspaceMutationProbe = undefined;
     state = { ...state, generating: false };
     refresh(ctx);
   });
@@ -1825,6 +1858,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     staleVerification.reset();
     thrashSensor.reset();
     workspaceMutationProbe?.reset();
+    workspaceMutationProbe = undefined;
     verificationDelta.reset();
     pendingShellCommands.clear();
     turnCallAncestry.clear();
@@ -1844,7 +1878,6 @@ export default function modelInfo(pi: ExtensionAPI) {
     turn0LatestMutationByPath.clear();
     pendingBranchLessons = undefined;
     frozenWorkspaceMap = undefined;
-    workspaceMutationProbe?.reset();
     cachedBranchLessons.clear();
     runStartedAt = null;
     externalDeadline = null;

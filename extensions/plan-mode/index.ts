@@ -737,7 +737,11 @@ export default function planMode(pi: ExtensionAPI) {
 
   const cleanBranchScanMemo = new WeakMap<
     object,
-    { readonly leafId: string | null; readonly length: number }
+    {
+      readonly sessionId: string | undefined;
+      readonly leafId: string | null;
+      readonly length: number;
+    }
   >();
 
   // Project one reminder per persisted state entry, anchored at the entry's
@@ -747,9 +751,13 @@ export default function planMode(pi: ExtensionAPI) {
   // from the entry itself, so history already sent never changes.
   pi.on("context", (event, ctx) => {
     const branch = ctx.sessionManager.getBranch();
+    const sessionId =
+      typeof ctx.sessionManager.getSessionId === "function"
+        ? ctx.sessionManager.getSessionId()
+        : undefined;
     const memo = cleanBranchScanMemo.get(ctx.sessionManager);
     const tailId = branch.length > 0 ? branch[branch.length - 1]!.id : null;
-    if (memo && memo.length <= branch.length) {
+    if (memo && memo.sessionId === sessionId && memo.length <= branch.length) {
       const prefixMatches =
         memo.length === 0 || branch[memo.length - 1]?.id === memo.leafId;
       if (prefixMatches) {
@@ -762,6 +770,7 @@ export default function planMode(pi: ExtensionAPI) {
         }
         if (!foundInSuffix) {
           cleanBranchScanMemo.set(ctx.sessionManager, {
+            sessionId,
             leafId: tailId,
             length: branch.length,
           });
@@ -775,6 +784,7 @@ export default function planMode(pi: ExtensionAPI) {
     }
     if (stateEnd === 0) {
       cleanBranchScanMemo.set(ctx.sessionManager, {
+        sessionId,
         leafId: tailId,
         length: branch.length,
       });
@@ -866,11 +876,13 @@ export default function planMode(pi: ExtensionAPI) {
   });
 
   pi.on("session_start", (_event, ctx) => {
+    cleanBranchScanMemo.delete(ctx.sessionManager);
     restoreRuntimeState(ctx);
     bindControl(ctx);
   });
 
   pi.on("session_tree", (_event, ctx) => {
+    cleanBranchScanMemo.delete(ctx.sessionManager);
     restoreRuntimeState(ctx);
     bindControl(ctx);
   });
