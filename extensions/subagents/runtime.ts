@@ -195,14 +195,13 @@ import {
   evaluateTrialOutcome,
   evictOldestTrialReceipts,
   extractTrialMetricLines,
-  formatBaselinePair,
   formatTrialComparison,
-  MAX_TRIAL_RECORDS,
   resolveTrialApplyBlocker,
   resolveVerifiedTrialForApply,
   restoreTrialRecordsFromBranch,
-  TRIAL_EVIDENCE_ENTRY_TYPE,
+  retainTrialMeasurement,
   summarizeTrialSideEffects,
+  TRIAL_EVIDENCE_ENTRY_TYPE,
   type TrialVerificationRecord,
   trialMeasurementKey,
 } from "./src/trial-evidence.ts";
@@ -617,6 +616,17 @@ function renderSubagentResult(
 
 interface SubagentExtensionOptions {
   readonly getResultDisplay?: () => DetailDisplay;
+}
+
+// Keep untrusted filenames on one line, including Unicode line separators.
+// Escaping the instruction delimiter also protects unanchored hint readers.
+function trialJson(value: unknown) {
+  return JSON.stringify(value)
+    .replace(
+      /[\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu,
+      (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"),
+    )
+    .replaceAll("Apply with CAS:", "Apply with CAS\\u003a");
 }
 
 export default function (
@@ -1235,20 +1245,14 @@ export default function (
   const trialRecordByReceipt = new Map<string, TrialVerificationRecord>();
 
   const recordTrialVerification = (record: TrialVerificationRecord) => {
-    if (!record.receipt || !record.command) return;
-    const key = trialMeasurementKey(
-      record.receipt,
-      record.command,
-      record.subdir,
-    );
-    trialRecordByReceipt.delete(key);
-    trialRecordByReceipt.set(key, record);
-    evictOldestTrialReceipts(trialRecordByReceipt, MAX_TRIAL_RECORDS);
+    const retained = retainTrialMeasurement(trialRecordByReceipt, record);
+    evictOldestTrialReceipts(trialRecordByReceipt);
     try {
-      pi.appendEntry(TRIAL_EVIDENCE_ENTRY_TYPE, record);
+      pi.appendEntry(TRIAL_EVIDENCE_ENTRY_TYPE, retained);
     } catch {
       // Session persistence may be stubbed in isolated unit tests.
     }
+    return retained;
   };
 
   pi.on("session_shutdown", async () => {
@@ -2269,7 +2273,7 @@ export default function (
             : "";
           const sideNote =
             run.sideEffects.length > 0
-              ? `\nSandbox side-effect files discarded on cleanup: ${run.sideEffects.join(", ")}`
+              ? `\nSandbox side-effect files discarded on cleanup: ${run.sideEffects.map(trialJson).join(", ")}`
               : "";
           const warnNote = run.cleanupWarning
             ? `\nWarning: ${run.cleanupWarning}`
@@ -2355,6 +2359,13 @@ export default function (
             failingCases: verifiedEvidence?.failingCases.slice(0, 3) ?? [],
             touchedFileCount: 0,
             sideEffectCount: run.sideEffects.length,
+            trackedSideEffectCount: run.trackedSideEffectCount,
+            ...(run.sideEffectsUnverified
+              ? { sideEffectsUnverified: true }
+              : {}),
+            ...(verifiedEvidence?.executionInconclusive
+              ? { executionInconclusive: true }
+              : {}),
             recordedAt: Date.now(),
             baseTreeSha: snap.treeSha,
             ...(snap.subdir ? { subdir: snap.subdir } : {}),
@@ -2433,12 +2444,20 @@ export default function (
           );
         }
 
+        const applyInstruction = `Apply with CAS: agent(${trialJson({
+          op: "apply",
+          id: params.id,
+          generation: resolved.generation,
+          paths: params.paths,
+          hunks: params.hunks,
+          expect: prep.receipt,
+        })})`;
         if (!trimmedCmd) {
           return {
             content: [
               {
                 type: "text",
-                text: `Counterfactual 3-way merge trial clean for ${params.id} (gen ${resolved.generation}): ${prep.touchedPaths.length} file(s) (${prep.touchedPaths.join(", ")}), ${prep.selectedHunks.length} hunk(s).\nReceipt: ${prep.receipt}\nApply with CAS: agent({ op: "apply", id: "${params.id}", generation: ${resolved.generation}, expect: "${prep.receipt}" })`,
+                text: `Counterfactual 3-way merge trial clean for ${params.id} (gen ${resolved.generation}): ${prep.touchedPaths.length} file(s) (${prep.touchedPaths.map(trialJson).join(", ")}), ${prep.selectedHunks.length} hunk(s).\nReceipt: ${prep.receipt}\n${applyInstruction}`,
               },
             ],
             details: {
@@ -2468,7 +2487,7 @@ export default function (
         const { verifiedEvidence, verificationStatus, pipelineVerified } =
           evaluateTrialOutcome(trimmedCmd, run);
         const metrics = extractTrialMetricLines(run.cmdOutputText);
-        const trialRecord: TrialVerificationRecord = {
+        const trialRecord = recordTrialVerification({
           receipt: prep.receipt,
           subagentId: params.id,
           generation: resolved.generation,
@@ -2483,16 +2502,24 @@ export default function (
           failingCases: verifiedEvidence?.failingCases.slice(0, 3) ?? [],
           touchedFileCount: prep.touchedPaths.length,
           sideEffectCount: sideEffects.length,
+          ...(verifiedEvidence?.executionInconclusive
+            ? { executionInconclusive: true }
+            : {}),
           trackedSideEffectCount: run.trackedSideEffectCount,
           ...(run.sideEffectsUnverified
             ? { sideEffectsUnverified: true as const }
             : {}),
           recordedAt: Date.now(),
           baseTreeSha: prep.baseTreeSha,
+          artifactDigest: resolved.artifactDigest,
+          mergedTreeSha: prep.mergedTreeSha,
+          selectedHunks: prep.selectedHunks,
+          selectedPaths: prep.touchedPaths,
+          selectionComplete: prep.selectionComplete,
+          fullSelection: prep.fullSelection,
           ...(prep.subdir ? { subdir: prep.subdir } : {}),
           metrics,
-        };
-        recordTrialVerification(trialRecord);
+        });
         const baselineKey = computeBaselineReceipt(
           prep.baseTreeSha,
           prep.subdir,
@@ -2501,18 +2528,16 @@ export default function (
         const baseline = trialRecordByReceipt.get(
           trialMeasurementKey(baselineKey, trimmedCmd, prep.subdir),
         );
-        const baselineSection = baseline
-          ? formatBaselinePair(baseline, trialRecord)
-          : "";
         const compareSection = formatTrialComparison(
           trialRecordByReceipt.values(),
           trimmedCmd,
           prep.baseTreeSha,
           prep.subdir ?? "",
+          trialRecord,
         );
         const applyHint =
           verificationStatus === "passed"
-            ? `\nApply with CAS: agent({ op: "apply", id: "${params.id}", generation: ${resolved.generation}, expect: "${prep.receipt}" })`
+            ? `\n${applyInstruction}`
             : "\nParent workspace remains untouched (0 files modified).";
         const baselineHint =
           !baseline && verificationStatus !== "passed"
@@ -2523,7 +2548,7 @@ export default function (
           content: [
             {
               type: "text",
-              text: `Counterfactual trial [${verificationStatus.toUpperCase()}] for ${params.id} (gen ${resolved.generation}) · exit=${exitCode ?? "unknown"} · ${durationMs}ms · ${prep.touchedPaths.length} file(s) (${prep.touchedPaths.join(", ")}), ${prep.selectedHunks.length} hunk(s).\nReceipt: ${prep.receipt}${formatTrialNotes(verifiedEvidence, run)}${baselineSection}${compareSection}${applyHint}${baselineHint}${projectTrialOutput(run.cmdOutputText)}`,
+              text: `Counterfactual trial [${verificationStatus.toUpperCase()}] for ${params.id} (gen ${resolved.generation}) · exit=${exitCode ?? "unknown"} · ${durationMs}ms · ${prep.touchedPaths.length} file(s) (${prep.touchedPaths.map(trialJson).join(", ")}), ${prep.selectedHunks.length} hunk(s).\nReceipt: ${prep.receipt}${formatTrialNotes(verifiedEvidence, run)}${compareSection}${applyHint}${baselineHint}${projectTrialOutput(run.cmdOutputText)}`,
             },
           ],
           details: {
@@ -2720,7 +2745,7 @@ export default function (
           content: [
             {
               type: "text",
-              text: `${verb} from ${params.id} (gen ${resolved.generation}) into ${targetLabel}: ${applied.touchedPaths.length} file(s) (${applied.touchedPaths.join(", ")}), ${applied.selectedHunks.length} hunk(s)${casNote}.`,
+              text: `${verb} from ${params.id} (gen ${resolved.generation}) into ${targetLabel}: ${applied.touchedPaths.length} file(s) (${applied.touchedPaths.map(trialJson).join(", ")}), ${applied.selectedHunks.length} hunk(s)${casNote}.`,
             },
           ],
           details: {

@@ -207,7 +207,7 @@ function parseGitDiffHeaderPaths(
   return null;
 }
 
-const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/su;
 
 export function parseUnifiedDiff(patch: string): ParsedDiffSection[] {
   if (!patch.trim()) return [];
@@ -223,6 +223,8 @@ export function parseUnifiedDiff(patch: string): ParsedDiffSection[] {
 
   while (i < rawLines.length) {
     const line = rawLines[i]!;
+    if (line.startsWith("@@"))
+      throw new Error("Unexpected hunk header outside a text diff.");
     if (!line.startsWith("diff --git ")) {
       i++;
       continue;
@@ -244,7 +246,7 @@ export function parseUnifiedDiff(patch: string): ParsedDiffSection[] {
     while (
       i < rawLines.length &&
       !rawLines[i]!.startsWith("diff --git ") &&
-      !rawLines[i]!.startsWith("@@ ")
+      !rawLines[i]!.startsWith("@@")
     ) {
       const hLine = rawLines[i]!;
       headerLines.push(hLine);
@@ -262,9 +264,9 @@ export function parseUnifiedDiff(patch: string): ParsedDiffSection[] {
           : "copy to ".length;
         newPath = unquoteGitPath(hLine.slice(prefixLen));
       } else if (hLine.startsWith("--- ")) {
-        oldPath = stripDiffPrefix(hLine.slice(4), "a/");
+        oldPath = stripDiffPrefix(hLine.slice(4).replace(/\t$/u, ""), "a/");
       } else if (hLine.startsWith("+++ ")) {
-        newPath = stripDiffPrefix(hLine.slice(4), "b/");
+        newPath = stripDiffPrefix(hLine.slice(4).replace(/\t$/u, ""), "b/");
       } else if (
         hLine.startsWith("GIT binary patch") ||
         hLine.startsWith("Binary files ")
@@ -276,36 +278,42 @@ export function parseUnifiedDiff(patch: string): ParsedDiffSection[] {
 
     const hunks: ParsedDiffHunk[] = [];
     if (!isBinary) {
-      while (i < rawLines.length && rawLines[i]!.startsWith("@@ ")) {
+      while (i < rawLines.length && rawLines[i]!.startsWith("@@")) {
         const hunkHeader = rawLines[i]!;
         const match = HUNK_HEADER_RE.exec(hunkHeader);
+        if (
+          !match ||
+          match
+            .slice(1, 5)
+            .some((n) => n !== undefined && !Number.isSafeInteger(Number(n)))
+        ) {
+          throw new Error("Invalid unified diff hunk header.");
+        }
         i++;
         const bodyLines: string[] = [];
         while (
           i < rawLines.length &&
           !rawLines[i]!.startsWith("diff --git ") &&
-          !rawLines[i]!.startsWith("@@ ")
+          !rawLines[i]!.startsWith("@@")
         ) {
           bodyLines.push(rawLines[i]!);
           i++;
         }
-        if (match) {
-          const oldStart = Number.parseInt(match[1]!, 10);
-          const oldCount =
-            match[2] !== undefined ? Number.parseInt(match[2], 10) : 1;
-          const newStart = Number.parseInt(match[3]!, 10);
-          const newCount =
-            match[4] !== undefined ? Number.parseInt(match[4], 10) : 1;
-          hunks.push({
-            globalIndex: ++globalHunkCounter,
-            oldStart,
-            oldCount,
-            newStart,
-            newCount,
-            trailingHeader: match[5] ?? "",
-            bodyLines,
-          });
-        }
+        const oldStart = Number.parseInt(match[1]!, 10);
+        const oldCount =
+          match[2] !== undefined ? Number.parseInt(match[2], 10) : 1;
+        const newStart = Number.parseInt(match[3]!, 10);
+        const newCount =
+          match[4] !== undefined ? Number.parseInt(match[4], 10) : 1;
+        hunks.push({
+          globalIndex: ++globalHunkCounter,
+          oldStart,
+          oldCount,
+          newStart,
+          newCount,
+          trailingHeader: match[5] ?? "",
+          bodyLines,
+        });
       }
     }
 
@@ -335,6 +343,27 @@ function formatHunkCount(start: number, count: number) {
   return count === 1 ? `${start}` : `${start},${count}`;
 }
 
+// parseUnifiedDiff rejects unparsed hunk headers. A text hunk still cannot
+// describe metadata changes, path operations, symlinks or gitlinks.
+function isTextSelection(sections: readonly ParsedDiffSection[]) {
+  return (
+    sections.length > 0 &&
+    sections.every(
+      (sec) =>
+        !sec.isBinary &&
+        sec.hunks.length > 0 &&
+        !!sec.oldPath &&
+        sec.oldPath === sec.newPath &&
+        sec.oldPath !== "/dev/null" &&
+        !sec.headerLines.some((line) =>
+          /^(?:old mode|new mode|new file mode|deleted file mode|rename |copy |index .* (?:120000|160000)$)/u.test(
+            line,
+          ),
+        ),
+    )
+  );
+}
+
 export function filterUnifiedDiff(
   patch: string,
   filter?: {
@@ -347,6 +376,8 @@ export function filterUnifiedDiff(
   readonly touchedPaths: readonly string[];
   readonly selectedHunks: readonly number[];
   readonly sections: readonly ParsedDiffSection[];
+  readonly fullSelection: boolean;
+  readonly selectionComplete: boolean;
 } {
   const sections = parseUnifiedDiff(patch);
   if (sections.length === 0) {
@@ -427,6 +458,8 @@ export function filterUnifiedDiff(
       patch,
       touchedPaths: [...touched],
       selectedHunks: allHunks,
+      fullSelection: true,
+      selectionComplete: isTextSelection(sections),
       sections,
     };
   }
@@ -497,6 +530,12 @@ export function filterUnifiedDiff(
     touchedPaths: [...touched],
     selectedHunks,
     sections: keptSections,
+    selectionComplete: isTextSelection(keptSections),
+    fullSelection:
+      keptSections.length === sections.length &&
+      keptSections.every(
+        (sec, i) => sec.hunks.length === sections[i]!.hunks.length,
+      ),
   };
 }
 
@@ -1306,6 +1345,7 @@ const VERIFIED_MERGED_TREE_CACHE_MAX = 128;
 const verifiedMergedTreeCache = new Map<string, string>();
 
 function makeMergedTreeCacheKey(options: {
+  readonly patch: string;
   readonly baseTreeSha: string;
   readonly artifactDigest: string;
   readonly touchedPaths: readonly string[];
@@ -1314,6 +1354,7 @@ function makeMergedTreeCacheKey(options: {
   return [
     options.baseTreeSha,
     options.artifactDigest,
+    createHash("sha256").update(options.patch).digest("hex"),
     [...options.touchedPaths].sort().join("\0"),
     [...options.selectedHunks].sort((a, b) => a - b).join(","),
   ].join("|");
@@ -1427,6 +1468,8 @@ export type CounterfactualTrialPrepResult =
       readonly mergedTreeSha: string;
       readonly touchedPaths: readonly string[];
       readonly selectedHunks: readonly number[];
+      readonly selectionComplete: boolean;
+      readonly fullSelection: boolean;
       readonly receipt: string;
     }
   | {
@@ -1623,6 +1666,7 @@ export async function prepareCounterfactualTrial(options: {
         const mergedTreeSha = firstLine(written.stdout);
         rememberVerifiedMergedTree(
           makeMergedTreeCacheKey({
+            patch: filtered.patch,
             baseTreeSha: captured.treeSha,
             artifactDigest: options.artifactDigest,
             touchedPaths: filtered.touchedPaths,
@@ -1653,6 +1697,8 @@ export async function prepareCounterfactualTrial(options: {
           mergedTreeSha,
           touchedPaths: filtered.touchedPaths,
           selectedHunks: filtered.selectedHunks,
+          fullSelection: filtered.fullSelection,
+          selectionComplete: filtered.selectionComplete,
           receipt,
         };
       } finally {
@@ -2081,6 +2127,7 @@ export async function applyWorkspaceHandoff(options: {
             filtered.touchedPaths,
           );
           const cacheKey = makeMergedTreeCacheKey({
+            patch: filtered.patch,
             baseTreeSha: snapNow.treeSha,
             artifactDigest: options.expect.artifactDigest,
             touchedPaths: filtered.touchedPaths,

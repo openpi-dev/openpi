@@ -32,7 +32,7 @@ export const MAX_TRIAL_RECORDS = 128;
 export const BASELINE_RECEIPT_PREFIX = "baseline:";
 const MAX_TRIAL_METRIC_LINES = 4;
 const MAX_TRIAL_METRIC_LINE_CHARS = 160;
-const TREE_SHA_RE = /^[0-9a-f]{40,64}$/u;
+const TREE_SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u;
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/gu;
 
 const VALID_VERIFICATION_OUTCOMES = new Set<string>([
@@ -70,6 +70,17 @@ export interface TrialVerificationRecord {
   readonly recordedAt: number;
   /** Parent snapshot tree the trial (candidate or baseline) was measured on. */
   readonly baseTreeSha?: string;
+  readonly artifactDigest?: string;
+  readonly mergedTreeSha?: string;
+  readonly selectedHunks?: readonly number[];
+  readonly selectedPaths?: readonly string[];
+  /** True only when hunk IDs describe all selected changes. */
+  readonly selectionComplete?: boolean;
+  /** All sections and hunks of the artifact were included. */
+  readonly fullSelection?: boolean;
+  /** Comparison-only history. The latest outcome remains authoritative for CAS. */
+  readonly contrastHistory?: "passed" | "failed" | "conflict";
+  readonly executionInconclusive?: true;
   /** Execution subdirectory inside the trial worktree, if any. */
   readonly subdir?: string;
   /** Last metric lines from the trial output, verbatim. */
@@ -111,6 +122,143 @@ export function evictOldestTrialReceipts(
     const evictReceipt = oldest.receipt;
     for (const [key, rec] of [...target.entries()]) {
       if (rec.receipt === evictReceipt) target.delete(key);
+    }
+  }
+}
+
+type Selection = Required<
+  Pick<
+    TrialVerificationRecord,
+    | "baseTreeSha"
+    | "mergedTreeSha"
+    | "artifactDigest"
+    | "selectedHunks"
+    | "selectedPaths"
+    | "selectionComplete"
+  >
+>;
+
+function validSelection(
+  d: Partial<TrialVerificationRecord>,
+): d is Partial<TrialVerificationRecord> & Selection {
+  const hunks = d.selectedHunks;
+  const paths = d.selectedPaths;
+  return (
+    typeof d.receipt === "string" &&
+    /^trial:[0-9a-f]{32}$/u.test(d.receipt) &&
+    typeof d.baseTreeSha === "string" &&
+    TREE_SHA_RE.test(d.baseTreeSha) &&
+    typeof d.mergedTreeSha === "string" &&
+    TREE_SHA_RE.test(d.mergedTreeSha) &&
+    d.baseTreeSha.length === d.mergedTreeSha.length &&
+    typeof d.artifactDigest === "string" &&
+    /^[0-9a-f]{64}$/u.test(d.artifactDigest) &&
+    typeof d.generation === "number" &&
+    Number.isSafeInteger(d.generation) &&
+    d.generation > 0 &&
+    (d.subdir === undefined ||
+      (typeof d.subdir === "string" &&
+        !!d.subdir &&
+        !d.subdir.includes("\0"))) &&
+    typeof d.selectionComplete === "boolean" &&
+    (d.fullSelection === undefined || typeof d.fullSelection === "boolean") &&
+    Array.isArray(hunks) &&
+    (!d.selectionComplete || hunks.length > 0) &&
+    hunks.every(
+      (h, i) => Number.isSafeInteger(h) && h > (i ? hunks[i - 1] : 0),
+    ) &&
+    Array.isArray(paths) &&
+    paths.length > 0 &&
+    paths.length === d.touchedFileCount &&
+    (!d.selectionComplete || paths.length <= hunks.length) &&
+    new Set(paths).size === paths.length &&
+    paths.every(
+      (p) =>
+        typeof p === "string" &&
+        !!p &&
+        !p.includes("\0") &&
+        !p.split("/").some((part) => !part || part === "." || part === ".."),
+    )
+  );
+}
+
+/** Preserve one clean outcome (or a sticky conflict) per retained measurement. */
+export function retainTrialMeasurement(
+  target: Map<string, TrialVerificationRecord>,
+  record: TrialVerificationRecord,
+) {
+  const key = trialMeasurementKey(
+    record.receipt,
+    record.command,
+    record.subdir,
+  );
+  const prior = target.get(key);
+  const previous =
+    prior?.contrastHistory ??
+    (prior && cleanObservation(prior) ? prior.status : undefined);
+  const history = record.contrastHistory;
+  const current = cleanObservation({ ...record, contrastHistory: undefined })
+    ? record.status
+    : undefined;
+  const observations = new Set([previous, history, current]);
+  observations.delete(undefined);
+  const retained: TrialVerificationRecord =
+    observations.has("conflict") || observations.size > 1
+      ? { ...record, contrastHistory: "conflict" }
+      : !current && (previous === "passed" || previous === "failed")
+        ? { ...record, contrastHistory: previous }
+        : record;
+  target.delete(key);
+  target.set(key, retained);
+  return retained;
+}
+
+function inconsistentFullSelection(group: readonly SelectedTrial[]) {
+  const full = group.find((rec) => rec.fullSelection);
+  if (!full) return false;
+  // Global hunk IDs start at one and cover the full artifact consecutively.
+  const paths = new Set(full.selectedPaths);
+  return (
+    full.selectedHunks.some((h, i) => h !== i + 1) ||
+    group.some(
+      (rec) =>
+        (rec.selectedHunks.at(-1) ?? 0) > full.selectedHunks.length ||
+        rec.selectedPaths.some((p) => !paths.has(p)) ||
+        (rec.fullSelection &&
+          (rec.receipt !== full.receipt ||
+            rec.selectedHunks.length !== full.selectedHunks.length ||
+            rec.selectedPaths.length !== paths.size ||
+            rec.mergedTreeSha !== full.mergedTreeSha)),
+    )
+  );
+}
+
+function quarantineInconsistentSelections(
+  target: Map<string, TrialVerificationRecord>,
+) {
+  const groups = new Map<string, SelectedTrial[]>();
+  for (const rec of target.values()) {
+    if (!validSelection(rec)) continue;
+    const key = JSON.stringify([
+      rec.baseTreeSha,
+      rec.subdir,
+      rec.command,
+      rec.subagentId,
+      rec.generation,
+      rec.artifactDigest,
+    ]);
+    const group = groups.get(key) ?? [];
+    group.push(rec);
+    groups.set(key, group);
+  }
+  for (const group of groups.values()) {
+    if (!inconsistentFullSelection(group)) continue;
+    for (const rec of group) {
+      target.set(trialMeasurementKey(rec.receipt, rec.command, rec.subdir), {
+        ...rec,
+        selectionComplete: false,
+        fullSelection: false,
+      });
     }
   }
 }
@@ -165,9 +313,24 @@ export function restoreTrialRecordsFromBranch(
       typeof d.subdir === "string" && d.subdir.length > 0
         ? d.subdir
         : undefined;
-    const key = trialMeasurementKey(d.receipt, d.command, subdir);
-    target.delete(key);
-    target.set(key, {
+    retainTrialMeasurement(target, {
+      ...(d.contrastHistory === "conflict" ||
+      d.contrastHistory === "passed" ||
+      d.contrastHistory === "failed"
+        ? { contrastHistory: d.contrastHistory }
+        : {}),
+      ...(d.executionInconclusive !== undefined ||
+      (d.contrastHistory !== undefined &&
+        !["passed", "failed", "conflict"].includes(d.contrastHistory)) ||
+      (d.subdir !== undefined && d.subdir !== subdir) ||
+      (d.counts !== undefined && !counts) ||
+      !Number.isSafeInteger(d.sideEffectCount) ||
+      (d.trackedSideEffectCount !== undefined &&
+        !Number.isSafeInteger(d.trackedSideEffectCount)) ||
+      (d.sideEffectsUnverified !== undefined &&
+        d.sideEffectsUnverified !== true)
+        ? { executionInconclusive: true }
+        : {}),
       receipt: d.receipt,
       subagentId: d.subagentId,
       generation: d.generation,
@@ -211,6 +374,17 @@ export function restoreTrialRecordsFromBranch(
       ...(typeof d.baseTreeSha === "string" && TREE_SHA_RE.test(d.baseTreeSha)
         ? { baseTreeSha: d.baseTreeSha }
         : {}),
+      // Keep legacy receipt evidence even when the selection cannot be trusted.
+      ...(validSelection(d)
+        ? {
+            artifactDigest: d.artifactDigest,
+            mergedTreeSha: d.mergedTreeSha,
+            selectedHunks: [...d.selectedHunks],
+            selectedPaths: [...d.selectedPaths],
+            selectionComplete: d.selectionComplete,
+            fullSelection: d.fullSelection,
+          }
+        : {}),
       ...(subdir !== undefined ? { subdir } : {}),
       ...(Array.isArray(d.metrics)
         ? {
@@ -222,6 +396,7 @@ export function restoreTrialRecordsFromBranch(
     });
   }
   evictOldestTrialReceipts(target, MAX_TRIAL_RECORDS);
+  quarantineInconsistentSelections(target);
 }
 
 /** Last distinct metric lines of a trial output (ANSI-stripped, trimmed, capped). */
@@ -277,35 +452,254 @@ export function formatBaselinePair(
   return `\n[baseline vs candidate · \`${candidate.command}\`]\n${formatPairRow("baseline (unpatched parent)", baseline)}\n${formatPairRow(`candidate ${candidate.subagentId} (gen ${candidate.generation})`, candidate)}`;
 }
 
+function sameMeasurement(
+  a: TrialVerificationRecord,
+  b: TrialVerificationRecord,
+) {
+  return (
+    a.command === b.command &&
+    a.baseTreeSha === b.baseTreeSha &&
+    (a.subdir ?? "") === (b.subdir ?? "")
+  );
+}
+
+function sameArtifact(a: TrialVerificationRecord, b: TrialVerificationRecord) {
+  return (
+    a.subagentId === b.subagentId &&
+    a.generation === b.generation &&
+    !!a.artifactDigest &&
+    a.artifactDigest === b.artifactDigest
+  );
+}
+
+function cleanObservation(rec: TrialVerificationRecord) {
+  if (
+    rec.executionInconclusive ||
+    (rec.contrastHistory !== undefined && rec.contrastHistory !== rec.status)
+  )
+    return false;
+  const { isVerification, exitCodeReliable } = classifyVerificationCommand(
+    rec.command,
+  );
+  if (
+    !isVerification ||
+    !exitCodeReliable ||
+    hasNonExecutingVerificationFlag(
+      rec.command,
+      classifyVerificationKind(rec.command),
+    )
+  )
+    return false;
+  if (rec.counts) {
+    const { passed, failed, skipped } = rec.counts;
+    if (
+      ![passed, failed, skipped].every(
+        (n) => Number.isSafeInteger(n) && n >= 0,
+      ) ||
+      (rec.status === "passed" ? passed === 0 || failed !== 0 : failed === 0)
+    )
+      return false;
+  }
+  if (
+    rec.status === "failed" &&
+    /\b(?:pytest|py\.test)\b/u.test(rec.command) &&
+    rec.exitCode !== 1
+  )
+    return false;
+  return (
+    rec.sideEffectCount === 0 &&
+    !rec.sideEffectsUnverified &&
+    (rec.trackedSideEffectCount ?? 0) === 0 &&
+    ((rec.status === "passed" && rec.exitCode === 0) ||
+      (rec.status === "failed" &&
+        // Exclude timeout, shell execution errors and signal-derived exits.
+        typeof rec.exitCode === "number" &&
+        Number.isSafeInteger(rec.exitCode) &&
+        rec.exitCode > 0 &&
+        rec.exitCode < 124))
+  );
+}
+
+type SelectedTrial = TrialVerificationRecord & Selection;
+interface TrialContrast {
+  from: SelectedTrial;
+  to: SelectedTrial;
+  removed: number;
+}
+
+/** Compare only measured one-hunk neighbors. Never extrapolate a joint result. */
+export function deriveTrialContrasts(
+  records: Iterable<TrialVerificationRecord>,
+  current: TrialVerificationRecord,
+) {
+  const contrasts: TrialContrast[] = [];
+  if (
+    current.receipt.startsWith(BASELINE_RECEIPT_PREFIX) ||
+    !current.selectionComplete ||
+    !validSelection(current) ||
+    !cleanObservation(current)
+  )
+    return contrasts;
+
+  const selections = new Map<string, SelectedTrial>();
+  const conflicts = new Set<string>();
+  const group = [current, ...records].filter(
+    (rec): rec is SelectedTrial =>
+      sameMeasurement(rec, current) &&
+      sameArtifact(rec, current) &&
+      validSelection(rec),
+  );
+  if (inconsistentFullSelection(group)) return contrasts;
+  for (const rec of group) {
+    if (!rec.selectionComplete || !cleanObservation(rec)) continue;
+    const key = rec.selectedHunks.join(",");
+    const prior = selections.get(key);
+    if (
+      prior &&
+      (prior.status !== rec.status || prior.mergedTreeSha !== rec.mergedTreeSha)
+    )
+      conflicts.add(key);
+    else selections.set(key, rec);
+  }
+  if (conflicts.has(current.selectedHunks.join(","))) return contrasts;
+  for (const key of conflicts) selections.delete(key);
+  for (const from of selections.values()) {
+    const larger = new Set(from.selectedHunks);
+    const paths = new Set(from.selectedPaths);
+    for (const to of selections.values()) {
+      const smaller = to.selectedHunks;
+      if (
+        to.fullSelection ||
+        larger.size !== smaller.length + 1 ||
+        paths.size - to.selectedPaths.length > 1 ||
+        to.selectedPaths.some((p) => !paths.has(p)) ||
+        !smaller.every((h) => larger.has(h)) ||
+        from.mergedTreeSha === to.mergedTreeSha
+      )
+        continue;
+      const kept = new Set(smaller);
+      contrasts.push({
+        from,
+        to,
+        removed: from.selectedHunks.find((h) => !kept.has(h))!,
+      });
+    }
+  }
+  return contrasts;
+}
+
+const MAX_COMPARISON_ROWS = 6;
+function hunkList(ids: readonly number[]) {
+  return (
+    ids.slice(0, 12).join(",") +
+    (ids.length > 12 ? `,… +${ids.length - 12}` : "")
+  );
+}
+
 export function formatTrialComparison(
   records: Iterable<TrialVerificationRecord>,
   command: string,
   baseTreeSha?: string,
   subdir?: string,
+  trialRecord?: TrialVerificationRecord,
 ): string {
-  const byCandidate = new Map<string, TrialVerificationRecord>();
-  for (const rec of records) {
-    if (rec.command !== command) continue;
-    if (rec.receipt.startsWith(BASELINE_RECEIPT_PREFIX)) continue;
-    // Candidates measured on a different parent state or subdir are not comparable.
-    if (baseTreeSha !== undefined && rec.baseTreeSha !== baseTreeSha) continue;
-    if (subdir !== undefined && (rec.subdir ?? "") !== subdir) continue;
-    // Key by receipt so distinct path/hunk selections of the same generation
-    // do not collapse into one row.
-    byCandidate.set(rec.receipt, rec);
-  }
-  if (byCandidate.size < 2) return "";
-  const selected = [...byCandidate.values()].slice(-4);
+  // Whole-receipt eviction can remove even the just-recorded measurement.
+  const matching = [...records].filter(
+    (rec) =>
+      rec.command === command &&
+      (baseTreeSha === undefined || rec.baseTreeSha === baseTreeSha) &&
+      (subdir === undefined || (rec.subdir ?? "") === subdir),
+  );
+  matching.reverse();
+  const current =
+    trialRecord ??
+    matching.find((rec) => !rec.receipt.startsWith(BASELINE_RECEIPT_PREFIX));
+  if (!current) return "";
+  const baselineKey =
+    current.baseTreeSha &&
+    computeBaselineReceipt(current.baseTreeSha, current.subdir, command);
+  const group = matching.filter((rec) => sameMeasurement(rec, current));
+  const baseline = group.find((rec) => rec.receipt === baselineKey);
+  const pair = baseline ? formatBaselinePair(baseline, current) : "";
+  const candidates = [
+    current,
+    ...group.filter(
+      (rec) =>
+        rec.receipt !== current.receipt &&
+        !rec.receipt.startsWith(BASELINE_RECEIPT_PREFIX),
+    ),
+  ];
+  if (candidates.length < 2) return pair;
+
+  const relatedSelections = candidates.filter(
+    (rec): rec is SelectedTrial =>
+      sameArtifact(rec, current) && validSelection(rec),
+  );
+  const inconsistent = inconsistentFullSelection(relatedSelections);
+  const contrasts = deriveTrialContrasts(candidates, current);
+  const flipped = new Set<TrialVerificationRecord>(
+    contrasts
+      .filter((c) => c.from.status !== c.to.status)
+      .flatMap((c) => [c.from, c.to]),
+  );
+  const currentSet = new Set(current.selectedHunks);
+  const ranked = candidates
+    .map((rec) => {
+      const related = sameArtifact(rec, current);
+      const shared =
+        rec.selectedHunks?.filter((h) => currentSet.has(h)).length ?? 0;
+      const distance =
+        related &&
+        rec.selectionComplete &&
+        rec.selectedHunks &&
+        current.selectionComplete
+          ? currentSet.size + rec.selectedHunks.length - 2 * shared
+          : Infinity;
+      const priority =
+        rec === current
+          ? 0
+          : related && rec.fullSelection && !inconsistent
+            ? 1
+            : flipped.has(rec)
+              ? 2
+              : rec.status === "failed"
+                ? 3
+                : related
+                  ? 4
+                  : 5;
+      return { rec, priority, distance };
+    })
+    .sort((a, b) => a.priority - b.priority || a.distance - b.distance)
+    .map((item) => item.rec);
+  const selected = ranked.slice(
+    0,
+    baseline ? MAX_COMPARISON_ROWS - 1 : MAX_COMPARISON_ROWS,
+  );
+  const omitted = ranked.slice(selected.length);
   const countByGen = new Map<string, number>();
   for (const rec of selected) {
     const genKey = `${rec.subagentId}#${rec.generation}`;
     countByGen.set(genKey, (countByGen.get(genKey) ?? 0) + 1);
   }
+  const tag = (rec: TrialVerificationRecord) => {
+    const id = rec.receipt.replace(/^trial:/u, "");
+    let length = 6;
+    while (
+      length < id.length &&
+      selected.some(
+        (other) =>
+          other.receipt !== rec.receipt &&
+          other.receipt.replace(/^trial:/u, "").startsWith(id.slice(0, length)),
+      )
+    )
+      length++;
+    return `[${id.slice(0, length)}]`;
+  };
   const rows = selected.map((rec) => {
     const genKey = `${rec.subagentId}#${rec.generation}`;
     const receiptTag =
-      (countByGen.get(genKey) ?? 0) > 1
-        ? ` [${rec.receipt.replace(/^trial:/u, "").slice(0, 6)}]`
+      (countByGen.get(genKey) ?? 0) > 1 || rec.selectionComplete
+        ? ` ${tag(rec)}`
         : "";
     const countStr = rec.counts
       ? ` (${rec.counts.passed} passed, ${rec.counts.failed} failed${rec.counts.skipped > 0 ? `, ${rec.counts.skipped} skipped` : ""})`
@@ -316,9 +710,66 @@ export function formatTrialComparison(
         : "";
     const sideStr =
       rec.sideEffectCount > 0 ? ` · ${rec.sideEffectCount} side-effect` : "";
-    return `- ${rec.subagentId} (gen ${rec.generation})${receiptTag}: ${rec.status}${countStr}${failPreview} · ${rec.durationMs}ms · ${rec.touchedFileCount} file(s)${sideStr}`;
+    const selection =
+      rec.selectionComplete &&
+      rec.selectedHunks &&
+      !(inconsistent && sameArtifact(rec, current))
+        ? ` · ${rec.fullSelection ? "full " : ""}hunks [${hunkList(rec.selectedHunks)}]`
+        : "";
+    return `- ${rec.subagentId} (gen ${rec.generation})${receiptTag}: ${rec.status}${countStr}${failPreview} · ${rec.durationMs}ms · ${rec.touchedFileCount} file(s)${sideStr}${selection}`;
   });
-  return `\n[trial compare · \`${command}\`]\n${rows.join("\n")}`;
+  const notes: string[] = [];
+  const outcome = (rec: TrialVerificationRecord) =>
+    rec.status === "passed" ? "PASS" : "FAIL";
+  for (const from of selected) {
+    const edges = contrasts.filter(
+      (c) => c.from === from && selected.includes(c.to),
+    );
+    if (!edges.length || !from.selectedHunks) continue;
+    const label = `${from.subagentId} (gen ${from.generation}) ${tag(from)} ${from.fullSelection ? "full" : `[${hunkList(from.selectedHunks)}]`}`;
+    const passing: number[] = [];
+    for (const { to, removed } of edges) {
+      notes.push(
+        `- ${label} minus #${removed}: ${outcome(from)} -> ${outcome(to)}`,
+      );
+      if (from.status === "passed" && to.status === "passed")
+        passing.push(removed);
+    }
+    if (passing.length >= 2) {
+      const joint = from.selectedHunks
+        .filter((h) => !passing.includes(h))
+        .join(",");
+      const attempts = joint
+        ? relatedSelections.filter(
+            (rec) => rec.selectedHunks.join(",") === joint,
+          )
+        : baseline
+          ? [baseline]
+          : [];
+      const measured =
+        attempts.length > 0 &&
+        attempts.every(
+          (rec) =>
+            cleanObservation(rec) &&
+            (rec === baseline || rec.selectionComplete === true) &&
+            rec.status === attempts[0]!.status &&
+            rec.mergedTreeSha === attempts[0]!.mergedTreeSha,
+        );
+      const result = measured
+        ? `measured ${outcome(attempts[0]!)}`
+        : attempts.length
+          ? "attempted but inconclusive"
+          : "unmeasured in retained trials";
+      notes.push(
+        `- ${label}: joint removal of #${passing.sort((a, b) => a - b).join(", #")} ${result}`,
+      );
+    }
+  }
+  if (omitted.length)
+    rows.push(
+      `Omitted: ${omitted.length} (${omitted.filter((rec) => rec.status === "failed").length} failed)`,
+    );
+  return `${pair}\n[trial compare · \`${command}\`]\n${rows.join("\n")}${notes.length ? "\nObserved contrasts\n" + notes.join("\n") : ""}`;
 }
 
 export function evaluateTrialOutcome(

@@ -27,6 +27,7 @@ export interface VerificationEvidence {
   readonly passingCases: readonly string[];
   readonly failureFingerprint?: string;
   readonly anomalyNotice?: string;
+  readonly executionInconclusive?: true;
 }
 
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/gu;
@@ -659,6 +660,15 @@ export function analyzeVerificationExecution(options: {
       kind,
       exitCode,
       isError,
+      // Preserve the failure for verification credit while distinguishing a
+      // runner that supplied evidence it did not execute the requested checks.
+      ...(parsed.sawZeroBanner ||
+      (cleanText &&
+        /^(?:usage:|error collecting |error: (?:unknown option|unrecognized arguments|cannot find module)|internalerror>|.*failed to collect )/imu.test(
+          cleanText,
+        ))
+        ? { executionInconclusive: true as const }
+        : {}),
       outcome: "failed",
       ...(parsed.counts ? { counts: parsed.counts } : {}),
       failingCases: parsed.failingCases,

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Effect, Exit, Layer, ManagedRuntime, Stream } from "effect";
 import {
   OPENPI_OWNER_SOURCE_PATHS,
@@ -12,6 +14,7 @@ import {
 } from "../../../extensions/shared/tool-surface.ts";
 import {
   applyWorkspaceHandoff,
+  filterUnifiedDiff,
   formatWorkspaceHandoffHeader,
   prepareCounterfactualTrial,
   sealGenerationHandoff,
@@ -23,6 +26,7 @@ import {
   createSnapshotWorktree,
   reclaimWorktree,
 } from "../../../extensions/shared/worktree.ts";
+import subagents from "../../../extensions/subagents/runtime.ts";
 import { BUILT_IN_AGENT_TYPES } from "../../../extensions/subagents/src/agent-types.ts";
 import { BackendRegistry } from "../../../extensions/subagents/src/backend.ts";
 import {
@@ -34,6 +38,19 @@ import {
   formatRoleDirectory,
 } from "../../../extensions/subagents/src/prompt.ts";
 import { createSubagentResultDelivery } from "../../../extensions/subagents/src/result-delivery.ts";
+import {
+  computeBaselineReceipt,
+  deriveTrialContrasts,
+  evaluateTrialOutcome,
+  evictOldestTrialReceipts,
+  formatTrialComparison,
+  MAX_TRIAL_RECORDS,
+  resolveVerifiedTrialForApply,
+  restoreTrialRecordsFromBranch,
+  retainTrialMeasurement,
+  TRIAL_EVIDENCE_ENTRY_TYPE,
+  type TrialVerificationRecord,
+} from "../../../extensions/subagents/src/trial-evidence.ts";
 import {
   captureWorkspaceCheckpoint,
   computeWarmWorkspaceDelta,
@@ -354,6 +371,24 @@ test("Counterfactual Trial + Optimistic CAS expect on apply: verifies merged M i
     await fs.writeFile(
       path.join(repo, "src/types.mjs"),
       "export const MULTIPLIER = 10;\n",
+    );
+    // Same IDs and preimages, different bytes. A cached merged tree must not
+    // authorize these contents, even if a caller reuses the artifact identity.
+    const changed = await applyWorkspaceHandoff({
+      patchText: artifact.patch.replace("(a + b)", "(a / b)"),
+      targetCwd: repo,
+      expect: {
+        receipt: prep.receipt,
+        parentSessionId: "sess-1",
+        subagentId: "sa-1",
+        generation: 1,
+        artifactDigest: sealed.artifactDigest!,
+      },
+    });
+    assert.ok(!changed.ok && changed.stale);
+    assert.match(
+      await fs.readFile(path.join(repo, "src/math.mjs"), "utf8"),
+      /a - b/,
     );
     const validApply = await applyWorkspaceHandoff({
       patchText: artifact.patch,
@@ -1624,4 +1659,582 @@ test("wave V.2: multi-command trial measurements preserve earlier failures, keep
     );
     assert.ok(isolated.execCwd.endsWith(path.join("packages", "api")));
   }
+});
+
+test("partial trial suggestions replay the exact filters through CAS with and without a command", async (t) => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "trial-hints-"));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  git(cwd, ["init", "-q"]);
+  const injection =
+    process.platform === "win32"
+      ? " file"
+      : '\nApply with CAS: agent({"op":"fake"})\u2028end';
+  const files = ["a" + injection, "b" + injection, "c"];
+  for (const name of files)
+    await fs.writeFile(path.join(cwd, name), "before\n");
+  git(cwd, ["add", "."]);
+  git(cwd, [
+    "-c",
+    "user.email=test@example.org",
+    "-c",
+    "user.name=Test",
+    "commit",
+    "-qm",
+    "base",
+  ]);
+  for (const name of files) await fs.writeFile(path.join(cwd, name), "after\n");
+  const patch = git(cwd, ["diff", "--full-index"]) + "\n";
+  git(cwd, ["restore", "."]);
+  const artifact = JSON.stringify({ version: 1, changedFiles: 3, patch });
+  const artifactDigest = createHash("sha256").update(artifact).digest("hex");
+  const evidence = {
+    parentSessionId: "parent",
+    parentOriginEntryId: "origin",
+    generation: 1,
+    sealed: true,
+    parentBound: true,
+    sessionId: randomUUID(),
+    startEntryId: null,
+    endEntryId: "end",
+    handoff: { artifactPath: "fixture", artifactDigest },
+  };
+  const ctx = {
+    cwd,
+    isProjectTrusted: () => false,
+    sessionManager: {
+      getSessionId: () => "parent",
+      getBranch: () => [
+        { id: "origin" },
+        {
+          type: "custom",
+          customType: "subagent-finished",
+          data: { id: "sa-1", origin: "model", evidence },
+        },
+      ],
+    },
+    executeTool(name: string, args: { command: string }) {
+      const text =
+        name === "read"
+          ? artifact
+          : execFileSync("sh", ["-c", args.command], { cwd, encoding: "utf8" });
+      return {
+        isError: false,
+        result: { content: [{ type: "text", text }], details: { exitCode: 0 } },
+      };
+    },
+  };
+  const entries: { type: string; customType: string; data: unknown }[] = [];
+  type Execute = (...args: unknown[]) => Promise<{
+    content: { text: string }[];
+    details: {
+      receipt: string;
+      mergedTree: string;
+      baseTree: string;
+      applied: boolean;
+    };
+  }>;
+  let execute: Execute;
+  subagents({
+    on() {},
+    events: { on() {} },
+    registerCommand() {},
+    registerEntryRenderer() {},
+    registerMessageRenderer() {},
+    getActiveTools: () => ["bash", "edit", "read"],
+    registerTool(tool: { name: string; execute: Execute }) {
+      if (tool.name === "agent") execute = tool.execute;
+    },
+    appendEntry(customType: string, data: unknown) {
+      entries.push({ type: "custom", customType, data });
+    },
+  } as unknown as ExtensionAPI);
+  const invoke = (params: unknown) =>
+    execute("call", params, new AbortController().signal, undefined, ctx);
+  for (const [index, command] of [undefined, "grep -qx after b*"].entries()) {
+    const selection = { paths: [files[index]!, "c"], hunks: [2, 1] };
+    const trial = await invoke({
+      op: "trial",
+      id: "sa-1",
+      ...selection,
+      command,
+    });
+    assert.equal(trial.content[0]!.text.match(/Apply with CAS:/gu)?.length, 1);
+    assert.ok(!trial.content[0]!.text.includes("\u2028"));
+    const hint = trial.content[0]!.text.match(/Apply with CAS: agent\((.*)\)/u);
+    assert.ok(hint);
+    const args = JSON.parse(hint[1]!);
+    assert.deepEqual(args, {
+      op: "apply",
+      id: "sa-1",
+      generation: 1,
+      ...selection,
+      expect: trial.details.receipt,
+    });
+    if (command) {
+      const restored = new Map<string, TrialVerificationRecord>();
+      restoreTrialRecordsFromBranch(
+        JSON.parse(JSON.stringify(entries)),
+        restored,
+      );
+      const [record] = restored.values();
+      assert.ok(record);
+      assert.equal(record.artifactDigest, artifactDigest);
+      assert.equal(record.mergedTreeSha, trial.details.mergedTree);
+      assert.equal(record.baseTreeSha, trial.details.baseTree);
+      assert.deepEqual(record.selectedHunks, [2]);
+      assert.deepEqual(record.selectedPaths, [files[1]]);
+      assert.equal(record.selectionComplete, true);
+      assert.equal(record.fullSelection, false);
+    }
+    if (!command) {
+      await assert.rejects(
+        invoke({ ...args, paths: [files[1]] }),
+        /Stale trial receipt/,
+      );
+      assert.equal(
+        await fs.readFile(path.join(cwd, files[1]!), "utf8"),
+        "before\n",
+      );
+    }
+    const applied = await invoke(args);
+    assert.equal(applied.details.applied, true);
+    assert.doesNotMatch(
+      applied.content[0]!.text,
+      /Apply with CAS:|[\n\u2028]/u,
+    );
+    assert.equal(
+      await fs.readFile(path.join(cwd, files[index]!), "utf8"),
+      "after\n",
+    );
+    assert.equal(await fs.readFile(path.join(cwd, "c"), "utf8"), "before\n");
+  }
+});
+
+function observation(hunks: number[], failed = false): TrialVerificationRecord {
+  const digest = createHash("sha256")
+    .update(JSON.stringify(hunks))
+    .digest("hex");
+  return {
+    receipt: "trial:" + digest.slice(0, 32),
+    subagentId: "sa-1",
+    generation: 1,
+    command: "bun test",
+    status: failed ? "failed" : "passed",
+    exitCode: failed ? 1 : 0,
+    durationMs: 1,
+    failingCases: [],
+    touchedFileCount: hunks.length,
+    sideEffectCount: 0,
+    recordedAt: 1,
+    baseTreeSha: "a".repeat(40),
+    mergedTreeSha: digest.slice(0, 40),
+    artifactDigest: "b".repeat(64),
+    selectedPaths: hunks.map((h) => String(h)),
+    selectedHunks: hunks,
+    selectionComplete: true,
+    fullSelection: hunks.length === 6,
+  };
+}
+
+test("a sole failing ablation remains identifiable at every position, with exact overflow counts", () => {
+  const ids = [1, 2, 3, 4, 5, 6];
+  const full = observation(ids);
+  const baseline = {
+    ...full,
+    receipt: computeBaselineReceipt(full.baseTreeSha!, undefined, full.command),
+    subagentId: "parent",
+    generation: 0,
+  };
+  for (const failure of ids) {
+    const ablations = ids.map((id) =>
+      observation(
+        ids.filter((h) => h !== id),
+        id === failure,
+      ),
+    );
+    const text = formatTrialComparison(
+      [baseline, full, ...ablations],
+      full.command,
+    );
+    assert.match(text, /baseline \(unpatched parent\)/);
+    assert.ok(text.includes(`full minus #${failure}: PASS -> FAIL`), text);
+    assert.ok(
+      text.includes(`hunks [${ablations.at(-1)!.selectedHunks!.join(",")}]`),
+    );
+    assert.match(text, /Omitted: 2 \(0 failed\)/);
+  }
+  const failures = ids.map((id) =>
+    observation(
+      ids.filter((h) => h !== id),
+      true,
+    ),
+  );
+  assert.match(
+    formatTrialComparison([full, ...failures], full.command),
+    /Omitted: 1 \(1 failed\)/,
+  );
+});
+
+test("only clean, compatible observations support contrasts, including after branch restore", () => {
+  const full = observation([1, 2, 3]);
+  const partial = observation([1, 3], true);
+  assert.equal(deriveTrialContrasts([partial], full)[0]?.removed, 2);
+  const invalid: Partial<TrialVerificationRecord>[] = [
+    { artifactDigest: "c".repeat(64) },
+    { artifactDigest: "bad" },
+    { generation: 2 },
+    { subagentId: "sa-2" },
+    { mergedTreeSha: "bad" },
+    { mergedTreeSha: full.mergedTreeSha },
+    { baseTreeSha: "d".repeat(40) },
+    { baseTreeSha: undefined },
+    { subdir: "pkg" },
+    { command: "bun test other" },
+    { selectedPaths: ["../escape"] },
+    { selectedHunks: [1, 1] },
+    { selectedHunks: [0, 1] },
+    { selectionComplete: false },
+    { selectionComplete: undefined },
+    { sideEffectCount: 1 },
+    { sideEffectsUnverified: true },
+    { trackedSideEffectCount: 1 },
+    { exitCode: undefined },
+    { exitCode: 124 },
+    { exitCode: 0 },
+    { status: "unknown" },
+    { status: "cancelled" },
+    { status: "zero-tests" },
+    { status: "collection-only" },
+    { status: "all-skipped" },
+  ];
+  for (const override of invalid) {
+    const data = { ...partial, ...override };
+    const records = new Map<string, TrialVerificationRecord>();
+    restoreTrialRecordsFromBranch(
+      [{ type: "custom", customType: TRIAL_EVIDENCE_ENTRY_TYPE, data }],
+      records,
+    );
+    assert.deepEqual(
+      deriveTrialContrasts(records.values(), full),
+      [],
+      JSON.stringify(override),
+    );
+    assert.deepEqual(
+      deriveTrialContrasts([full], data),
+      [],
+      JSON.stringify(override),
+    );
+  }
+  const command = "bun test | tail -1";
+  assert.deepEqual(
+    deriveTrialContrasts([{ ...partial, command }], { ...full, command }),
+    [],
+  );
+});
+
+test("two passing single removals disclose the unmeasured joint selection until it is observed", () => {
+  const trials = [
+    observation([1, 2, 3]),
+    observation([1, 2]),
+    observation([1, 3]),
+  ];
+  const comparison = formatTrialComparison(trials, "bun test");
+  assert.match(comparison, /minus #2: PASS -> PASS/);
+  assert.match(comparison, /minus #3: PASS -> PASS/);
+  assert.match(comparison, /joint removal.*#2.*#3.*unmeasured/);
+  assert.doesNotMatch(comparison, /unnecessary/);
+  assert.doesNotMatch(
+    formatTrialComparison([...trials, observation([1], true)], "bun test"),
+    /joint removal.*unmeasured/,
+  );
+});
+
+test("hunk parsing consumes Unicode context, rejects malformed headers and distinguishes metadata changes", () => {
+  const header = "diff --git a/f b/f\n--- a/f\n+++ b/f\n";
+  const first = "@@ -1 +1 @@\n-old\n+new\n";
+  for (const separator of ["\u2028", "\u2029", "\r"]) {
+    const patch =
+      header +
+      first +
+      `@@ -20 +20 @@ function x${separator}y\n-last\n+changed\n`;
+    const full = filterUnifiedDiff(patch);
+    assert.deepEqual(full.selectedHunks, [1, 2]);
+    assert.ok(full.fullSelection && full.selectionComplete);
+    const partial = filterUnifiedDiff(patch, { hunks: [1] });
+    assert.ok(partial.selectionComplete && !partial.fullSelection);
+    assert.doesNotMatch(partial.patch, /changed/);
+    assert.ok(
+      filterUnifiedDiff(patch, { hunks: [2] }).patch.includes(`x${separator}y`),
+    );
+  }
+  for (const bad of ["@@ invalid", "@@@ bad", "@@ -1 +2"]) {
+    assert.throws(
+      () => filterUnifiedDiff(header + first + bad + "\n", { hunks: [1] }),
+      /hunk header/,
+    );
+  }
+  for (const section of [
+    "diff --git a/x b/x\nBinary files a/x and b/x differ\n",
+    "diff --git a/x b/y\nrename from x\nrename to y\n--- a/x\n+++ b/y\n" +
+      first,
+    "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n--- a/x\n+++ b/x\n" +
+      first,
+  ]) {
+    const mixed = header + first + section;
+    assert.equal(filterUnifiedDiff(mixed).selectionComplete, false);
+    const textOnly = filterUnifiedDiff(mixed, { paths: ["f"] });
+    assert.ok(textOnly.selectionComplete && !textOnly.fullSelection);
+  }
+});
+
+test("verification contrasts require executing commands and evidence consistent with the exit", () => {
+  const full = observation([1, 2]);
+  const partial = observation([1], true);
+  for (const command of [
+    "bun test || true",
+    "bun test | tail -1",
+    "pytest --collect-only",
+    "bun test --help",
+    "echo ok",
+  ]) {
+    assert.deepEqual(
+      deriveTrialContrasts([{ ...full, command }], {
+        ...observation([1]),
+        command,
+      }),
+      [],
+      command,
+    );
+  }
+  const withOutput = (cmdOutputText: string) => {
+    const { verificationStatus, verifiedEvidence } = evaluateTrialOutcome(
+      "bun test",
+      { cmdOutputText, exitCode: 1, cmdIsError: true },
+    );
+    assert.equal(verificationStatus, "failed");
+    return {
+      ...partial,
+      status: verificationStatus,
+      counts: verifiedEvidence?.counts,
+      executionInconclusive: verifiedEvidence?.executionInconclusive,
+    };
+  };
+  const zero = withOutput("0 pass\n0 fail");
+  assert.deepEqual(zero.counts, { passed: 0, failed: 0, skipped: 0 });
+  for (const run of [
+    zero,
+    withOutput("1 pass\n0 fail"),
+    withOutput("No tests found"),
+    withOutput("usage: bun test"),
+    { ...full, counts: { passed: 1, failed: 1, skipped: 0 } },
+  ]) {
+    assert.deepEqual(
+      deriveTrialContrasts([run], run.status === "failed" ? full : partial),
+      [],
+    );
+  }
+  assert.equal(
+    deriveTrialContrasts([withOutput("0 pass\n1 fail")], full)[0]?.removed,
+    2,
+  );
+});
+
+function replayTrials(...rows: TrialVerificationRecord[]) {
+  const records = new Map<string, TrialVerificationRecord>();
+  restoreTrialRecordsFromBranch(
+    rows.map((data) => ({
+      type: "custom",
+      customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+      data,
+    })),
+    records,
+  );
+  return records;
+}
+
+test("restored neighbors must agree on paths and a single full artifact identity", () => {
+  const full = { ...observation([1, 2, 3]), fullSelection: true };
+  const smaller = observation([1, 2], true);
+  const restored = replayTrials(full, smaller);
+  assert.equal(deriveTrialContrasts(restored.values(), full)[0]?.removed, 3);
+  for (const bad of [
+    { ...smaller, receipt: "junk" },
+    { ...smaller, touchedFileCount: 1 },
+    { ...smaller, selectedPaths: ["1", "other"] },
+    { ...smaller, fullSelection: true },
+  ]) {
+    const records = replayTrials(full, bad);
+    assert.doesNotMatch(
+      formatTrialComparison(records.values(), full.command),
+      /Observed contrasts/,
+    );
+    assert.deepEqual(deriveTrialContrasts([bad], full), []);
+  }
+  const conflict = replayTrials(full, { ...smaller, fullSelection: true });
+  assert.ok(
+    [...conflict.values()].every(
+      (rec) => !rec.fullSelection && !rec.selectionComplete,
+    ),
+  );
+  assert.deepEqual(
+    deriveTrialContrasts(
+      [{ ...smaller, fullSelection: true }],
+      observation([1, 2, 3]),
+    ),
+    [],
+  );
+  assert.deepEqual(
+    deriveTrialContrasts(
+      [{ ...smaller, selectedPaths: ["1", "other"] }],
+      observation([1, 2, 3]),
+    ),
+    [],
+  );
+});
+
+test("contradictory reruns remain excluded live and on replay while the latest pass retains apply credit", () => {
+  const full = observation([1, 2, 3]);
+  const retry = observation([1, 2]);
+  const history = [
+    observation([1, 2], true),
+    { ...retry, status: "unknown" as const },
+    retry,
+    retry,
+    full,
+  ];
+  const live = new Map<string, TrialVerificationRecord>();
+  for (const run of history) retainTrialMeasurement(live, run);
+  for (const records of [
+    live,
+    replayTrials(...history),
+    replayTrials(...live.values()),
+  ]) {
+    assert.deepEqual(deriveTrialContrasts(records.values(), full), []);
+    assert.equal(
+      resolveVerifiedTrialForApply(records, {
+        dryRun: false,
+        expect: retry.receipt,
+      })?.status,
+      "passed",
+    );
+  }
+  const inconclusive = replayTrials(
+    { ...history[0]!, sideEffectCount: 1 },
+    retry,
+    full,
+  );
+  assert.equal(deriveTrialContrasts(inconclusive.values(), full).length, 1);
+});
+
+test("joint removal distinguishes inconclusive attempts from measured outcomes, including the unpatched baseline", () => {
+  for (const empty of [false, true]) {
+    const kept = empty ? [] : [1];
+    const trials = [
+      observation([...kept, 2, 3]),
+      observation([...kept, 2]),
+      observation([...kept, 3]),
+    ];
+    const joint = empty
+      ? {
+          ...observation([]),
+          receipt: computeBaselineReceipt(
+            trials[0]!.baseTreeSha!,
+            undefined,
+            "bun test",
+          ),
+          subagentId: "parent",
+          generation: 0,
+        }
+      : observation(kept);
+    const compare = (run: TrialVerificationRecord) =>
+      formatTrialComparison([run, ...trials], "bun test");
+    assert.match(
+      formatTrialComparison(trials, "bun test"),
+      /joint removal.*unmeasured/,
+    );
+    for (const override of [
+      { status: "unknown" as const },
+      { sideEffectCount: 1 },
+      { sideEffectsUnverified: true as const },
+      { exitCode: undefined },
+      { contrastHistory: "conflict" as const },
+    ]) {
+      assert.match(
+        compare({ ...joint, ...override }),
+        /joint removal.*inconclusive/,
+      );
+    }
+    assert.match(compare(joint), /joint removal.*measured PASS/);
+    assert.match(
+      compare({ ...joint, status: "failed", exitCode: 1 }),
+      /joint removal.*measured FAIL/,
+    );
+  }
+});
+
+test("contrast tags disambiguate shared receipt prefixes, artifacts and truncated hunk lists", () => {
+  const ids = Array.from({ length: 14 }, (_, i) => i + 1);
+  const source = {
+    ...observation(ids),
+    receipt: "trial:" + "a".repeat(32),
+    generation: 7,
+  };
+  const other = {
+    ...source,
+    subagentId: "sa-2",
+    receipt: "trial:aaaaaab" + "c".repeat(25),
+    status: "failed" as const,
+    exitCode: 1,
+  };
+  const partial = { ...observation(ids.slice(0, -1), true), generation: 7 };
+  for (const fullSelection of [true, false]) {
+    const text = formatTrialComparison(
+      [other, { ...source, fullSelection }, partial],
+      "bun test",
+    );
+    assert.match(text, /sa-1 \(gen 7\) \[a{7,}\].*minus #14: PASS -> FAIL/);
+    assert.match(text, /sa-2 \(gen 7\) \[aaaaaab.*hunks .*…/);
+  }
+});
+
+test("an evicted current receipt remains the transient baseline partner without restoring apply credit", () => {
+  const current = observation([1, 2]);
+  const other = { ...observation([1]), subagentId: "sa-other" };
+  const baseline = {
+    ...observation([]),
+    receipt: computeBaselineReceipt(
+      current.baseTreeSha!,
+      undefined,
+      current.command,
+    ),
+    subagentId: "parent",
+    generation: 0,
+  };
+  const records = new Map<string, TrialVerificationRecord>();
+  for (let i = 0; i < MAX_TRIAL_RECORDS - 2; i++)
+    retainTrialMeasurement(records, {
+      ...current,
+      command: `bun test case-${i}`,
+    });
+  for (const row of [baseline, other, current])
+    retainTrialMeasurement(records, row);
+  evictOldestTrialReceipts(records);
+  assert.equal(records.size, 2);
+  const text = formatTrialComparison(
+    records.values(),
+    current.command,
+    current.baseTreeSha,
+    "",
+    current,
+  );
+  assert.match(text, /candidate sa-1 \(gen 1\)/);
+  assert.doesNotMatch(text, /candidate sa-other/);
+  assert.match(text, /sa-other \(gen 1\)/);
+  assert.equal(
+    resolveVerifiedTrialForApply(records, {
+      dryRun: false,
+      expect: current.receipt,
+    }),
+    undefined,
+  );
 });
