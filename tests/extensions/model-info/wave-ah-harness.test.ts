@@ -188,6 +188,76 @@ test("Wave AH-2: model-info child before_provider_request propagates saved respo
     ) as Record<string, unknown>;
     assert.deepEqual(rewritten.reasoning, { effort: "medium" });
     assert.deepEqual(rewritten.text, { verbosity: "medium" });
+
+    // Virtual model resolves routed physical model via modelRegistry
+    const virtualModel = {
+      api: "pi-virtual",
+      provider: "openai-codex",
+      id: "gpt-6.3-astra:adaptive",
+      reasoning: true,
+    };
+    const sameProviderRegistry = {
+      find(provider: string, id: string) {
+        if (provider === "openai-codex" && id === "gpt-6.3-astra") {
+          return model;
+        }
+        return undefined;
+      },
+      getAll: () => [virtualModel, model],
+    };
+    const virtualRewritten = beforeReq(
+      { payload: basePayload },
+      {
+        sessionManager: childSessionManager,
+        model: virtualModel,
+        modelRegistry: sameProviderRegistry,
+      },
+    ) as Record<string, unknown>;
+    assert.deepEqual(virtualRewritten.reasoning, { effort: "medium" });
+    assert.deepEqual(virtualRewritten.text, { verbosity: "medium" });
+
+    // Cross-provider virtual model resolves unique physical match, fails closed on ambiguity or non-Responses API
+    const crossVirtual = {
+      api: "pi-virtual",
+      provider: "custom-router",
+      id: "auto",
+      reasoning: true,
+    };
+    assert.deepEqual(
+      applyResponsePreferencesToPayload(
+        basePayload,
+        crossVirtual,
+        { verbosity: "default", reasoningSummary: "none" },
+        {
+          find: () => undefined,
+          getAll: () => [crossVirtual, model],
+        },
+      ),
+      { ...basePayload, reasoning: { effort: "medium" } },
+    );
+    assert.equal(
+      applyResponsePreferencesToPayload(
+        basePayload,
+        crossVirtual,
+        { verbosity: "default", reasoningSummary: "none" },
+        {
+          find: () => undefined,
+          getAll: () => [
+            crossVirtual,
+            model,
+            { api: "openai-completions", id: "gpt-6.3-astra", reasoning: true },
+          ],
+        },
+      ),
+      undefined,
+    );
+    assert.equal(
+      applyResponsePreferencesToPayload(basePayload, virtualModel, {
+        verbosity: "default",
+        reasoningSummary: "none",
+      }),
+      undefined,
+    );
   } finally {
     releaseBoundChildSessionManager(childSessionManager);
   }

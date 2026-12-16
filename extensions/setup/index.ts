@@ -384,6 +384,7 @@ export default function openPiSetup(pi: ExtensionAPI) {
       event.payload,
       ctx.model,
       loadSetupConfig().response,
+      ctx.modelRegistry,
     ),
   );
   // Pi invokes message renderers only from its interactive TUI. RPC/JSON

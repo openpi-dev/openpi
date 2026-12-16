@@ -6,8 +6,43 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export interface ResponsePreferencesModel {
   readonly api?: string;
+  readonly provider?: string;
   readonly id?: string;
   readonly reasoning?: boolean;
+}
+
+export interface ResponsePreferencesModelRegistry {
+  find?(
+    provider: string,
+    modelId: string,
+  ): ResponsePreferencesModel | undefined;
+  getAll?(): readonly ResponsePreferencesModel[];
+}
+
+function resolveEffectiveModel(
+  payload: Record<string, unknown>,
+  model: ResponsePreferencesModel | undefined,
+  modelRegistry: ResponsePreferencesModelRegistry | undefined,
+) {
+  if (!model) return undefined;
+  if (model.api !== "pi-virtual") return model;
+  if (!modelRegistry || typeof payload.model !== "string") return undefined;
+  if (typeof model.provider === "string" && modelRegistry.find) {
+    const sameProvider = modelRegistry.find(model.provider, payload.model);
+    if (sameProvider && sameProvider.api !== "pi-virtual") {
+      return sameProvider;
+    }
+  }
+  if (modelRegistry.getAll) {
+    const matches = modelRegistry
+      .getAll()
+      .filter(
+        (candidate) =>
+          candidate.id === payload.model && candidate.api !== "pi-virtual",
+      );
+    if (matches.length === 1) return matches[0];
+  }
+  return undefined;
 }
 
 /**
@@ -19,13 +54,15 @@ export function applyResponsePreferencesToPayload(
   payload: unknown,
   model: ResponsePreferencesModel | undefined,
   response: MyPiSetupConfig["response"],
+  modelRegistry?: ResponsePreferencesModelRegistry,
 ) {
+  if (!isRecord(payload)) return undefined;
+  const effectiveModel = resolveEffectiveModel(payload, model, modelRegistry);
   if (
-    !model ||
-    (model.api !== "openai-responses" &&
-      model.api !== "openai-codex-responses") ||
-    !isRecord(payload) ||
-    payload.model !== model.id
+    !effectiveModel ||
+    (effectiveModel.api !== "openai-responses" &&
+      effectiveModel.api !== "openai-codex-responses") ||
+    payload.model !== effectiveModel.id
   ) {
     return undefined;
   }
@@ -42,7 +79,7 @@ export function applyResponsePreferencesToPayload(
   }
   if (
     reasoningSummary !== "default" &&
-    model.reasoning &&
+    effectiveModel.reasoning &&
     isRecord(payload.reasoning)
   ) {
     const reasoning = { ...payload.reasoning };

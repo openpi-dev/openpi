@@ -594,6 +594,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       event.payload,
       ctx.model,
       loadSetupConfig().response,
+      ctx.modelRegistry,
     );
   });
 
