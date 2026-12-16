@@ -18,7 +18,6 @@ import type {
   ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Cause, Effect, Exit } from "effect";
 import { Type } from "typebox";
 import { formatCapturedOutput } from "./src/output.ts";
 import { sanitizeTerminalText } from "../shared/terminal-text.ts";
@@ -40,7 +39,7 @@ import {
   InvalidPathError,
   InvalidRevisionError,
 } from "./src/args.ts";
-import { type GitOutcome, runGit } from "./src/process.ts";
+import type { GitOutcome } from "./src/process.ts";
 import {
   GIT_DIFF_PARAMETER_DESCRIPTIONS,
   GIT_DIFF_PROMPT_GUIDELINES,
@@ -74,7 +73,45 @@ function causeMessage(cause: unknown): string {
   return String(cause);
 }
 
-function unwrapToolExit<A, E>(exit: Exit.Exit<A, E>, tool: string) {
+let gitRuntimePromise:
+  | Promise<{
+      Cause: typeof import("effect")["Cause"];
+      Effect: typeof import("effect")["Effect"];
+      Exit: typeof import("effect")["Exit"];
+      runGit: typeof import("./src/process.ts")["runGit"];
+    }>
+  | undefined;
+
+function loadGitRuntime() {
+  gitRuntimePromise ??= Promise.all([
+    import("effect"),
+    import("./src/process.ts"),
+  ]).then(([effect, proc]) => ({
+    Cause: effect.Cause,
+    Effect: effect.Effect,
+    Exit: effect.Exit,
+    runGit: proc.runGit,
+  }));
+  return gitRuntimePromise;
+}
+
+async function executeGitTool(
+  tool: string,
+  buildArgs: () => readonly string[],
+  cwd: string,
+  signal: AbortSignal | undefined,
+  rememberOutput: (outcome: GitOutcome) => void,
+) {
+  const { Cause, Effect, Exit, runGit } = await loadGitRuntime();
+  const exit = await Effect.runPromiseExit(
+    Effect.gen(function* () {
+      const args = buildArgs();
+      const outcome = yield* runGit(args, cwd);
+      rememberOutput(outcome);
+      return gitResult(outcome, args.join(" "));
+    }),
+    signal ? { signal } : undefined,
+  );
   if (Exit.isSuccess(exit)) return exit.value;
   if (Cause.hasInterruptsOnly(exit.cause)) {
     throw new Error(`${tool} was cancelled.`);
@@ -217,16 +254,13 @@ export default function gitReadTools(pi: ExtensionAPI) {
     parameters: showParameters(),
 
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      const exit = await Effect.runPromiseExit(
-        Effect.gen(function* () {
-          const args = buildShowArgs(params as GitShowParams);
-          const outcome = yield* runGit(args, ctx.cwd);
-          rememberOutput(outcome);
-          return gitResult(outcome, args.join(" "));
-        }),
-        signal ? { signal } : undefined,
+      return executeGitTool(
+        "git_show",
+        () => buildShowArgs(params as GitShowParams),
+        ctx.cwd,
+        signal,
+        rememberOutput,
       );
-      return unwrapToolExit(exit, "git_show");
     },
 
     renderCall(args) {
@@ -262,16 +296,13 @@ export default function gitReadTools(pi: ExtensionAPI) {
     parameters: diffParameters(),
 
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      const exit = await Effect.runPromiseExit(
-        Effect.gen(function* () {
-          const args = buildDiffArgs(params as GitDiffParams);
-          const outcome = yield* runGit(args, ctx.cwd);
-          rememberOutput(outcome);
-          return gitResult(outcome, args.join(" "));
-        }),
-        signal ? { signal } : undefined,
+      return executeGitTool(
+        "git_diff",
+        () => buildDiffArgs(params as GitDiffParams),
+        ctx.cwd,
+        signal,
+        rememberOutput,
       );
-      return unwrapToolExit(exit, "git_diff");
     },
 
     renderCall(args) {
@@ -315,16 +346,13 @@ export default function gitReadTools(pi: ExtensionAPI) {
     parameters: logParameters(),
 
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      const exit = await Effect.runPromiseExit(
-        Effect.gen(function* () {
-          const args = buildLogArgs(params as GitLogParams);
-          const outcome = yield* runGit(args, ctx.cwd);
-          rememberOutput(outcome);
-          return gitResult(outcome, args.join(" "));
-        }),
-        signal ? { signal } : undefined,
+      return executeGitTool(
+        "git_log",
+        () => buildLogArgs(params as GitLogParams),
+        ctx.cwd,
+        signal,
+        rememberOutput,
       );
-      return unwrapToolExit(exit, "git_log");
     },
 
     renderCall(args) {

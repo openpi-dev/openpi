@@ -1,6 +1,6 @@
 ---
 name: semantic-navigation
-description: LSP defs/refs/diagnostics and zero-daemon JS/TS/Python blast_radius before editing shared symbols.
+description: On-demand LSP defs/refs/diagnostics and zero-daemon JS/TS/Python symbol blast_radius.
 ---
 
 # Semantic navigation

@@ -8,9 +8,13 @@ import {
   classifyVerificationCommand,
   extractShellExitCode,
   extractToolOutputText,
+  isBenignBooleanProbeExit1,
   isCodeOrConfigPath,
+  isL1ExecutableCodeOrConfigPath,
   isVerificationCommand,
 } from "./verification-guard.ts";
+import { shellCommandMayMutate } from "./workspace-mutation-probe.ts";
+import { sanitizeDisplayName } from "./workspace-map.ts";
 
 export const THRASH_SENSOR_CUSTOM_TYPE = "openpi-thrash-sensor";
 const MAX_THRASH_NUDGES_PER_RUN = 2;
@@ -40,9 +44,9 @@ function normalizeTargetPath(rawPath: string, cwd?: string): string {
  *
  * Emits 0 tokens during normal progress. Only when hard runtime evidence shows
  * the active run is spinning in a local blind spot (>= 2 consecutive failing
- * verification runs, or >= 3 edits to the same file across failing checks),
- * appends a bounded 1-line hint at `turn_end` (100% append-only, 0% KV-cache
- * invalidation) suggesting isolated `snapshot` trial or blind `reviewer`/`advisor`.
+ * verification runs, >= 3 consecutive post-edit non-zero exits, or >= 3 edits
+ * to the same file across failing checks), appends a bounded 1-line factual
+ * diagnostic at `turn_end` (100% append-only, 0% KV-cache invalidation).
  */
 export function createThrashSensorTracker() {
   const pendingCalls = new Map<string, PendingObservedCall>();
@@ -54,12 +58,23 @@ export function createThrashSensorTracker() {
   let lastFailureWasUnchanged = false;
   let madeProgressOnLatestFail = false;
   let mutatedSinceLastFailedVerification = false;
+  let sawMutationSincePass = false;
+  let baselinePreEditFailure = false;
   const mutationsSincePassByPath = new Map<string, number>();
   const failedEditsByPath = new Map<string, number>();
   const failedEditCountedForRootPath = new Set<string>();
   const failedVerificationCountedForRootScope = new Set<string>();
+  let consecutiveFailedCommands = 0;
+  let lastFailedCmdScope: string | undefined;
+  let lastFailedCmdDisplay: string | undefined;
+  let mutatedSinceLastFailedCmd = false;
+  const failedCmdCountedForRootScope = new Set<string>();
   let nudgesEmitted = 0;
   let lastNudgeTurnIndex = -999;
+  const evalStagnationByScope = new Map<
+    string,
+    { readonly command: string; readonly runs: number }
+  >();
 
   const reset = () => {
     pendingCalls.clear();
@@ -71,12 +86,20 @@ export function createThrashSensorTracker() {
     lastFailureWasUnchanged = false;
     madeProgressOnLatestFail = false;
     mutatedSinceLastFailedVerification = false;
+    sawMutationSincePass = false;
+    baselinePreEditFailure = false;
     mutationsSincePassByPath.clear();
     failedEditsByPath.clear();
     failedEditCountedForRootPath.clear();
     failedVerificationCountedForRootScope.clear();
+    consecutiveFailedCommands = 0;
+    lastFailedCmdScope = undefined;
+    lastFailedCmdDisplay = undefined;
+    mutatedSinceLastFailedCmd = false;
+    failedCmdCountedForRootScope.clear();
     nudgesEmitted = 0;
     lastNudgeTurnIndex = -999;
+    evalStagnationByScope.clear();
   };
 
   const observeToolCall = (
@@ -143,6 +166,11 @@ export function createThrashSensorTracker() {
         failedEditsByPath.set(target, (failedEditsByPath.get(target) ?? 0) + 1);
       } else if (!event.isError) {
         failedEditsByPath.delete(target);
+        if (baselinePreEditFailure) {
+          consecutiveFailedVerifications = 0;
+          baselinePreEditFailure = false;
+        }
+        sawMutationSincePass = true;
         mutatedSinceLastFailedVerification = true;
         mutationsSincePassByPath.set(
           target,
@@ -183,13 +211,21 @@ export function createThrashSensorTracker() {
           lastFailedCount = undefined;
           lastFailureFingerprint = undefined;
           madeProgressOnLatestFail = false;
+          sawMutationSincePass = false;
+          baselinePreEditFailure = false;
           mutationsSincePassByPath.clear();
           return;
         }
         for (const p of touched) {
           const clean = p.trim();
           if (!clean) continue;
+          if (baselinePreEditFailure) {
+            consecutiveFailedVerifications = 0;
+            baselinePreEditFailure = false;
+          }
+          sawMutationSincePass = true;
           mutatedSinceLastFailedVerification = true;
+          mutatedSinceLastFailedCmd = true;
           mutationsSincePassByPath.set(
             clean,
             (mutationsSincePassByPath.get(clean) ?? 0) + 1,
@@ -202,8 +238,53 @@ export function createThrashSensorTracker() {
     if (event.toolName === "bash" || event.toolName === "powershell") {
       const cmd = pending?.command;
       const verifClass = classifyVerificationCommand(cmd);
-      if (!verifClass.isVerification || typeof cmd !== "string") return;
       const exitCode = extractShellExitCode(event);
+      if (!verifClass.isVerification || typeof cmd !== "string") {
+        if (
+          typeof cmd === "string" &&
+          exitCode !== undefined &&
+          shellCommandMayMutate(cmd, event.toolName)
+        ) {
+          const scopeKey = `${event.toolName}:${cmd.trim()}`;
+          if (exitCode === 0) {
+            consecutiveFailedCommands = 0;
+            lastFailedCmdScope = undefined;
+            lastFailedCmdDisplay = undefined;
+            mutatedSinceLastFailedCmd = false;
+          } else if (
+            sawMutationSincePass &&
+            !isBenignBooleanProbeExit1(
+              cmd,
+              event.toolName,
+              exitCode,
+              extractToolOutputText(event) ?? "",
+            )
+          ) {
+            const nestedKey =
+              event.parentToolCallId !== undefined
+                ? `${event.parentToolCallId}\0${scopeKey}`
+                : undefined;
+            const alreadyCounted =
+              nestedKey !== undefined &&
+              failedCmdCountedForRootScope.has(nestedKey);
+            if (nestedKey !== undefined) {
+              failedCmdCountedForRootScope.add(nestedKey);
+            }
+            if (
+              !alreadyCounted &&
+              (consecutiveFailedCommands === 0 ||
+                mutatedSinceLastFailedCmd ||
+                lastFailedCmdScope === scopeKey)
+            ) {
+              consecutiveFailedCommands += 1;
+            }
+            mutatedSinceLastFailedCmd = false;
+            lastFailedCmdScope = scopeKey;
+            lastFailedCmdDisplay = shortCommand(cmd);
+          }
+        }
+        return;
+      }
       const evidence =
         precomputedEvidence ??
         analyzeVerificationExecution({
@@ -216,6 +297,10 @@ export function createThrashSensorTracker() {
         });
       if (evidence.outcome === "passed") {
         consecutiveFailedVerifications = 0;
+        consecutiveFailedCommands = 0;
+        lastFailedCmdScope = undefined;
+        lastFailedCmdDisplay = undefined;
+        mutatedSinceLastFailedCmd = false;
         lastFailedVerificationCmd = undefined;
         lastFailedScopeKey = undefined;
         lastFailedCount = undefined;
@@ -223,6 +308,8 @@ export function createThrashSensorTracker() {
         lastFailureWasUnchanged = false;
         madeProgressOnLatestFail = false;
         mutatedSinceLastFailedVerification = false;
+        sawMutationSincePass = false;
+        baselinePreEditFailure = false;
         mutationsSincePassByPath.clear();
       } else if (evidence.outcome === "failed") {
         // Count at most one identical failed verification per (parentToolCallId, scopeKey, fingerprint)
@@ -268,6 +355,9 @@ export function createThrashSensorTracker() {
             mutatedSinceLastFailedVerification ||
             sameUnchangedFailure)
         ) {
+          if (consecutiveFailedVerifications === 0 && !sawMutationSincePass) {
+            baselinePreEditFailure = true;
+          }
           consecutiveFailedVerifications += 1;
         }
         mutatedSinceLastFailedVerification = false;
@@ -281,16 +371,31 @@ export function createThrashSensorTracker() {
     }
   };
 
+  const observeEvaluationStagnation = (options: {
+    readonly scopeKey: string;
+    readonly command: string;
+    readonly stagnantPostEditRuns: number;
+    readonly comparable: boolean;
+  }) => {
+    if (!options.comparable || options.stagnantPostEditRuns < 3) {
+      evalStagnationByScope.delete(options.scopeKey);
+      return;
+    }
+    evalStagnationByScope.set(options.scopeKey, {
+      command: shortCommand(options.command),
+      runs: options.stagnantPostEditRuns,
+    });
+  };
+
   const evaluateAtTurnEnd = (options: {
     readonly turnIndex: number;
-    readonly canUseAgentTool: boolean;
+    readonly canUseAgentTool?: boolean;
     readonly codemodeOnly?: boolean;
     readonly currentModelKey?: string;
     readonly roleModels?: SubagentRoleModels;
     readonly getRoleModels?: () => SubagentRoleModels | undefined;
   }): string | null => {
     if (
-      !options.canUseAgentTool ||
       nudgesEmitted >= MAX_THRASH_NUDGES_PER_RUN ||
       options.turnIndex - lastNudgeTurnIndex < THRASH_COOLDOWN_TURNS
     ) {
@@ -314,6 +419,22 @@ export function createThrashSensorTracker() {
       }
     }
 
+    let evalStagnationHotspot:
+      | { scopeKey: string; command: string; runs: number }
+      | undefined;
+    for (const [scopeKey, entry] of evalStagnationByScope) {
+      if (
+        entry.runs >= 3 &&
+        (!evalStagnationHotspot || entry.runs > evalStagnationHotspot.runs)
+      ) {
+        evalStagnationHotspot = {
+          scopeKey,
+          command: entry.command,
+          runs: entry.runs,
+        };
+      }
+    }
+
     const triggeredByRepeatedTestFail =
       consecutiveFailedVerifications >= 2 && !madeProgressOnLatestFail;
     const triggeredByFileChurn =
@@ -321,11 +442,15 @@ export function createThrashSensorTracker() {
       !madeProgressOnLatestFail &&
       churnHotspot !== undefined;
     const triggeredByFailedEdits = failedEditHotspot !== undefined;
+    const triggeredByEvalStagnation = evalStagnationHotspot !== undefined;
+    const triggeredByRepeatedCmdFail = consecutiveFailedCommands >= 3;
 
     if (
       !triggeredByRepeatedTestFail &&
       !triggeredByFileChurn &&
-      !triggeredByFailedEdits
+      !triggeredByFailedEdits &&
+      !triggeredByEvalStagnation &&
+      !triggeredByRepeatedCmdFail
     ) {
       return null;
     }
@@ -334,26 +459,36 @@ export function createThrashSensorTracker() {
     lastNudgeTurnIndex = options.turnIndex;
 
     if (
+      triggeredByRepeatedCmdFail &&
+      !triggeredByRepeatedTestFail &&
+      !triggeredByFileChurn &&
+      !triggeredByFailedEdits &&
+      !triggeredByEvalStagnation
+    ) {
+      const failCount = consecutiveFailedCommands;
+      const failedCmd = lastFailedCmdDisplay;
+      consecutiveFailedCommands = 0;
+      return `[thrash-sensor] Observed ${failCount} consecutive post-edit non-zero exits${failedCmd ? ` (\`${failedCmd}\`)` : ""}. Consider batching multiple candidate hypotheses in one codemode script or re-checking assumptions.`;
+    }
+
+    if (
       triggeredByFailedEdits &&
       failedEditHotspot &&
       !triggeredByRepeatedTestFail &&
       !triggeredByFileChurn
     ) {
-      const readHint = options.codemodeOnly ? "`tools.read`" : "`read`";
-      return `[thrash-sensor] Observed ${failedEditHotspot.count} consecutive failed edits on \`${failedEditHotspot.path}\` (inspect target lines via ${readHint} with offset/limit).`;
+      return `[thrash-sensor] Observed ${failedEditHotspot.count} consecutive failed edits on \`${sanitizeDisplayName(failedEditHotspot.path)}\`.`;
     }
 
-    const resolvedRoleModels = options.roleModels ?? options.getRoleModels?.();
-    const criticModel =
-      resolvedRoleModels?.reviewer ?? resolvedRoleModels?.advisor;
-    const criticKey = criticModel
-      ? `${criticModel.provider}/${criticModel.model}`
-      : undefined;
-    const criticRole = resolvedRoleModels?.reviewer ? "reviewer" : "advisor";
-    const heteroCriticFact =
-      criticKey && criticKey !== options.currentModelKey
-        ? ` Configured cross-model ${criticRole}: ${criticKey}.`
-        : "";
+    if (
+      triggeredByEvalStagnation &&
+      evalStagnationHotspot &&
+      !triggeredByRepeatedTestFail &&
+      !triggeredByFileChurn
+    ) {
+      evalStagnationByScope.delete(evalStagnationHotspot.scopeKey);
+      return `[thrash-sensor] Observed ${evalStagnationHotspot.runs} consecutive post-edit runs of \`${evalStagnationHotspot.command}\` with no new metric extremum.`;
+    }
 
     const unchangedNote =
       lastFailureWasUnchanged && lastFailureFingerprint
@@ -361,16 +496,36 @@ export function createThrashSensorTracker() {
         : "";
     const symptom =
       triggeredByFileChurn && churnHotspot
-        ? `${churnHotspot.count} unverified edits on \`${churnHotspot.path}\` with ${consecutiveFailedVerifications} failing check(s)${unchangedNote}`
+        ? `${churnHotspot.count} unverified edits on \`${sanitizeDisplayName(churnHotspot.path)}\` with ${consecutiveFailedVerifications} failing check(s)${unchangedNote}`
         : `${consecutiveFailedVerifications} consecutive verification failures without error reduction${lastFailedVerificationCmd ? ` (\`${lastFailedVerificationCmd}\`)` : ""}${unchangedNote}`;
 
-    return `[thrash-sensor] Observed ${symptom}.${heteroCriticFact}`;
+    return `[thrash-sensor] Observed ${symptom}.`;
+  };
+
+  const observeShellMutations = (changedPaths: readonly string[]) => {
+    for (const raw of changedPaths) {
+      const clean = raw.trim();
+      if (!clean || !isL1ExecutableCodeOrConfigPath(clean)) continue;
+      if (baselinePreEditFailure) {
+        consecutiveFailedVerifications = 0;
+        baselinePreEditFailure = false;
+      }
+      sawMutationSincePass = true;
+      mutatedSinceLastFailedVerification = true;
+      mutatedSinceLastFailedCmd = true;
+      mutationsSincePassByPath.set(
+        clean,
+        (mutationsSincePassByPath.get(clean) ?? 0) + 1,
+      );
+    }
   };
 
   return {
     reset,
     observeToolCall,
     observeToolResult,
+    observeShellMutations,
+    observeEvaluationStagnation,
     evaluateAtTurnEnd,
   };
 }

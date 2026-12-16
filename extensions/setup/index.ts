@@ -17,6 +17,7 @@ import {
   WEB_ACCESS_PACKAGE,
 } from "../shared/web-access.ts";
 import { restorePlanModeState } from "../plan-mode/persisted-state.ts";
+import { applyResponsePreferencesToPayload } from "../shared/response-preferences.ts";
 import { applySetupConfiguration } from "../shared/setup-apply.ts";
 import {
   applyFooterConfig,
@@ -360,9 +361,6 @@ export function buildSetupNoopClosureText() {
 export const CONFIGURE_MY_PI_SETUP_TOOL_NAME = "configure_my_pi_setup";
 const SETUP_REQUEST_CUSTOM_TYPE = "openpi-setup-request";
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 type SetupEpisode = "idle" | "armed" | "active";
 
 function showConfigureTool(pi: ExtensionAPI) {
@@ -381,40 +379,14 @@ function hideConfigureTool(pi: ExtensionAPI) {
 export default function openPiSetup(pi: ExtensionAPI) {
   // Setup is already parent-only. Keep preferences at Pi's request seam,
   // without another provider or a wider child capability surface.
-  pi.on("before_provider_request", (event, ctx) => {
-    const model = ctx.model;
-    const payload = event.payload;
-    if (
-      !model ||
-      (model.api !== "openai-responses" &&
-        model.api !== "openai-codex-responses") ||
-      !isRecord(payload) ||
-      payload.model !== model.id
-    )
-      return;
-    const { verbosity, reasoningSummary } = loadSetupConfig().response;
-    let result = payload;
-    if (verbosity !== "default") {
-      result = {
-        ...result,
-        text: {
-          ...(isRecord(payload.text) ? payload.text : {}),
-          verbosity,
-        },
-      };
-    }
-    if (
-      reasoningSummary !== "default" &&
-      model.reasoning &&
-      isRecord(payload.reasoning)
-    ) {
-      const reasoning = { ...payload.reasoning };
-      if (reasoningSummary === "none") delete reasoning.summary;
-      else reasoning.summary = reasoningSummary;
-      result = { ...result, reasoning };
-    }
-    return result === payload ? undefined : result;
-  });
+  pi.on("before_provider_request", (event, ctx) =>
+    applyResponsePreferencesToPayload(
+      event.payload,
+      ctx.model,
+      loadSetupConfig().response,
+      ctx.modelRegistry,
+    ),
+  );
   // Pi invokes message renderers only from its interactive TUI. RPC/JSON
   // serialize raw messages, and HTML export renders stored content separately.
   pi.registerMessageRenderer(
@@ -644,6 +616,7 @@ export default function openPiSetup(pi: ExtensionAPI) {
   pi.registerTool({
     name: "configure_my_pi_setup",
     label: "Configure OpenPI",
+    exposure: "model-only",
     description:
       "Apply a user-requested configuration change for this Pi setup. Configures current-model native web search, Responses output verbosity/reasoning summary, next-action suggestions, workflow fan-out, canonical OpenPI Web appearance (mode, palette, colors, font, chat width, font size, thinking expansion, visible thinking levels), UI/Footer (presets, style, multi-line layout), result detail display, optional Post-edit, and built-in Agent-role model assignments shared by subagent_spawn and workflow agent_type. Native web search reuses the current Session connection and credentials; unknown or unsupported connections receive no search tool and never fall back to a search provider. Legacy web_access_action alone manages the reviewed optional Pi package with native confirmation and explicit later reloading. Role models must be available in the Pi registry; null clears a role back to parent-model inheritance. Footer examples: powerline preset, powerline-mono, compact, or custom ui_footer_lines with flex. Preserve current values for settings the user did not ask to change. Changes apply immediately to the active TUI footer; Web observes appearance changes through canonical snapshots.",
     parameters: Type.Object({

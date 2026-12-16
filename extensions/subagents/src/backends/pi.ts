@@ -57,6 +57,7 @@ import {
   reclaimWorktree,
 } from "../../../shared/worktree.ts";
 import { resolveAgentModel } from "../agent-types.ts";
+import { MAX_RUNNING } from "../domain-helpers.ts";
 import type {
   SubagentBackend,
   SubagentCleanupReceipt,
@@ -213,6 +214,11 @@ const makePiSession = (
       task.outputSchema === undefined
         ? undefined
         : createStructuredOutputTool(task.outputSchema, (value) => {
+            if (capturedStructured !== undefined) {
+              throw new Error(
+                "structured_output was already recorded for this run; duplicate submission rejected.",
+              );
+            }
             capturedStructured = encodeStructuredResult(value);
           });
 
@@ -251,6 +257,12 @@ const makePiSession = (
               ? [STRUCTURED_OUTPUT_SYSTEM_INSTRUCTION]
               : []),
           ];
+          // Pi 1.10 defaults to 2 shared QuickJS codemode workers process-wide;
+          // raise the ceiling once when spawning concurrent in-process children
+          // unless the host explicitly configured PI_CODEMODE_MAX_WORKERS.
+          if (process.env.PI_CODEMODE_MAX_WORKERS === undefined) {
+            process.env.PI_CODEMODE_MAX_WORKERS = String(MAX_RUNNING + 2);
+          }
           const { loader, settingsManager } = await createChildResources({
             cwd: task.cwd,
             projectTrusted: task.parent.projectTrusted,
@@ -317,6 +329,8 @@ const makePiSession = (
       promptSettled: boolean;
       promptError?: string;
       assistantTurns: number;
+      pendingTerminalStructuredGrace?: boolean;
+      terminalStructuredToolCallId?: string;
       budgetReason?: string;
       budgetTimer?: ReturnType<typeof setTimeout>;
       lastAssistant?: AssistantMessage;
@@ -647,6 +661,21 @@ const makePiSession = (
           activePrompt.lifecycleStarted = true;
           // Retries may emit agent_start again inside this same prompt lease.
           break;
+        case "message_start": {
+          if (
+            messageRole(event.message) === "assistant" &&
+            task.maxTurns !== undefined &&
+            activePrompt.assistantTurns >= task.maxTurns &&
+            capturedStructured === undefined
+          ) {
+            activePrompt.pendingTerminalStructuredGrace = false;
+            triggerBudgetStop(
+              activePrompt,
+              `Subagent reached max_turns budget (${task.maxTurns}).`,
+            );
+          }
+          break;
+        }
         case "message_update": {
           const streamEvent = event.assistantMessageEvent;
           if (streamEvent.type === "text_delta") {
@@ -687,15 +716,41 @@ const makePiSession = (
             });
             emitUsage();
             emit({ _tag: "MetaChanged", meta: currentMeta() });
+            const assistantToolCalls = Array.isArray(assistant.content)
+              ? assistant.content.filter((block) => block.type === "toolCall")
+              : [];
+            const isSingleTerminalStructuredOutput =
+              structuredOutputTool !== undefined &&
+              capturedStructured === undefined &&
+              assistantToolCalls.length === 1 &&
+              assistantToolCalls[0]!.name === "structured_output";
             if (
               task.maxTurns !== undefined &&
-              activePrompt.assistantTurns >= task.maxTurns &&
-              assistant.stopReason === "toolUse"
+              activePrompt.assistantTurns >= task.maxTurns
             ) {
-              triggerBudgetStop(
-                activePrompt,
-                `Subagent reached max_turns budget (${task.maxTurns}).`,
-              );
+              if (assistant.stopReason === "toolUse") {
+                if (
+                  activePrompt.assistantTurns === task.maxTurns &&
+                  isSingleTerminalStructuredOutput
+                ) {
+                  activePrompt.pendingTerminalStructuredGrace = true;
+                  activePrompt.terminalStructuredToolCallId =
+                    assistantToolCalls[0]!.id;
+                } else {
+                  triggerBudgetStop(
+                    activePrompt,
+                    `Subagent reached max_turns budget (${task.maxTurns}).`,
+                  );
+                }
+              } else if (
+                activePrompt.assistantTurns > task.maxTurns &&
+                capturedStructured === undefined
+              ) {
+                triggerBudgetStop(
+                  activePrompt,
+                  `Subagent reached max_turns budget (${task.maxTurns}).`,
+                );
+              }
             }
           }
           // toolResult messages are covered by tool_execution_end.
@@ -769,6 +824,19 @@ const makePiSession = (
             isError: event.isError,
             outputPreview: toolPreview(event.result),
           });
+          if (
+            activePrompt.pendingTerminalStructuredGrace &&
+            (event.toolCallId === activePrompt.terminalStructuredToolCallId ||
+              event.toolName === "structured_output")
+          ) {
+            activePrompt.pendingTerminalStructuredGrace = false;
+            if (event.isError || capturedStructured === undefined) {
+              triggerBudgetStop(
+                activePrompt,
+                `Subagent reached max_turns budget (${task.maxTurns}).`,
+              );
+            }
+          }
           break;
         }
         case "queue_update":

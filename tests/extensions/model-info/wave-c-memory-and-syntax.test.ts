@@ -1966,6 +1966,17 @@ test("wave K: codemode-only skill compaction, nested sensor rollup preserving id
       promptGuidelines: [] as string[],
       skills: [
         {
+          name: "subagents",
+          description: "Fresh-context subagent delegation skill.",
+          filePath: path.join(process.cwd(), "skills/subagents/SKILL.md"),
+          baseDir: path.join(process.cwd(), "skills/subagents"),
+          sourceInfo: {
+            path: path.join(process.cwd(), "skills/subagents/SKILL.md"),
+            source: "openpi",
+          },
+          disableModelInvocation: false,
+        },
+        {
           name: "workflows",
           description: "Multi-phase workflow skill.",
           filePath: path.join(process.cwd(), "skills/workflows/SKILL.md"),
@@ -1987,6 +1998,12 @@ test("wave K: codemode-only skill compaction, nested sensor rollup preserving id
       "codemode-only must compact pure bundled OpenPI skills",
     );
     assert.equal(typeof sysOpts.sections.skills, "string");
+    assert.match(sysOpts.sections.skills as string, /subagents/);
+    assert.doesNotMatch(
+      sysOpts.sections.skills as string,
+      /workflows/,
+      "inactive workflow tool must omit bundled workflows skill",
+    );
     assert.equal(
       sysOpts.promptGuidelines.length,
       0,
@@ -2044,8 +2061,8 @@ test("wave K: codemode-only skill compaction, nested sensor rollup preserving id
         canUseAgentTool: true,
         codemodeOnly: true,
       }) ?? "",
-      /3 consecutive failed edits.*tools\.read/,
-      "3 failed edits across distinct codemode turns must fire with tools.read hint",
+      /3 consecutive failed edits on `calc\.js`/,
+      "3 failed edits across distinct codemode turns must fire pure factual evidence",
     );
 
     // 2. Nested tools.edit (syntax regression) + nested tools.bash (zero-tests) inside codemode
@@ -2268,13 +2285,51 @@ test("wave N: lossless grep column preservation, honest thrash-sensor unchanged/
       },
     ],
   });
+  // First edit + first post-edit failure after pre-edit baseline repro stays silent (normal TDD).
+  assert.equal(
+    tracker.evaluateAtTurnEnd({
+      turnIndex: 2,
+      canUseAgentTool: true,
+      currentModelKey: "openai-codex/gpt-6.3-astra",
+      roleModels: {},
+    }),
+    null,
+    "pre-edit baseline failure + first edit attempt must not false-alarm as thrash",
+  );
+  tracker.observeToolCall({
+    toolCallId: "e2",
+    toolName: "edit",
+    input: { path: "src/app.py" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "e2",
+    toolName: "edit",
+    isError: false,
+    content: [{ type: "text", text: "ok" }],
+  });
+  tracker.observeToolCall({
+    toolCallId: "b3",
+    toolName: "bash",
+    input: { command: "pytest -q" },
+  });
+  tracker.observeToolResult({
+    toolCallId: "b3",
+    toolName: "bash",
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: "FAILED tests/test_c.py::test_gamma\n1 failed in 0.2s\n",
+      },
+    ],
+  });
   const sameModelNudge = tracker.evaluateAtTurnEnd({
-    turnIndex: 2,
+    turnIndex: 3,
     canUseAgentTool: true,
     currentModelKey: "openai-codex/gpt-6.3-astra",
     roleModels: {},
   });
-  assert.ok(sameModelNudge, "expected thrash nudge on 2nd failure");
+  assert.ok(sameModelNudge, "expected thrash nudge on 2nd post-edit failure");
   assert.doesNotMatch(
     sameModelNudge!,
     /\[unchanged:/,

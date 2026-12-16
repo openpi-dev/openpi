@@ -410,3 +410,72 @@ test("non-tui sessions skip automatic dashboard git polling while keeping explic
     );
   }
 });
+
+test("read-only tool_execution_end skips background git refresh while mutating tools still refresh", async () => {
+  const hooks = new Map<
+    string,
+    (event: unknown, ctx: ExtensionContext) => unknown
+  >();
+  let cwdReads = 0;
+
+  const api = {
+    events: {
+      on: () => () => undefined,
+      emit: () => undefined,
+    },
+    on: (
+      event: string,
+      handler: (event: unknown, ctx: ExtensionContext) => unknown,
+    ) => {
+      hooks.set(event, handler);
+    },
+    registerCommand: () => undefined,
+  } as unknown as ExtensionAPI;
+
+  const tuiCtx = {
+    mode: "tui",
+    signal: undefined,
+    ui: { notify: () => undefined },
+  } as Record<string, unknown>;
+  Object.defineProperty(tuiCtx, "cwd", {
+    get: () => {
+      cwdReads += 1;
+      return tmpdir();
+    },
+  });
+
+  gitInfo(api, { pollIntervalMs: 60_000 });
+  try {
+    const typedCtx = tuiCtx as unknown as ExtensionContext;
+    for (const toolName of [
+      "read",
+      "grep",
+      "find",
+      "ls",
+      "git_show",
+      "git_diff",
+      "git_log",
+    ]) {
+      await hooks.get("tool_execution_end")?.({ toolName }, typedCtx);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(
+      cwdReads,
+      0,
+      "read-only tools must not trigger background git refresh",
+    );
+
+    await hooks.get("tool_execution_end")?.({ toolName: "edit" }, typedCtx);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(
+      cwdReads > 0,
+      true,
+      "mutating tools must still trigger background git refresh",
+    );
+  } finally {
+    await hooks.get("session_shutdown")?.(
+      {},
+      tuiCtx as unknown as ExtensionContext,
+    );
+  }
+});

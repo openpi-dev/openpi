@@ -22,7 +22,6 @@ import {
   truncateToWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { Cause, Effect, Exit } from "effect";
 import { type Static, Type } from "typebox";
 import {
   PLAN_MODE_CHANNEL,
@@ -404,6 +403,7 @@ export default function askUser(pi: ExtensionAPI) {
   pi.registerTool({
     name: "ask_user",
     label: "Ask User",
+    exposure: "model-only",
     description: ASK_USER_TOOL_DESCRIPTION,
     promptSnippet: ASK_USER_PROMPT_SNIPPET,
     promptGuidelines: ASK_USER_PROMPT_GUIDELINES,
@@ -1117,6 +1117,7 @@ export default function askUser(pi: ExtensionAPI) {
           return component;
         });
 
+      const { Cause, Effect, Exit } = await import("effect");
       const uiExit = await Effect.runPromiseExit(
         Effect.tryPromise((uiSignal) =>
           ctx.mode === "tui"

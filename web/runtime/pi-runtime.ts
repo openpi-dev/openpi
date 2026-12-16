@@ -2897,38 +2897,131 @@ export class PiWebRuntime implements WebRuntimeController {
       case "message_end":
         this.withLiveMessageKey(session, event, (key) => {
           const sessionPath = session.sessionManager.getSessionFile();
-          const message = projectMessage(event.message, (path) => resolve(this.cwd, path));
-          if (webTraceEnabled && promptTrace && event.type === "message_update")
-            traceWeb("agent_event", {
-              commandId: promptTrace.commandId,
-              sessionId: promptTrace.sessionId,
-              type: event.type,
-              elapsedMs: elapsed(promptTrace.startedAt),
-              contentChars: message.content.length,
-            });
-          this.emit(event.type, {
+          const detail: Record<string, unknown> = {
             sessionId: session.sessionManager.getSessionId(),
             ...(sessionPath ? { sessionPath } : {}),
-            message,
             ...(key ? { messageKey: key } : {}),
-          });
+          };
+          if (event.type === "message_update" && !(webTraceEnabled && promptTrace)) {
+            // Capture an immutable event-time shallow snapshot of content blocks
+            // (~0.5us) before deferring the expensive `projectMessage()` pass so
+            // coalesced WebHost frames skip projection while preserving exact
+            // event-time semantics even if Pi mutates streaming blocks in place.
+            const raw = event.message as unknown as Record<string, unknown>;
+            const snapshotMsg: Record<string, unknown> = {};
+            for (const prop of Object.keys(raw)) {
+              if (prop === "content") {
+                const rawContent = raw.content;
+                snapshotMsg.content = Array.isArray(rawContent)
+                  ? rawContent.map((part) => {
+                      if (!part || typeof part !== "object") return part;
+                      const block = part as Record<string, unknown>;
+                      if (
+                        block.arguments &&
+                        typeof block.arguments === "object" &&
+                        !Array.isArray(block.arguments)
+                      ) {
+                        return {
+                          ...block,
+                          arguments: {
+                            ...(block.arguments as Record<string, unknown>),
+                          },
+                        };
+                      }
+                      return { ...block };
+                    })
+                  : rawContent;
+              } else {
+                snapshotMsg[prop] = raw[prop];
+              }
+            }
+            const cwdAtEvent = this.cwd;
+            let projected: ReturnType<typeof projectMessage> | undefined;
+            Object.defineProperty(detail, "message", {
+              enumerable: true,
+              configurable: true,
+              get() {
+                projected ??= projectMessage(snapshotMsg, (p) =>
+                  resolve(cwdAtEvent, p),
+                );
+                return projected;
+              },
+            });
+          } else {
+            const message = projectMessage(event.message, (p) =>
+              resolve(this.cwd, p),
+            );
+            if (webTraceEnabled && promptTrace && event.type === "message_update")
+              traceWeb("agent_event", {
+                commandId: promptTrace.commandId,
+                sessionId: promptTrace.sessionId,
+                type: event.type,
+                elapsedMs: elapsed(promptTrace.startedAt),
+                contentChars: message.content.length,
+              });
+            detail.message = message;
+          }
+          this.emit(event.type, detail);
         });
         break;
       case "tool_execution_start":
       case "tool_execution_update":
-      case "tool_execution_end":
-        this.emit(event.type, {
+      case "tool_execution_end": {
+        const detail: Record<string, unknown> = {
           sessionId: session.sessionManager.getSessionId(),
           toolName: event.toolName,
           toolCallId: event.toolCallId,
           ...("parentToolCallId" in event && typeof event.parentToolCallId === "string"
             ? { parentToolCallId: event.parentToolCallId } : {}),
-          ...(event.type === "tool_execution_end"
-            ? { isError: event.isError, result: projectMessage({ ...event.result, role: "toolResult", toolName: event.toolName, toolCallId: event.toolCallId, isError: event.isError }) }
-            : { call: projectMessage({ content: [{ type: "toolCall", id: event.toolCallId, name: event.toolName, arguments: event.args }] }).parts?.[0],
-                ...(event.type === "tool_execution_update" ? { result: projectMessage({ ...event.partialResult, role: "toolResult", toolName: event.toolName, toolCallId: event.toolCallId }) } : {}) }),
-        });
+        };
+        if (event.type === "tool_execution_end") {
+          detail.isError = event.isError;
+          detail.result = projectMessage({ ...event.result, role: "toolResult", toolName: event.toolName, toolCallId: event.toolCallId, isError: event.isError });
+        } else if (event.type === "tool_execution_update") {
+          const snapArgs =
+            event.args && typeof event.args === "object" && !Array.isArray(event.args)
+              ? { ...(event.args as Record<string, unknown>) }
+              : event.args;
+          const rawPartial = event.partialResult as unknown as Record<string, unknown> | undefined;
+          const rawPartialContent = rawPartial?.content;
+          const snapPartial = rawPartial
+            ? {
+                ...rawPartial,
+                content: Array.isArray(rawPartialContent)
+                  ? rawPartialContent.map((p) => (p && typeof p === "object" ? { ...(p as Record<string, unknown>) } : p))
+                  : rawPartialContent,
+              }
+            : rawPartial;
+          const toolName = event.toolName;
+          const toolCallId = event.toolCallId;
+          let projectedCall: unknown;
+          let hasCall = false;
+          let projectedResult: ReturnType<typeof projectMessage> | undefined;
+          Object.defineProperty(detail, "call", {
+            enumerable: true,
+            configurable: true,
+            get() {
+              if (!hasCall) {
+                projectedCall = projectMessage({ content: [{ type: "toolCall", id: toolCallId, name: toolName, arguments: snapArgs }] }).parts?.[0];
+                hasCall = true;
+              }
+              return projectedCall;
+            },
+          });
+          Object.defineProperty(detail, "result", {
+            enumerable: true,
+            configurable: true,
+            get() {
+              projectedResult ??= projectMessage({ ...snapPartial, role: "toolResult", toolName, toolCallId });
+              return projectedResult;
+            },
+          });
+        } else {
+          detail.call = projectMessage({ content: [{ type: "toolCall", id: event.toolCallId, name: event.toolName, arguments: event.args }] }).parts?.[0];
+        }
+        this.emit(event.type, detail);
         break;
+      }
     }
   }
 

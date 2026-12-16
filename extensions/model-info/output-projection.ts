@@ -1,12 +1,15 @@
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { VerificationOutcome } from "./verification-evidence.ts";
 
 export const PROJECTED_OUTPUT_MARKER = "[projected ";
 export const GROUPED_LINES_MARKER = "[... grouped ";
 export const RESCUED_HEAD_MARKER =
   "[rescued first root-cause diagnostic(s) from omitted lines";
+export const RESCUED_MIDDLE_MARKER =
+  "[rescued diagnostic(s) from omitted middle";
 export const EDIT_ATTRIBUTION_MARKER = "[edit attribution]";
 export const MIN_TURN0_PROJECTION_CHARS = 12_288; // 12 KiB
 export const MIN_TURN0_SAVED_CHARS = 6_144; // 6 KiB minimum savings
@@ -14,8 +17,8 @@ export const MIN_TURN0_TEST_PROJECTION_CHARS = 2_560; // 2.5 KiB for verbose pas
 export const MIN_TURN0_TEST_SAVED_CHARS = 1_280; // 1.25 KiB minimum test-suite savings
 export const MIN_TURN0_LOSSLESS_GREP_CHARS = 2_048; // 2 KiB for lossless file-grouped grep hits
 export const MIN_TURN0_LOSSLESS_GREP_SAVED_CHARS = 512;
-export const MIN_TURN0_TEMPLATE_DOMINANT_CHARS = 4_096; // 4 KiB when >=60% lines share one template
-export const MIN_TURN0_TEMPLATE_DOMINANT_SAVED_CHARS = 2_048;
+export const MIN_TURN0_TEMPLATE_DOMINANT_CHARS = 6_144; // 6 KiB when >=80% lines share one template
+export const MIN_TURN0_TEMPLATE_DOMINANT_SAVED_CHARS = 2_560;
 export const MAX_TURN0_SINGLE_LINE_CHARS = 1_200; // Clip minified JS / .js.map / huge single-line blobs
 export const CLIPPED_LINE_PREVIEW_CHARS = 200;
 export const CLIPPED_LINE_TAIL_CHARS = 160;
@@ -34,13 +37,46 @@ const TAP_CLEAN_YAML_INTERIOR_RE =
 
 const MAX_OFFLOADED_LOG_FILES = 64;
 const MAX_OFFLOADED_LOG_BYTES = 2 * 1024 * 1024;
+const OFFLOAD_PRUNE_INTERVAL = 16;
+const offloadWritesSincePruneByDir = new Map<string, number>();
 
-export function persistOffloadedToolOutput(options: {
+function clampUtf8Bytes(text: string, maxBytes: number): Buffer {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return buf;
+  // Walk back past any UTF-8 continuation bytes (10xxxxxx) so we never split a code point.
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end);
+}
+
+export interface OffloadedToolOutputResult {
+  readonly path: string;
+  readonly sourceBytes: number;
+  readonly retainedBytes: number;
+  readonly truncated: boolean;
+}
+
+export function formatOffloadPathNote(
+  offloadPath: string | undefined,
+  offload?: OffloadedToolOutputResult,
+): string {
+  if (!offloadPath) return "";
+  if (offload?.truncated) {
+    const retainedMiB = (offload.retainedBytes / (1024 * 1024)).toFixed(1);
+    const sourceMiB = (offload.sourceBytes / (1024 * 1024)).toFixed(1);
+    return `; retained first ${retainedMiB} MiB of ${sourceMiB} MiB: ${offloadPath} (inspect via read/grep)`;
+  }
+  return `; full output: ${offloadPath} (inspect via read/grep)`;
+}
+
+export function persistOffloadedToolOutputDetailed(options: {
   readonly rootDir: string;
   readonly sessionScope?: string;
   readonly entryId: string;
   readonly rawText: string;
-}): string | undefined {
+}): OffloadedToolOutputResult | undefined {
   try {
     const dir = path.join(options.rootDir, "cache", "openpi", "offloaded-logs");
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -50,50 +86,77 @@ export function persistOffloadedToolOutput(options: {
     const safeEntry = options.entryId
       .replace(/[^A-Za-z0-9_-]+/g, "")
       .slice(0, 24);
+    const sourceBuf = Buffer.from(options.rawText, "utf8");
+    const sourceBytes = sourceBuf.length;
+    const digest8 = createHash("sha256")
+      .update(sourceBuf)
+      .digest("hex")
+      .slice(0, 8);
     const target = path.join(
       dir,
-      `${safeScope || "s"}-${safeEntry || "e"}.log`,
+      `${safeScope || "s"}-${safeEntry || "e"}-${digest8}.log`,
     );
+    const payloadBuf =
+      sourceBytes <= MAX_OFFLOADED_LOG_BYTES
+        ? sourceBuf
+        : clampUtf8Bytes(options.rawText, MAX_OFFLOADED_LOG_BYTES);
+    const retainedBytes = payloadBuf.length;
+    const truncated = retainedBytes < sourceBytes;
     if (!fs.existsSync(target)) {
-      const payload =
-        Buffer.byteLength(options.rawText, "utf8") > MAX_OFFLOADED_LOG_BYTES
-          ? options.rawText.slice(0, MAX_OFFLOADED_LOG_BYTES)
-          : options.rawText;
       const tmp = `${target}.tmp-${randomBytes(4).toString("hex")}`;
-      fs.writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600 });
+      fs.writeFileSync(tmp, payloadBuf, { mode: 0o600 });
       fs.renameSync(tmp, target);
 
-      const entries = fs
-        .readdirSync(dir)
-        .filter((f) => f.endsWith(".log") && !f.includes(".tmp-"));
-      if (entries.length > MAX_OFFLOADED_LOG_FILES) {
-        const withMtime = entries
-          .map((name) => {
-            const full = path.join(dir, name);
+      // Reconcile directory occupancy on the first write per process so short-lived
+      // processes still enforce the persistent bound, then amortize every 16 writes.
+      const prevWrites = offloadWritesSincePruneByDir.get(dir);
+      const writes =
+        prevWrites === undefined ? OFFLOAD_PRUNE_INTERVAL : prevWrites + 1;
+      if (writes >= OFFLOAD_PRUNE_INTERVAL) {
+        offloadWritesSincePruneByDir.set(dir, 0);
+        const entries = fs
+          .readdirSync(dir)
+          .filter((f) => f.endsWith(".log") && !f.includes(".tmp-"));
+        if (entries.length > MAX_OFFLOADED_LOG_FILES) {
+          const withMtime = entries
+            .map((name) => {
+              const full = path.join(dir, name);
+              try {
+                return { full, mtimeMs: fs.statSync(full).mtimeMs };
+              } catch {
+                return { full, mtimeMs: 0 };
+              }
+            })
+            .sort((a, b) => a.mtimeMs - b.mtimeMs);
+          const toDelete = withMtime.slice(
+            0,
+            entries.length - MAX_OFFLOADED_LOG_FILES,
+          );
+          for (const item of toDelete) {
             try {
-              return { full, mtimeMs: fs.statSync(full).mtimeMs };
+              fs.rmSync(item.full, { force: true });
             } catch {
-              return { full, mtimeMs: 0 };
+              // Best-effort cache eviction
             }
-          })
-          .sort((a, b) => a.mtimeMs - b.mtimeMs);
-        const toDelete = withMtime.slice(
-          0,
-          entries.length - MAX_OFFLOADED_LOG_FILES,
-        );
-        for (const item of toDelete) {
-          try {
-            fs.rmSync(item.full, { force: true });
-          } catch {
-            // Best-effort cache eviction
           }
         }
+      } else {
+        offloadWritesSincePruneByDir.set(dir, writes);
       }
     }
-    return target;
+    return { path: target, sourceBytes, retainedBytes, truncated };
   } catch {
     return undefined;
   }
+}
+
+export function persistOffloadedToolOutput(options: {
+  readonly rootDir: string;
+  readonly sessionScope?: string;
+  readonly entryId: string;
+  readonly rawText: string;
+}): string | undefined {
+  return persistOffloadedToolOutputDetailed(options)?.path;
 }
 
 const HEAD_PROTECTED_LINES = 16;
@@ -107,7 +170,7 @@ const RUN_KEEP_TAIL_EXAMPLES = 1;
 const ANSI_CSI_RE = /\x1b\[[0-9;]*[A-Za-z]/gu;
 
 const HIGH_SIGNAL_LINE_RE =
-  /\b(?:error|err!|fail|failed|failure|fatal|panic|exception|assert|assertionerror|typeerror|referenceerror|syntaxerror|rangeerror|uncaught|segfault|enoent|eacces|eperm|econnrefused|timed?\s*out|expected|actual|caused\s+by|mismatch)\b|\b(?:no tests? found|no test files? found|no test suite found|ran 0 tests|collected 0 items|no tests ran)\b|\b(?:p50|p90|p95|p99(?:\.9)?|throughput|rps|qps|ops\/s|req\/s|accuracy|pass@1|f1|rmse|mae)\b\s*[:=]\s*\d|(?:^|[\s{,])["']?(?:exit|rc|exit_code|returncode)["']?\s*[:=]\s*["']?[1-9]\d*\b|(?:^|[\s{,])["']?(?:status|status_code|http|http_status|code)["']?\s*[:=]\s*["']?(?![23]\d{2}\b)[1-9]\d*\b|(?:^|[\s{,])["']?(?:ok|success)["']?\s*:\s*false\b|HTTP\/\d(?:\.\d)?\s+[45]\d{2}\b|^(?:npm\s+ERR!|error\[E\d+\]|FAIL\s|not\s+ok\b|Bail\s+out!|1\.\.0\b|✖\s|✗\s|✕\s|<{7}\s|={7}$|>{7}\s|@@\s)/iu;
+  /\b(?:error|err!|fail|failed|failure|fatal|panic|exception|assert|assertionerror|typeerror|referenceerror|syntaxerror|rangeerror|uncaught|segfault|enoent|eacces|eperm|econnrefused|timed?\s*out|expected|actual|caused\s+by|mismatch|infeasible|unbounded|unsat|violat(?:e|ed|ion|ions)|invalid|corrupt(?:ed)?|diverg(?:e|ed|ence)|deadlock|conflict|aborted|oom|killed|nan)\b|[-+]?\binf(?:inity)?\b|\b(?:no tests? found|no test files? found|no test suite found|ran 0 tests|collected 0 items|no tests ran)\b|\b(?:p50|p90|p95|p99(?:\.9)?|throughput|rps|qps|ops\/s|req\/s|accuracy|pass@1|f1|rmse|mae|objective|profit|penalty|gap|bound|score|energy)\b\s*[:=]\s*[-+]?\d|(?:^|[\s{,])["']?(?:exit|rc|exit_code|returncode)["']?\s*[:=]\s*["']?[1-9]\d*\b|(?:^|[\s{,])["']?(?:status|status_code|http|http_status|code)["']?\s*[:=]\s*["']?(?![23]\d{2}\b)[1-9]\d*\b|(?:^|[\s{,])["']?(?:ok|success)["']?\s*:\s*false\b|HTTP\/\d(?:\.\d)?\s+[45]\d{2}\b|^(?:npm\s+ERR!|error\[E\d+\]|FAIL\s|not\s+ok\b|Bail\s+out!|1\.\.0\b|✖\s|✗\s|✕\s|<{7}\s|={7}$|>{7}\s|@@\s)/iu;
 
 const SEMANTIC_STATUS_VALUE_RE =
   /((?:^|[\s{,])["']?(?:status|status_code|http|http_status|code|exit|rc|exit_code|returncode)["']?\s*[:=]\s*["']?|HTTP\/\d(?:\.\d)?\s+)(\d+)/giu;
@@ -156,6 +219,7 @@ export interface Turn0ShellObservation {
   readonly rescuedHeadBlock?: string;
   readonly fullOutputPath?: string;
   readonly verificationNotice?: string;
+  readonly verificationOutcome?: VerificationOutcome;
 }
 
 const MAX_RESCUED_LINES = 24;
@@ -321,8 +385,130 @@ export function rescueTruncatedShellHead(options: {
   return `${RESCUED_HEAD_MARKER} 1-${omittedEndLine} before 50.0KB tail truncation${moreHint}${pathHint}:]\n${rendered.join("\n")}`;
 }
 
+function sliceCodePointsSafe(text: string, maxUnits: number): string {
+  if (text.length <= maxUnits) return text;
+  let end = maxUnits;
+  if (end > 0) {
+    const lastCode = text.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return text.slice(0, end);
+}
+
+const MAX_RESCUED_MIDDLE_CHARS = 900;
+
+/**
+ * Extracts up to 2 high-signal diagnostic clusters from the omitted middle region
+ * of a middle-truncated `codemode` output (`head…N tokens truncated…tail`).
+ * Never duplicates lines already visible in head/tail; returns null when the
+ * omitted middle contains no high-signal errors or anomalies.
+ */
+export function rescueMiddleTruncatedOutput(options: {
+  readonly omittedMiddle: string;
+  readonly startLineOffset?: number;
+  readonly fullOutputPath?: string;
+}): string | null {
+  const { omittedMiddle, startLineOffset = 1, fullOutputPath } = options;
+  if (!omittedMiddle) return null;
+  const midLines = omittedMiddle.split("\n");
+  const clusters: Array<{ start: number; end: number; triggerIdx: number }> =
+    [];
+
+  for (let i = 0; i < midLines.length; i++) {
+    if (!isHighSignalDiagnosticLine(midLines[i]!)) continue;
+    const cStart = Math.max(0, i - 2);
+    const cEnd = Math.min(midLines.length - 1, i + 4);
+    const prev = clusters.at(-1);
+    if (prev && cStart <= prev.end + 3) {
+      prev.end = Math.max(prev.end, cEnd);
+    } else {
+      clusters.push({ start: cStart, end: cEnd, triggerIdx: i });
+    }
+  }
+  if (clusters.length === 0) return null;
+
+  const picked = clusters.slice(0, 2);
+  const perClusterCharBudget = Math.floor(
+    MAX_RESCUED_MIDDLE_CHARS / picked.length,
+  );
+  const rendered: string[] = [];
+  let charsUsed = 0;
+  let linesUsed = 0;
+  const formatDiagnosticLine = (rawLine: string, isTrigger: boolean) => {
+    const raw = rawLine.replace(/\r$/u, "");
+    if (raw.length <= 220) return raw;
+    if (isTrigger) {
+      const m = MONSTER_LINE_DIAGNOSTIC_RE.exec(raw);
+      if (m && m.index !== undefined && m.index > 160) {
+        let start = Math.max(0, m.index - 40);
+        if (
+          start > 0 &&
+          raw.charCodeAt(start) >= 0xdc00 &&
+          raw.charCodeAt(start) <= 0xdfff
+        ) {
+          start += 1;
+        }
+        return `…${sliceCodePointsSafe(raw.slice(start), 217)}…`;
+      }
+    }
+    return `${sliceCodePointsSafe(raw, 219)}…`;
+  };
+  for (let ci = 0; ci < picked.length; ci++) {
+    const cluster = picked[ci]!;
+    if (ci > 0) {
+      rendered.push("  ...");
+      charsUsed += 6;
+      linesUsed += 1;
+    }
+    let clusterChars = 0;
+    // Always guarantee the trigger line is rendered first if context would crowd it out.
+    const lineOrder: number[] = [];
+    for (let i = cluster.start; i <= cluster.end; i++) {
+      lineOrder.push(i);
+    }
+    for (const i of lineOrder) {
+      if (
+        linesUsed >= MAX_RESCUED_LINES ||
+        charsUsed >= MAX_RESCUED_MIDDLE_CHARS
+      ) {
+        break;
+      }
+      const isTrigger = i === cluster.triggerIdx;
+      const clipped = formatDiagnosticLine(midLines[i]!, isTrigger);
+      const row = `L${startLineOffset + i}: ${clipped}`;
+      if (
+        !isTrigger &&
+        clusterChars + row.length + 1 > perClusterCharBudget &&
+        clusterChars > 0
+      ) {
+        continue;
+      }
+      if (
+        charsUsed + row.length + 1 > MAX_RESCUED_MIDDLE_CHARS &&
+        rendered.length > 0
+      ) {
+        break;
+      }
+      rendered.push(row);
+      charsUsed += row.length + 1;
+      clusterChars += row.length + 1;
+      linesUsed += 1;
+    }
+  }
+  if (rendered.length === 0) return null;
+  const remaining = Math.max(0, clusters.length - picked.length);
+  const moreHint =
+    remaining > 0
+      ? ` (+${remaining} later diagnostic cluster(s) in omitted middle)`
+      : "";
+  const pathHint = fullOutputPath ? `; full log: ${fullOutputPath}` : "";
+  return `${RESCUED_MIDDLE_MARKER} (lines ${startLineOffset}-${startLineOffset + midLines.length - 1})${moreHint}${pathHint}:]\n${rendered.join("\n")}`;
+}
+
 const METRIC_NAME =
-  /(?:[a-z0-9]{1,16}[_-]|rel(?:ative)?|abs(?:olute)?|max|min|mean|avg|val|train|test)?(?:p50|p90|p95|p99(?:\.9)?|throughput|rps|qps|ops\/s|req\/s|accuracy|pass@1|f1|rmse|mse|mae|loss|err(?:or)?|residual|l1|l2|linf|latency)(?:[_-]?(?:ms|us|ns|s|sec|err(?:or)?|norm))?/iu;
+  /(?:[a-z0-9]{1,16}[_-]|rel(?:ative)?|abs(?:olute)?|max|min|mean|avg|val|train|test)?(?:p50|p90|p95|p99(?:\.9)?|throughput|rps|qps|ops\/s|req\/s|accuracy|pass@1|f1|rmse|mse|mae|loss|err(?:or)?|residual|l1|l2|linf|latency|objective|profit|penalty|gap|bound|score|energy)(?:[_-]?(?:ms|us|ns|s|sec|err(?:or)?|norm))?/iu;
 const METRIC_NUMBER = /[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?!\w|[.:]\d)/u;
 const METRIC_KEY_RE = new RegExp(`^${METRIC_NAME.source}$`, "iu");
 const SCIENTIFIC_METRIC_LINE_RE = new RegExp(
@@ -541,6 +727,7 @@ export interface Turn0ProjectionResult {
   readonly projectedText: string;
   readonly savedChars: number;
   readonly groupedLineCount: number;
+  readonly lossless?: boolean;
 }
 
 /**
@@ -715,30 +902,153 @@ function detectCanonicalPassingTestUnits(
   return units;
 }
 
+const MIN_CARRIAGE_RETURN_COLLAPSE_CHARS = 1_024;
+const MIN_CARRIAGE_RETURN_SAVED_CHARS = 512;
+const MIN_PROGRESS_FRAMES_PER_LINE = 3;
+
+/**
+ * Collapses repetitive terminal carriage-return (`\r`) progress overwrites
+ * (tqdm, cargo, cmake, pip) keeping the final visible segment plus any
+ * high-signal diagnostic segment on each line. Requires >=3 `\r` frames on a
+ * line so CR-delimited data files are not silently truncated.
+ */
+export function collapseCarriageReturnProgress(rawText: string): {
+  readonly text: string;
+  readonly savedChars: number;
+} | null {
+  if (
+    rawText.length < MIN_CARRIAGE_RETURN_COLLAPSE_CHARS ||
+    !rawText.includes("\r")
+  ) {
+    return null;
+  }
+  const normalized = rawText.replace(/\r\n/gu, "\n");
+  if (!normalized.includes("\r")) return null;
+  let collapsedAnyLine = false;
+  const collapsed = normalized
+    .split("\n")
+    .map((line) => {
+      if (!line.includes("\r")) return line;
+      const parts = line.split("\r").filter((part) => part.trim().length > 0);
+      if (parts.length < MIN_PROGRESS_FRAMES_PER_LINE) return line;
+      // Require genuine repetitive progress-frame evidence (>=50% segments share a
+      // structural template or ANSI cursor control) so CR-delimited data is never truncated.
+      const hasAnsiCursor = /\x1b\[[0-9;]*[KGA]/u.test(line);
+      if (!hasAnsiCursor) {
+        const tplCounts = new Map<string, number>();
+        let maxTpl = 0;
+        for (const seg of parts) {
+          const tpl = normalizeLineTemplate(
+            seg.replace(/[#=\-.█▓▒░━─]+/gu, "#"),
+          );
+          if (!tpl) continue;
+          const next = (tplCounts.get(tpl) ?? 0) + 1;
+          tplCounts.set(tpl, next);
+          if (next > maxTpl) maxTpl = next;
+        }
+        if (maxTpl / parts.length < 0.5) return line;
+      }
+      collapsedAnyLine = true;
+      const finalSegment = parts[parts.length - 1]!;
+      const kept: string[] = [];
+      for (let i = 0; i < parts.length - 1; i++) {
+        const seg = parts[i]!;
+        if (isHighSignalDiagnosticLine(seg) && !kept.includes(seg)) {
+          kept.push(seg);
+        }
+      }
+      kept.push(finalSegment);
+      return kept.join("\n");
+    })
+    .join("\n");
+  if (!collapsedAnyLine) return null;
+  const savedChars = rawText.length - collapsed.length;
+  if (savedChars < MIN_CARRIAGE_RETURN_SAVED_CHARS) return null;
+  return { text: collapsed, savedChars };
+}
+
 export function projectTurn0ShellOutput(options: {
   readonly rawText: string;
   readonly toolName: "bash" | "powershell" | "codemode" | "grep";
   readonly entryId: string;
   readonly observation?: Turn0ShellObservation;
   readonly fullOutputPath?: string;
+  readonly offload?: OffloadedToolOutputResult;
 }): Turn0ProjectionResult | null {
-  const { rawText, toolName, entryId, observation } = options;
+  const { rawText: originalRawText, toolName, entryId, observation } = options;
   if (
-    rawText.length < MIN_TURN0_LOSSLESS_GREP_CHARS ||
-    rawText.includes(PROJECTED_OUTPUT_MARKER) ||
-    rawText.includes("[... folded ")
+    originalRawText.length < MIN_CARRIAGE_RETURN_COLLAPSE_CHARS ||
+    originalRawText.includes(PROJECTED_OUTPUT_MARKER) ||
+    originalRawText.includes("[... folded ")
   ) {
     return null;
+  }
+
+  // Stage -1: Collapse terminal `\r` progress overwrites losslessly before further sizing/projection.
+  const crCollapsed =
+    toolName === "grep"
+      ? null
+      : collapseCarriageReturnProgress(originalRawText);
+  const rawText = crCollapsed ? crCollapsed.text : originalRawText;
+
+  const buildCarriageReturnFallback = (): Turn0ProjectionResult | null => {
+    if (!crCollapsed) return null;
+    const statusTag =
+      typeof observation?.exitCode === "number" &&
+      Number.isFinite(observation.exitCode)
+        ? `exit ${observation.exitCode}`
+        : observation?.isError
+          ? "error"
+          : "ok";
+    const offloadPath =
+      options.offload?.path ??
+      options.fullOutputPath ??
+      observation?.fullOutputPath;
+    const pathNote = formatOffloadPathNote(offloadPath, options.offload);
+    const header = `${PROJECTED_OUTPUT_MARKER}${toolName} ${statusTag} · collapsed ${crCollapsed.savedChars} chars of \\r progress overwrites · raw entry: ${entryId}${pathNote}]`;
+    const projectedText = `${header}\n${rawText}`;
+    if (projectedText.length >= originalRawText.length) return null;
+    return {
+      projectedText,
+      savedChars: originalRawText.length - projectedText.length,
+      groupedLineCount: 0,
+      lossless: false,
+    };
+  };
+
+  if (rawText.length < MIN_TURN0_LOSSLESS_GREP_CHARS) {
+    return buildCarriageReturnFallback();
   }
 
   const rawLines = rawText.split("\n");
 
   // Stage 0 (OpenCode / Codex-inspired): Clip monster single lines (minified JS, .js.map, giant JSON blobs)
   // while preserving BOTH head and tail (plus any interior fatal/error snippet) so trailing errors never vanish.
+  // Never clip structured JSON object/array return values from `codemode` scripts (Pi serializes
+  // returned objects via single-line `JSON.stringify(value)` with 0 newlines).
+  const MAX_CODEMODE_STRUCTURED_JSON_CHARS = 24 * 1024;
+  const isStructuredCodemodeJsonLine = (line: string): boolean => {
+    if (toolName !== "codemode") return false;
+    if (line.length > MAX_CODEMODE_STRUCTURED_JSON_CHARS) return false;
+    const trimmed = line.trim();
+    if (
+      !(trimmed.startsWith("{") && trimmed.endsWith("}")) &&
+      !(trimmed.startsWith("[") && trimmed.endsWith("]"))
+    ) {
+      return false;
+    }
+    try {
+      JSON.parse(trimmed);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   let clippedLineCount = 0;
   let monsterSavedChars = 0;
   const lines = rawLines.map((line) => {
     if (line.length <= MAX_TURN0_SINGLE_LINE_CHARS) return line;
+    if (isStructuredCodemodeJsonLine(line)) return line;
     const head = line.slice(0, CLIPPED_LINE_PREVIEW_CHARS);
     const tail = line.slice(-CLIPPED_LINE_TAIL_CHARS);
     const interior = line.slice(
@@ -767,7 +1077,10 @@ export function projectTurn0ShellOutput(options: {
     toolName === "grep" ? [] : detectCanonicalPassingTestUnits(lines);
   const fastTestMode =
     rawText.length >= MIN_TURN0_TEST_PROJECTION_CHARS &&
-    detectedPassUnits.length >= MIN_PASS_UNITS_FOR_FAST_GATE;
+    detectedPassUnits.length >= MIN_PASS_UNITS_FOR_FAST_GATE &&
+    observation?.isError !== true &&
+    observation?.verificationOutcome !== "failed" &&
+    (toolName !== "codemode" || observation?.verificationOutcome === "passed");
   const monsterClipMode =
     clippedLineCount > 0 && monsterSavedChars >= MIN_MONSTER_LINE_SAVED_CHARS;
 
@@ -796,7 +1109,7 @@ export function projectTurn0ShellOutput(options: {
         if (next > maxTplCount) maxTplCount = next;
       }
     }
-    if (nonEmptyCount >= 30 && maxTplCount / nonEmptyCount >= 0.6) {
+    if (nonEmptyCount >= 30 && maxTplCount / nonEmptyCount >= 0.8) {
       templateDominantMode = true;
     }
   }
@@ -813,10 +1126,11 @@ export function projectTurn0ShellOutput(options: {
         : observation?.isError
           ? "error"
           : "ok";
-    const offloadPath = options.fullOutputPath ?? observation?.fullOutputPath;
-    const pathNote = offloadPath
-      ? `; full output: ${offloadPath} (inspect via read/grep)`
-      : "";
+    const offloadPath =
+      options.offload?.path ??
+      options.fullOutputPath ??
+      observation?.fullOutputPath;
+    const pathNote = formatOffloadPathNote(offloadPath, options.offload);
     const actionParts: string[] = [];
     if (groupedLineCount > 0) {
       actionParts.push(`${groupedLineCount} repetitive lines grouped`);
@@ -838,13 +1152,13 @@ export function projectTurn0ShellOutput(options: {
           : monsterClipMode && groupedLineCount === 0
             ? MIN_MONSTER_LINE_SAVED_CHARS
             : MIN_TURN0_SAVED_CHARS;
-    const savedChars = rawText.length - projectedText.length;
+    const savedChars = originalRawText.length - projectedText.length;
     if (
       savedChars < minSavedNeeded ||
       projectedText.length >
-        Math.floor(rawText.length * MAX_TURN0_PROJECTED_RATIO)
+        Math.floor(originalRawText.length * MAX_TURN0_PROJECTED_RATIO)
     ) {
-      return null;
+      return buildCarriageReturnFallback();
     }
 
     return {
@@ -873,6 +1187,7 @@ export function projectTurn0ShellOutput(options: {
           projectedText: lossless,
           savedChars,
           groupedLineCount: 0,
+          lossless: true,
         };
       }
     }
@@ -912,7 +1227,7 @@ export function projectTurn0ShellOutput(options: {
         );
       }
     }
-    return null;
+    return buildCarriageReturnFallback();
   }
 
   const inPassUnit = new Uint8Array(totalLines);
@@ -1138,7 +1453,7 @@ export function projectTurn0ShellOutput(options: {
         0,
       );
     }
-    return null;
+    return buildCarriageReturnFallback();
   }
 
   return buildProjectedResult(
@@ -1350,6 +1665,10 @@ export function diagnoseShellFailureEnvironment(options: {
   readonly rawOutput: string;
   readonly mutatedAbsPaths: ReadonlySet<string>;
   readonly alreadyEmittedManifestFacts: boolean;
+  readonly sessionEditedRangesByRelPath?: ReadonlyMap<
+    string,
+    ReadonlyArray<readonly [number, number]>
+  >;
 }): {
   readonly notice?: string;
   readonly emittedManifestFacts?: boolean;
@@ -1430,6 +1749,7 @@ export function diagnoseShellFailureEnvironment(options: {
       cwd,
       rawOutput,
       mutatedAbsPaths,
+      options.sessionEditedRangesByRelPath,
     );
     if (attribution) {
       notes.push(attribution);
@@ -1550,13 +1870,17 @@ function collectRepoManifestFacts(cwd: string): string | null {
 
 const PY_FRAME_RE = /File\s+"([^"\n]+)",\s+line\s+(\d+)/gu;
 const GENERIC_FRAME_RE =
-  /(?:^|[\s("'`])([A-Za-z0-9_./@-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|rs|go)):(\d+)(?::\d+)?\b/gu;
+  /(?:^|[\s("'`])([A-Za-z0-9_./@-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|rs|go|c|cc|cpp|cxx|C|h|hh|hpp|hxx)):(\d+)(?::\d+)?\b/gu;
 const DIFF_NEW_RANGE_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gmu;
 
 function attributeFailureFramesToEditedLines(
   cwd: string,
   rawOutput: string,
   mutatedAbsPaths: ReadonlySet<string>,
+  sessionEditedRangesByRelPath?: ReadonlyMap<
+    string,
+    ReadonlyArray<readonly [number, number]>
+  >,
 ): string | null {
   if (mutatedAbsPaths.size === 0 || rawOutput.length === 0) return null;
   const scanText =
@@ -1586,7 +1910,9 @@ function attributeFailureFramesToEditedLines(
         .join("/");
       matchedRel = relByNorm.get(relFromCwd);
     }
-    if (!matchedRel) {
+    const isAbsInput =
+      normalized.startsWith("/") || /^[A-Za-z]:\//u.test(normalized);
+    if (!matchedRel && !isAbsInput) {
       for (const rel of relByNorm.values()) {
         if (normalized.endsWith(`/${rel}`)) {
           matchedRel = rel;
@@ -1622,6 +1948,8 @@ function attributeFailureFramesToEditedLines(
     8,
   );
   let diffOut = "";
+  let gitDiffSucceeded = false;
+  let gitErrorReason: "not_repo" | "no_head" | "other" | null = null;
   try {
     diffOut = execFileSync(
       "git",
@@ -1639,46 +1967,147 @@ function attributeFailureFramesToEditedLines(
       {
         cwd,
         encoding: "utf8",
-        timeout: 120,
+        timeout: 500,
         maxBuffer: 256 * 1024,
-        stdio: ["ignore", "pipe", "ignore"],
+        stdio: ["ignore", "pipe", "pipe"],
       },
     );
-  } catch {
-    return null;
-  }
-  if (!diffOut) return null;
-
-  const editedRangesByFile = new Map<string, Array<[number, number]>>();
-  let currentFile: string | null = null;
-  for (const line of diffOut.split("\n")) {
-    if (line.startsWith("+++ b/")) {
-      currentFile = line.slice(6).trim();
-      continue;
+    gitDiffSucceeded = true;
+  } catch (err) {
+    gitDiffSucceeded = false;
+    const stderr = String(
+      (err as { stderr?: unknown } | undefined)?.stderr ?? "",
+    );
+    if (/not a git repository/iu.test(stderr)) {
+      gitErrorReason = "not_repo";
+    } else if (
+      /unknown revision|bad revision|ambiguous argument 'HEAD'/iu.test(stderr)
+    ) {
+      gitErrorReason = "no_head";
+    } else {
+      gitErrorReason = "other";
     }
-    if (currentFile && line.startsWith("@@ ")) {
-      DIFF_NEW_RANGE_RE.lastIndex = 0;
-      const hm = DIFF_NEW_RANGE_RE.exec(line);
-      if (hm) {
-        const start = Number(hm[1]);
-        const count = hm[2] !== undefined ? Number(hm[2]) : 1;
-        const end = start + Math.max(0, count - 1);
-        let list = editedRangesByFile.get(currentFile);
-        if (!list) {
-          list = [];
-          editedRangesByFile.set(currentFile, list);
-        }
-        list.push([Math.max(1, start - 3), end + 3]);
+  }
+
+  const matchInMemoryFallback = (
+    frames: ReadonlyArray<{ readonly rel: string; readonly line: number }>,
+  ): string | null => {
+    if (
+      !sessionEditedRangesByRelPath ||
+      sessionEditedRangesByRelPath.size === 0
+    ) {
+      return null;
+    }
+    for (const frame of frames) {
+      const ranges = sessionEditedRangesByRelPath.get(frame.rel);
+      if (!ranges) continue;
+      if (ranges.some(([lo, hi]) => frame.line >= lo && frame.line <= hi)) {
+        return `${EDIT_ATTRIBUTION_MARKER} failing frame ${frame.rel}:${frame.line} overlaps session-edited lines`;
+      }
+      if (
+        ranges.some(([lo, hi]) => frame.line >= lo - 2 && frame.line <= hi + 2)
+      ) {
+        return `${EDIT_ATTRIBUTION_MARKER} failing frame ${frame.rel}:${frame.line} is near session-edited lines`;
       }
     }
+    return null;
+  };
+
+  if (gitDiffSucceeded) {
+    if (diffOut) {
+      const editedRangesByFile = new Map<string, Array<[number, number]>>();
+      let currentFile: string | null = null;
+      for (const line of diffOut.split("\n")) {
+        if (line.startsWith("+++ b/")) {
+          currentFile = line.slice(6).trim();
+          continue;
+        }
+        if (currentFile && line.startsWith("@@ ")) {
+          DIFF_NEW_RANGE_RE.lastIndex = 0;
+          const hm = DIFF_NEW_RANGE_RE.exec(line);
+          if (hm) {
+            const start = Number(hm[1]);
+            const count = hm[2] !== undefined ? Number(hm[2]) : 1;
+            const end = start + Math.max(0, count - 1);
+            let list = editedRangesByFile.get(currentFile);
+            if (!list) {
+              list = [];
+              editedRangesByFile.set(currentFile, list);
+            }
+            list.push([Math.max(1, start), Math.max(start, end)]);
+          }
+        }
+      }
+
+      for (const frame of candidateFrames) {
+        const ranges = editedRangesByFile.get(frame.rel);
+        if (!ranges) continue;
+        if (ranges.some(([lo, hi]) => frame.line >= lo && frame.line <= hi)) {
+          return `${EDIT_ATTRIBUTION_MARKER} failing frame ${frame.rel}:${frame.line} overlaps lines changed vs HEAD`;
+        }
+        if (
+          ranges.some(
+            ([lo, hi]) => frame.line >= lo - 2 && frame.line <= hi + 2,
+          )
+        ) {
+          return `${EDIT_ATTRIBUTION_MARKER} failing frame ${frame.rel}:${frame.line} is near lines changed vs HEAD`;
+        }
+      }
+    }
+
+    // Tracked files clean vs HEAD (e.g. reverted) must NOT fall back to stale
+    // in-memory edit ranges. Only allow per-file fallback for provably untracked
+    // workspace files that have in-memory session edits.
+    if (sessionEditedRangesByRelPath && sessionEditedRangesByRelPath.size > 0) {
+      const candidateUntrackedCheck = candidateFrames.filter((f) =>
+        sessionEditedRangesByRelPath.has(f.rel),
+      );
+      if (candidateUntrackedCheck.length > 0) {
+        try {
+          const uniqueRels = [
+            ...new Set(candidateUntrackedCheck.map((f) => f.rel)),
+          ];
+          const statusOut = execFileSync(
+            "git",
+            [
+              "status",
+              "--porcelain=v1",
+              "--untracked-files=all",
+              "--",
+              ...uniqueRels,
+            ],
+            {
+              cwd,
+              encoding: "utf8",
+              timeout: 500,
+              maxBuffer: 64 * 1024,
+              stdio: ["ignore", "pipe", "ignore"],
+            },
+          );
+          const untrackedRels = new Set<string>();
+          for (const line of statusOut.split("\n")) {
+            if (line.startsWith("?? ")) {
+              untrackedRels.add(line.slice(3).trim().replace(/^"|"$/gu, ""));
+            }
+          }
+          if (untrackedRels.size > 0) {
+            const untrackedFrames = candidateUntrackedCheck.filter((f) =>
+              untrackedRels.has(f.rel),
+            );
+            const fallbackHit = matchInMemoryFallback(untrackedFrames);
+            if (fallbackHit) return fallbackHit;
+          }
+        } catch {
+          // Fail closed on git status error.
+        }
+      }
+    }
+    return null;
   }
 
-  for (const frame of candidateFrames) {
-    const ranges = editedRangesByFile.get(frame.rel);
-    if (!ranges) continue;
-    if (ranges.some(([lo, hi]) => frame.line >= lo && frame.line <= hi)) {
-      return `${EDIT_ATTRIBUTION_MARKER} failing frame ${frame.rel}:${frame.line} overlaps lines changed vs HEAD`;
-    }
+  // Only activate full in-memory fallback when proven non-Git or commitless repo (never on Git timeout/overflow).
+  if (gitErrorReason === "not_repo" || gitErrorReason === "no_head") {
+    return matchInMemoryFallback(candidateFrames);
   }
   return null;
 }

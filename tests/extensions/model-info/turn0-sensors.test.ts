@@ -452,9 +452,8 @@ test("Turn-0 file-backed lossless offloading & ThrashSensor: persists >12KiB bas
     });
     assert.ok(nudge);
     assert.match(nudge, /2 consecutive verification failures/);
-    assert.match(nudge, /Configured cross-model reviewer/);
+    assert.doesNotMatch(nudge, /Configured cross-model reviewer/);
     assert.doesNotMatch(nudge, /isolation: "snapshot"/);
-    assert.match(nudge, /openai-codex\/gpt-6\.2-astra/);
 
     // Cooldown prevents spamming on turn 3
     failOnce("f3");

@@ -291,6 +291,7 @@ export function buildCompactionLedger(options: {
       }
     | undefined;
 
+  const codemodeStoreKeys = new Set<string>();
   const subagentRecords = new Map<string, SubagentHandoffRecord>();
   const claimedMilestones: string[] = [];
 
@@ -309,6 +310,31 @@ export function buildCompactionLedger(options: {
 
   for (let i = 0; i < endIdx; i++) {
     const entry = branch[i]!;
+    if (entry.type === "custom" && entry.customType === "codemode-store") {
+      // Match Pi's whole-record validation (`isStoreEntryData`) before applying any mutations.
+      const data = entry.data as
+        | { set?: unknown; delete?: unknown }
+        | undefined;
+      if (
+        data &&
+        typeof data === "object" &&
+        !Array.isArray(data) &&
+        typeof data.set === "object" &&
+        data.set !== null &&
+        !Array.isArray(data.set) &&
+        Array.isArray(data.delete) &&
+        data.delete.every((key) => typeof key === "string")
+      ) {
+        for (const key of data.delete) {
+          codemodeStoreKeys.delete(key);
+        }
+        for (const key of Object.keys(data.set as Record<string, unknown>)) {
+          codemodeStoreKeys.delete(key);
+          codemodeStoreKeys.add(key);
+        }
+      }
+      continue;
+    }
     if (entry.type === "message") {
       const msg = entry.message;
       if (msg.role === "assistant" && Array.isArray(msg.content)) {
@@ -701,6 +727,34 @@ export function buildCompactionLedger(options: {
     observedLines.push(
       `- folded_outputs: ${refs.join(", ")} (inspect workspace files or offloaded logs via \`read\`/\`grep\`)`,
     );
+  }
+
+  if (codemodeStoreKeys.size > 0) {
+    const MAX_STORE_KEY_CHARS = 64;
+    const allKeys = [...codemodeStoreKeys];
+    const renderableKeys: string[] = [];
+    let oversizedCount = 0;
+    for (const key of allKeys) {
+      if (key.length > MAX_STORE_KEY_CHARS) {
+        oversizedCount += 1;
+        continue;
+      }
+      // Escape control chars, newlines, quotes, and angle brackets so arbitrary
+      // model-stored keys cannot forge ledger bullets or close `<execution-ledger>`.
+      const safeLiteral = JSON.stringify(key)
+        .replace(/</gu, "\\u003c")
+        .replace(/>/gu, "\\u003e");
+      renderableKeys.push(safeLiteral);
+    }
+    const liveKeys = renderableKeys.slice(-12);
+    const omittedCount =
+      renderableKeys.length - liveKeys.length + oversizedCount;
+    const extra = omittedCount > 0 ? ` (+${omittedCount} more)` : "";
+    if (liveKeys.length > 0 || oversizedCount > 0) {
+      observedLines.push(
+        `- codemode_store: ${liveKeys.length > 0 ? liveKeys.join(", ") : "(oversized keys)"}${extra} (recall via \`load(key)\`)`,
+      );
+    }
   }
 
   const recentMilestones = claimedMilestones.slice(-5);

@@ -105,6 +105,7 @@ export function createHumanHandoffToolDefinition(): ToolDefinition<
   return {
     name: "human_handoff",
     label: "Human Handoff",
+    exposure: "model-only",
     description:
       "Pause for one concrete action only the user can perform, then collect a reviewed Done or Unable status. Completion remains untrusted until the agent verifies the supplied completion signal.",
     promptSnippet:

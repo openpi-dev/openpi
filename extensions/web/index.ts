@@ -1,16 +1,37 @@
 import { spawn as nodeSpawn } from "node:child_process";
-import { dirname } from "node:path";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
-import {
-  missingPiCodingAgentDiagnostic,
-  PI_CODING_AGENT_ENTRY_ENV,
-  resolvePiCodingAgentEntry,
-} from "../../web/host/pi-coding-agent-entry.ts";
-import { TerminalTextSanitizer } from "../shared/terminal-text.ts";
+
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+const moduleRequire =
+  typeof require === "function" && typeof __filename === "string"
+    ? require
+    : createRequire(import.meta.url);
+const requireLocal = (relPath: string) =>
+  moduleRequire(resolve(MODULE_DIR, relPath));
+
+const PI_CODING_AGENT_ENTRY_ENV = "OPENPI_PI_CODING_AGENT_ENTRY";
+
+let cachedPiEntryMod:
+  | typeof import("../../web/host/pi-coding-agent-entry.ts")
+  | undefined;
+const getPiEntryMod = () =>
+  (cachedPiEntryMod ??= requireLocal(
+    "../../web/host/pi-coding-agent-entry.ts",
+  ) as typeof import("../../web/host/pi-coding-agent-entry.ts"));
+
+let cachedTerminalTextMod:
+  | typeof import("../shared/terminal-text.ts")
+  | undefined;
+const getTerminalTextMod = () =>
+  (cachedTerminalTextMod ??= requireLocal(
+    "../shared/terminal-text.ts",
+  ) as typeof import("../shared/terminal-text.ts"));
 
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
 const WEB_ERROR_TAIL_MAX_BYTES = 8 * 1024;
@@ -100,7 +121,7 @@ const defaultDependencies: WebCommandDependencies = {
     return () => process.removeListener("SIGINT", keepPiAlive);
   },
   resolvePiCodingAgentEntry: () =>
-    resolvePiCodingAgentEntry({ source: "host" }),
+    getPiEntryMod().resolvePiCodingAgentEntry({ source: "host" }),
   shutdownTimeoutMs: DEFAULT_SHUTDOWN_TIMEOUT_MS,
 };
 
@@ -167,8 +188,8 @@ function runWebInForeground(
     const closed = new Promise<void>((resolve) => {
       resolveClosed = resolve;
     });
+    const sanitizer = new (getTerminalTextMod().TerminalTextSanitizer)();
     const releaseParentSigint = dependencies.holdParentSigint();
-    const sanitizer = new TerminalTextSanitizer();
     const captureStderr = (chunk: Buffer | string) => {
       dependencies.writeStderr(chunk);
       stderrTail = boundedUtf8Tail(
@@ -276,7 +297,10 @@ export default function web(
       }
       const piCodingAgentEntry = dependencies.resolvePiCodingAgentEntry();
       if (!piCodingAgentEntry) {
-        ctx.ui.notify(missingPiCodingAgentDiagnostic(), "error");
+        ctx.ui.notify(
+          getPiEntryMod().missingPiCodingAgentDiagnostic(),
+          "error",
+        );
         return;
       }
 

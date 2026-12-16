@@ -560,3 +560,71 @@ test("wave R: stale-scope reminder stays silent when the same kind, a wildcard c
     "a test path containing 'verify' must not act as a wildcard check clearing typecheck",
   );
 });
+
+test("wave X.2 / AB: delivery snapshot distinguishes /tmp scratch from workspace writes, make -n/-t rejected, and binary data writes stay silent", () => {
+  // 1. Delivery snapshot distinguishes scratch /tmp writes from real workspace writes (including doc/txt deliverables).
+  const scratchWrite = createStaleVerificationTracker();
+  scratchWrite.observeToolCall({
+    toolCallId: "sw1",
+    toolName: "write",
+    input: { path: "/tmp/probe.py" },
+  });
+  scratchWrite.observeToolResult({
+    toolCallId: "sw1",
+    toolName: "write",
+    isError: false,
+  });
+  assert.deepEqual(scratchWrite.getDeliverySnapshot(), {
+    workspaceMutationCount: 0,
+    sawScratchActivity: true,
+  });
+
+  scratchWrite.observeToolCall({
+    toolCallId: "dw1",
+    toolName: "write",
+    input: { path: "output/report.txt" },
+  });
+  scratchWrite.observeToolResult({
+    toolCallId: "dw1",
+    toolName: "write",
+    isError: false,
+  });
+  assert.deepEqual(scratchWrite.getDeliverySnapshot(), {
+    workspaceMutationCount: 1,
+    sawScratchActivity: true,
+  });
+
+  // 2. Non-executing make flags (-n, -t) are rejected as verification.
+  assert.equal(isVerificationCommand("make -n test"), false);
+  assert.equal(isVerificationCommand("make -t check"), false);
+  assert.equal(isVerificationCommand("make -C /app -j2 test"), true);
+
+  // 3. Binary data/checkpoint artifacts (.bin, .npy, .pt) do not trigger unexecuted-edit reminders.
+  const binaryWrite = runStaleScopeScript([
+    { bash: "python3 repair.py", exitCode: 0, output: "ok" },
+    { edit: "shards/shard_001.bin" },
+    { edit: "weights/model.pt" },
+  ]);
+  assert.equal(binaryWrite.checkBeforeSettle(), null);
+
+  // 4. Verified code (filtered or ad-hoc) never triggers speculative adequacy nags.
+  const adhocVerified = runStaleScopeScript([
+    { edit: "src/main.py" },
+    {
+      bash: "python3 src/main.py --output /tmp/result.json",
+      exitCode: 0,
+      output: "ok",
+    },
+  ]);
+  assert.equal(adhocVerified.checkBeforeSettle(), null);
+
+  const filteredVerified = runStaleScopeScript([
+    { edit: "src/compaction.py" },
+    {
+      bash: "pytest tests/test_compaction.py -k basic",
+      exitCode: 0,
+      output: "1 passed in 0.1s",
+    },
+  ]);
+  assert.equal(filteredVerified.checkBeforeSettle(), null);
+});

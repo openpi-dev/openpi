@@ -212,17 +212,45 @@ export function planToolCallDecision(
 
 export default function planMode(pi: ExtensionAPI) {
   let planning = false;
+  let suspendedCodeMode = false;
   let unregisterControl: (() => void) | undefined;
   let readyPlan: string | undefined;
   let pendingImplementationApproval:
     | { revision: string | null; prompt: string; beforeAgentStart: boolean }
     | undefined;
-  const syncPlanTool = () =>
+  const syncPlanTool = () => {
     patchOwnedTools(pi, "plan", {
       ...(planning
         ? { enable: OPENPI_TOOL_SURFACE.plan.boundary }
         : { disable: OPENPI_TOOL_SURFACE.plan.boundary }),
     });
+    if (
+      typeof pi.getActiveTools !== "function" ||
+      typeof pi.setActiveTools !== "function"
+    ) {
+      return;
+    }
+    const active = pi.getActiveTools();
+    if (planning) {
+      // Pi's native `codemode.mode: "only"` hides direct tool declarations while
+      // plan mode's fail-closed allowlist blocks `codemode`. Suspend `codemode`
+      // for the planning boundary so read-only tools stay directly usable.
+      if (active.includes("codemode")) {
+        suspendedCodeMode = true;
+        pi.setActiveTools(active.filter((name) => name !== "codemode"));
+      }
+      return;
+    }
+    if (suspendedCodeMode) {
+      suspendedCodeMode = false;
+      const hasCodeMode =
+        typeof pi.getAllTools !== "function" ||
+        pi.getAllTools().some((tool) => tool.name === "codemode");
+      if (hasCodeMode && !active.includes("codemode")) {
+        pi.setActiveTools([...active, "codemode"]);
+      }
+    }
+  };
 
   /**
    * Publish the stance and reflect it in the footer. Every place `planning`
@@ -377,6 +405,7 @@ export default function planMode(pi: ExtensionAPI) {
   pi.registerTool({
     name: "plan_ready",
     label: "Plan Ready",
+    exposure: "model-only",
     description:
       "Finish an active Plan Mode workflow with the complete implementation-ready Markdown plan. Call it alone as the final action only after research and material user decisions are complete.",
     promptSnippet:
@@ -706,6 +735,15 @@ export default function planMode(pi: ExtensionAPI) {
     });
   };
 
+  const cleanBranchScanMemo = new WeakMap<
+    object,
+    {
+      readonly sessionId: string | undefined;
+      readonly leafId: string | null;
+      readonly length: number;
+    }
+  >();
+
   // Project one reminder per persisted state entry, anchored at the entry's
   // position in the branch instead of appended at the tail: a tail message is
   // displaced by every new message, so request k is never a prefix of request
@@ -713,11 +751,46 @@ export default function planMode(pi: ExtensionAPI) {
   // from the entry itself, so history already sent never changes.
   pi.on("context", (event, ctx) => {
     const branch = ctx.sessionManager.getBranch();
+    const sessionId =
+      typeof ctx.sessionManager.getSessionId === "function"
+        ? ctx.sessionManager.getSessionId()
+        : undefined;
+    const memo = cleanBranchScanMemo.get(ctx.sessionManager);
+    const tailId = branch.length > 0 ? branch[branch.length - 1]!.id : null;
+    if (memo && memo.sessionId === sessionId && memo.length <= branch.length) {
+      const prefixMatches =
+        memo.length === 0 || branch[memo.length - 1]?.id === memo.leafId;
+      if (prefixMatches) {
+        let foundInSuffix = false;
+        for (let i = branch.length - 1; i >= memo.length; i--) {
+          if (readPlanModeStateEntry(branch[i])) {
+            foundInSuffix = true;
+            break;
+          }
+        }
+        if (!foundInSuffix) {
+          cleanBranchScanMemo.set(ctx.sessionManager, {
+            sessionId,
+            leafId: tailId,
+            length: branch.length,
+          });
+          return;
+        }
+      }
+    }
     let stateEnd = branch.length;
     while (stateEnd > 0 && !readPlanModeStateEntry(branch[stateEnd - 1])) {
       stateEnd--;
     }
-    if (stateEnd === 0) return;
+    if (stateEnd === 0) {
+      cleanBranchScanMemo.set(ctx.sessionManager, {
+        sessionId,
+        leafId: tailId,
+        length: branch.length,
+      });
+      return;
+    }
+    cleanBranchScanMemo.delete(ctx.sessionManager);
     const base = event.messages.filter(
       (message) =>
         message.role !== "custom" ||
@@ -803,11 +876,13 @@ export default function planMode(pi: ExtensionAPI) {
   });
 
   pi.on("session_start", (_event, ctx) => {
+    cleanBranchScanMemo.delete(ctx.sessionManager);
     restoreRuntimeState(ctx);
     bindControl(ctx);
   });
 
   pi.on("session_tree", (_event, ctx) => {
+    cleanBranchScanMemo.delete(ctx.sessionManager);
     restoreRuntimeState(ctx);
     bindControl(ctx);
   });

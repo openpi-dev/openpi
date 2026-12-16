@@ -15,7 +15,8 @@ import {
 } from "../shared/context-utilization.ts";
 import { spinnerFrame } from "../shared/spinner.ts";
 import { sanitizeTerminalText } from "../shared/terminal-text.ts";
-import { formatElapsed, type SubagentSnapshot } from "./src/domain.ts";
+import type { SubagentSnapshot } from "./src/domain.ts";
+import { formatElapsed } from "./src/domain-helpers.ts";
 
 export interface SubagentStripEntry {
   snapshot: SubagentSnapshot;

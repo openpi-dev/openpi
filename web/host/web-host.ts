@@ -25,6 +25,11 @@ import {
 import { URL } from "node:url";
 import { promisify } from "node:util";
 import {
+  brotliCompressSync,
+  constants as zlibConstants,
+  gzipSync,
+} from "node:zlib";
+import {
   runWebCapabilityAction,
   subscribeWebCapabilities,
   type WebCapabilityActionRequest,
@@ -120,10 +125,23 @@ type CachedStaticAsset = {
   ctimeNs: bigint;
   body: Buffer;
   etag: string;
+  brBody?: Buffer;
+  brEtag?: string;
+  gzipBody?: Buffer;
+  gzipEtag?: string;
 };
 
+const MIN_COMPRESS_ASSET_BYTES = 1_024;
 const staticAssetCache = new Map<string, CachedStaticAsset>();
 let staticAssetCacheBytes = 0;
+
+function cachedStaticAssetBytes(entry: CachedStaticAsset): number {
+  return (
+    entry.body.byteLength +
+    (entry.brBody?.byteLength ?? 0) +
+    (entry.gzipBody?.byteLength ?? 0)
+  );
+}
 
 function sameStaticAssetIdentity(
   left: Pick<CachedStaticAsset, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs">,
@@ -142,7 +160,96 @@ function deleteStaticAssetCacheEntry(file: string) {
   const existing = staticAssetCache.get(file);
   if (!existing) return;
   staticAssetCache.delete(file);
-  staticAssetCacheBytes -= existing.body.byteLength;
+  staticAssetCacheBytes -= cachedStaticAssetBytes(existing);
+}
+
+function negotiateStaticEncoding(
+  header: string | string[] | undefined,
+): "br" | "gzip" | null {
+  if (!header) return null;
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  let brQ = 0;
+  let gzipQ = 0;
+  for (const part of raw.split(",")) {
+    const pieces = part.trim().split(";");
+    const token = pieces[0]?.trim().toLowerCase();
+    if (token !== "br" && token !== "gzip") continue;
+    let q = 1;
+    for (let i = 1; i < pieces.length; i++) {
+      const m = /^q\s*=\s*([0-9.]+)$/iu.exec(pieces[i]!.trim());
+      if (m) {
+        const parsed = Number(m[1]);
+        if (Number.isFinite(parsed)) q = parsed;
+      }
+    }
+    if (token === "br") brQ = Math.max(brQ, q);
+    else gzipQ = Math.max(gzipQ, q);
+  }
+  if (brQ > 0 && brQ >= gzipQ) return "br";
+  if (gzipQ > 0) return "gzip";
+  return null;
+}
+
+function resolveStaticRepresentation(
+  file: string,
+  asset: CachedStaticAsset,
+  acceptEncoding: string | string[] | undefined,
+): { readonly body: Buffer; readonly etag: string; readonly encoding: "br" | "gzip" | null } {
+  const encoding =
+    asset.body.byteLength >= MIN_COMPRESS_ASSET_BYTES
+      ? negotiateStaticEncoding(acceptEncoding)
+      : null;
+  if (encoding === "br") {
+    if (!asset.brBody) {
+      const compressed = brotliCompressSync(asset.body, {
+        params: {
+          [zlibConstants.BROTLI_PARAM_QUALITY]: 4,
+          [zlibConstants.BROTLI_PARAM_SIZE_HINT]: asset.body.byteLength,
+        },
+      });
+      if (compressed.byteLength < asset.body.byteLength) {
+        asset.brBody = compressed;
+        asset.brEtag = `"${asset.etag.slice(1, -1)}-br"`;
+        if (staticAssetCache.get(file) === asset) {
+          staticAssetCacheBytes += compressed.byteLength;
+          while (
+            staticAssetCache.size > 1 &&
+            staticAssetCacheBytes > STATIC_ASSET_CACHE_MAX_BYTES
+          ) {
+            const oldest = staticAssetCache.keys().next().value;
+            if (oldest === undefined || oldest === file) break;
+            deleteStaticAssetCacheEntry(oldest);
+          }
+        }
+      }
+    }
+    if (asset.brBody && asset.brEtag) {
+      return { body: asset.brBody, etag: asset.brEtag, encoding: "br" };
+    }
+  } else if (encoding === "gzip") {
+    if (!asset.gzipBody) {
+      const compressed = gzipSync(asset.body, { level: 6 });
+      if (compressed.byteLength < asset.body.byteLength) {
+        asset.gzipBody = compressed;
+        asset.gzipEtag = `"${asset.etag.slice(1, -1)}-gzip"`;
+        if (staticAssetCache.get(file) === asset) {
+          staticAssetCacheBytes += compressed.byteLength;
+          while (
+            staticAssetCache.size > 1 &&
+            staticAssetCacheBytes > STATIC_ASSET_CACHE_MAX_BYTES
+          ) {
+            const oldest = staticAssetCache.keys().next().value;
+            if (oldest === undefined || oldest === file) break;
+            deleteStaticAssetCacheEntry(oldest);
+          }
+        }
+      }
+    }
+    if (asset.gzipBody && asset.gzipEtag) {
+      return { body: asset.gzipBody, etag: asset.gzipEtag, encoding: "gzip" };
+    }
+  }
+  return { body: asset.body, etag: asset.etag, encoding: null };
 }
 
 async function loadStaticAsset(file: string): Promise<CachedStaticAsset> {
@@ -351,11 +458,12 @@ export class WebHost {
     ServerResponse,
     ReturnType<typeof setInterval>
   >();
-  private readonly events: {
+  private events: {
     event: WebEvent;
     record: string;
     recordBytes: number;
   }[] = [];
+  private eventsHead = 0;
   private cachedIndexHtml?: { etag: string; body: Buffer };
   private sequence = 0;
   private liveTools: LiveToolEvidence[] = [];
@@ -507,22 +615,185 @@ export class WebHost {
     return `${this.origin}/#token=${this.token.toString("hex")}`;
   }
 
-  publish(type: string, detail?: Record<string, unknown>) {
-    this.syncQuestionBridge();
-    this.questions.reconcile();
-    this.browser.reconcile();
-    if (["session_start", "session_switched", "session_created", "session_archived", "workspace_removed"].includes(type)) {
-      this.artifacts.revoke();
-      if (this.runtime.workspaceSelected) {
-        this.interactiveTerminals.retain(
-          this.runtime.sessionManager.getSessionId(),
-          this.runtime.cwd,
-        );
-      } else {
-        this.interactiveTerminals.dispose();
-      }
+  private pendingMessageUpdate?: {
+    key: string;
+    detail?: Record<string, unknown>;
+  };
+  private pendingMessageUpdateTimer?: ReturnType<typeof setTimeout>;
+  private lastMessageUpdateKey?: string;
+  private lastMessageUpdateAt = 0;
+
+  private pendingToolUpdate?: {
+    key: string;
+    detail?: Record<string, unknown>;
+  };
+  private pendingToolUpdateTimer?: ReturnType<typeof setTimeout>;
+  private lastToolUpdateKey?: string;
+  private lastToolUpdateAt = 0;
+
+  private messageUpdateCoalesceKey(detail?: Record<string, unknown>) {
+    const sessionId =
+      typeof detail?.sessionId === "string" ? detail.sessionId : "";
+    const messageKey =
+      typeof detail?.messageKey === "string" ? detail.messageKey : "";
+    return messageKey ? `${sessionId}\0${messageKey}` : undefined;
+  }
+
+  private toolUpdateCoalesceKey(detail?: Record<string, unknown>) {
+    const sessionId =
+      typeof detail?.sessionId === "string" ? detail.sessionId : "";
+    const toolCallId =
+      typeof detail?.toolCallId === "string" ? detail.toolCallId : "";
+    return toolCallId ? `${sessionId}\0${toolCallId}` : undefined;
+  }
+
+  private flushPendingMessageUpdate(drop = false) {
+    if (this.pendingMessageUpdateTimer) {
+      clearTimeout(this.pendingMessageUpdateTimer);
+      this.pendingMessageUpdateTimer = undefined;
     }
-    this.liveTools = reduceLiveTools(this.liveTools, type, detail ?? {});
+    const pending = this.pendingMessageUpdate;
+    this.pendingMessageUpdate = undefined;
+    if (!drop && pending) {
+      this.lastMessageUpdateKey = pending.key;
+      this.lastMessageUpdateAt = Date.now();
+      this.emitPublished("message_update", pending.detail);
+    }
+  }
+
+  private flushPendingToolUpdate(drop = false) {
+    if (this.pendingToolUpdateTimer) {
+      clearTimeout(this.pendingToolUpdateTimer);
+      this.pendingToolUpdateTimer = undefined;
+    }
+    const pending = this.pendingToolUpdate;
+    this.pendingToolUpdate = undefined;
+    if (!drop && pending) {
+      this.lastToolUpdateKey = pending.key;
+      this.lastToolUpdateAt = Date.now();
+      this.emitPublished("tool_execution_update", pending.detail);
+    }
+  }
+
+  publish(type: string, detail?: Record<string, unknown>) {
+    if (type === "message_update") {
+      if (this.pendingToolUpdate) {
+        this.flushPendingToolUpdate();
+      }
+      const coalesceKey = this.messageUpdateCoalesceKey(detail);
+      if (coalesceKey) {
+        if (
+          this.pendingMessageUpdate &&
+          this.pendingMessageUpdate.key !== coalesceKey
+        ) {
+          this.flushPendingMessageUpdate();
+        }
+        const now = Date.now();
+        const elapsed =
+          this.lastMessageUpdateKey === coalesceKey
+            ? now - this.lastMessageUpdateAt
+            : 16;
+        if (elapsed < 16) {
+          this.pendingMessageUpdate = { key: coalesceKey, detail };
+          if (!this.pendingMessageUpdateTimer) {
+            this.pendingMessageUpdateTimer = setTimeout(() => {
+              this.pendingMessageUpdateTimer = undefined;
+              this.flushPendingMessageUpdate();
+            }, 16 - elapsed);
+            this.pendingMessageUpdateTimer.unref?.();
+          }
+          return;
+        }
+        if (this.pendingMessageUpdate?.key === coalesceKey) {
+          this.flushPendingMessageUpdate(true);
+        }
+        this.lastMessageUpdateKey = coalesceKey;
+        this.lastMessageUpdateAt = now;
+      }
+      this.emitPublished(type, detail);
+      return;
+    }
+    if (type === "tool_execution_update") {
+      if (this.pendingMessageUpdate) {
+        this.flushPendingMessageUpdate();
+      }
+      const coalesceKey = this.toolUpdateCoalesceKey(detail);
+      if (coalesceKey) {
+        if (
+          this.pendingToolUpdate &&
+          this.pendingToolUpdate.key !== coalesceKey
+        ) {
+          this.flushPendingToolUpdate();
+        }
+        const now = Date.now();
+        const elapsed =
+          this.lastToolUpdateKey === coalesceKey
+            ? now - this.lastToolUpdateAt
+            : 16;
+        if (elapsed < 16) {
+          this.pendingToolUpdate = { key: coalesceKey, detail };
+          if (!this.pendingToolUpdateTimer) {
+            this.pendingToolUpdateTimer = setTimeout(() => {
+              this.pendingToolUpdateTimer = undefined;
+              this.flushPendingToolUpdate();
+            }, 16 - elapsed);
+            this.pendingToolUpdateTimer.unref?.();
+          }
+          return;
+        }
+        if (this.pendingToolUpdate?.key === coalesceKey) {
+          this.flushPendingToolUpdate(true);
+        }
+        this.lastToolUpdateKey = coalesceKey;
+        this.lastToolUpdateAt = now;
+      }
+      this.emitPublished(type, detail);
+      return;
+    }
+    if (this.pendingMessageUpdate) {
+      const dropSuperseded =
+        type === "message_end" &&
+        this.messageUpdateCoalesceKey(detail) ===
+          this.pendingMessageUpdate.key;
+      this.flushPendingMessageUpdate(dropSuperseded);
+    }
+    if (this.pendingToolUpdate) {
+      const dropSuperseded =
+        type === "tool_execution_end" &&
+        this.toolUpdateCoalesceKey(detail) === this.pendingToolUpdate.key;
+      this.flushPendingToolUpdate(dropSuperseded);
+    }
+    if (type === "message_end") {
+      this.lastMessageUpdateKey = undefined;
+      this.lastMessageUpdateAt = 0;
+    }
+    if (type === "tool_execution_end") {
+      this.lastToolUpdateKey = undefined;
+      this.lastToolUpdateAt = 0;
+    }
+    this.emitPublished(type, detail);
+  }
+
+  private emitPublished(type: string, detail?: Record<string, unknown>) {
+    if (type === "tool_execution_update") {
+      this.liveTools = reduceLiveTools(this.liveTools, type, detail ?? {});
+    } else if (type !== "message_update") {
+      this.syncQuestionBridge();
+      this.questions.reconcile();
+      this.browser.reconcile();
+      if (["session_start", "session_switched", "session_created", "session_archived", "workspace_removed"].includes(type)) {
+        this.artifacts.revoke();
+        if (this.runtime.workspaceSelected) {
+          this.interactiveTerminals.retain(
+            this.runtime.sessionManager.getSessionId(),
+            this.runtime.cwd,
+          );
+        } else {
+          this.interactiveTerminals.dispose();
+        }
+      }
+      this.liveTools = reduceLiveTools(this.liveTools, type, detail ?? {});
+    }
     let event: WebEvent = {
       protocolVersion: WEB_PROTOCOL_VERSION,
       sequence: ++this.sequence,
@@ -530,9 +801,42 @@ export class WebHost {
       timestamp: new Date().toISOString(),
       ...(detail ? { detail } : {}),
     };
+    const message = detail?.message;
+    // Fast pre-check for oversized streaming live messages: avoid triple full JSON.stringify
+    // when the message's raw text/thinking/parts already exceed the event byte budget.
+    if (
+      LIVE_MESSAGE_EVENTS.has(type) &&
+      message &&
+      typeof message === "object"
+    ) {
+      const liveMsg = message as WebLiveMessage;
+      let lowerBoundChars = 0;
+      if (Array.isArray(liveMsg.parts)) {
+        for (const p of liveMsg.parts) {
+          if ("text" in p && typeof p.text === "string") {
+            lowerBoundChars += p.text.length;
+          }
+        }
+      }
+      if (lowerBoundChars > WEB_MAX_EVENT_BYTES - 512) {
+        const envelopeOnlyBytes = jsonByteLength({
+          ...event,
+          detail: { ...detail, message: null },
+        });
+        event = {
+          ...event,
+          detail: {
+            ...detail,
+            message: fitLiveMessage(
+              liveMsg,
+              Math.max(1024, WEB_MAX_EVENT_BYTES - envelopeOnlyBytes),
+            ),
+          },
+        };
+      }
+    }
     let serialized = JSON.stringify(event);
     let bytes = Buffer.byteLength(serialized);
-    const message = detail?.message;
     if (
       bytes > WEB_MAX_EVENT_BYTES &&
       LIVE_MESSAGE_EVENTS.has(type) &&
@@ -542,13 +846,14 @@ export class WebHost {
       // Each live update repeats the whole message. Trim its reply text to
       // what this exact envelope leaves room for, rather than invalidating
       // every update of a long reply; the persisted entry keeps the full text.
-      const envelopeBytes = bytes - jsonByteLength(message);
+      const currentMessage = (event.detail?.message ?? message) as WebLiveMessage;
+      const envelopeBytes = bytes - jsonByteLength(currentMessage);
       event = {
         ...event,
         detail: {
           ...detail,
           message: fitLiveMessage(
-            message as WebLiveMessage,
+            currentMessage,
             WEB_MAX_EVENT_BYTES - envelopeBytes,
           ),
         },
@@ -569,7 +874,13 @@ export class WebHost {
     const record = `id: ${event.sequence}\ndata: ${serialized}\n\n`;
     const recordBytes = Buffer.byteLength(record);
     this.events.push({ event, record, recordBytes });
-    if (this.events.length > WEB_MAX_EVENTS) this.events.shift();
+    if (this.events.length - this.eventsHead > WEB_MAX_EVENTS) {
+      this.eventsHead += 1;
+      if (this.eventsHead >= 64 && this.eventsHead * 2 >= this.events.length) {
+        this.events = this.events.slice(this.eventsHead);
+        this.eventsHead = 0;
+      }
+    }
     for (const client of this.clients) {
       this.writeSseRecord(client, record, recordBytes);
     }
@@ -609,6 +920,8 @@ export class WebHost {
   stop() {
     if (this.stopPromise) return this.stopPromise;
     this.stopping = true;
+    this.flushPendingMessageUpdate(true);
+    this.flushPendingToolUpdate(true);
     this.stopPromise = (async () => {
       this.syncQuestionBridge();
       this.unsubscribeCapabilities();
@@ -823,9 +1136,15 @@ export class WebHost {
         });
       const file = url.pathname.slice(1);
       const asset = await loadStaticAsset(file);
-      if (ifNoneMatchMatches(request.headers["if-none-match"], asset.etag)) {
+      const rep = resolveStaticRepresentation(
+        file,
+        asset,
+        request.headers["accept-encoding"],
+      );
+      if (ifNoneMatchMatches(request.headers["if-none-match"], rep.etag)) {
         response.writeHead(304, {
-          ETag: asset.etag,
+          ETag: rep.etag,
+          Vary: "Accept-Encoding",
           "Cache-Control": "no-cache",
         });
         response.end();
@@ -837,11 +1156,13 @@ export class WebHost {
           : file.endsWith(".svg")
             ? "image/svg+xml; charset=utf-8"
             : "text/javascript; charset=utf-8",
-        "Content-Length": asset.body.byteLength,
-        ETag: asset.etag,
+        "Content-Length": rep.body.byteLength,
+        ETag: rep.etag,
+        Vary: "Accept-Encoding",
+        ...(rep.encoding ? { "Content-Encoding": rep.encoding } : {}),
         "Cache-Control": "no-cache",
       });
-      response.end(asset.body);
+      response.end(rep.body);
       return;
     }
     if (!this.authorized(request))
@@ -2747,18 +3068,43 @@ export class WebHost {
       }
       let body = JSON.stringify(snapshot);
       let finalBytes = Buffer.byteLength(body);
-      while (finalBytes > WEB_MAX_SNAPSHOT_BYTES && snapshot.runtime.liveTools?.length) {
-        snapshot.runtime.liveTools = snapshot.runtime.liveTools.slice(1);
+      if (finalBytes > WEB_MAX_SNAPSHOT_BYTES && snapshot.runtime.liveTools?.length) {
+        let drop = 0;
+        let freed = 0;
+        const needed = finalBytes - WEB_MAX_SNAPSHOT_BYTES;
+        while (drop < snapshot.runtime.liveTools.length && freed < needed) {
+          freed += jsonByteLength(snapshot.runtime.liveTools[drop]) + 1;
+          drop += 1;
+        }
+        snapshot.runtime.liveTools = snapshot.runtime.liveTools.slice(drop);
         snapshot.truncation.truncated = true;
         body = JSON.stringify(snapshot);
         finalBytes = Buffer.byteLength(body);
+        while (finalBytes > WEB_MAX_SNAPSHOT_BYTES && snapshot.runtime.liveTools.length) {
+          snapshot.runtime.liveTools = snapshot.runtime.liveTools.slice(1);
+          body = JSON.stringify(snapshot);
+          finalBytes = Buffer.byteLength(body);
+        }
       }
-      while (finalBytes > WEB_MAX_SNAPSHOT_BYTES && snapshot.selectedExecution?.liveTools.length) {
-        snapshot.selectedExecution.liveTools = snapshot.selectedExecution.liveTools.slice(1);
-        snapshot.selectedExecution.liveToolsOmitted++;
+      if (finalBytes > WEB_MAX_SNAPSHOT_BYTES && snapshot.selectedExecution?.liveTools.length) {
+        let drop = 0;
+        let freed = 0;
+        const needed = finalBytes - WEB_MAX_SNAPSHOT_BYTES;
+        while (drop < snapshot.selectedExecution.liveTools.length && freed < needed) {
+          freed += jsonByteLength(snapshot.selectedExecution.liveTools[drop]) + 1;
+          drop += 1;
+        }
+        snapshot.selectedExecution.liveTools = snapshot.selectedExecution.liveTools.slice(drop);
+        snapshot.selectedExecution.liveToolsOmitted += drop;
         snapshot.truncation.truncated = true;
         body = JSON.stringify(snapshot);
         finalBytes = Buffer.byteLength(body);
+        while (finalBytes > WEB_MAX_SNAPSHOT_BYTES && snapshot.selectedExecution.liveTools.length) {
+          snapshot.selectedExecution.liveTools = snapshot.selectedExecution.liveTools.slice(1);
+          snapshot.selectedExecution.liveToolsOmitted++;
+          body = JSON.stringify(snapshot);
+          finalBytes = Buffer.byteLength(body);
+        }
       }
       while (snapshot.truncation.bytes !== finalBytes) {
         snapshot.truncation.bytes = finalBytes;
@@ -3316,8 +3662,9 @@ export class WebHost {
       });
     }
     const cursor = queryCursor.value ?? headerCursor.value;
-    const oldestCursor = this.events[0]?.event.sequence
-      ? this.events[0].event.sequence - 1
+    const oldestEvent = this.events[this.eventsHead];
+    const oldestCursor = oldestEvent?.event.sequence
+      ? oldestEvent.event.sequence - 1
       : this.sequence;
     if (
       cursor === undefined ||
@@ -3339,7 +3686,7 @@ export class WebHost {
     }
     const replay: string[] = [];
     let replayBytes = CONNECTED_RECORD_BYTES;
-    for (let index = 0; index < this.events.length; index++) {
+    for (let index = this.eventsHead; index < this.events.length; index++) {
       const entry = this.events[index]!;
       if (entry.event.sequence <= cursor) continue;
       replay.push(entry.record);

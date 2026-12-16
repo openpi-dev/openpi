@@ -1808,6 +1808,256 @@ test("runtime maxTurns and timeoutMs budgets abort runaway children and preserve
     [{ _tag: "Completed", finalText: "Final audit report" }],
   );
 
+  // 2b. Terminal structured_output boundary at maxTurns:
+  // - Single valid structured_output call on turn === maxTurns succeeds.
+  // - Single failing/invalid structured_output call on turn === maxTurns immediately triggers budget stop (no turn N+1).
+  // - Multiple structured_output calls on turn === maxTurns immediately trigger budget stop.
+  // - Duplicate structured_output submission before maxTurns rejects overwrite of canonical evidence.
+  const reviewSchema = {
+    type: "object",
+    properties: { verdict: { type: "string" } },
+    required: ["verdict"],
+  };
+  const makeToolUseMsg = (
+    calls: Array<{
+      id: string;
+      name: string;
+      arguments: Record<string, string>;
+    }>,
+  ) => ({
+    role: "assistant" as const,
+    api: "openai-responses" as const,
+    provider: "openai" as const,
+    model: "test-model",
+    usage: {
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 2,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    timestamp: Date.now(),
+    stopReason: "toolUse" as const,
+    content: calls.map((c) => ({ type: "toolCall" as const, ...c })),
+  });
+  const validStructFixtures = harnessFactory(() => ({}));
+  const validStructBackend = makePiBackend({
+    sessionFactory: validStructFixtures.factory,
+    shutdownTimeoutMs: 50,
+  });
+  const validStructEvents = await spawnDirect(
+    validStructBackend,
+    {
+      ...task("terminal structured pass"),
+      maxTurns: 2,
+      outputSchema: reviewSchema,
+    },
+    async () => {
+      const creation = validStructFixtures.creations[0];
+      const harness = validStructFixtures.harnesses[0];
+      assert.ok(creation);
+      assert.ok(harness);
+      const structTool = creation.customTools?.find(
+        (t) => t.name === "structured_output",
+      );
+      assert.ok(structTool);
+      harness.setStreaming(true);
+      harness.emit({ type: "agent_start" });
+      harness.emitAssistant("Reading files", { stopReason: "toolUse" });
+      harness.emit({
+        type: "message_end",
+        message: makeToolUseMsg([
+          {
+            id: "so-1",
+            name: "structured_output",
+            arguments: { verdict: "pass" },
+          },
+        ]),
+      });
+      assert.equal(harness.calls.aborts, 0);
+      await structTool.execute(
+        "so-1",
+        { verdict: "pass" },
+        undefined,
+        undefined,
+        toolExecutionContext({} as ExtensionContext),
+      );
+      harness.emit({
+        type: "tool_execution_end",
+        toolCallId: "so-1",
+        toolName: "structured_output",
+        isError: false,
+        result: { content: [{ type: "text", text: "Recorded." }] },
+      });
+      assert.equal(harness.calls.aborts, 0);
+      harness.setStreaming(false);
+      harness.emit({ type: "agent_settled", ...{ aborted: false } });
+      harness.resolvePrompt();
+    },
+  );
+  const validSettled = validStructEvents.find(
+    (event) => event._tag === "RunSettled",
+  );
+  assert.equal(validSettled?.outcome._tag, "Completed");
+  assert.deepEqual(
+    validSettled?.outcome._tag === "Completed"
+      ? validSettled.outcome.structuredResult?.value
+      : undefined,
+    { verdict: "pass" },
+  );
+
+  // Invalid structured_output on final turn MUST abort before turn maxTurns+1!
+  const invalidStructFixtures = harnessFactory(() => ({}));
+  const invalidStructBackend = makePiBackend({
+    sessionFactory: invalidStructFixtures.factory,
+    shutdownTimeoutMs: 50,
+  });
+  const invalidStructEvents = await spawnDirect(
+    invalidStructBackend,
+    {
+      ...task("terminal structured invalid"),
+      maxTurns: 2,
+      outputSchema: reviewSchema,
+    },
+    () => {
+      const harness = invalidStructFixtures.harnesses[0];
+      assert.ok(harness);
+      harness.setStreaming(true);
+      harness.emit({ type: "agent_start" });
+      harness.emitAssistant("Reading files", { stopReason: "toolUse" });
+      harness.emit({
+        type: "message_end",
+        message: makeToolUseMsg([
+          { id: "so-bad", name: "structured_output", arguments: {} },
+        ]),
+      });
+      assert.equal(harness.calls.aborts, 0);
+      harness.emit({
+        type: "tool_execution_end",
+        toolCallId: "so-bad",
+        toolName: "structured_output",
+        isError: true,
+        result: { content: [{ type: "text", text: "Validation failed" }] },
+      });
+      assert.equal(
+        harness.calls.aborts,
+        1,
+        "failed terminal structured_output must immediately enforce maxTurns ceiling",
+      );
+      harness.setStreaming(false);
+      harness.emit({ type: "agent_settled", ...{ aborted: true } });
+      harness.resolvePrompt();
+    },
+  );
+  assert.equal(
+    invalidStructEvents.find((event) => event._tag === "RunSettled")?.outcome
+      ._tag,
+    "Failed",
+  );
+
+  // Multiple structured_output calls on turn === maxTurns MUST abort immediately!
+  const multiStructFixtures = harnessFactory(() => ({}));
+  const multiStructBackend = makePiBackend({
+    sessionFactory: multiStructFixtures.factory,
+    shutdownTimeoutMs: 50,
+  });
+  await spawnDirect(
+    multiStructBackend,
+    {
+      ...task("terminal structured duplicate"),
+      maxTurns: 2,
+      outputSchema: reviewSchema,
+    },
+    () => {
+      const harness = multiStructFixtures.harnesses[0];
+      assert.ok(harness);
+      harness.setStreaming(true);
+      harness.emit({ type: "agent_start" });
+      harness.emitAssistant("Reading files", { stopReason: "toolUse" });
+      harness.emit({
+        type: "message_end",
+        message: makeToolUseMsg([
+          {
+            id: "so-a",
+            name: "structured_output",
+            arguments: { verdict: "pass" },
+          },
+          {
+            id: "so-b",
+            name: "structured_output",
+            arguments: { verdict: "fail" },
+          },
+        ]),
+      });
+      assert.equal(
+        harness.calls.aborts,
+        1,
+        "multiple structured_output calls at ceiling must abort immediately",
+      );
+      harness.setStreaming(false);
+      harness.emit({ type: "agent_settled", ...{ aborted: true } });
+      harness.resolvePrompt();
+    },
+  );
+
+  // Duplicate structured_output execution rejects overwrite of canonical result!
+  const oneShotFixtures = harnessFactory(() => ({}));
+  const oneShotBackend = makePiBackend({
+    sessionFactory: oneShotFixtures.factory,
+    shutdownTimeoutMs: 50,
+  });
+  const oneShotEvents = await spawnDirect(
+    oneShotBackend,
+    {
+      ...task("one-shot structured"),
+      maxTurns: 4,
+      outputSchema: reviewSchema,
+    },
+    async () => {
+      const creation = oneShotFixtures.creations[0];
+      const harness = oneShotFixtures.harnesses[0];
+      assert.ok(creation);
+      assert.ok(harness);
+      const structTool = creation.customTools?.find(
+        (t) => t.name === "structured_output",
+      );
+      assert.ok(structTool);
+      harness.setStreaming(true);
+      harness.emit({ type: "agent_start" });
+      await structTool.execute(
+        "so-1",
+        { verdict: "first" },
+        undefined,
+        undefined,
+        toolExecutionContext({} as ExtensionContext),
+      );
+      await assert.rejects(
+        () =>
+          structTool.execute(
+            "so-2",
+            { verdict: "second" },
+            undefined,
+            undefined,
+            toolExecutionContext({} as ExtensionContext),
+          ),
+        /duplicate submission rejected/i,
+      );
+      harness.setStreaming(false);
+      harness.emit({ type: "agent_settled", ...{ aborted: false } });
+      harness.resolvePrompt();
+    },
+  );
+  const oneShotSettled = oneShotEvents.find(
+    (event) => event._tag === "RunSettled",
+  );
+  assert.deepEqual(
+    oneShotSettled?.outcome._tag === "Completed"
+      ? oneShotSettled.outcome.structuredResult?.value
+      : undefined,
+    { verdict: "first" },
+  );
+
   // 3. Wall-clock timeoutMs aborts a stalled child and reports timeout reason.
   const timeoutFixtures = harnessFactory(() => ({
     abort: async () => {

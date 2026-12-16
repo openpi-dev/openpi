@@ -43,7 +43,7 @@ import {
   type SubagentRoleModel,
 } from "../../shared/subagent-roles.ts";
 import { sanitizeTerminalText } from "../../shared/terminal-text.ts";
-import { REASONING_EFFORTS, type ReasoningEffort } from "./domain.ts";
+import { REASONING_EFFORTS, type ReasoningEffort } from "./domain-helpers.ts";
 
 /** Directory name scanned under both the agent dir and a project's `.pi`. */
 export const AGENT_TYPES_DIR_NAME = "agents";
@@ -132,7 +132,15 @@ export function agentTypeToolAllowlist(
   return planModeChildTools(tools);
 }
 
-export const READ_ONLY_AGENT_TOOLS = ["read", "grep", "find", "ls"];
+export const READ_ONLY_AGENT_TOOLS = [
+  "read",
+  "grep",
+  "find",
+  "ls",
+  "git_diff",
+  "git_show",
+  "git_log",
+];
 
 /**
  * Built-in role definitions are deliberately provider-free: model selection is

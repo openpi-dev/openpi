@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { parseCodemodeSource } from "@earendil-works/pi-codemode";
 import bashTimeout, {
   BASH_TIMEOUT_NOTE,
+  computeDeadlineCapSeconds,
   DEFAULT_BASH_TIMEOUT_SECONDS,
+  DEFAULT_HEADLESS_CODEMODE_TIMEOUT_MS,
+  formatDeadlineClampedTimeoutNote,
 } from "../../../extensions/bash-timeout/index.ts";
+import { resetSharedRelativeDeadline } from "../../../extensions/model-info/resource-meter.ts";
 
 function harness() {
   const handlers = new Map<string, (event: never, ctx: never) => unknown>();
@@ -112,13 +117,193 @@ test("a successful injected call returns nothing", () => {
   assert.equal(result, undefined);
 });
 
-test("nested bash calls (codemode) do not append prose to timed-out results", () => {
+test("nested bash waives 120s default ONLY when proven under a bounded codemode parent", () => {
   const h = harness();
-  const call = { ...bashCall("tc-cm/1"), parentToolCallId: "tc-cm" };
-  h.toolCall(call, { mode: "json" });
-  const result = h.toolResult({
-    ...bashResult("tc-cm/1", `partial\n${TIMED_OUT}`, true),
-    parentToolCallId: "tc-cm",
+  // 1. Unknown/non-codemode nested caller keeps fail-closed 120s default.
+  const unknownParentCall = {
+    ...bashCall("tc-ext/1"),
+    parentToolCallId: "ext-1",
+  };
+  h.toolCall(unknownParentCall, { mode: "json" });
+  assert.equal(unknownParentCall.input.timeout, DEFAULT_BASH_TIMEOUT_SECONDS);
+  assert.equal(
+    h.toolResult({
+      ...bashResult("tc-ext/1", `partial\n${TIMED_OUT}`, true),
+      parentToolCallId: "ext-1",
+    }),
+    undefined,
+  );
+
+  // 2. Proven bounded codemode parent waives silent 120s default.
+  const cmCall = {
+    type: "tool_call",
+    toolName: "codemode",
+    toolCallId: "tc-cm",
+    input: { code: "await tools.bash({ command: 'sleep 5' });" },
+  };
+  h.toolCall(cmCall, { mode: "json" });
+  const nestedCall = { ...bashCall("tc-cm/1"), parentToolCallId: "tc-cm" };
+  h.toolCall(nestedCall, { mode: "json" });
+  assert.equal(nestedCall.input.timeout, undefined);
+  h.toolResult({
+    type: "tool_result",
+    toolName: "codemode",
+    toolCallId: "tc-cm",
+    input: {},
+    content: [{ type: "text", text: "Script completed" }],
+    isError: false,
   });
-  assert.equal(result, undefined);
+});
+
+test("computeDeadlineCapSeconds is strictly monotonically non-decreasing across all remaining budgets", () => {
+  const now = 100_000;
+  let prev = 0;
+  for (const remSec of [
+    0, 1, 2, 5, 10, 11, 20, 44, 45, 46, 47, 50, 55, 56, 60, 120, 300,
+  ]) {
+    const cap = computeDeadlineCapSeconds(
+      {
+        kind: "absolute",
+        deadlineMonoMs: now + remSec * 1_000,
+        budgetMs: 600_000,
+      },
+      now,
+    );
+    assert.ok(
+      cap >= prev,
+      `cap dropped at remainingSec=${remSec}: ${cap} < ${prev}`,
+    );
+    prev = cap;
+  }
+  assert.equal(
+    computeDeadlineCapSeconds(
+      { kind: "absolute", deadlineMonoMs: now + 46_000, budgetMs: 600_000 },
+      now,
+    ),
+    10,
+  );
+  assert.equal(
+    computeDeadlineCapSeconds(
+      { kind: "absolute", deadlineMonoMs: now + 60_000, budgetMs: 600_000 },
+      now,
+    ),
+    15,
+  );
+});
+
+test("injects bounded timeout_ms into headless codemode without overriding explicit @options", () => {
+  const h = harness();
+  const cmEvent = {
+    type: "tool_call",
+    toolName: "codemode",
+    toolCallId: "cm-1",
+    input: { code: "return 42;" },
+  };
+  h.toolCall(cmEvent, { mode: "json" });
+  assert.equal(
+    cmEvent.input.code,
+    `// @options: {"timeout_ms":${DEFAULT_HEADLESS_CODEMODE_TIMEOUT_MS}}\nreturn 42;`,
+  );
+
+  // Explicit @options header is preserved verbatim.
+  const explicit = {
+    type: "tool_call",
+    toolName: "codemode",
+    toolCallId: "cm-2",
+    input: { code: '// @options: {"timeout_ms":90000}\nreturn 1;' },
+  };
+  h.toolCall(explicit, { mode: "json" });
+  assert.equal(
+    explicit.input.code,
+    '// @options: {"timeout_ms":90000}\nreturn 1;',
+  );
+});
+
+test("clamps bash and codemode timeouts against an external deadline with safety reserve", () => {
+  const prev = process.env.OPENPI_TIME_BUDGET_SEC;
+  resetSharedRelativeDeadline();
+  process.env.OPENPI_TIME_BUDGET_SEC = "90";
+  try {
+    const h = harness();
+    // 90s budget - 45s reserve = 45s cap (clamps even a model-supplied 300s timeout).
+    const bashEvent = bashCall("tc-dl", 300);
+    h.toolCall(bashEvent, { mode: "print" });
+    assert.ok(
+      typeof bashEvent.input.timeout === "number" &&
+        bashEvent.input.timeout >= 40 &&
+        bashEvent.input.timeout <= 45,
+      `expected clamped timeout ~45s, got ${bashEvent.input.timeout}`,
+    );
+
+    const cmEvent = {
+      type: "tool_call",
+      toolName: "codemode",
+      toolCallId: "cm-dl",
+      input: { code: "return 1;" },
+    };
+    h.toolCall(cmEvent, { mode: "json" });
+    assert.ok(
+      (parseCodemodeSource(cmEvent.input.code).options.timeoutMs ?? 0) <=
+        45_000,
+    );
+
+    // Existing @options header (exact Pi prefix) AND non-Pi spacing variants (`//@options:` / `//  @options:`)
+    // must all parse to a bounded timeoutMs under Pi's real parseCodemodeSource.
+    for (const raw of [
+      '// @options: {"max_output_tokens":4000,"timeout_ms":300000}\nreturn 2;',
+      '//@options: {"timeout_ms":300000}\nreturn 3;',
+      '//  @options: {"timeout_ms":300000}\nreturn 4;',
+    ]) {
+      const ev = {
+        type: "tool_call",
+        toolName: "codemode",
+        toolCallId: "cm-dl-opts",
+        input: { code: raw },
+      };
+      h.toolCall(ev, { mode: "json" });
+      const parsed = parseCodemodeSource(ev.input.code);
+      assert.ok(
+        parsed.options.timeoutMs !== undefined &&
+          parsed.options.timeoutMs >= 40_000 &&
+          parsed.options.timeoutMs <= 45_000,
+        `expected Pi parseCodemodeSource timeoutMs in 40-45s for ${JSON.stringify(raw)}, got ${parsed.options.timeoutMs}`,
+      );
+    }
+
+    // Clamped bash timeout reports the actual clamped duration instead of the 120s default note.
+    const clampedSec = bashEvent.input.timeout as number;
+    const clampedResult = h.toolResult(
+      bashResult(
+        "tc-dl",
+        `partial\nCommand timed out after ${clampedSec} seconds`,
+        true,
+      ),
+    ) as { content: { text: string }[] } | undefined;
+    assert.equal(
+      clampedResult?.content[1]?.text,
+      formatDeadlineClampedTimeoutNote(clampedSec),
+    );
+  } finally {
+    resetSharedRelativeDeadline();
+    if (prev === undefined) delete process.env.OPENPI_TIME_BUDGET_SEC;
+    else process.env.OPENPI_TIME_BUDGET_SEC = prev;
+  }
+
+  // Remaining time below 10s never grants a floor exceeding remaining budget.
+  const prevAt = process.env.OPENPI_DEADLINE_AT_MS;
+  process.env.OPENPI_DEADLINE_AT_MS = String(Date.now() + 5_000);
+  try {
+    const hShort = harness();
+    const shortBash = bashCall("tc-short");
+    hShort.toolCall(shortBash, { mode: "print" });
+    assert.ok(
+      typeof shortBash.input.timeout === "number" &&
+        shortBash.input.timeout >= 1 &&
+        shortBash.input.timeout <= 4,
+      `expected short timeout <= 4s, got ${shortBash.input.timeout}`,
+    );
+  } finally {
+    if (prevAt === undefined) delete process.env.OPENPI_DEADLINE_AT_MS;
+    else process.env.OPENPI_DEADLINE_AT_MS = prevAt;
+  }
 });

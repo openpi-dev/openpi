@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { createWriteStream } from "node:fs";
+import { createWriteStream, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Writable } from "node:stream";
 import {
@@ -105,9 +106,10 @@ function captureProcess(
     readonly command: string;
     readonly args: readonly string[];
     readonly cwd: string;
+    readonly tempPrefix: string;
     readonly createOutput?: (path: string) => Writable;
   },
-  fullOutputPath: string,
+  spillState: { directory?: string; fullOutputPath?: string },
   captureLimitBytes: number,
   preview: PreviewState,
 ) {
@@ -115,16 +117,15 @@ function captureProcess(
     { readonly exitCode: number; readonly stderr: string },
     SearchProcessError
   >((resume) => {
-    const output = options.createOutput
-      ? options.createOutput(fullOutputPath)
-      : createWriteStream(fullOutputPath, { flags: "w" });
+    let output: Writable | undefined;
+    let outputClosed = true;
+    const bufferedChunks: Buffer[] = [];
     const child = spawn(options.command, options.args, {
       cwd: options.cwd,
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
     let closed = false;
-    let outputClosed = false;
     let settled = false;
     let stderr = Buffer.alloc(0);
     let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
@@ -147,9 +148,9 @@ function captureProcess(
     };
     const fail = (error: unknown) => {
       terminate();
-      output.destroy();
+      output?.destroy();
       const message = error instanceof Error ? error.message : String(error);
-      if (outputClosed) {
+      if (outputClosed || !output) {
         complete(Effect.fail(new SearchProcessError({ message })));
       } else {
         output.once("close", () =>
@@ -157,11 +158,42 @@ function captureProcess(
         );
       }
     };
+    const ensureSpillOutput = (): Writable | undefined => {
+      if (output) return output;
+      try {
+        if (!spillState.directory) {
+          spillState.directory = mkdtempSync(
+            join(tmpdir(), options.tempPrefix),
+          );
+        }
+        spillState.fullOutputPath = join(spillState.directory, "output.txt");
+        output = options.createOutput
+          ? options.createOutput(spillState.fullOutputPath)
+          : createWriteStream(spillState.fullOutputPath, { flags: "w" });
+        outputClosed = false;
+        output.on("close", () => {
+          outputClosed = true;
+        });
+        output.on("error", fail);
+        if (bufferedChunks.length > 0) {
+          const prefix = Buffer.concat(bufferedChunks);
+          bufferedChunks.length = 0;
+          if (!output.write(prefix)) {
+            child.stdout.pause();
+            output.once("drain", () => child.stdout.resume());
+          }
+        }
+        return output;
+      } catch (err) {
+        fail(err);
+        return undefined;
+      }
+    };
+    // Preserve custom test output hooks immediately so error/backpressure unit tests work unchanged.
+    if (options.createOutput) {
+      ensureSpillOutput();
+    }
 
-    output.on("close", () => {
-      outputClosed = true;
-    });
-    output.on("error", fail);
     child.on("error", fail);
     child.stdout.on("error", fail);
     child.stderr.on("error", fail);
@@ -171,9 +203,16 @@ function captureProcess(
       const captured = chunk.subarray(0, Math.max(0, remaining));
       if (captured.byteLength > 0) {
         observeStdout(preview, captured);
-        if (!output.write(captured)) {
-          child.stdout.pause();
-          output.once("drain", () => child.stdout.resume());
+        if (output) {
+          if (!output.write(captured)) {
+            child.stdout.pause();
+            output.once("drain", () => child.stdout.resume());
+          }
+        } else if (preview.truncated) {
+          bufferedChunks.push(Buffer.from(captured));
+          ensureSpillOutput();
+        } else {
+          bufferedChunks.push(Buffer.from(captured));
         }
       }
       if (captured.byteLength < chunk.byteLength) {
@@ -189,7 +228,7 @@ function captureProcess(
     child.on("close", (code, signal) => {
       closed = true;
       if (forceKillTimer) clearTimeout(forceKillTimer);
-      output.end(() => {
+      const finalize = () => {
         outputClosed = true;
         if (signal && !preview.captureLimitExceeded) {
           complete(
@@ -207,7 +246,12 @@ function captureProcess(
             stderr: stderr.toString("utf8"),
           }),
         );
-      });
+      };
+      if (output) {
+        output.end(finalize);
+      } else {
+        finalize();
+      }
     });
 
     return Effect.callback<void>((done) => {
@@ -226,12 +270,12 @@ function captureProcess(
         cleanupFinished = true;
         if (cleanupDeadline) clearTimeout(cleanupDeadline);
         child.off("close", finishCleanup);
-        output.off("close", finishCleanup);
+        output?.off("close", finishCleanup);
         done(Effect.void);
       };
 
       child.on("close", finishCleanup);
-      output.on("close", finishCleanup);
+      output?.on("close", finishCleanup);
       cleanupDeadline = setTimeout(() => {
         killProcess(child, "SIGKILL");
         processDeadlineExpired = true;
@@ -241,13 +285,13 @@ function captureProcess(
       terminate();
       child.stdout.destroy();
       child.stderr.destroy();
-      output.destroy();
+      output?.destroy();
       finishCleanup();
 
       return Effect.sync(() => {
         if (cleanupDeadline) clearTimeout(cleanupDeadline);
         child.off("close", finishCleanup);
-        output.off("close", finishCleanup);
+        output?.off("close", finishCleanup);
       });
     });
   });
@@ -264,10 +308,7 @@ export function executeSearchProcess(options: {
 }) {
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const directory = yield* fs.makeTempDirectory({
-      prefix: options.tempPrefix,
-    });
-    const fullOutputPath = join(directory, "output.txt");
+    const spillState: { directory?: string; fullOutputPath?: string } = {};
     const captureLimitBytes = Math.max(
       1,
       Math.floor(options.maxCaptureBytes ?? COMPLETE_OUTPUT_MAX_BYTES),
@@ -277,21 +318,27 @@ export function executeSearchProcess(options: {
 
     return yield* captureProcess(
       options,
-      fullOutputPath,
+      spillState,
       captureLimitBytes,
       preview,
     ).pipe(
       Effect.map((result) => {
-        const output = finishStdout(preview, fullOutputPath, captureLimitBytes);
-        retainDirectory = output.fullOutputPath !== undefined;
+        const output = finishStdout(
+          preview,
+          spillState.fullOutputPath ?? "",
+          captureLimitBytes,
+        );
+        retainDirectory =
+          output.fullOutputPath !== undefined &&
+          spillState.directory !== undefined;
         return { code: result.exitCode, stderr: result.stderr, output };
       }),
       Effect.ensuring(
         Effect.suspend(() =>
-          retainDirectory
+          retainDirectory || !spillState.directory
             ? Effect.void
             : fs
-                .remove(directory, { recursive: true, force: true })
+                .remove(spillState.directory, { recursive: true, force: true })
                 .pipe(Effect.orDie),
         ),
       ),

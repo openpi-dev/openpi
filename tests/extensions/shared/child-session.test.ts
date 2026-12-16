@@ -34,8 +34,10 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { OPENPI_OWNER_SOURCE_PATHS } from "../../../extensions/shared/tool-surface.ts";
 import {
   bindChildSessionExtensions,
+  CHILD_DISABLED_OPENPI_EXTENSIONS,
   CHILD_EXCLUDED_TOOL_NAMES,
   CHILD_SAFE_PACKAGE_TOOL_NAMES,
   childToolPolicy,
@@ -1716,15 +1718,7 @@ test("child package snapshot handles canonical and historical package Git source
     assert.deepEqual(child.settingsManager.getGlobalSettings().packages, [
       ...openPiSources.map((source) => ({
         source,
-        extensions: [
-          "-extensions/git-info/index.ts",
-          "-extensions/web-search/index.ts",
-          "-extensions/subagents/index.ts",
-          "-extensions/workflows/index.ts",
-          "-extensions/ask-user/index.ts",
-          "-extensions/setup/index.ts",
-          "-extensions/browser/index.ts",
-        ],
+        extensions: [...CHILD_DISABLED_OPENPI_EXTENSIONS],
       })),
       ordinarySource,
     ]);
@@ -2304,7 +2298,12 @@ test("role lists derive read-only search tools within the parent's read authorit
     cwd: process.cwd(),
     availableTools: names.map((name) => ({
       name,
-      sourceInfo: createSyntheticSourceInfo(`<sdk:${name}>`, { source: "sdk" }),
+      sourceInfo: createSyntheticSourceInfo(
+        name.startsWith("git_")
+          ? OPENPI_OWNER_SOURCE_PATHS.gitRead
+          : `<sdk:${name}>`,
+        { source: name.startsWith("git_") ? "openpi" : "sdk" },
+      ),
     })),
   };
   const parent = ["read", "bash", "edit", "write"];

@@ -253,3 +253,140 @@ test("FAIL: a long Chinese reply streams without invalidating the SSE stream", {
   }
   assert.equal(text, REPLY);
 });
+
+test("WebHost coalesces rapid message_update bursts while preserving ordering before other events and authoritative message_end", async () => {
+  const emitted: Array<{ type: string; content?: string }> = [];
+  const fakeRuntime = {
+    cwd: tmpdir(),
+    sessionDirectory: tmpdir(),
+    workspaceSelected: false,
+    sessionManager: {
+      getSessionId: () => "s-coalesce",
+      getSessionFile: () => undefined,
+      appendCustomEntry: () => undefined,
+    },
+    subscribe: () => () => undefined,
+    getCapabilities: () => ({}),
+    onCapabilities: () => () => undefined,
+    dispose: async () => undefined,
+  };
+  const host = new WebHost({
+    runtime: fakeRuntime as never,
+    onEvent: (type, detail) => {
+      const msg = detail?.message as { content?: string } | undefined;
+      emitted.push({ type, content: msg?.content });
+    },
+  });
+  try {
+    // 50 synchronous deltas for the same live message: leading edge emits immediately,
+    // intermediate 49 coalesce, and authoritative message_end drops the superseded buffer.
+    for (let i = 1; i <= 50; i++) {
+      host.publish("message_update", {
+        sessionId: "s-coalesce",
+        messageKey: "m-1",
+        message: { role: "assistant", content: `delta-${i}` },
+      });
+    }
+    host.publish("message_end", {
+      sessionId: "s-coalesce",
+      messageKey: "m-1",
+      message: { role: "assistant", content: "delta-50-final" },
+    });
+    assert.deepEqual(emitted, [
+      { type: "message_update", content: "delta-1" },
+      { type: "message_end", content: "delta-50-final" },
+    ]);
+
+    // A non-message_end event flushes any pending update first to preserve strict order.
+    emitted.length = 0;
+    host.publish("message_update", {
+      sessionId: "s-coalesce",
+      messageKey: "m-2",
+      message: { role: "assistant", content: "a" },
+    });
+    host.publish("message_update", {
+      sessionId: "s-coalesce",
+      messageKey: "m-2",
+      message: { role: "assistant", content: "ab" },
+    });
+    host.publish("tool_execution_start", {
+      sessionId: "s-coalesce",
+      toolCallId: "tc-1",
+      toolName: "bash",
+    });
+    assert.deepEqual(emitted, [
+      { type: "message_update", content: "a" },
+      { type: "message_update", content: "ab" },
+      { type: "tool_execution_start", content: undefined },
+    ]);
+
+    // A busy event loop (>16ms) followed by a newer update must discard any older pending
+    // timer so streamed content never moves backwards.
+    emitted.length = 0;
+    host.publish("message_update", {
+      sessionId: "s-coalesce",
+      messageKey: "m-3",
+      message: { role: "assistant", content: "v1" },
+    });
+    host.publish("message_update", {
+      sessionId: "s-coalesce",
+      messageKey: "m-3",
+      message: { role: "assistant", content: "v2-stale" },
+    });
+    const stallUntil = Date.now() + 25;
+    while (Date.now() < stallUntil) {
+      // Simulate synchronous event-loop stall past 16ms before the timer fires.
+    }
+    host.publish("message_update", {
+      sessionId: "s-coalesce",
+      messageKey: "m-3",
+      message: { role: "assistant", content: "v3-newest" },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.deepEqual(emitted, [
+      { type: "message_update", content: "v1" },
+      { type: "message_update", content: "v3-newest" },
+    ]);
+
+    // Rapid tool_execution_update bursts coalesce within 16ms without evaluating
+    // lazy `result` getters on dropped frames, and supersede cleanly on tool_execution_end.
+    emitted.length = 0;
+    let lazyResultReads = 0;
+    const makeLazyToolUpdate = (text: string) => {
+      const detail: Record<string, unknown> = {
+        sessionId: "s-coalesce",
+        toolName: "bash",
+        toolCallId: "tc-1",
+      };
+      Object.defineProperty(detail, "result", {
+        enumerable: true,
+        configurable: true,
+        get() {
+          lazyResultReads += 1;
+          return { role: "toolResult", content: text };
+        },
+      });
+      return detail;
+    };
+    host.publish("tool_execution_update", makeLazyToolUpdate("chunk-1"));
+    for (let i = 2; i <= 50; i++) {
+      host.publish("tool_execution_update", makeLazyToolUpdate(`chunk-${i}`));
+    }
+    host.publish("tool_execution_end", {
+      sessionId: "s-coalesce",
+      toolName: "bash",
+      toolCallId: "tc-1",
+      isError: false,
+      result: { role: "toolResult", content: "final-output" },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    // Leading frame (chunk-1) evaluated once; 49 dropped intermediate frames evaluated 0 times!
+    assert.equal(lazyResultReads, 1);
+    assert.deepEqual(
+      emitted.map((e) => e.type),
+      ["tool_execution_update", "tool_execution_end"],
+    );
+  } finally {
+    await host.stop();
+  }
+});

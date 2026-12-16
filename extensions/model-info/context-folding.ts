@@ -1,9 +1,8 @@
 import { createHash } from "node:crypto";
-import {
-  type ContextEditEntryDraft,
-  type CustomEntryDraft,
-  estimateTokens,
-  type ProjectedSessionEntry,
+import type {
+  ContextEditEntryDraft,
+  CustomEntryDraft,
+  ProjectedSessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import {
   diagnoseFailedEdit,
@@ -17,18 +16,24 @@ import {
 } from "./edit-diagnostics.ts";
 import {
   EDIT_ATTRIBUTION_MARKER,
+  formatOffloadPathNote,
+  MIN_TURN0_LOSSLESS_GREP_CHARS,
+  type OffloadedToolOutputResult,
   PROJECTED_OUTPUT_MARKER,
-  persistOffloadedToolOutput,
+  persistOffloadedToolOutputDetailed,
   projectTurn0ShellOutput,
   RESCUED_HEAD_MARKER,
+  RESCUED_MIDDLE_MARKER,
   type Turn0ShellObservation,
 } from "./output-projection.ts";
 import { analyzeVerificationExecution } from "./verification-evidence.ts";
 import { classifyVerificationCommand } from "./verification-guard.ts";
+import { shellCommandMayMutate } from "./workspace-mutation-probe.ts";
 
 export const FOLDED_OUTPUT_MARKER = "[... folded ";
 export const DEDUPED_OUTPUT_MARKER = "[deduped ";
-export const MIN_HISTORICAL_FOLD_OCCUPANCY = 0.5;
+export const MIN_HISTORICAL_FOLD_OCCUPANCY = 0.75;
+const DEFAULT_UNKNOWN_CACHE_READ_COST_RATIO = 0.15;
 export const MIN_TURN0_DEDUP_CHARS = 1_024;
 export const RESCUED_HEAD_SEPARATOR =
   "\n--- [retained tail output below] ---\n";
@@ -244,7 +249,10 @@ function extractToolCallSignature(
       toolName,
       key,
       dedupKey: key,
-      mayMutate: shellMayMutate(record.command),
+      mayMutate: shellCommandMayMutate(
+        typeof record.command === "string" ? record.command : undefined,
+        toolName,
+      ),
       ...(typeof record.command === "string"
         ? { rawCommand: record.command }
         : {}),
@@ -279,7 +287,7 @@ function extractToolCallSignature(
 }
 
 const CODEMODE_HEADER_RE =
-  /^Script completed\nWall time \d+(?:\.\d+)? seconds\nOutput:\n/u;
+  /^Script (?:completed|failed)\nWall time \d+(?:\.\d+)? seconds\nOutput:\n/u;
 
 function splitCodemodeHeader(text: string, content: unknown) {
   const header = CODEMODE_HEADER_RE.exec(text)?.[0];
@@ -305,17 +313,6 @@ function isParentApply(args: unknown) {
   );
 }
 
-// Only simple inspection commands can safely carry anchors across a shell call.
-// Redirects, substitutions, compound commands and unknown programs are barriers.
-function shellMayMutate(command: unknown) {
-  return (
-    typeof command !== "string" ||
-    !/^(?:cat|head|tail|ls|pwd|wc|grep|echo|printf)(?:[ \t]+[\w./:@%+=,-]+)*$/u.test(
-      command.trim(),
-    )
-  );
-}
-
 function hasNestedMutation(details: unknown) {
   if (!details || typeof details !== "object") return false;
   if ("complete" in details && details.complete === false) return true;
@@ -323,8 +320,14 @@ function hasNestedMutation(details: unknown) {
     "calls" in details &&
     Array.isArray(details.calls) &&
     details.calls.some((call) => {
-      if (call?.name === "bash" || call?.name === "powershell")
-        return shellMayMutate(call.arguments?.command);
+      if (call?.name === "bash" || call?.name === "powershell") {
+        return shellCommandMayMutate(
+          typeof call.arguments?.command === "string"
+            ? call.arguments.command
+            : undefined,
+          call.name,
+        );
+      }
       if (call?.status !== "ok" && call?.status !== "unfinished") return false;
       return (
         call.name === "edit" ||
@@ -387,12 +390,186 @@ function extractPureText(content: unknown): string | null {
   return chunks.join("\n");
 }
 
-function estimateProjectedEntryTokens(
+const singleMessageTokenCache = new WeakMap<
+  object,
+  { readonly content: unknown; readonly tokens: number }
+>();
+const assistantCallsCache = new WeakMap<
+  object,
+  Map<string, ToolCallSignature | null>
+>();
+const messageDigestCache = new WeakMap<
+  object,
+  { readonly payload: string; readonly digest: string }
+>();
+
+function cachedSha256ForMessage(msg: object, payload: string): string {
+  const cached = messageDigestCache.get(msg);
+  if (cached && cached.payload === payload) return cached.digest;
+  const digest = sha256Text(payload);
+  messageDigestCache.set(msg, { payload, digest });
+  return digest;
+}
+
+function extractAssistantTurnCalls(
+  content: readonly unknown[],
+): Map<string, ToolCallSignature | null> {
+  const cached = assistantCallsCache.get(content);
+  if (cached) return cached;
+  const calls = new Map<string, ToolCallSignature | null>();
+  for (const block of content) {
+    if (
+      block &&
+      typeof block === "object" &&
+      (block as { type?: unknown }).type === "toolCall"
+    ) {
+      const call = block as {
+        id?: unknown;
+        name?: unknown;
+        arguments?: unknown;
+      };
+      if (typeof call.id === "string" && typeof call.name === "string") {
+        calls.set(
+          call.id,
+          calls.has(call.id)
+            ? null
+            : extractToolCallSignature(call.name, call.arguments),
+        );
+      }
+    }
+  }
+  assistantCallsCache.set(content, calls);
+  return calls;
+}
+
+let configuredEstimateTokens: ((message: unknown) => number) | null = null;
+
+/**
+ * Injects Pi's runtime `estimateTokens` from the statically loaded extension
+ * entry point so `context-folding.ts` stays free of runtime imports from
+ * `@earendil-works/pi-coding-agent` when lazy-loaded via `require()`.
+ */
+export function setContextFoldingTokenEstimator(
+  fn: (message: unknown) => number,
+) {
+  configuredEstimateTokens = fn;
+}
+
+function estimateContentCharsFallback(content: unknown): number {
+  if (typeof content === "string") return content.length;
+  if (!Array.isArray(content)) return 0;
+  let chars = 0;
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    const block = part as {
+      type?: unknown;
+      text?: unknown;
+      thinking?: unknown;
+      name?: unknown;
+      arguments?: unknown;
+    };
+    if (block.type === "text" && typeof block.text === "string") {
+      chars += block.text.length;
+    } else if (
+      block.type === "thinking" &&
+      typeof block.thinking === "string"
+    ) {
+      chars += block.thinking.length;
+    } else if (block.type === "toolCall") {
+      if (typeof block.name === "string") chars += block.name.length;
+      if (block.arguments !== undefined) {
+        try {
+          chars += JSON.stringify(block.arguments).length;
+        } catch {
+          // Ignore non-serializable toolCall arguments.
+        }
+      }
+    } else if (block.type === "image") {
+      chars += 4_800;
+    }
+  }
+  return chars;
+}
+
+function estimateMessageTokens(message: unknown): number {
+  if (configuredEstimateTokens) {
+    return configuredEstimateTokens(message);
+  }
+  if (!message || typeof message !== "object") return 0;
+  const msg = message as {
+    content?: unknown;
+    sections?: Record<string, string | undefined>;
+    toolsAdded?: unknown;
+  };
+  let chars = estimateContentCharsFallback(msg.content);
+  if (msg.sections) {
+    for (const section of Object.values(msg.sections)) {
+      if (typeof section === "string") chars += section.length;
+    }
+  }
+  if (msg.toolsAdded !== undefined) {
+    try {
+      chars += JSON.stringify(msg.toolsAdded).length;
+    } catch {
+      // Ignore non-serializable tool lists.
+    }
+  }
+  return Math.ceil(chars / 4);
+}
+
+function isToolResultWorkspaceMutating(
+  original:
+    | {
+        readonly role?: unknown;
+        readonly toolName?: unknown;
+        readonly isError?: unknown;
+        readonly details?: unknown;
+      }
+    | undefined,
+  sig: ToolCallSignature | null,
+): boolean {
+  if (original?.role !== "toolResult") return false;
+  if (sig?.mayMutate) return true;
+  if (original.toolName === "agent" && isParentApply(original.details)) {
+    return true;
+  }
+  if (
+    !original.isError &&
+    (original.toolName === "edit" || original.toolName === "write")
+  ) {
+    return true;
+  }
+  if (original.toolName === "codemode") {
+    const nested = (original as { nestedCalls?: unknown }).nestedCalls;
+    const payload =
+      nested &&
+      typeof nested === "object" &&
+      ("calls" in nested || "complete" in nested)
+        ? nested
+        : original.details;
+    return hasNestedMutation(payload);
+  }
+  return false;
+}
+
+export function estimateProjectedEntryTokens(
   messages: ProjectedSessionEntry["messages"],
 ) {
   let tokens = 0;
   for (const msg of messages) {
-    tokens += estimateTokens(msg);
+    if (msg && typeof msg === "object") {
+      const content = (msg as { content?: unknown }).content;
+      const cached = singleMessageTokenCache.get(msg);
+      if (cached && cached.content === content) {
+        tokens += cached.tokens;
+        continue;
+      }
+      const estimated = estimateMessageTokens(msg);
+      singleMessageTokenCache.set(msg, { content, tokens: estimated });
+      tokens += estimated;
+    } else {
+      tokens += estimateMessageTokens(msg);
+    }
   }
   return tokens;
 }
@@ -408,10 +585,12 @@ export function buildFoldedToolResultText(
   resolvedBySuccess = false,
   underContextPressure = false,
   fullOutputPath?: string,
+  offload?: OffloadedToolOutputResult,
 ): string {
-  const pathNote = fullOutputPath
-    ? `; full output: ${fullOutputPath} (inspect via read/grep)`
-    : "";
+  const pathNote = formatOffloadPathNote(
+    offload?.path ?? fullOutputPath,
+    offload,
+  );
   const qualifier = resolvedBySuccess
     ? `earlier failing ${toolName} output (a later run of the same command completed without error)`
     : underContextPressure
@@ -604,8 +783,12 @@ export function planTurnEndContextFolding(options: {
   readonly contextTokens?: number | null;
   readonly contextWindow?: number;
   readonly reserveTokens?: number;
+  /** Optional provider pricing tier cliff (e.g. 272_000 input tokens on OpenAI Codex). */
+  readonly costTierThreshold?: number;
   readonly compactionEnabled?: boolean;
   readonly cacheReadCostRatio?: number;
+  readonly providerApi?: string;
+  readonly estimatedRemainingTurns?: number;
 }): ContextFoldingPlan {
   const {
     contextEntries,
@@ -631,6 +814,52 @@ export function planTurnEndContextFolding(options: {
     };
   }
 
+  // Provably guaranteed historical freeze when occupancy is already below the
+  // historical fold threshold before Turn-0 savings (since positive Turn-0
+  // savings can only reduce occupancy further) or when contextWindow is present
+  // with unknown live contextTokens. For stateful WebSocket delta APIs
+  // (`openai-codex-responses` / `openai-responses`), preserve `previous_response_id`
+  // incremental continuations and GPT-6.2/6.3 encrypted reasoning chains (`#12367`
+  // `prefix_mismatch`) up to 90% of the effective ceiling.
+  const WEBSOCKET_DELTA_FREEZE_OCCUPANCY = 0.9;
+  const effectiveMinHistoricalFoldOccupancy =
+    options.providerApi === "openai-codex-responses" ||
+    options.providerApi === "openai-responses"
+      ? WEBSOCKET_DELTA_FREEZE_OCCUPANCY
+      : MIN_HISTORICAL_FOLD_OCCUPANCY;
+  const COST_TIER_CLIFF_MARGIN_TOKENS = 8_192;
+  const computeEffectiveCeiling = (
+    contextWindow: number | undefined,
+    reserveTokens: number,
+    costTierThreshold: number | undefined,
+  ) => {
+    const windowCeiling = (contextWindow ?? 0) - reserveTokens;
+    if (
+      costTierThreshold === undefined ||
+      !Number.isFinite(costTierThreshold) ||
+      costTierThreshold <= COST_TIER_CLIFF_MARGIN_TOKENS
+    ) {
+      return windowCeiling;
+    }
+    const tierCeiling = costTierThreshold - COST_TIER_CLIFF_MARGIN_TOKENS;
+    return windowCeiling > 0
+      ? Math.min(windowCeiling, tierCeiling)
+      : tierCeiling;
+  };
+  const preReserveTokens =
+    options.reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
+  const preCompactionCeiling = computeEffectiveCeiling(
+    options.contextWindow,
+    preReserveTokens,
+    options.costTierThreshold,
+  );
+  const guaranteedHistoricalFreeze =
+    (options.contextWindow != null && options.contextTokens == null) ||
+    (options.contextTokens != null &&
+      preCompactionCeiling > 4_096 &&
+      options.contextTokens / preCompactionCeiling <
+        effectiveMinHistoricalFoldOccupancy);
+
   // 1. Bind toolResult entries to their originating assistant turn in transcript order
   // (never overwriting earlier signatures when a later turn reuses a toolCallId), and measure tokens via Pi.
   const entryCallSignatures = new Array<ToolCallSignature | null>(
@@ -643,10 +872,19 @@ export function planTurnEndContextFolding(options: {
   );
   const provenanceByTarget = new Map<string, Set<string>>();
   const entryTokens = new Array<number>(contextEntries.length).fill(0);
+  const entryMutates = new Uint8Array(contextEntries.length);
+  let firstCurrentTurnIndex = contextEntries.length;
+  let lastMutationBeforeCurrent = -1;
 
   for (let i = 0; i < contextEntries.length; i++) {
     const projected = contextEntries[i]!;
     const source = projected.sourceEntry;
+    if (
+      firstCurrentTurnIndex === contextEntries.length &&
+      currentTurnToolResultIds.has(source.id)
+    ) {
+      firstCurrentTurnIndex = i;
+    }
     if (
       source.type === "custom" &&
       source.customType === OPENPI_FOLD_PROVENANCE_ENTRY_TYPE
@@ -662,43 +900,27 @@ export function planTurnEndContextFolding(options: {
         provenanceByTarget.set(data.targetId, digests);
       }
     }
-    entryTokens[i] = estimateProjectedEntryTokens(projected.messages);
+    if (!guaranteedHistoricalFreeze) {
+      entryTokens[i] = estimateProjectedEntryTokens(projected.messages);
+    }
     for (const msg of projected.messages) {
       if (msg.role === "assistant") {
         totalAssistantTurns += 1;
-        activeTurnCalls = new Map();
-        if (Array.isArray(msg.content)) {
-          for (const block of msg.content) {
-            if (
-              block &&
-              typeof block === "object" &&
-              (block as { type?: unknown }).type === "toolCall"
-            ) {
-              const call = block as {
-                id?: unknown;
-                name?: unknown;
-                arguments?: unknown;
-              };
-              if (
-                typeof call.id === "string" &&
-                typeof call.name === "string"
-              ) {
-                activeTurnCalls.set(
-                  call.id,
-                  activeTurnCalls.has(call.id)
-                    ? null
-                    : extractToolCallSignature(call.name, call.arguments),
-                );
-              }
-            }
-          }
-        }
+        activeTurnCalls = Array.isArray(msg.content)
+          ? extractAssistantTurnCalls(msg.content)
+          : new Map();
       }
     }
     // An omitted result can still have changed the workspace.
     if (source.type === "message" && source.message.role === "toolResult") {
-      entryCallSignatures[i] =
-        activeTurnCalls.get(source.message.toolCallId) ?? null;
+      const sig = activeTurnCalls.get(source.message.toolCallId) ?? null;
+      entryCallSignatures[i] = sig;
+      if (isToolResultWorkspaceMutating(source.message, sig)) {
+        entryMutates[i] = 1;
+        if (i < firstCurrentTurnIndex) {
+          lastMutationBeforeCurrent = i;
+        }
+      }
     }
     entryAssistantTurnIndex[i] = totalAssistantTurns;
   }
@@ -708,55 +930,59 @@ export function planTurnEndContextFolding(options: {
   const pinnedHistoricalIds = new Set<string>();
   const currentSuccessKeys = new Set<string>();
   const currentErrorShellKeys = new Set<string>();
-  for (let i = 0; i < contextEntries.length; i++) {
-    const projected = contextEntries[i]!;
-    const entryId = projected.sourceEntry.id;
-    const anchorId = visibleDedupAnchor(
-      projected,
-      provenanceByTarget.get(entryId),
-    );
-    if (anchorId) pinnedHistoricalIds.add(anchorId);
-    if (projected.messages.length !== 1) continue;
-    const msg = projected.messages[0]!;
-    if (msg.role !== "toolResult") continue;
-    const sig = entryCallSignatures[i];
-    if (!currentTurnToolResultIds.has(entryId)) continue;
-    if (!sig?.key) continue;
+  if (!guaranteedHistoricalFreeze) {
+    for (let i = 0; i < contextEntries.length; i++) {
+      const projected = contextEntries[i]!;
+      const entryId = projected.sourceEntry.id;
+      const anchorId = visibleDedupAnchor(
+        projected,
+        provenanceByTarget.get(entryId),
+      );
+      if (anchorId) pinnedHistoricalIds.add(anchorId);
+      if (projected.messages.length !== 1) continue;
+      const msg = projected.messages[0]!;
+      if (msg.role !== "toolResult") continue;
+      const sig = entryCallSignatures[i];
+      if (!currentTurnToolResultIds.has(entryId)) continue;
+      if (!sig?.key) continue;
 
-    if (!msg.isError) {
-      if (
-        (sig.toolName === "bash" || sig.toolName === "powershell") &&
-        sig.rawCommand
-      ) {
-        const verifClass = classifyVerificationCommand(sig.rawCommand);
-        if (verifClass.isVerification) {
-          const obs = turn0ShellObservations?.get(msg.toolCallId);
-          const curText = extractPureText(
-            (msg as unknown as { content?: unknown }).content,
-          );
-          const evidence = analyzeVerificationExecution({
-            command: sig.rawCommand,
-            scopeKey: sig.key,
-            isError: false,
-            exitCode: obs?.exitCode,
-            rawOutput: curText ?? undefined,
-            exitCodeReliable: verifClass.exitCodeReliable,
-          });
-          if (evidence.outcome === "passed") {
+      if (!msg.isError) {
+        if (
+          (sig.toolName === "bash" || sig.toolName === "powershell") &&
+          sig.rawCommand
+        ) {
+          const verifClass = classifyVerificationCommand(sig.rawCommand);
+          if (verifClass.isVerification) {
+            const obs = turn0ShellObservations?.get(msg.toolCallId);
+            const outcome =
+              obs?.verificationOutcome ??
+              analyzeVerificationExecution({
+                command: sig.rawCommand,
+                scopeKey: sig.key,
+                isError: false,
+                exitCode: obs?.exitCode,
+                rawOutput:
+                  extractPureText(
+                    (msg as unknown as { content?: unknown }).content,
+                  ) ?? undefined,
+                exitCodeReliable: verifClass.exitCodeReliable,
+              }).outcome;
+            if (outcome === "passed") {
+              currentSuccessKeys.add(sig.key);
+            }
+          } else {
             currentSuccessKeys.add(sig.key);
           }
         } else {
           currentSuccessKeys.add(sig.key);
         }
-      } else {
-        currentSuccessKeys.add(sig.key);
+      } else if (
+        sig.toolName === "bash" ||
+        sig.toolName === "powershell" ||
+        sig.toolName === "codemode"
+      ) {
+        currentErrorShellKeys.add(sig.key);
       }
-    } else if (
-      sig.toolName === "bash" ||
-      sig.toolName === "powershell" ||
-      sig.toolName === "codemode"
-    ) {
-      currentErrorShellKeys.add(sig.key);
     }
   }
 
@@ -765,31 +991,33 @@ export function planTurnEndContextFolding(options: {
   const entrySubagentIdentities = new Array<VerifiedSubagentIdentity[] | null>(
     contextEntries.length,
   ).fill(null);
-  for (let i = 0; i < contextEntries.length; i++) {
-    const projected = contextEntries[i]!;
-    if (projected.messages.length !== 1) continue;
-    const rawText = extractPureText(
-      (projected.messages[0] as unknown as { content?: unknown }).content,
-    );
-    const originalSourceText = extractSourceEntryPureText(
-      projected.sourceEntry,
-    );
-    // Reject any entry whose projected content was modified by an earlier context_edit or truncated!
-    if (
-      !rawText ||
-      originalSourceText !== rawText ||
-      rawText.includes(FOLDED_OUTPUT_MARKER) ||
-      rawText.includes("[Output truncated:") ||
-      rawText.includes("[wait output truncated") ||
-      rawText.includes("[Automatic subagent result batch truncated")
-    ) {
-      continue;
-    }
-    const ids = extractVerifiedSubagentIdentities(projected);
-    if (!ids) continue;
-    entrySubagentIdentities[i] = ids;
-    for (const item of ids) {
-      latestSubagentKeyIndex.set(item.key, i);
+  if (!guaranteedHistoricalFreeze) {
+    for (let i = 0; i < contextEntries.length; i++) {
+      const projected = contextEntries[i]!;
+      if (projected.messages.length !== 1) continue;
+      const rawText = extractPureText(
+        (projected.messages[0] as unknown as { content?: unknown }).content,
+      );
+      const originalSourceText = extractSourceEntryPureText(
+        projected.sourceEntry,
+      );
+      // Reject any entry whose projected content was modified by an earlier context_edit or truncated!
+      if (
+        !rawText ||
+        originalSourceText !== rawText ||
+        rawText.includes(FOLDED_OUTPUT_MARKER) ||
+        rawText.includes("[Output truncated:") ||
+        rawText.includes("[wait output truncated") ||
+        rawText.includes("[Automatic subagent result batch truncated")
+      ) {
+        continue;
+      }
+      const ids = extractVerifiedSubagentIdentities(projected);
+      if (!ids) continue;
+      entrySubagentIdentities[i] = ids;
+      for (const item of ids) {
+        latestSubagentKeyIndex.set(item.key, i);
+      }
     }
   }
 
@@ -817,20 +1045,19 @@ export function planTurnEndContextFolding(options: {
   const visibleIntactReadsByNormPath = new Map<string, Anchor>();
   const turn0Candidates: Candidate[] = [];
   const candidates: Candidate[] = [];
-  for (let i = 0; i < contextEntries.length; i++) {
+  // When historical folding is guaranteed frozen, all historical anchors before the
+  // last mutation prior to the current turn are unconditionally cleared anyway, so
+  // Pass 2 can jump straight past them (O(tail) instead of O(full transcript)!).
+  const pass2Start =
+    guaranteedHistoricalFreeze && lastMutationBeforeCurrent >= 0
+      ? lastMutationBeforeCurrent
+      : 0;
+  for (let i = pass2Start; i < contextEntries.length; i++) {
     const projected = contextEntries[i]!;
     const entryId = projected.sourceEntry.id;
     const source = projected.sourceEntry;
     const original = source.type === "message" ? source.message : undefined;
-    if (
-      original?.role === "toolResult" &&
-      (entryCallSignatures[i]?.mayMutate ||
-        (original.toolName === "agent" && isParentApply(original.details)) ||
-        (!original.isError &&
-          (original.toolName === "edit" || original.toolName === "write")) ||
-        (original.toolName === "codemode" &&
-          hasNestedMutation(original.details)))
-    ) {
+    if (entryMutates[i] === 1) {
       visibleIntactByHash.clear();
       visibleHistoricalIntactByKeyAndHash.clear();
       visibleIntactReadsByNormPath.clear();
@@ -964,7 +1191,7 @@ export function planTurnEndContextFolding(options: {
         !shellObs?.rescuedHeadBlock &&
         payload.length >= MIN_TURN0_DEDUP_CHARS
       ) {
-        const digest = sha256Text(payload);
+        const digest = cachedSha256ForMessage(msg, payload);
         const key = sig?.dedupKey ? `${sig.dedupKey}::${digest}` : null;
         const readKey = toolName === "read" ? sig?.dedupKey : null;
         const normReadPath = readKey?.startsWith("read:")
@@ -1055,18 +1282,225 @@ export function planTurnEndContextFolding(options: {
     if (current) {
       if (msg.role === "toolResult") {
         if (toolName === "codemode") {
-          // Identity projection for codemode output by default: the script already selected
-          // what to return. Preserve all original content blocks and append at most one bounded
-          // trailing factual notice block rolled up from nested leaf calls.
+          // Turn-0 cache-safe codemode projection: preserve deliberate source reads and
+          // mixed-media script outputs verbatim; compress only repetitive template floods
+          // or lossless grep blocks via Stage 1 before they enter the provider KV-cache
+          // prefix (with lossless disk offload), and append at most one bounded trailing
+          // factual notice block from nested calls.
+          const cmShellObs = turn0ShellObservations?.get(msg.toolCallId);
+          const rescuedMiddle =
+            cmShellObs?.rescuedHeadBlock &&
+            !rawText.includes(RESCUED_MIDDLE_MARKER) &&
+            !rawText.includes(RESCUED_HEAD_MARKER)
+              ? cmShellObs.rescuedHeadBlock
+              : undefined;
           const nestedNotices = turn0NestedNoticesByRoot?.get(msg.toolCallId);
-          const filteredNotices = nestedNotices?.filter(
-            (n) => n.trim().length > 0 && !rawText.includes(n),
-          );
-          if (filteredNotices && filteredNotices.length > 0) {
+          // Place higher-priority exact nested failures/edits FIRST so rescued
+          // middle diagnostics can never evict terminal failure facts from the budget.
+          const combinedNotices = [
+            ...(nestedNotices ?? []),
+            ...(rescuedMiddle ? [rescuedMiddle] : []),
+          ];
+          const filteredNotices =
+            combinedNotices.length > 0
+              ? combinedNotices.filter((n) => {
+                  if (n.trim().length === 0 || rawText.includes(n))
+                    return false;
+                  if (n.startsWith("[nested shell fact]")) {
+                    const match = /exited (\d+):\s*`([^`]+)`/u.exec(n);
+                    if (match) {
+                      const code = match[1]!;
+                      const cmd = match[2]!;
+                      const cmdPrefix = cmd.slice(0, 32);
+                      const mentionsCmd =
+                        cmdPrefix.length > 0 && rawText.includes(cmdPrefix);
+                      const mentionsCode = new RegExp(
+                        `\\b(?:exit(?:ed|_code|\\s+code)?|rc|returncode)\\s*[:=]?\\s*${code}\\b`,
+                        "iu",
+                      ).test(rawText);
+                      if (mentionsCmd && mentionsCode) {
+                        return false;
+                      }
+                    }
+                  }
+                  return true;
+                })
+              : undefined;
+          const MAX_NESTED_NOTICES = 4;
+          const MAX_NESTED_NOTICE_CHARS = 1_600;
+          const cappedNotice =
+            filteredNotices && filteredNotices.length > 0
+              ? (() => {
+                  const kept: string[] = [];
+                  let used = 0;
+                  const reserveForOmission = (remaining: number) =>
+                    remaining > 0
+                      ? `\n[+${remaining} additional nested notice(s) omitted]`
+                          .length
+                      : 0;
+                  for (let idx = 0; idx < filteredNotices.length; idx++) {
+                    const notice = filteredNotices[idx]!;
+                    const sep = kept.length > 0 ? 1 : 0;
+                    const remainingAfterThis =
+                      filteredNotices.length - (idx + 1);
+                    const remainingFromHere = filteredNotices.length - idx;
+                    if (kept.length >= MAX_NESTED_NOTICES) {
+                      kept.push(
+                        `[+${remainingFromHere} additional nested notice(s) omitted]`,
+                      );
+                      break;
+                    }
+                    const needed =
+                      used +
+                      sep +
+                      notice.length +
+                      reserveForOmission(remainingAfterThis);
+                    if (kept.length > 0 && needed > MAX_NESTED_NOTICE_CHARS) {
+                      kept.push(
+                        `[+${remainingFromHere} additional nested notice(s) omitted]`,
+                      );
+                      break;
+                    }
+                    if (kept.length === 0 && needed > MAX_NESTED_NOTICE_CHARS) {
+                      const tailNote =
+                        remainingAfterThis > 0
+                          ? `\n[+${remainingAfterThis} additional nested notice(s) omitted]`
+                          : "";
+                      const maxHead = Math.max(
+                        16,
+                        MAX_NESTED_NOTICE_CHARS - tailNote.length - 3,
+                      );
+                      kept.push(`${notice.slice(0, maxHead)}...${tailNote}`);
+                      break;
+                    }
+                    kept.push(notice);
+                    used += sep + notice.length;
+                  }
+                  return kept.join("\n");
+                })()
+              : undefined;
+
+          let projectedBody: string | undefined;
+          const originalNestedCalls =
+            original?.role === "toolResult"
+              ? (
+                  original as unknown as {
+                    nestedCalls?: {
+                      complete?: unknown;
+                      calls?: ReadonlyArray<{
+                        name?: unknown;
+                        status?: unknown;
+                      }>;
+                    };
+                  }
+                ).nestedCalls
+              : undefined;
+          // Allow proven-successful edit/write alongside bash/powershell/grep in Turn-0
+          // flood projection while preserving failed/unfinished mutations and deliberate
+          // `tools.read` outputs 100% verbatim.
+          const isProvenShellOrGrepOnlyCodemode =
+            originalNestedCalls?.complete === true &&
+            Array.isArray(originalNestedCalls.calls) &&
+            originalNestedCalls.calls.length > 0 &&
+            originalNestedCalls.calls.some(
+              (call) =>
+                call?.name === "bash" ||
+                call?.name === "powershell" ||
+                call?.name === "grep",
+            ) &&
+            originalNestedCalls.calls.every((call) => {
+              if (
+                call?.name === "bash" ||
+                call?.name === "powershell" ||
+                call?.name === "grep"
+              ) {
+                return call.status !== "unfinished";
+              }
+              if (call?.name === "edit" || call?.name === "write") {
+                return call.status === "ok";
+              }
+              return false;
+            });
+          const canProjectCodemode =
+            isProvenShellOrGrepOnlyCodemode &&
+            !hasMarker &&
+            !rawText.includes(PROJECTED_OUTPUT_MARKER) &&
+            original?.role === "toolResult" &&
+            extractPureText(original.content) === rawText;
+          const cmSplit = canProjectCodemode
+            ? splitCodemodeHeader(rawText, msg.content)
+            : null;
+          if (
+            cmSplit &&
+            original?.role === "toolResult" &&
+            splitCodemodeHeader(rawText, original.content)?.body ===
+              cmSplit.body &&
+            cmSplit.body.length >= MIN_TURN0_LOSSLESS_GREP_CHARS
+          ) {
+            const cmObs: Turn0ShellObservation = {
+              isError: Boolean(msg.isError),
+              ...(cmShellObs?.verificationOutcome !== undefined
+                ? { verificationOutcome: cmShellObs.verificationOutcome }
+                : {}),
+            };
+            const stage1Probe = projectTurn0ShellOutput({
+              rawText: cmSplit.body,
+              toolName: "codemode",
+              entryId,
+              observation: cmObs,
+            });
+            if (stage1Probe) {
+              const isLosslessGrouping = stage1Probe.lossless === true;
+              if (isLosslessGrouping) {
+                projectedBody = stage1Probe.projectedText;
+              } else if (offloadRootDir) {
+                const offload = persistOffloadedToolOutputDetailed({
+                  rootDir: offloadRootDir,
+                  sessionScope,
+                  entryId,
+                  rawText: cmSplit.body,
+                });
+                if (offload) {
+                  const stage1Final = projectTurn0ShellOutput({
+                    rawText: cmSplit.body,
+                    toolName: "codemode",
+                    entryId,
+                    observation: cmObs,
+                    fullOutputPath: offload.path,
+                    offload,
+                  });
+                  if (stage1Final?.projectedText.includes(offload.path)) {
+                    projectedBody = stage1Final.projectedText;
+                  }
+                }
+              }
+            }
+          }
+
+          if (projectedBody !== undefined && cmSplit) {
             currentEntryRewritten = true;
-            const joined = filteredNotices.join("\n");
-            const capped =
-              joined.length > 1_600 ? `${joined.slice(0, 1_597)}...` : joined;
+            const blocks = cmSplit.separate
+              ? [cmSplit.header, projectedBody]
+              : [cmSplit.header + projectedBody];
+            if (cappedNotice) blocks.push(cappedNotice);
+            const replacementText = blocks.join("\n");
+            const savedChars = rawText.length - replacementText.length;
+            turn0Candidates.push({
+              index: i,
+              entryId,
+              foldedContent: {
+                content: blocks.map((text) => ({
+                  type: "text" as const,
+                  text,
+                })),
+              },
+              replacementText,
+              savedChars,
+              savedTokens: Math.trunc(savedChars / CHARS_PER_ESTIMATED_TOKEN),
+              superseded: true,
+            });
+          } else if (cappedNotice) {
+            currentEntryRewritten = true;
             const existingBlocks = Array.isArray(msg.content)
               ? msg.content
               : rawText
@@ -1074,9 +1508,11 @@ export function planTurnEndContextFolding(options: {
                 : [];
             const appendedContent = [
               ...existingBlocks,
-              { type: "text" as const, text: capped },
+              { type: "text" as const, text: cappedNotice },
             ];
-            const replacementText = rawText ? `${rawText}\n${capped}` : capped;
+            const replacementText = rawText
+              ? `${rawText}\n${cappedNotice}`
+              : cappedNotice;
             const savedChars = rawText.length - replacementText.length;
             turn0Candidates.push({
               index: i,
@@ -1104,15 +1540,16 @@ export function planTurnEndContextFolding(options: {
             entryId,
             observation,
           });
-          const offloadPath =
+          const offload =
             probe && !observation.fullOutputPath && offloadRootDir
-              ? persistOffloadedToolOutput({
+              ? persistOffloadedToolOutputDetailed({
                   rootDir: offloadRootDir,
                   sessionScope,
                   entryId,
                   rawText,
                 })
-              : observation.fullOutputPath;
+              : undefined;
+          const offloadPath = offload?.path ?? observation.fullOutputPath;
           const projectedTurn0 =
             probe && offloadPath && offloadPath !== observation.fullOutputPath
               ? projectTurn0ShellOutput({
@@ -1121,6 +1558,7 @@ export function planTurnEndContextFolding(options: {
                   entryId,
                   observation,
                   fullOutputPath: offloadPath,
+                  ...(offload ? { offload } : {}),
                 })
               : probe;
           const rescued =
@@ -1238,7 +1676,7 @@ export function planTurnEndContextFolding(options: {
           visibleIntactReadsByNormPath.set(normReadPath, pendingAnchor);
       }
     }
-    if (current) continue;
+    if (current || guaranteedHistoricalFreeze) continue;
 
     // Never historically fold an already Turn-0 projected output in Stage 4a/4b (preserves its rescued anomaly lines!).
     if (rawText.includes(PROJECTED_OUTPUT_MARKER)) {
@@ -1362,7 +1800,11 @@ export function planTurnEndContextFolding(options: {
   const compactionEnabled = options.compactionEnabled ?? true;
   const reserveTokens =
     options.reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
-  const compactionCeiling = (options.contextWindow ?? 0) - reserveTokens;
+  const compactionCeiling = computeEffectiveCeiling(
+    options.contextWindow,
+    reserveTokens,
+    options.costTierThreshold,
+  );
 
   // Never allow negative Turn-0 `savedTokens` (from diagnostics) to inflate context pressure
   // and accidentally trigger historical prefix rewrites!
@@ -1379,58 +1821,100 @@ export function planTurnEndContextFolding(options: {
       ? postTurn0Tokens / compactionCeiling
       : null;
 
-  // Freeze already-sent historical entries below 50% context occupancy — and also when live
-  // runtime provides a contextWindow but current token occupancy is temporarily unknown —
+  // Freeze already-sent historical entries below the historical fold threshold — and also
+  // when live runtime provides a contextWindow but current token occupancy is temporarily unknown —
   // so warm KV-cache prefixes and WebSocket `previous_response_id` delta continuations remain intact.
   const freezeHistoricalPrefix =
-    (liveOccupancy !== null && liveOccupancy < MIN_HISTORICAL_FOLD_OCCUPANCY) ||
+    (liveOccupancy !== null &&
+      liveOccupancy < effectiveMinHistoricalFoldOccupancy) ||
     (options.contextWindow != null && liveOccupancy === null);
 
   const eligibleHistoricalCandidates = freezeHistoricalPrefix
     ? []
     : candidates.filter((c) => !pinnedHistoricalIds.has(c.entryId));
 
-  // Helper: cached suffix tokens after `earliestIdx` excluding folded candidate indices and current-turn uncached results.
+  // O(1) prefix sums for cached suffix tokens after `earliestIdx` excluding folded candidate
+  // indices and current-turn uncached results (avoids O(N^2) suffix rescans in long sessions).
+  // Lazily constructed on first query so frozen paths allocate nothing while Stage 4c
+  // pre-compaction pressure folding still gets exact suffix scores even when Stage 4a/4b is empty.
+  let prefixNonCurrentTokens: number[] | null = null;
+  let totalNonCurrentTokens = 0;
+  const ensurePrefixNonCurrentTokens = () => {
+    if (prefixNonCurrentTokens !== null) return prefixNonCurrentTokens;
+    const arr = new Array<number>(contextEntries.length + 1).fill(0);
+    for (let i = 0; i < contextEntries.length; i++) {
+      const add = currentTurnToolResultIds.has(
+        contextEntries[i]!.sourceEntry.id,
+      )
+        ? 0
+        : entryTokens[i]!;
+      arr[i + 1] = arr[i]! + add;
+    }
+    prefixNonCurrentTokens = arr;
+    totalNonCurrentTokens = arr[contextEntries.length]!;
+    return arr;
+  };
   const cachedSuffixTokensFrom = (
     earliestIdx: number,
     selectedIndices: ReadonlySet<number>,
   ) => {
-    let suffixTokens = 0;
-    for (let i = earliestIdx + 1; i < contextEntries.length; i++) {
-      const entryId = contextEntries[i]!.sourceEntry.id;
-      if (currentTurnToolResultIds.has(entryId)) continue;
-      if (selectedIndices.has(i)) continue;
-      suffixTokens += entryTokens[i]!;
+    const prefix = ensurePrefixNonCurrentTokens();
+    let suffixTokens = totalNonCurrentTokens - prefix[earliestIdx + 1]!;
+    for (const idx of selectedIndices) {
+      if (
+        idx > earliestIdx &&
+        idx < contextEntries.length &&
+        !currentTurnToolResultIds.has(contextEntries[idx]!.sourceEntry.id)
+      ) {
+        suffixTokens -= entryTokens[idx]!;
+      }
     }
     return suffixTokens;
   };
 
-  // Exact KV-cache break-even check when model cacheRead cost ratio `r` is known (`D > ((1-r)/(N*r)) * (B + S)`).
+  const calibratedDefaultFutureRequests =
+    typeof options.estimatedRemainingTurns === "number" &&
+    Number.isFinite(options.estimatedRemainingTurns)
+      ? options.estimatedRemainingTurns <= 0
+        ? 0
+        : Math.max(1, Math.min(8, Math.floor(options.estimatedRemainingTurns)))
+      : 8;
+
+  // Exact KV-cache break-even check (`D > ((1-r)/(N*r)) * (B + S)`).
+  // When model cacheRead pricing is unavailable, fall back to a conservative
+  // provider prefix-cache discount (r = 0.15) rather than busting the cached suffix.
   const isHistoricallyProfitable = (
     batch: readonly Candidate[],
     suffixTokens: number,
-    fallbackRatio: number,
-    expectedFutureRequests = 8,
+    _fallbackRatio: number,
+    expectedFutureRequests = calibratedDefaultFutureRequests,
   ) => {
+    const boundedFutureRequests = Math.min(
+      expectedFutureRequests,
+      calibratedDefaultFutureRequests,
+    );
     const savedTokens = batch.reduce((sum, c) => sum + c.savedTokens, 0);
-    if (
+    const effectiveCacheRatio =
       typeof cacheReadCostRatio === "number" &&
       Number.isFinite(cacheReadCostRatio) &&
-      cacheReadCostRatio > 0 &&
+      cacheReadCostRatio >= 0 &&
       cacheReadCostRatio < 1
-    ) {
-      const replacementTokens = batch.reduce(
-        (sum, c) =>
-          sum + Math.ceil(c.replacementText.length / CHARS_PER_ESTIMATED_TOKEN),
-        0,
-      );
-      const extraUncached = replacementTokens + suffixTokens;
-      return (
-        expectedFutureRequests * cacheReadCostRatio * savedTokens >=
-        (1 - cacheReadCostRatio) * extraUncached
-      );
-    }
-    return savedTokens >= suffixTokens * fallbackRatio;
+        ? cacheReadCostRatio
+        : DEFAULT_UNKNOWN_CACHE_READ_COST_RATIO;
+    // When cached prompt reads are explicitly free (r === 0), rewriting an
+    // already-cached historical suffix never pays back in token cost; only
+    // context-pressure compaction should rewrite history.
+    if (effectiveCacheRatio === 0) return false;
+    const replacementTokens = batch.reduce(
+      (sum, c) =>
+        sum + Math.ceil(c.replacementText.length / CHARS_PER_ESTIMATED_TOKEN),
+      0,
+    );
+    const extraUncached = replacementTokens + suffixTokens;
+    return (
+      boundedFutureRequests * effectiveCacheRatio * savedTokens >=
+      (1 - effectiveCacheRatio) * extraUncached
+    );
   };
 
   // 4a. Evaluate superseded candidates independently.
@@ -1618,20 +2102,21 @@ export function planTurnEndContextFolding(options: {
   // Materialize `.log` offloads ONLY for accepted historical candidates (zero wasted I/O on rejected ones!).
   const materializeAccepted = (c: Candidate): Candidate => {
     if (!c.deferredOffload || !offloadRootDir) return c;
-    const offloadPath = persistOffloadedToolOutput({
+    const offload = persistOffloadedToolOutputDetailed({
       rootDir: offloadRootDir,
       sessionScope,
       entryId: c.entryId,
       rawText: c.deferredOffload.rawText,
     });
-    if (!offloadPath) return c;
+    if (!offload) return c;
     const finalFoldedText = buildFoldedToolResultText(
       c.deferredOffload.rawText,
       c.deferredOffload.toolName,
       c.entryId,
       c.deferredOffload.resolvedErrorToSuccess,
       c.deferredOffload.underContextPressure,
-      offloadPath,
+      offload.path,
+      offload,
     );
     const savedChars =
       c.deferredOffload.rawText.length - finalFoldedText.length;

@@ -14,6 +14,7 @@ import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
@@ -7238,6 +7239,71 @@ test("release treats an injected terminal service without holder evidence as unk
         evidence?.() === false ? "removed" : "preserved",
       );
     }
+  } finally {
+    await host.stop();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("static assets negotiate cached Brotli/Gzip compression with per-encoding ETags and 304 validation", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "openpi-static-compress-"));
+  const runtime = testRuntime(cwd);
+  const { host, launched } = await startTestHost(runtime);
+  const rawGet = (
+    pathName: string,
+    extraHeaders: Record<string, string> = {},
+  ) =>
+    new Promise<{
+      status: number;
+      headers: Record<string, string | string[] | undefined>;
+      body: Buffer;
+    }>((resolve, reject) => {
+      const req = httpRequest(
+        `${launched.origin}${pathName}`,
+        { method: "GET", headers: extraHeaders },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () =>
+            resolve({
+              status: res.statusCode ?? 0,
+              headers: res.headers,
+              body: Buffer.concat(chunks),
+            }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+  try {
+    const raw = await rawGet("/styles.css");
+    assert.equal(raw.status, 200);
+    assert.equal(raw.headers["content-encoding"], undefined);
+    assert.equal(raw.headers.vary, "Accept-Encoding");
+
+    const br = await rawGet("/styles.css", { "Accept-Encoding": "gzip, br" });
+    assert.equal(br.status, 200);
+    assert.equal(br.headers["content-encoding"], "br");
+    assert.equal(br.headers.vary, "Accept-Encoding");
+    assert.ok(br.body.byteLength < raw.body.byteLength);
+    assert.deepEqual(brotliDecompressSync(br.body), raw.body);
+    assert.notEqual(br.headers.etag, raw.headers.etag);
+
+    const br304 = await rawGet("/styles.css", {
+      "Accept-Encoding": "br",
+      "If-None-Match": String(br.headers.etag),
+    });
+    assert.equal(br304.status, 304);
+    assert.equal(br304.body.byteLength, 0);
+
+    const gz = await rawGet("/styles.css", {
+      "Accept-Encoding": "br;q=0, gzip",
+    });
+    assert.equal(gz.status, 200);
+    assert.equal(gz.headers["content-encoding"], "gzip");
+    assert.deepEqual(gunzipSync(gz.body), raw.body);
+    assert.notEqual(gz.headers.etag, br.headers.etag);
   } finally {
     await host.stop();
     await rm(cwd, { recursive: true, force: true });

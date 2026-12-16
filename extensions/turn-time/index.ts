@@ -5,6 +5,9 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import { formatTurnDuration } from "../shared/duration.ts";
+
+export { formatTurnDuration };
 
 interface TurnTimeData {
   ms: number;
@@ -12,16 +15,6 @@ interface TurnTimeData {
 
 /** Sub-second requests are noise, not information. */
 const MIN_REPORTED_MS = 1_000;
-
-export function formatTurnDuration(ms: number) {
-  const seconds = Math.round(ms / 1000);
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) {
-    return `${minutes}m${(seconds % 60).toString().padStart(2, "0")}s`;
-  }
-  return `${Math.floor(minutes / 60)}h${(minutes % 60).toString().padStart(2, "0")}m`;
-}
 
 export default function (pi: ExtensionAPI) {
   // Measured from the first agent run to the settle that ends the request, so

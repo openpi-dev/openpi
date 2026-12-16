@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { existsSync, readdirSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -824,9 +825,11 @@ test("wave J2: trial evidence restores across session branches, compares multi-c
   const {
     evaluateTrialOutcome,
     formatTrialComparison,
+    resolveTrialApplyBlocker,
     resolveVerifiedTrialForApply,
     restoreTrialRecordsFromBranch,
     TRIAL_EVIDENCE_ENTRY_TYPE,
+    trialMeasurementKey,
   } = await import("../../../extensions/subagents/src/trial-evidence.ts");
 
   const records = new Map();
@@ -947,6 +950,8 @@ test("wave J2: trial evidence restores across session branches, compares multi-c
     })?.receipt,
     "r-b-pass",
   );
+  const passRec = records.get(trialMeasurementKey("r-b-pass", "pytest -q"));
+  assert.ok(passRec);
   const pipeline = "node --test | tail -n 30";
   const replay = (command: string, extra: object = {}) => {
     const restored = new Map();
@@ -955,7 +960,7 @@ test("wave J2: trial evidence restores across session branches, compares multi-c
         {
           type: "custom",
           customType: TRIAL_EVIDENCE_ENTRY_TYPE,
-          data: { ...records.get("r-b-pass"), command, ...extra },
+          data: { ...passRec, command, ...extra },
         },
       ],
       restored,
@@ -994,7 +999,7 @@ test("wave J2: trial evidence restores across session branches, compares multi-c
   assert.equal(verificationStatus, "unknown");
   for (const status of [verificationStatus, "passed"]) {
     const trial = {
-      ...records.get("r-b-pass"),
+      ...passRec,
       command,
       status,
       counts: undefined,
@@ -1007,6 +1012,7 @@ test("wave J2: trial evidence restores across session branches, compares multi-c
       undefined,
     );
   }
+  assert.equal(resolveTrialApplyBlocker(records, "r-b-pass"), undefined);
   assert.equal(
     resolveVerifiedTrialForApply(records, {
       dryRun: true,
@@ -1084,7 +1090,11 @@ test("wave J2: trial evidence restores across session branches, compares multi-c
     ],
     replayRecords,
   );
-  assert.equal(replayRecords.get("r-same")?.status, "collection-only");
+  assert.equal(
+    replayRecords.get(trialMeasurementKey("r-same", "pytest --collect-only"))
+      ?.status,
+    "collection-only",
+  );
   assert.equal(
     resolveVerifiedTrialForApply(replayRecords, {
       dryRun: false,
@@ -1105,6 +1115,7 @@ test("wave R: baseline trial evidence extracts metrics verbatim, round-trips tre
     resolveVerifiedTrialForApply,
     restoreTrialRecordsFromBranch,
     TRIAL_EVIDENCE_ENTRY_TYPE,
+    trialMeasurementKey,
   } = await import("../../../extensions/subagents/src/trial-evidence.ts");
 
   assert.deepEqual(
@@ -1225,9 +1236,12 @@ test("wave R: baseline trial evidence extracts metrics verbatim, round-trips tre
     ],
     records,
   );
-  assert.equal(records.get(baselineKey)?.baseTreeSha, treeA);
-  assert.deepEqual(records.get("r-cand-a")?.metrics, ["p99_ms=9"]);
-  assert.equal(records.get("r-bad-sha")?.baseTreeSha, undefined);
+  const baselineRec = records.get(trialMeasurementKey(baselineKey, "bun test"));
+  const candARec = records.get(trialMeasurementKey("r-cand-a", "bun test"));
+  const badShaRec = records.get(trialMeasurementKey("r-bad-sha", "bun test"));
+  assert.equal(baselineRec?.baseTreeSha, treeA);
+  assert.deepEqual(candARec?.metrics, ["p99_ms=9"]);
+  assert.equal(badShaRec?.baseTreeSha, undefined);
 
   assert.equal(
     resolveVerifiedTrialForApply(records, {
@@ -1244,10 +1258,7 @@ test("wave R: baseline trial evidence extracts metrics verbatim, round-trips tre
   assert.doesNotMatch(compare, /parent \(gen 0\)/);
   assert.doesNotMatch(compare, /sa-3|sa-4/, "other parent trees are excluded");
 
-  const pair = formatBaselinePair(
-    records.get(baselineKey)!,
-    records.get("r-cand-a")!,
-  );
+  const pair = formatBaselinePair(baselineRec!, candARec!);
   assert.match(
     pair,
     /baseline \(unpatched parent\): passed · exit=0 · 100ms\n\s+p99_ms=18\n- candidate sa-1 \(gen 1\): passed · exit=0 · 100ms\n\s+p99_ms=9/,
@@ -1256,11 +1267,13 @@ test("wave R: baseline trial evidence extracts metrics verbatim, round-trips tre
 
 test("wave S: passing trials that rewrote tracked candidate files or lack exit evidence keep their record but transfer no apply verification credit", async () => {
   const {
+    resolveTrialApplyBlocker,
     resolveVerifiedTrialForApply,
     restoreTrialRecordsFromBranch,
     summarizeTrialSideEffects,
     trialCreditBlocker,
     TRIAL_EVIDENCE_ENTRY_TYPE,
+    trialMeasurementKey,
   } = await import("../../../extensions/subagents/src/trial-evidence.ts");
 
   // Tracked modifications/deletions count against credit; untracked build output does not.
@@ -1335,16 +1348,280 @@ test("wave S: passing trials that rewrote tracked candidate files or lack exit e
   assert.equal(credit("r-unverified"), undefined);
 
   // The trial records themselves stay visible with their passing status.
-  assert.equal(records.get("r-mutated")?.status, "passed");
-  assert.equal(records.get("r-mutated")?.trackedSideEffectCount, 1);
-  assert.equal(records.get("r-unverified")?.sideEffectsUnverified, true);
+  const mutatedRec = records.get(trialMeasurementKey("r-mutated", "bun test"));
+  const noExitRec = records.get(trialMeasurementKey("r-no-exit", "bun test"));
+  const cleanRec = records.get(trialMeasurementKey("r-clean", "bun test"));
+  const unverifiedRec = records.get(
+    trialMeasurementKey("r-unverified", "bun test"),
+  );
+  assert.equal(mutatedRec?.status, "passed");
+  assert.equal(mutatedRec?.trackedSideEffectCount, 1);
+  assert.equal(unverifiedRec?.sideEffectsUnverified, true);
   assert.match(
-    trialCreditBlocker(records.get("r-mutated")) ?? "",
+    trialCreditBlocker(mutatedRec!) ?? "",
     /modified 1 tracked candidate file/,
   );
+  assert.match(trialCreditBlocker(noExitRec!) ?? "", /exit=unknown/);
+  assert.equal(trialCreditBlocker(cleanRec!), undefined);
   assert.match(
-    trialCreditBlocker(records.get("r-no-exit")) ?? "",
-    /exit=unknown/,
+    resolveTrialApplyBlocker(records, "r-mutated") ?? "",
+    /modified 1 tracked candidate file/,
   );
-  assert.equal(trialCreditBlocker(records.get("r-clean")), undefined);
+});
+
+test("wave V.2: multi-command trial measurements preserve earlier failures, keep distinct same-gen selections separate, and reject missing/escaped subdirs", async (t) => {
+  const {
+    evictOldestTrialReceipts,
+    formatTrialComparison,
+    MAX_TRIAL_RECORDS,
+    resolveTrialApplyBlocker,
+    resolveVerifiedTrialForApply,
+    restoreTrialRecordsFromBranch,
+    TRIAL_EVIDENCE_ENTRY_TYPE,
+    trialMeasurementKey,
+  } = await import("../../../extensions/subagents/src/trial-evidence.ts");
+
+  const treeA = "a".repeat(40);
+  const receiptA = "trial:aaaaaa00000000000000000000000001";
+  const receiptB = "trial:bbbbbb00000000000000000000000002";
+  const base = {
+    subagentId: "sa-1",
+    generation: 1,
+    durationMs: 50,
+    failingCases: [] as string[],
+    touchedFileCount: 1,
+    sideEffectCount: 0,
+    trackedSideEffectCount: 0,
+    baseTreeSha: treeA,
+    subdir: "packages/api",
+  };
+  const records = new Map();
+  restoreTrialRecordsFromBranch(
+    [
+      // Same candidate receiptA: first `bun test` fails, then `bun run check` passes.
+      {
+        type: "custom",
+        customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+        data: {
+          ...base,
+          receipt: receiptA,
+          command: "bun test",
+          status: "failed",
+          exitCode: 1,
+          counts: { passed: 1, failed: 1, skipped: 0 },
+          recordedAt: 10,
+        },
+      },
+      {
+        type: "custom",
+        customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+        data: {
+          ...base,
+          receipt: receiptA,
+          command: "bun run check",
+          status: "passed",
+          exitCode: 0,
+          recordedAt: 20,
+        },
+      },
+      // Second distinct path/hunk selection from the same (sa-1, gen 1) passes `bun test`.
+      {
+        type: "custom",
+        customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+        data: {
+          ...base,
+          receipt: receiptB,
+          command: "bun test",
+          status: "passed",
+          exitCode: 0,
+          counts: { passed: 2, failed: 0, skipped: 0 },
+          recordedAt: 30,
+        },
+      },
+      // Different subdir on the same baseTree must not pollute comparison.
+      {
+        type: "custom",
+        customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+        data: {
+          ...base,
+          receipt: "trial:cccccc00000000000000000000000003",
+          subagentId: "sa-2",
+          command: "bun test",
+          status: "passed",
+          exitCode: 0,
+          subdir: "packages/web",
+          recordedAt: 40,
+        },
+      },
+    ],
+    records,
+  );
+
+  // Both commands on receiptA are preserved without overwrite.
+  assert.equal(
+    records.get(trialMeasurementKey(receiptA, "bun test", "packages/api"))
+      ?.status,
+    "failed",
+  );
+  assert.equal(
+    records.get(trialMeasurementKey(receiptA, "bun run check", "packages/api"))
+      ?.status,
+    "passed",
+  );
+  // Fail-closed: later passing `bun run check` cannot grant credit while `bun test` failed.
+  assert.equal(
+    resolveVerifiedTrialForApply(records, { dryRun: false, expect: receiptA }),
+    undefined,
+  );
+  assert.match(
+    resolveTrialApplyBlocker(records, receiptA) ?? "",
+    /bun test.*failed/,
+  );
+  // receiptB passed cleanly and retains apply credit.
+  assert.equal(
+    resolveVerifiedTrialForApply(records, { dryRun: false, expect: receiptB })
+      ?.receipt,
+    receiptB,
+  );
+
+  // Comparison keeps distinct selections of sa-1 (gen 1) separate and excludes other subdirs.
+  const compare = formatTrialComparison(
+    records.values(),
+    "bun test",
+    treeA,
+    "packages/api",
+  );
+  assert.match(compare, /sa-1 \(gen 1\) \[aaaaaa\]: failed/);
+  assert.match(compare, /sa-1 \(gen 1\) \[bbbbbb\]: passed/);
+  assert.doesNotMatch(compare, /sa-2/);
+
+  // Atomic receipt eviction: overflowing MAX_TRIAL_RECORDS evicts the whole
+  // receipt group rather than dropping only the earlier failing command.
+  const overflowEntries = [
+    {
+      type: "custom",
+      customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+      data: {
+        ...base,
+        receipt: receiptA,
+        command: "bun test",
+        status: "failed",
+        exitCode: 1,
+        recordedAt: 1,
+      },
+    },
+    {
+      type: "custom",
+      customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+      data: {
+        ...base,
+        receipt: receiptA,
+        command: "bun run check",
+        status: "passed",
+        exitCode: 0,
+        recordedAt: 2,
+      },
+    },
+    ...Array.from({ length: MAX_TRIAL_RECORDS - 1 }, (_, i) => ({
+      type: "custom",
+      customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+      data: {
+        ...base,
+        receipt: `trial:${String(i).padStart(32, "0")}`,
+        command: "bun test",
+        status: "passed",
+        exitCode: 0,
+        recordedAt: 10 + i,
+      },
+    })),
+  ];
+  const overflowed = new Map();
+  restoreTrialRecordsFromBranch(overflowEntries, overflowed);
+  assert.equal(
+    overflowed.has(trialMeasurementKey(receiptA, "bun test", "packages/api")),
+    false,
+  );
+  assert.equal(
+    overflowed.has(
+      trialMeasurementKey(receiptA, "bun run check", "packages/api"),
+    ),
+    false,
+    "evicting a receipt must remove its passing sibling too",
+  );
+  assert.equal(
+    resolveVerifiedTrialForApply(overflowed, {
+      dryRun: false,
+      expect: receiptA,
+    }),
+    undefined,
+  );
+  evictOldestTrialReceipts(overflowed, MAX_TRIAL_RECORDS);
+
+  // Detached trial worktree rejects missing or escaping subdirs and cleans up without leaks.
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "openpi-wavev-wt-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const repo = path.join(root, "repo");
+  const wtDir = path.join(root, "worktrees");
+  await fs.mkdir(path.join(repo, "packages", "api"), { recursive: true });
+  await fs.mkdir(path.join(repo, "node_modules", "pkg"), { recursive: true });
+  await fs.writeFile(path.join(repo, "packages", "api", "index.txt"), "ok\n");
+  await fs.writeFile(path.join(repo, "node_modules", "pkg", "a.txt"), "dep\n");
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  git("init");
+  git("config", "user.email", "test@example.com");
+  git("config", "user.name", "Test");
+  git("add", "packages/api/index.txt");
+  git("commit", "-m", "init");
+  const headSha = git("rev-parse", "HEAD");
+  const treeSha = git("rev-parse", "HEAD^{tree}");
+
+  const missing = await checkoutDetachedTrialWorktree({
+    repoRoot: repo,
+    worktreesDir: wtDir,
+    treeSha,
+    parentHeadSha: headSha,
+    label: "missing",
+    subdir: "packages/does-not-exist",
+  });
+  assert.equal(missing.ok, false);
+  const escaped = await checkoutDetachedTrialWorktree({
+    repoRoot: repo,
+    worktreesDir: wtDir,
+    treeSha,
+    parentHeadSha: headSha,
+    label: "escape",
+    subdir: "..",
+  });
+  assert.equal(escaped.ok, false);
+  const leftover = existsSync(wtDir) ? readdirSync(wtDir) : [];
+  assert.deepEqual(
+    leftover,
+    [],
+    "rejected trial checkouts must not leak worktree dirs",
+  );
+
+  // linkNodeModules: false skips symlinking parent node_modules.
+  const isolated = await checkoutDetachedTrialWorktree({
+    repoRoot: repo,
+    worktreesDir: wtDir,
+    treeSha,
+    parentHeadSha: headSha,
+    label: "isolated",
+    subdir: "packages/api",
+    linkNodeModules: false,
+  });
+  assert.equal(isolated.ok, true);
+  if (isolated.ok) {
+    t.after(() =>
+      cleanupEphemeralTrialWorktree(repo, isolated.worktreePath).catch(
+        () => undefined,
+      ),
+    );
+    assert.equal(
+      existsSync(path.join(isolated.worktreePath, "node_modules")),
+      false,
+    );
+    assert.ok(isolated.execCwd.endsWith(path.join("packages", "api")));
+  }
 });

@@ -851,6 +851,7 @@ export async function checkoutDetachedTrialWorktree(options: {
   readonly label: string;
   readonly subdir?: string;
   readonly disableHooks?: boolean;
+  readonly linkNodeModules?: boolean;
 }): Promise<
   | {
       readonly ok: true;
@@ -902,18 +903,33 @@ export async function checkoutDetachedTrialWorktree(options: {
       reason: firstLine(added.stderr) || "git worktree add failed for trial",
     };
   }
-  linkNodeModules(options.repoRoot, worktreePath);
-  let execCwd = options.subdir
-    ? path.join(worktreePath, options.subdir)
-    : worktreePath;
-  try {
-    const realWt = fs.realpathSync.native(worktreePath);
-    const realExec = fs.realpathSync.native(execCwd);
-    if (realExec !== realWt && !realExec.startsWith(`${realWt}${path.sep}`)) {
-      execCwd = worktreePath;
+  let execCwd = worktreePath;
+  if (options.subdir) {
+    const candidateCwd = path.join(worktreePath, options.subdir);
+    let validSubdir = false;
+    try {
+      const realWt = fs.realpathSync.native(worktreePath);
+      const realExec = fs.realpathSync.native(candidateCwd);
+      if (
+        (realExec === realWt || realExec.startsWith(`${realWt}${path.sep}`)) &&
+        fs.statSync(realExec).isDirectory()
+      ) {
+        execCwd = realExec;
+        validSubdir = true;
+      }
+    } catch {
+      validSubdir = false;
     }
-  } catch {
-    execCwd = worktreePath;
+    if (!validSubdir) {
+      await cleanupEphemeralTrialWorktree(options.repoRoot, worktreePath);
+      return {
+        ok: false,
+        reason: `trial subdirectory "${options.subdir}" is missing or escapes the trial worktree`,
+      };
+    }
+  }
+  if (options.linkNodeModules !== false) {
+    linkNodeModules(options.repoRoot, worktreePath);
   }
   return { ok: true, worktreePath, execCwd };
 }

@@ -38,7 +38,7 @@ export function runGit(
   timeoutMs = GIT_TIMEOUT_MS,
 ): Effect.Effect<GitOutcome, GitCommandError> {
   return Effect.gen(function* () {
-    const result = yield* Effect.catchTags(
+    const result = yield* Effect.catchTag(
       executeSearchProcess({
         command: "git",
         args,
@@ -46,16 +46,11 @@ export function runGit(
         tempPrefix: "pi-git-",
         maxCaptureBytes: GIT_CAPTURE_MAX_BYTES,
       }),
-      {
-        SearchProcessError: (error) =>
-          new GitCommandError({
-            message: `failed to run git: ${error.message}`,
-          }),
-        PlatformError: (error) =>
-          new GitCommandError({
-            message: `git output capture failed: ${String(error.reason ?? "")}`,
-          }),
-      },
+      "SearchProcessError",
+      (error) =>
+        new GitCommandError({
+          message: `failed to run git: ${error.message}`,
+        }),
     );
     if (result.code !== 0) {
       const detail =
