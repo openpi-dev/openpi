@@ -99,7 +99,7 @@ export function buildSoftSplitCodemodePlan(options: {
     (name) =>
       selectedSet.has(name) && isEligibleBuiltinWorkspaceTool(byName.get(name)),
   );
-  if (eligibleWorkspaceTools.length < 2) return null;
+  if (eligibleWorkspaceTools.length === 0) return null;
 
   // Ensure at least one primary tool remains visible in Pi's `<tools>` section.
   const omittedSet = new Set<string>(eligibleWorkspaceTools);
@@ -124,7 +124,7 @@ export function buildSoftSplitCodemodePlan(options: {
   }
   const bashSuffix = bashParts.length > 0 ? `; ${bashParts.join(". ")}.` : ".";
   const codemodeDocs = [
-    `Use \`codemode\` when batching/filtering/sweeping saves a round trip (\`Promise.allSettled\`, \`store(k, v)\`/\`load(k)\`)${bashSuffix} Discovery tools callable via \`tools.<name>(args)\`:`,
+    `Use \`codemode\` when batching, filtering, or comparing multiple candidates/checks in one script saves a round trip (\`Promise.allSettled\`, \`store(k, v)\`/\`load(k)\`, return a compact summary)${bashSuffix} Discovery tools callable via \`tools.<name>(args)\`:`,
     ...eligibleWorkspaceTools.map((name) => WORKSPACE_TOOL_CODEMODE_DOCS[name]),
   ].join("\n\n");
 

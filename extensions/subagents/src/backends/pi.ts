@@ -57,6 +57,7 @@ import {
   reclaimWorktree,
 } from "../../../shared/worktree.ts";
 import { resolveAgentModel } from "../agent-types.ts";
+import { MAX_RUNNING } from "../domain-helpers.ts";
 import type {
   SubagentBackend,
   SubagentCleanupReceipt,
@@ -256,6 +257,12 @@ const makePiSession = (
               ? [STRUCTURED_OUTPUT_SYSTEM_INSTRUCTION]
               : []),
           ];
+          // Pi 1.10 defaults to 2 shared QuickJS codemode workers process-wide;
+          // raise the ceiling once when spawning concurrent in-process children
+          // unless the host explicitly configured PI_CODEMODE_MAX_WORKERS.
+          if (process.env.PI_CODEMODE_MAX_WORKERS === undefined) {
+            process.env.PI_CODEMODE_MAX_WORKERS = String(MAX_RUNNING + 2);
+          }
           const { loader, settingsManager } = await createChildResources({
             cwd: task.cwd,
             projectTrusted: task.parent.projectTrusted,

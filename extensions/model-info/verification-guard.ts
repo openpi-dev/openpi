@@ -1324,6 +1324,124 @@ export function createStaleVerificationTracker() {
     if (budgetTooTightForContinuation) {
       return null;
     }
+
+    const collectPhysicalNotices = (): string[] => {
+      if (
+        options?.allowUnexecutedFallback === false ||
+        options?.isProjectTrusted !== true ||
+        !options?.cwd ||
+        physicalSettlementRemindersEmitted >= 1
+      ) {
+        return [];
+      }
+      const cwd = options.cwd;
+      const notices: string[] = [];
+
+      if (sessionArtifactsByRel.size > 0 && causalSourceHistory.size > 0) {
+        const resolvedSources: Array<{
+          readonly rel: string;
+          readonly seq: number;
+          readonly pkgRoot: string;
+          readonly mtimeMs: number;
+        }> = [];
+        for (const [srcRel, info] of causalSourceHistory) {
+          const safe = resolveSafeWorkspaceFile(cwd, srcRel);
+          if (safe) {
+            resolvedSources.push({
+              rel: safe.rel,
+              seq: info.seq,
+              pkgRoot: info.pkgRoot,
+              mtimeMs: safe.mtimeMs,
+            });
+          }
+        }
+        const staleArtifacts: string[] = [];
+        const newerSourceSet = new Set<string>();
+        if (resolvedSources.length > 0) {
+          for (const [artRel, artInfo] of sessionArtifactsByRel) {
+            const artSafe = resolveSafeWorkspaceFile(cwd, artRel);
+            if (!artSafe) continue;
+            let matchedNewerSource = false;
+            for (const src of resolvedSources) {
+              if (src.seq <= artInfo.seq) continue;
+              if (
+                artInfo.pkgRoot !== "" &&
+                src.pkgRoot !== "" &&
+                artInfo.pkgRoot !== src.pkgRoot
+              ) {
+                continue;
+              }
+              if (artSafe.mtimeMs + 50 < src.mtimeMs) {
+                matchedNewerSource = true;
+                newerSourceSet.add(src.rel);
+              }
+            }
+            if (matchedNewerSource) {
+              staleArtifacts.push(artSafe.rel);
+            }
+          }
+        }
+        if (staleArtifacts.length > 0) {
+          const codeLabel =
+            newerSourceSet.size > 0
+              ? summarizePaths([...newerSourceSet])
+              : "source files";
+          notices.push(
+            `[workspace] Derived artifact(s) (${summarizePaths(staleArtifacts)}) predate later edits to ${codeLabel} and were not regenerated.`,
+          );
+        }
+      }
+
+      if (sessionCreatedScratchRels.size > 0) {
+        const lingering: string[] = [];
+        for (const [rel, identity] of sessionCreatedScratchRels) {
+          const safe = resolveSafeWorkspaceFile(cwd, rel);
+          if (!safe) {
+            sessionCreatedScratchRels.delete(rel);
+            continue;
+          }
+          if (
+            identity.dev !== undefined &&
+            identity.ino !== undefined &&
+            (safe.dev !== identity.dev || safe.ino !== identity.ino)
+          ) {
+            sessionCreatedScratchRels.delete(rel);
+            continue;
+          }
+          lingering.push(safe.rel);
+        }
+        if (lingering.length > 0) {
+          notices.push(
+            `[workspace] Possible leftover scratch/backup file(s) created during this session remain in workspace: ${summarizePaths(lingering)}.`,
+          );
+        }
+      }
+
+      if (sessionDeliverablesByRel.size > 0) {
+        const anomalies = probeDeliverableInvariants(
+          cwd,
+          sessionDeliverablesByRel,
+        );
+        if (anomalies.length > 0) {
+          notices.push(
+            `[workspace] Deliverable invariant issue(s) detected: ${anomalies.join("; ")}.`,
+          );
+        }
+      }
+
+      if (notices.length > 0) {
+        physicalSettlementRemindersEmitted += 1;
+      }
+      return notices;
+    };
+
+    const withAggregatedPhysicalFacts = (primaryNotice: string): string => {
+      const physicalNotices = collectPhysicalNotices();
+      return physicalNotices.length > 0
+        ? [primaryNotice, ...physicalNotices].join("\n")
+        : primaryNotice;
+    };
+
     // 1. Existing stale-verification reminder (when a recognized test suite passed earlier).
     if (
       hasPassingVerification &&
@@ -1340,7 +1458,9 @@ export function createStaleVerificationTracker() {
           ? summarizePaths(unverifiedPaths)
           : "workspace files";
       const cmdLabel = lastVerificationCommand ?? "last check";
-      return `[verification] ${filesLabel} modified after the last passing check (\`${cmdLabel}\`); current state is unverified. Re-run verification before finishing if these edits affect behavior.`;
+      return withAggregatedPhysicalFacts(
+        `[verification] ${filesLabel} modified after the last passing check (\`${cmdLabel}\`); current state is unverified. Re-run verification before finishing if these edits affect behavior.`,
+      );
     }
     // 2. Wave L1 zero-regex unexecuted-edit fact: if a shell actually ran earlier in this prompt,
     // and an executable code/config file was edited with zero subsequent shell execution.
@@ -1365,7 +1485,9 @@ export function createStaleVerificationTracker() {
         unexecutedPaths.length > 0
           ? summarizePaths(unexecutedPaths)
           : "workspace files";
-      return `[verification] No command execution was observed after the latest edit to ${filesLabel}. If permitted and behavior-affecting, check the final behavior against the request; otherwise report what remains unverified.`;
+      return withAggregatedPhysicalFacts(
+        `[verification] No command execution was observed after the latest edit to ${filesLabel}. If permitted and behavior-affecting, check the final behavior against the request; otherwise report what remains unverified.`,
+      );
     }
     // 2b. Command-agnostic non-zero post-edit execution fact (e.g. `lake`, `coqc`,
     // `g++`, `freecadcmd`, `python3` exited non-zero after edits with no clean run since).
@@ -1391,7 +1513,9 @@ export function createStaleVerificationTracker() {
         affectedPaths.length > 0
           ? summarizePaths(affectedPaths)
           : "workspace files";
-      return `[verification] Latest post-edit command (\`${latestPostEditNonVerifFailure.command}\`) exited with code ${latestPostEditNonVerifFailure.exitCode} after editing ${filesLabel}, and no clean run succeeded afterward. Fix or verify before finishing, or report the failure explicitly.`;
+      return withAggregatedPhysicalFacts(
+        `[verification] Latest post-edit command (\`${latestPostEditNonVerifFailure.command}\`) exited with code ${latestPostEditNonVerifFailure.exitCode} after editing ${filesLabel}, and no clean run succeeded afterward. Fix or verify before finishing, or report the failure explicitly.`,
+      );
     }
     // 3. Stale-scope fact: another check covered the latest executable edit, but a
     // narrower check kind that passed earlier (e.g. tests) was not re-run after it.
@@ -1433,119 +1557,15 @@ export function createStaleVerificationTracker() {
           );
         const coveringLabel =
           covering.length > 0 ? covering.join(", ") : "another check";
-        return `[verification] ${staleLabels} passed earlier but was not re-run after later edits to ${filesLabel}; only ${coveringLabel} ran after them. Re-run it before finishing if those edits can affect it.`;
+        return withAggregatedPhysicalFacts(
+          `[verification] ${staleLabels} passed earlier but was not re-run after later edits to ${filesLabel}; only ${coveringLabel} ran after them. Re-run it before finishing if those edits can affect it.`,
+        );
       }
     }
-    if (
-      options?.allowUnexecutedFallback !== false &&
-      options?.isProjectTrusted === true &&
-      options?.cwd &&
-      physicalSettlementRemindersEmitted < 1
-    ) {
-      const cwd = options.cwd;
-      const physicalNotices: string[] = [];
-
-      if (sessionArtifactsByRel.size > 0 && causalSourceHistory.size > 0) {
-        // Resolve current safe metadata for each tracked causal source file once.
-        const resolvedSources: Array<{
-          readonly rel: string;
-          readonly seq: number;
-          readonly pkgRoot: string;
-          readonly mtimeMs: number;
-        }> = [];
-        for (const [srcRel, info] of causalSourceHistory) {
-          const safe = resolveSafeWorkspaceFile(cwd, srcRel);
-          if (safe) {
-            resolvedSources.push({
-              rel: safe.rel,
-              seq: info.seq,
-              pkgRoot: info.pkgRoot,
-              mtimeMs: safe.mtimeMs,
-            });
-          }
-        }
-        const staleArtifacts: string[] = [];
-        const newerSourceSet = new Set<string>();
-        if (resolvedSources.length > 0) {
-          for (const [artRel, artInfo] of sessionArtifactsByRel) {
-            const artSafe = resolveSafeWorkspaceFile(cwd, artRel);
-            if (!artSafe) continue;
-            let matchedNewerSource = false;
-            for (const src of resolvedSources) {
-              if (src.seq <= artInfo.seq) continue;
-              // Monorepo scope check: if both live under distinct named packages,
-              // do not claim causality between unrelated packages.
-              if (
-                artInfo.pkgRoot !== "" &&
-                src.pkgRoot !== "" &&
-                artInfo.pkgRoot !== src.pkgRoot
-              ) {
-                continue;
-              }
-              if (artSafe.mtimeMs + 50 < src.mtimeMs) {
-                matchedNewerSource = true;
-                newerSourceSet.add(src.rel);
-              }
-            }
-            if (matchedNewerSource) {
-              staleArtifacts.push(artSafe.rel);
-            }
-          }
-        }
-        if (staleArtifacts.length > 0) {
-          const codeLabel =
-            newerSourceSet.size > 0
-              ? summarizePaths([...newerSourceSet])
-              : "source files";
-          physicalNotices.push(
-            `[workspace] Derived artifact(s) (${summarizePaths(staleArtifacts)}) predate later edits to ${codeLabel} and were not regenerated.`,
-          );
-        }
-      }
-
-      if (sessionCreatedScratchRels.size > 0) {
-        const lingering: string[] = [];
-        for (const [rel, identity] of sessionCreatedScratchRels) {
-          const safe = resolveSafeWorkspaceFile(cwd, rel);
-          if (!safe) {
-            sessionCreatedScratchRels.delete(rel);
-            continue;
-          }
-          if (
-            identity.dev !== undefined &&
-            identity.ino !== undefined &&
-            (safe.dev !== identity.dev || safe.ino !== identity.ino)
-          ) {
-            // File was replaced externally; do not claim session ownership.
-            sessionCreatedScratchRels.delete(rel);
-            continue;
-          }
-          lingering.push(safe.rel);
-        }
-        if (lingering.length > 0) {
-          physicalNotices.push(
-            `[workspace] Possible leftover scratch/backup file(s) created during this session remain in workspace: ${summarizePaths(lingering)}.`,
-          );
-        }
-      }
-
-      if (sessionDeliverablesByRel.size > 0) {
-        const anomalies = probeDeliverableInvariants(
-          cwd,
-          sessionDeliverablesByRel,
-        );
-        if (anomalies.length > 0) {
-          physicalNotices.push(
-            `[workspace] Deliverable invariant issue(s) detected: ${anomalies.join("; ")}.`,
-          );
-        }
-      }
-
-      if (physicalNotices.length > 0) {
-        physicalSettlementRemindersEmitted += 1;
-        remindersEmitted += 1;
-        return physicalNotices.join("\n");
-      }
+    const standalonePhysicalNotices = collectPhysicalNotices();
+    if (standalonePhysicalNotices.length > 0) {
+      remindersEmitted += 1;
+      return standalonePhysicalNotices.join("\n");
     }
     // 5. Multimodal Vision-in-the-Loop fact (mutation-relative + renderer-aware):
     // spatial/CAD/visual deliverables were modified without a subsequent image

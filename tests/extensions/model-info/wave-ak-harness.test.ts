@@ -295,3 +295,80 @@ test("Wave AK-P0: Read-Split keeps bash visible in <tools> and uses Executable N
   assert.ok(modelOnlyBash.codemodeToolsSection.includes("direct `bash`"));
   assert.ok(!modelOnlyBash.codemodeToolsSection.includes("tools.bash()"));
 });
+
+test("Wave AK-P1: Read-Split stays active on Pi default 4-tool loadout (read, bash, edit, write + codemode)", () => {
+  const defaultLoadout = buildSoftSplitCodemodePlan({
+    selectedTools: ["read", "bash", "edit", "write", "codemode"],
+    codemodeMode: "on",
+  });
+  assert.ok(
+    defaultLoadout,
+    "Read-Split must activate even when `read` is the only eligible discovery tool",
+  );
+  assert.deepEqual(defaultLoadout.omittedSnippetTools, ["read"]);
+  assert.ok(defaultLoadout.codemodeToolsSection.includes("### `read`"));
+  assert.ok(
+    defaultLoadout.codemodeToolsSection.includes(
+      "comparing multiple candidates",
+    ),
+  );
+});
+
+test("Wave AK-P1: settlement aggregates physical deliverable issues alongside verification reminders in one turn", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-akp1-agg-"));
+  try {
+    fs.writeFileSync(path.join(dir, "app.py"), "x = 1\n");
+    fs.writeFileSync(path.join(dir, "result.json"), '{"broken": ');
+    const tracker = createStaleVerificationTracker();
+    tracker.observeToolCall({
+      toolCallId: "b0",
+      toolName: "bash",
+      input: { command: "python3 app.py" },
+    });
+    tracker.observeToolResult({
+      toolCallId: "b0",
+      toolName: "bash",
+      isError: false,
+      details: { exitCode: 0 },
+    });
+    // Mutate both executable code and a malformed JSON deliverable without re-running shell.
+    tracker.observeToolCall({
+      toolCallId: "w1",
+      toolName: "write",
+      input: { path: "app.py" },
+    });
+    tracker.observeToolResult({
+      toolCallId: "w1",
+      toolName: "write",
+      isError: false,
+    });
+    tracker.observeToolCall({
+      toolCallId: "w2",
+      toolName: "write",
+      input: { path: "result.json" },
+    });
+    tracker.observeToolResult({
+      toolCallId: "w2",
+      toolName: "write",
+      isError: false,
+    });
+
+    const combined = tracker.checkBeforeSettle({
+      cwd: dir,
+      isProjectTrusted: true,
+    });
+    assert.ok(combined, "expected aggregated settlement reminder");
+    assert.match(combined, /\[verification\] No command execution/);
+    assert.match(
+      combined,
+      /\[workspace\] Deliverable invariant issue\(s\) detected:.*result\.json/,
+    );
+    // Consumed physical reminder in the same turn so no redundant second physical nag fires immediately.
+    assert.equal(
+      tracker.checkBeforeSettle({ cwd: dir, isProjectTrusted: true }),
+      null,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
