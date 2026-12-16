@@ -49,6 +49,11 @@ import {
 } from "./resource-meter.ts";
 import { createSessionMetricsTracker } from "./session-metrics.ts";
 import {
+  buildSoftSplitCodemodePlan,
+  INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE,
+  shouldSuggestIndependentAcceptanceChecks,
+} from "./soft-split-codemode.ts";
+import {
   createThrashSensorTracker,
   THRASH_SENSOR_CUSTOM_TYPE,
 } from "./thrash-sensor.ts";
@@ -709,6 +714,62 @@ export default function modelInfo(pi: ExtensionAPI) {
           )
         ) {
           event.systemPromptOptions.promptGuidelines.push(headlessGuideline);
+        }
+      }
+      // Wave AI-1 / AI-2: Adaptive Soft-Split Codemode presentation (`codemode: "on"`)
+      // and zero-new-tool independent executable acceptance check guidance (parent only,
+      // 100% KV-cache frozen on Turn 1). Uses Pi's native `toolSnippets` so `<tools>`
+      // stays dynamically synchronized with loadout changes and curated snippets.
+      if (Array.isArray(selectedToolsForSkills)) {
+        const isChildSession = isBoundChildSessionManager(ctx?.sessionManager);
+        const allTools =
+          typeof pi.getAllTools === "function" ? pi.getAllTools() : undefined;
+        if (
+          event.systemPromptOptions.sections &&
+          event.systemPromptOptions.sections.tools === undefined &&
+          event.systemPromptOptions.sections.codemode_tools === undefined &&
+          event.systemPromptOptions.toolSnippets &&
+          typeof event.systemPromptOptions.toolSnippets === "object"
+        ) {
+          const codemodeMode =
+            typeof pi.getSettings === "function"
+              ? (
+                  pi.getSettings() as
+                    | { codemode?: { mode?: unknown } }
+                    | undefined
+                )?.codemode?.mode
+              : undefined;
+          const plan = buildSoftSplitCodemodePlan({
+            selectedTools: selectedToolsForSkills,
+            toolSnippets: event.systemPromptOptions.toolSnippets,
+            allTools,
+            codemodeMode,
+            isChildSession,
+          });
+          if (plan) {
+            for (const name of plan.omittedSnippetTools) {
+              // Explicit empty-string override survives Pi's next-turn snippet merge
+              // (`{ ...baseSnippets, ...overrides }`) so `<tools>` stays KV-cache frozen.
+              event.systemPromptOptions.toolSnippets[name] = "";
+            }
+            event.systemPromptOptions.sections.codemode_tools =
+              plan.codemodeToolsSection;
+          }
+        }
+        if (
+          Array.isArray(event.systemPromptOptions.promptGuidelines) &&
+          shouldSuggestIndependentAcceptanceChecks({
+            selectedTools: selectedToolsForSkills,
+            allTools,
+            isChildSession,
+          }) &&
+          !event.systemPromptOptions.promptGuidelines.includes(
+            INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE,
+          )
+        ) {
+          event.systemPromptOptions.promptGuidelines.push(
+            INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE,
+          );
         }
       }
       // Wave X.3 / AD-1 / AG-1: Freeze a compact depth-2 workspace map once per trusted session
