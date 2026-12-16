@@ -1154,7 +1154,12 @@ test("both setup entry paths prohibit silently replacing an explicit invalid fie
 });
 
 test("compact saves report unchanged effective configuration, including first save and legacy migration", async () => {
-  for (const existing of [undefined, "{}", '{"configVersion":1}']) {
+  for (const existing of [
+    undefined,
+    "{}",
+    '{"configVersion":1}',
+    '{"configVersion":2}',
+  ]) {
     rmSync(SETUP_CONFIG_PATH, { force: true });
     if (existing !== undefined) writeFileSync(SETUP_CONFIG_PATH, existing);
     const h = visibilityHarness();
@@ -1177,7 +1182,7 @@ test("compact saves report unchanged effective configuration, including first sa
       /Effective configuration unchanged/,
     );
     const saved = JSON.parse(readFileSync(SETUP_CONFIG_PATH, "utf8"));
-    assert.equal(saved.configVersion, 1);
+    assert.equal(saved.configVersion, 2);
     assert.equal(saved.ui.footerStyle, "plain");
     assert.deepEqual(saved.ui.footerLines, [
       ["model", "context", "flex", "git", "pr", "cwd"],

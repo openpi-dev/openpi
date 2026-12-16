@@ -724,8 +724,12 @@ export function parseSetupConfig(value: unknown): MyPiSetupConfig {
     MIN_WEB_AUXILIARY_WIDTH,
     MAX_WEB_AUXILIARY_WIDTH,
   );
+  const legacyCodeModeDefault =
+    value.configVersion === 1 && codeMode.enabled === false;
   return {
-    codeMode: { enabled: codeMode.enabled !== false },
+    codeMode: {
+      enabled: legacyCodeModeDefault ? true : codeMode.enabled !== false,
+    },
     webSearch: {
       enabled:
         webSearch.enabled === true &&
@@ -874,7 +878,7 @@ export function loadSetupConfig() {
   return inspectSetupConfig().config;
 }
 
-export const SETUP_CONFIG_VERSION = 1;
+export const SETUP_CONFIG_VERSION = 2;
 
 type ConfigShape = {
   readonly [key: string]: ConfigShape | ((value: unknown) => boolean);
@@ -902,7 +906,7 @@ const modelShape = {
 };
 const suggestionShape = { enabled: booleanValue, model: modelShape };
 const setupShape: ConfigShape = {
-  configVersion: (value) => value === SETUP_CONFIG_VERSION,
+  configVersion: (value) => value === 1 || value === SETUP_CONFIG_VERSION,
   codeMode: { enabled: booleanValue },
   suggestions: suggestionShape,
   summaries: suggestionShape,
@@ -1106,6 +1110,18 @@ function readLegacyWebSizes(raw: unknown) {
   return { ...raw, ui: adjusted };
 }
 
+// Versions prior to configVersion 2 defaulted Code Mode to off and serialized
+// `codeMode.enabled: false` on any unrelated save. Treat that legacy v1 or
+// unversioned `false` as the old default (on) in memory; explicit opt-outs
+// saved at configVersion 2+ stay false.
+function readLegacyCodeMode(raw: unknown) {
+  if (!isRecord(raw) || !isRecord(raw.codeMode)) return raw;
+  if (Object.hasOwn(raw, "configVersion") && raw.configVersion !== 1)
+    return raw;
+  if (raw.codeMode.enabled !== false) return raw;
+  return { ...raw, codeMode: { ...raw.codeMode, enabled: true } };
+}
+
 const setupConfigDecoder = new TextDecoder("utf-8", {
   fatal: true,
   ignoreBOM: true,
@@ -1191,7 +1207,7 @@ export function inspectSetupConfig() {
     bytes = setupConfigDecoder.decode(readFileSync(SETUP_CONFIG_PATH));
     try {
       raw = JSON.parse(bytes);
-      readable = readLegacyWebSizes(raw);
+      readable = readLegacyCodeMode(readLegacyWebSizes(raw));
       diagnostics = inspectDocument(readable);
     } catch {
       diagnostics = [
