@@ -303,7 +303,7 @@ export interface MyPiSetupConfig {
 }
 
 export const DEFAULT_SETUP_CONFIG: MyPiSetupConfig = {
-  codeMode: { enabled: false },
+  codeMode: { enabled: true },
   suggestions: { enabled: false },
   webSearch: { enabled: false, modelSupport: [] },
   response: { verbosity: "default", reasoningSummary: "default" },
@@ -725,7 +725,7 @@ export function parseSetupConfig(value: unknown): MyPiSetupConfig {
     MAX_WEB_AUXILIARY_WIDTH,
   );
   return {
-    codeMode: { enabled: codeMode.enabled === true },
+    codeMode: { enabled: codeMode.enabled !== false },
     webSearch: {
       enabled:
         webSearch.enabled === true &&
