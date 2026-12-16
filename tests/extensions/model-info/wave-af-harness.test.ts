@@ -69,7 +69,9 @@ test("Wave AF-1: workspace_map validates executables, rejects symlinks/FIFOs, bo
     assert.ok(map);
     assert.ok(map.includes("dist/"), `expected dist/ unmasked, got:\n${map}`);
     assert.ok(map.includes("bins=.venv/bin/pytest"), `got:\n${map}`);
-    assert.ok(!map.includes(".venv/bin/python"), "non-exec bin leaked");
+    if (process.platform !== "win32") {
+      assert.ok(!map.includes(".venv/bin/python"), "non-exec bin leaked");
+    }
     assert.ok(!map.includes("vitest"), "dangling symlink bin leaked");
     assert.ok(!map.includes("tsc"), "directory trap leaked as bin");
     assert.ok(!map.includes("scripts="), "symlinked package.json was read");

@@ -1095,62 +1095,71 @@ function checkCppDelimiterBalance(text: string): SyntaxCheckResult {
   return { kind: "valid" };
 }
 
-let python3Available: boolean | undefined;
+let pythonSyntaxBin: string | null | undefined;
 let shAvailable: boolean | undefined;
 let bashAvailable: boolean | undefined;
 
 function checkPythonSyntax(text: string, filename: string): SyntaxCheckResult {
-  if (python3Available === false) return { kind: "unsupported" };
-  try {
-    execFileSync(
-      "python3",
-      [
-        "-I",
-        "-c",
-        "import ast,sys\ntry:\n ast.parse(sys.stdin.read(), filename=sys.argv[1])\nexcept SyntaxError as e:\n sys.stderr.write(f'{e.lineno or 0}:{e.offset or 0}:{e.msg}')\n sys.exit(2)",
-        filename,
-      ],
-      {
+  if (pythonSyntaxBin === null) return { kind: "unsupported" };
+  const candidates =
+    pythonSyntaxBin !== undefined
+      ? [pythonSyntaxBin]
+      : process.platform === "win32"
+        ? ["python", "python3"]
+        : ["python3"];
+  const args = [
+    "-I",
+    "-c",
+    "import ast,sys\ntry:\n ast.parse(sys.stdin.read(), filename=sys.argv[1])\nexcept SyntaxError as e:\n sys.stderr.write(f'{e.lineno or 0}:{e.offset or 0}:{e.msg}')\n sys.exit(2)",
+    filename,
+  ];
+  let allMissing = true;
+  for (const bin of candidates) {
+    try {
+      execFileSync(bin, args, {
         input: text,
         encoding: "utf8",
-        timeout: 400,
+        timeout: 1500,
         stdio: ["pipe", "ignore", "pipe"],
-      },
-    );
-    python3Available = true;
-    return { kind: "valid" };
-  } catch (err) {
-    const execErr = err as {
-      code?: string;
-      status?: number | null;
-      stderr?: string | Buffer;
-    };
-    if (execErr.code === "ENOENT") {
-      python3Available = false;
-      return { kind: "unsupported" };
-    }
-    if (execErr.status === 2) {
-      python3Available = true;
-      const stderr = String(execErr.stderr ?? "").trim();
-      const m = /^(\d+):(\d+):(.*)$/su.exec(stderr);
-      if (m) {
-        const line = Number(m[1]);
-        const col = Number(m[2]);
-        const msg = m[3]!.trim();
+      });
+      pythonSyntaxBin = bin;
+      return { kind: "valid" };
+    } catch (err) {
+      const execErr = err as {
+        code?: string;
+        status?: number | null;
+        stderr?: string | Buffer;
+      };
+      if (execErr.code === "ENOENT") {
+        continue;
+      }
+      if (execErr.status === 2) {
+        pythonSyntaxBin = bin;
+        const stderr = String(execErr.stderr ?? "").trim();
+        const m = /^(\d+):(\d+):(.*)$/su.exec(stderr);
+        if (m) {
+          const line = Number(m[1]);
+          const col = Number(m[2]);
+          const msg = m[3]!.trim();
+          return {
+            kind: "syntax_error",
+            ...(line > 0 ? { line } : {}),
+            ...(col > 0 ? { column: col } : {}),
+            message: (msg || "Invalid Python syntax").slice(0, 140),
+          };
+        }
         return {
           kind: "syntax_error",
-          ...(line > 0 ? { line } : {}),
-          ...(col > 0 ? { column: col } : {}),
-          message: (msg || "Invalid Python syntax").slice(0, 140),
+          message: (stderr || "Invalid Python syntax").slice(0, 140),
         };
       }
-      return {
-        kind: "syntax_error",
-        message: (stderr || "Invalid Python syntax").slice(0, 140),
-      };
+      allMissing = false;
     }
-    return { kind: "unsupported" };
   }
+  if (allMissing) {
+    pythonSyntaxBin = null;
+  }
+  return { kind: "unsupported" };
 }
 
 function checkShellSyntax(

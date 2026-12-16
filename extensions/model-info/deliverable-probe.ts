@@ -92,8 +92,12 @@ function openContainedRegularFile(
   rawRel: string,
   expectedIdentity?: { readonly dev?: bigint; readonly ino?: bigint },
 ): VerifiedOpenFile | null {
-  const noFollow = fs.constants.O_NOFOLLOW;
-  if (typeof noFollow !== "number" || noFollow === 0) return null;
+  const noFollow =
+    typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+  // Fail closed on POSIX platforms lacking O_NOFOLLOW; on Windows O_NOFOLLOW is
+  // undefined and ancestor+leaf lstatSync + realpathSync + fstatSync(dev, ino)
+  // enforce symlink rejection and workspace containment.
+  if (process.platform !== "win32" && noFollow === 0) return null;
   const cleaned = rawRel.trim().replace(/\\/gu, "/");
   if (!cleaned || cleaned.startsWith("/") || cleaned.includes("..")) {
     return null;

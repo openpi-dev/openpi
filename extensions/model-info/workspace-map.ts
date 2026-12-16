@@ -307,14 +307,23 @@ function readBoundedRegularFile(
   filePath: string,
   maxBytes = 16_384,
 ): string | null {
-  // Fail closed on platforms lacking O_NOFOLLOW so symlinks are never followed.
-  const noFollow = fs.constants.O_NOFOLLOW;
-  if (typeof noFollow !== "number" || noFollow === 0) return null;
+  const noFollow =
+    typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+  // Fail closed on POSIX platforms lacking O_NOFOLLOW; on Windows O_NOFOLLOW is
+  // undefined and lstatSync + fstatSync(dev, ino) rejects symlinks/reparse points.
+  if (process.platform !== "win32" && noFollow === 0) return null;
   try {
     // Reject FIFOs, sockets, devices, directories, and symlinks BEFORE open()
     // so opening a FIFO can never block the parent/in-process event loop.
     const lst = fs.lstatSync(filePath);
-    if (!lst.isFile() || lst.size === 0 || lst.size > maxBytes) return null;
+    if (
+      lst.isSymbolicLink() ||
+      !lst.isFile() ||
+      lst.size === 0 ||
+      lst.size > maxBytes
+    ) {
+      return null;
+    }
     const nonBlock =
       typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0;
     const fd = fs.openSync(
@@ -1158,11 +1167,12 @@ function readBoundedRegularFilePrefix(
   filePath: string,
   maxBytes = 32_768,
 ): string | null {
-  const noFollow = fs.constants.O_NOFOLLOW;
-  if (typeof noFollow !== "number" || noFollow === 0) return null;
+  const noFollow =
+    typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+  if (process.platform !== "win32" && noFollow === 0) return null;
   try {
     const lst = fs.lstatSync(filePath);
-    if (!lst.isFile() || lst.size === 0) return null;
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size === 0) return null;
     const nonBlock =
       typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0;
     const fd = fs.openSync(
