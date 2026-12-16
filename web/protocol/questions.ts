@@ -1,5 +1,5 @@
 import type { AskUserAnswer, AskUserInput } from "../../extensions/ask-user/index.ts";
-import { answerDraftFits } from "../../extensions/ask-user/limits.ts";
+import { answerDraftFits, previewFits } from "../../extensions/ask-user/limits.ts";
 import { sanitizeTerminalText } from "../../extensions/shared/terminal-text.ts";
 import type { WebHandoffPresentation } from "../../extensions/ask-user/web-bridge.ts";
 
@@ -33,8 +33,8 @@ export function isWebControllerId(value: unknown): value is string {
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(value);
 }
 
-function boundedText(value: unknown, max: number, empty = false): value is string {
-  return typeof value === "string" && value.length <= max && (empty || value.trim().length > 0);
+function boundedText(value: unknown, max: number): value is string {
+  return typeof value === "string" && value.length <= max && value.trim().length > 0;
 }
 
 /** Revalidate the boundary even if the Pi tool schema already admitted it. */
@@ -44,7 +44,7 @@ export function validateWebQuestions(questions: WebQuestions) {
     q && boundedText(q.id, 80) && boundedText(q.header, 80) && boundedText(q.question, 2000) &&
     Array.isArray(q.options) && q.options.length >= 2 && q.options.length <= 5 &&
     q.options.every((o) => o && boundedText(o.label, 120) && boundedText(o.description, 500) &&
-      (o.preview === undefined || boundedText(o.preview, 2000, true))) &&
+      (o.preview === undefined || previewFits(o.preview))) &&
     new Set(q.options.map((o) => o.label)).size === q.options.length,
   );
 }

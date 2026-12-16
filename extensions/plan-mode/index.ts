@@ -169,8 +169,12 @@ export const PLAN_SAFE_TOOLS = new Set([
   "plan_ready",
 ]);
 
+const EXAMPLE_GUIDANCE =
+  "Include exact inputs and expected outputs confirmed via ask_user in the acceptance criteria so /plan fresh retains them. These examples do not authorize implementation.";
+
 export const BLOCK_REASON =
-  'Plan mode is active: no changes yet. Keep investigating with read-only tools (read, Pi\'s grep/find/ls tools when they are available, read-only rg/fd/ls shell commands, git_log/git_diff/git_show, web search, read-only bash like git log/status, and agent({ op: "spawn" }) for parallel exploration — planning children get read-only tools). Raw git diff/show and diff-generating git log forms are blocked; use the structured Git tools instead. When the plan is decision-complete, call plan_ready alone with the complete Markdown plan; the user then chooses the next action with `/plan`, or cancels with `/plan off`.';
+  'Plan mode is active: no changes yet. Keep investigating with read-only tools (read, Pi\'s grep/find/ls tools when they are available, read-only rg/fd/ls shell commands, git_log/git_diff/git_show, web search, read-only bash like git log/status, and agent({ op: "spawn" }) for parallel exploration — planning children get read-only tools). Raw git diff/show and diff-generating git log forms are blocked; use the structured Git tools instead. When the plan is decision-complete, call plan_ready alone with the complete Markdown plan; the user then chooses the next action with `/plan`, or cancels with `/plan off`. ' +
+  EXAMPLE_GUIDANCE;
 
 const READY_PLAN_CONTEXT =
   "The plan is ready. All tools remain blocked until the user explicitly chooses a Plan action or exits planning. Do not start implementation.";
@@ -411,6 +415,7 @@ export default function planMode(pi: ExtensionAPI) {
     promptSnippet:
       "Complete active Plan Mode with one explicit implementation-ready plan",
     promptGuidelines: [
+      EXAMPLE_GUIDANCE,
       "When Plan Mode is active and the plan is decision-complete, call plan_ready alone as the final action with the complete Markdown plan; do not infer approval or begin implementation.",
     ],
     parameters: Type.Object({

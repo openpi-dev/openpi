@@ -67,6 +67,15 @@ test("handoff requires selected status; free-form and rephrase do not resolve it
   assert.deepEqual(await outcome, { kind: "answered", answers: [answers[0]] });
 });
 
+test("Web admits 2000 supplementary preview characters and rejects 2001", () => {
+  const questions = structuredClone(questionFixture);
+  const option = questions[0]!.options[0]!;
+  option.preview = "😀".repeat(2000);
+  assert.ok(validateWebQuestions(questions));
+  option.preview += "😀";
+  assert.equal(validateWebQuestions(questions), false);
+});
+
 test("answers are exact, bounded, sanitized and complete", () => {
   assert.ok(validateWebQuestions(questionFixture));
   assert.deepEqual(parseWebQuestionAnswers(questionFixture, answers), answers);
@@ -78,6 +87,7 @@ test("answers are exact, bounded, sanitized and complete", () => {
     [{ ...answers[0], custom: "ambiguous" }, answers[1]],
     [{ ...answers[0], note: "中".repeat(2667) }, answers[1]],
     [{ ...answers[0], extra: true }, answers[1]],
+    [{ ...answers[0], preview: "forged" }, answers[1]],
   ]) {
     assert.equal(parseWebQuestionAnswers(questionFixture, input), undefined);
   }

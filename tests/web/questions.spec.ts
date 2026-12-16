@@ -55,6 +55,46 @@ function setup(
   );
   return { answer, settled, view };
 }
+it("compares literal candidate behavior before selection and discloses long examples on demand", () => {
+  const compact = [
+    "<script>alert(1)</script>",
+    '<img src=x onerror="alert(2)">',
+    "😀".repeat(240),
+  ];
+  const long = "😀".repeat(241);
+  const question = {
+    ...questionFixture[0]!,
+    options: [...compact, long].map((preview, i) => ({
+      label: `Choice ${i}`,
+      description: "Example",
+      preview,
+    })),
+  };
+  const { container } = render(
+    createElement(
+      I18nextProvider,
+      { i18n },
+      createElement(QuestionCard, {
+        request: { ...request, questions: [question] },
+        answer: vi.fn(),
+        onSettled: vi.fn(),
+      }),
+    ),
+  );
+  for (const preview of compact) {
+    const label = screen.getByText(preview).closest("label")!;
+    expect(label.textContent).toContain("候选行为");
+    expect(label.querySelector("input")?.checked).toBe(false);
+    expect(label.querySelector("details, script, img, [hidden]")).toBeNull();
+  }
+  expect(screen.queryByText(long)).toBeNull();
+  fireEvent.click(screen.getByRole("radio", { name: /Choice 3/ }));
+  const disclosure = screen.getByText("查看候选行为");
+  expect(disclosure.closest("details")?.open).toBe(false);
+  fireEvent.click(disclosure);
+  expect(container.querySelector("details[open] pre")?.textContent).toBe(long);
+});
+
 function chooseFirst() {
   fireEvent.click(screen.getByRole("radio", { name: /完整交互/ }));
   expect(screen.queryByRole("textbox")).toBeNull();

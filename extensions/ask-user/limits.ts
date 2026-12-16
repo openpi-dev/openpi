@@ -2,6 +2,29 @@ import { sanitizeTerminalText } from "../shared/terminal-text.ts";
 
 export const MAX_ANSWER_DRAFT_UTF8_BYTES = 8_000;
 
+export const MAX_PREVIEW_CHARS = 2_000;
+
+export function previewFits(
+  value: unknown,
+  maximum = MAX_PREVIEW_CHARS,
+): value is string {
+  if (typeof value !== "string") return false;
+  // A code point needs at most two UTF-16 code units. Bound allocation on untrusted input.
+  return value.length <= maximum * 2 && Array.from(value).length <= maximum;
+}
+
+export function literalQuestionText(value: string) {
+  return sanitizeTerminalText(value.replace(/\r\n?|[\u2028\u2029]/g, "\n"));
+}
+
+export function isCompactPreview(preview?: string) {
+  return Boolean(
+    previewFits(preview, 240) &&
+      preview.trim() &&
+      preview.split(/\r\n?|[\n\u2028\u2029]/).length <= 6,
+  );
+}
+
 function utf8BytesAtMost(value: string, maximum: number) {
   let bytes = 0;
   for (const character of value) {

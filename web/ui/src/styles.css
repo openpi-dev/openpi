@@ -1010,6 +1010,7 @@ dialog[aria-modal="true"].draft-image-dialog { translate:none; scale:none; }
 .question-card-body { padding:16px 20px 12px; min-height:0; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; animation:inspection-arrive var(--motion-reveal) var(--motion-ease); }
 .question-card h2 { margin:0 0 14px; font-size:15px; font-weight:600; line-height:1.5; overflow-wrap:anywhere; }
 .question-choices { display:grid; gap:4px; border:0; padding:0; margin:0; min-width:0; }
+.question-choices.question-compare { grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); }
 .question-choice { position:relative; display:flex; align-items:flex-start; gap:10px; min-height:52px; padding:10px; border-radius:10px; cursor:pointer; transition:background-color var(--motion-feedback); }
 .question-choice:hover:not(:has(input:disabled)) { background:color-mix(in oklch, var(--text) 4%, var(--page)); }
 .question-choice.is-selected { background: color-mix(in oklch, var(--accent) 7%, var(--page)); }
@@ -1031,7 +1032,8 @@ dialog[aria-modal="true"].draft-image-dialog { translate:none; scale:none; }
 .question-notes { display: grid; gap: 4px; margin-top: 6px; color: var(--muted); font-size: 12px; }
 .question-notes textarea { width: 100%; min-height: 38px; max-height: 140px; resize: vertical; padding: 8px 10px; background: var(--page); color: var(--text); border: 1px solid var(--border-strong); border-radius: 8px; font-size: 13px; line-height: 1.5; }
 .question-notes textarea::placeholder { color: var(--muted); }
-.question-preview { max-height: 140px; overflow: auto; margin: 4px 0; padding: 8px; background: color-mix(in oklch, var(--text) 4%, var(--page)); border-radius: 6px; font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.question-preview-disclosure .question-preview { max-height: 140px; overflow: auto; }
+.question-preview { min-width: 0; margin: 4px 0; padding: 8px; background: color-mix(in oklch, var(--text) 4%, var(--page)); border-radius: 6px; font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .question-card-footer { display:flex; flex-shrink:0; flex-wrap:wrap; align-items:center; gap:8px 12px; padding:10px 20px 14px; }
 .question-custom { position: relative; display: inline-flex; align-items: center; gap: 10px; min-height: 36px; color: var(--muted); font-size: 13px; cursor: pointer; border-radius: 8px; }
 .question-custom svg { width: 14px; height: 14px; }
