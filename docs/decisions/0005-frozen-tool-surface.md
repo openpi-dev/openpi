@@ -1,7 +1,7 @@
 ---
 decision-status: accepted
 created: 2026-10-17
-last-reviewed: 2026-10-19
+last-reviewed: 2026-12-16
 applies-to: OpenPI source baseline 708a44b; #879 implementation commits on feat/frozen-tool-surface
 owner: OpenPI maintainers
 related-issues: "#879"
@@ -60,3 +60,4 @@ Every OpenPI session pays one fixed tool-definition cost on every request (18,14
   - Cost is not settled. Paired OpenPI/Pi converted-cost ratios point in opposite directions across reasoning tiers: 0.81 median over 10 same-window pairs at `high` (`f8becf4`, with the token accounting corrected in `8fb3720`), and 1.26 over 20 pairs at `xhigh` (`b61570d`). A pre-registered k=5 follow-up asked whether OpenPI emits more output at `xhigh`. OpenPI emitted more in 14/20 pairs (median output ratio 1.158; Wilcoxon p = 0.027, reported but not decisive), inside the declared 11–14 "uncertain" band, so the planned ablation was not run (`1231f34`).
   - On short tasks (~8 turns, ~16k converted tokens) the resident prefix itself is a measured cost. The OpenPI median trial cost 19.2k vs 15.9k converted tokens. Of the gap, about +1.75k is cache reads of the ~2k-token larger prefix, +1.27k is output (the uncertain part), and +0.3k is fresh input. This makes the earlier ~20% short-session estimate concrete: the prefix accounts for roughly 10%, and its share falls on longer tasks. It is the accepted fixed budget, and no change follows from it.
   - Re-test trigger: any material change to the resident surface (adding or removing a tool, or rewriting descriptions) reruns the paired output comparison together with an `--exclude-tools "subagent_*,workflow*"` ablation arm, to separate resident-text effects from the rest of OpenPI.
+- 2026-12-16 — Code Mode default flipped back to enabled (`codeMode.enabled: true`, parsed as `enabled !== false` so explicit saved `false` opt-outs remain preserved and `/openpi-setup` continues to support turning it off). The 2026-10-17 rationale ("0 calls in the benchmark") no longer holds on Pi 1.10 with OpenPI `v1.4.0` Read-Split soft-split presentation (`extensions/model-info/soft-split-codemode.ts`): models actively compose batched discovery calls through Pi's native `codemode` while keeping native `bash`/`edit`/`write` directly callable, and native `defaultTools` / CLI/SDK allowlists, `/plan` suspension, and child tool limits remain authoritative. OpenPI's own resident tool set and budget are unchanged.

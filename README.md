@@ -172,7 +172,7 @@ Ordinary coding keeps using Pi's native `read`, `bash`, `edit`, `write` — full
 
 Every session gets one fixed resident tool set — five subagent tools (`subagent_spawn`, `subagent_wait`, `subagent_cancel`, `subagent_send`, `subagent_check`) — decided once when the session starts. The list never changes because of prompt keywords or runtime state, so the model-visible surface stays stable and cache-friendly. Only explicit user boundaries add or remove tools: `/plan` adds read-only Git tools, `plan_ready`, and `ask_user`; an `/openpi-setup` episode adds `configure_my_pi_setup` and `ask_user`/`human_handoff`; Workflows (`workflow`, `workflow_stop`, `workflow_status`) and browser control (`openpi_browser`) follow saved `/openpi-setup` opt-in settings.
 
-Installation is quiet: no theme change, no provider or model binding, next-action suggestions off, and no post-edit command. Workflows (`workflow_enabled`) and Code Mode (`codemode`) are off by default; opt in via `/openpi-setup`.
+Installation is quiet: no theme change, no provider or model binding, next-action suggestions off, and no post-edit command. Workflows (`workflow_enabled`) are off by default (opt in via `/openpi-setup`), while Pi's native Code Mode (`codemode`) is enabled by default alongside ordinary tools (opt out via `/openpi-setup`).
 
 | Situation | What the model sees | OpenPI behavior |
 | --- | --- | --- |
@@ -322,7 +322,7 @@ Safety here is a runtime constraint, not a prompt.
 
 | Setting | Default |
 | --- | --- |
-| Code Mode (`code_mode_enabled`) | Off; opt in via `/openpi-setup` |
+| Code Mode (`code_mode_enabled`) | On; opt out via `/openpi-setup` |
 | Web search (`web_search_enabled`) | Off; provider-native search only |
 | Web search model support (`web_search_model_support`) | Auto-detected per provider/model/API/base URL |
 | Response verbosity / reasoning summary (`response_verbosity` / `response_reasoning_summary`) | `default` / `default` — preserves Pi's native request |
