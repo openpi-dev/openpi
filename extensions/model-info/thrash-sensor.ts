@@ -44,9 +44,9 @@ function normalizeTargetPath(rawPath: string, cwd?: string): string {
  *
  * Emits 0 tokens during normal progress. Only when hard runtime evidence shows
  * the active run is spinning in a local blind spot (>= 2 consecutive failing
- * verification runs, or >= 3 edits to the same file across failing checks),
- * appends a bounded 1-line hint at `turn_end` (100% append-only, 0% KV-cache
- * invalidation) suggesting isolated `snapshot` trial or blind `reviewer`/`advisor`.
+ * verification runs, >= 3 consecutive post-edit non-zero exits, or >= 3 edits
+ * to the same file across failing checks), appends a bounded 1-line factual
+ * diagnostic at `turn_end` (100% append-only, 0% KV-cache invalidation).
  */
 export function createThrashSensorTracker() {
   const pendingCalls = new Map<string, PendingObservedCall>();

@@ -73,6 +73,41 @@ import {
 } from "./verification-guard.ts";
 import { buildWorkspaceMap } from "./workspace-map.ts";
 
+function resolveEffectiveRuntimeModel(
+  model: unknown,
+  modelRegistry?: {
+    find?(provider: string, id: string): unknown;
+    getAll?(): readonly unknown[];
+  },
+  preferredPhysicalModelId?: string,
+): unknown {
+  if (!model || typeof model !== "object") return model;
+  const m = model as { api?: unknown; provider?: unknown; id?: unknown };
+  if (m.api !== "pi-virtual" || !modelRegistry) return model;
+  const candidates: string[] = [];
+  if (preferredPhysicalModelId) candidates.push(preferredPhysicalModelId);
+  if (typeof m.id === "string" && m.id.includes(":")) {
+    const baseId = m.id.slice(0, m.id.indexOf(":"));
+    if (baseId) candidates.push(baseId);
+  }
+  for (const cid of candidates) {
+    if (typeof m.provider === "string" && modelRegistry.find) {
+      const same = modelRegistry.find(m.provider, cid) as
+        | { api?: unknown }
+        | undefined;
+      if (same && same.api !== "pi-virtual") return same;
+    }
+    if (modelRegistry.getAll) {
+      const matches = modelRegistry.getAll().filter((entry) => {
+        const e = entry as { id?: unknown; api?: unknown } | null;
+        return e && e.id === cid && e.api !== "pi-virtual";
+      });
+      if (matches.length === 1) return matches[0];
+    }
+  }
+  return model;
+}
+
 function resolveModelCostTierThreshold(model: unknown): number | undefined {
   if (!model || typeof model !== "object") return undefined;
   const tiers = (model as { cost?: { tiers?: unknown } }).cost?.tiers;
@@ -429,7 +464,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   let pendingBranchLessons: PendingBranchLessons | undefined;
   const cachedBranchLessons = new Map<string, string>();
   let runStartedAt: number | null = null;
-  let sawImageToolResult = false;
+  let lastObservedPhysicalModelId: string | undefined;
   let externalDeadline: ExternalDeadline | null = null;
   let workspaceMutationProbe:
     | ReturnType<
@@ -497,7 +532,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     resourceMeter.reset();
     staleVerification.reset();
     thrashSensor.reset();
-    sawImageToolResult = false;
+    lastObservedPhysicalModelId = undefined;
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
     verificationDelta.reset();
@@ -586,7 +621,6 @@ export default function modelInfo(pi: ExtensionAPI) {
     staleVerification.reset();
     thrashSensor.reset();
     evalMetrics.reset();
-    sawImageToolResult = false;
     currentTurnIndex = 0;
     observedTurnMsEma = null;
     resourceMeter.resetPromptPacing();
@@ -737,6 +771,12 @@ export default function modelInfo(pi: ExtensionAPI) {
               // Explicit empty-string override survives Pi's next-turn snippet merge
               // (`{ ...baseSnippets, ...overrides }`) so `<tools>` stays KV-cache frozen.
               event.systemPromptOptions.toolSnippets[name] = "";
+              if (
+                event.systemPromptOptions.toolGuidelines &&
+                typeof event.systemPromptOptions.toolGuidelines === "object"
+              ) {
+                event.systemPromptOptions.toolGuidelines[name] = [];
+              }
             }
             event.systemPromptOptions.sections.codemode_tools =
               plan.codemodeToolsSection;
@@ -1362,7 +1402,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       !event.isError &&
       hasImageContentBlock(event.content)
     ) {
-      sawImageToolResult = true;
+      staleVerification.observeImageInspection();
     }
     staleVerification.observeToolResult(event, verificationEvidence);
     let shellDiff:
@@ -2088,11 +2128,26 @@ export default function modelInfo(pi: ExtensionAPI) {
       const canReadWorkspaceFiles =
         activeTools.includes("read") || activeTools.includes("codemode");
 
-      const modelCost = (
-        ctx.model as
-          | { cost?: { input?: number; cacheRead?: number } }
-          | undefined
-      )?.cost;
+      if (
+        event.message &&
+        typeof event.message === "object" &&
+        typeof (event.message as { model?: unknown }).model === "string"
+      ) {
+        lastObservedPhysicalModelId = (event.message as { model: string })
+          .model;
+      }
+      const effectiveModel = resolveEffectiveRuntimeModel(
+        ctx.model,
+        ctx.modelRegistry,
+        lastObservedPhysicalModelId,
+      ) as
+        | {
+            api?: string;
+            contextWindow?: number;
+            cost?: { input?: number; cacheRead?: number; tiers?: unknown };
+          }
+        | undefined;
+      const modelCost = effectiveModel?.cost;
       const cacheReadCostRatio =
         modelCost &&
         typeof modelCost.input === "number" &&
@@ -2269,18 +2324,22 @@ export default function modelInfo(pi: ExtensionAPI) {
               offloadRootDir: canReadWorkspaceFiles ? getAgentDir() : undefined,
               sessionScope: ctx.sessionManager?.getSessionId?.(),
               contextTokens: baselineContextTokens,
-              contextWindow: state.contextWindow,
+              contextWindow:
+                effectiveModel?.contextWindow ?? state.contextWindow,
               reserveTokens: effectiveReserveTokens,
-              ...(resolveModelCostTierThreshold(ctx.model) !== undefined
+              ...(resolveModelCostTierThreshold(effectiveModel) !== undefined
                 ? {
-                    costTierThreshold: resolveModelCostTierThreshold(ctx.model),
+                    costTierThreshold:
+                      resolveModelCostTierThreshold(effectiveModel),
                   }
                 : {}),
               compactionEnabled: effectiveCompactionEnabled,
               ...(cacheReadCostRatio !== undefined
                 ? { cacheReadCostRatio }
                 : {}),
-              ...(ctx.model?.api ? { providerApi: ctx.model.api } : {}),
+              ...(effectiveModel?.api
+                ? { providerApi: effectiveModel.api }
+                : {}),
               ...(estimatedRemainingTurns !== undefined
                 ? { estimatedRemainingTurns }
                 : {}),
@@ -2454,7 +2513,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     resourceMeter.reset();
     staleVerification.reset();
     thrashSensor.reset();
-    sawImageToolResult = false;
+    lastObservedPhysicalModelId = undefined;
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
     verificationDelta.reset();
@@ -2646,7 +2705,6 @@ export default function modelInfo(pi: ExtensionAPI) {
       cwd: ctx.cwd,
       isProjectTrusted,
       modelSupportsImages,
-      sawImageInspection: sawImageToolResult,
     });
     if (!notice) return undefined;
     return {
@@ -2675,7 +2733,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     }
     staleVerification.reset();
     thrashSensor.reset();
-    sawImageToolResult = false;
+    lastObservedPhysicalModelId = undefined;
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
     state = { ...state, generating: false };
@@ -2692,7 +2750,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     resourceMeter.reset();
     staleVerification.reset();
     thrashSensor.reset();
-    sawImageToolResult = false;
+    lastObservedPhysicalModelId = undefined;
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
     verificationDelta.reset();

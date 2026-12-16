@@ -819,8 +819,9 @@ export function planTurnEndContextFolding(options: {
   // savings can only reduce occupancy further) or when contextWindow is present
   // with unknown live contextTokens. For stateful WebSocket delta APIs
   // (`openai-codex-responses` / `openai-responses`), preserve `previous_response_id`
-  // incremental continuations up to 80% of the compaction ceiling.
-  const WEBSOCKET_DELTA_FREEZE_OCCUPANCY = 0.8;
+  // incremental continuations and GPT-6.2/6.3 encrypted reasoning chains (`#12367`
+  // `prefix_mismatch`) up to 90% of the effective ceiling.
+  const WEBSOCKET_DELTA_FREEZE_OCCUPANCY = 0.9;
   const effectiveMinHistoricalFoldOccupancy =
     options.providerApi === "openai-codex-responses" ||
     options.providerApi === "openai-responses"

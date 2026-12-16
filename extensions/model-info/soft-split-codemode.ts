@@ -8,13 +8,7 @@ export interface SoftSplitToolInfo {
   };
 }
 
-const SOFT_SPLIT_WORKSPACE_TOOL_ORDER = [
-  "read",
-  "bash",
-  "grep",
-  "find",
-  "ls",
-] as const;
+const SOFT_SPLIT_WORKSPACE_TOOL_ORDER = ["read", "grep", "find", "ls"] as const;
 
 type SoftSplitWorkspaceTool = (typeof SOFT_SPLIT_WORKSPACE_TOOL_ORDER)[number];
 
@@ -24,10 +18,6 @@ const WORKSPACE_TOOL_CODEMODE_DOCS: Readonly<
   read: [
     "### `read`",
     'Read file contents or images. Args: `{ path: string, offset?: number, limit?: number }`. Resolves to `string` for text or `{ type: "image", data: string, mimeType: string, note: string }` for images (pass image blocks to `image()`).',
-  ].join("\n"),
-  bash: [
-    "### `bash`",
-    "Execute a bash command in cwd. Args: `{ command: string, timeout?: number }`. Resolves to `{ output: string, truncated: boolean, exit_code: number, wall_time_seconds: number }`.",
   ].join("\n"),
   grep: [
     "### `grep`",
@@ -44,7 +34,7 @@ const WORKSPACE_TOOL_CODEMODE_DOCS: Readonly<
 };
 
 export const INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE =
-  "Before finishing non-trivial work, run an independent executable acceptance check in codemode derived directly from the prompt's user-visible requirements (not copied from your implementation): verify required outputs, identifiers, physical/unit/sign sanity, and invariants; test malformed/boundary inputs; and for algorithmic or numerical logic cross-check against a simple brute-force/reference oracle on small cases, printing only compact pass counts or the first counterexample.";
+  "Before finishing non-trivial work, verify the requested behavior directly. If an authoritative test suite already covers the change, run it rather than duplicating harnesses; for uncertain formulas, boundaries, or semantics, construct a small executable negative control that distinguishes your solution from a plausible wrong one (e.g., sign/unit/boundary/constraint error)—a check that accepts both is weak evidence.";
 
 function isBuiltinToolInfo(info: SoftSplitToolInfo | undefined): boolean {
   if (!info || info.sourceInfo === undefined) return true;
@@ -121,8 +111,20 @@ export function buildSoftSplitCodemodePlan(options: {
   );
   if (remainingPrimary.length === 0) return null;
 
+  const hasDirectBash = selectedSet.has("bash");
+  const hasCodemodeBash =
+    hasDirectBash && isEligibleBuiltinWorkspaceTool(byName.get("bash"));
+  const bashParts: string[] = [];
+  if (hasDirectBash)
+    bashParts.push("use direct `bash` for single shell commands");
+  if (hasCodemodeBash) {
+    bashParts.push(
+      "`tools.bash()` resolves even on non-zero `exit_code`—always check `exit_code`",
+    );
+  }
+  const bashSuffix = bashParts.length > 0 ? `; ${bashParts.join(". ")}.` : ".";
   const codemodeDocs = [
-    "Scripts can call workspace tools via `tools.<name>(args)` (use `Promise.allSettled` to batch independent reads/searches/checks in one turn; use `store(key, value)`/`load(key)` for branch-local JSON state across calls, and batch multi-candidate sweeps in one script returning only compact summaries or the first counterexample):",
+    `Use \`codemode\` when batching/filtering/sweeping saves a round trip (\`Promise.allSettled\`, \`store(k, v)\`/\`load(k)\`)${bashSuffix} Discovery tools callable via \`tools.<name>(args)\`:`,
     ...eligibleWorkspaceTools.map((name) => WORKSPACE_TOOL_CODEMODE_DOCS[name]),
   ].join("\n\n");
 

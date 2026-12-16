@@ -20,8 +20,45 @@ const MAX_REMINDERS_PER_PROMPT = 2;
 const DOC_ONLY_PATH_RE =
   /(?:^|[\\/])(?:LICENSE|CHANGELOG|NOTICE)(?:\.[a-z0-9]+)?$|\.(?:md|mdx|txt|rst)$/iu;
 
+const CAD_DELIVERABLE_EXT_RE = /\.(?:fcstd|step|stp|stl|obj|glb|gltf)$/iu;
+const WEB_VISUAL_DELIVERABLE_EXT_RE = /\.(?:svg|html|htm|tsx|jsx|css)$/iu;
 const VISUAL_DELIVERABLE_EXT_RE =
   /\.(?:fcstd|step|stp|stl|obj|glb|gltf|svg|html|htm|tsx|jsx|css)$/iu;
+
+const CAD_RENDERER_BINS = [
+  "freecadcmd",
+  "freecad",
+  "openscad",
+  "blender",
+] as const;
+const WEB_RENDERER_BINS = [
+  "chromium",
+  "chromium-browser",
+  "google-chrome",
+  "google-chrome-stable",
+  "playwright",
+  "firefox",
+  "wkhtmltoimage",
+] as const;
+
+function hasAnyExecutableOnPath(
+  bins: readonly string[],
+  envPath: string | undefined,
+): boolean {
+  if (!envPath) return false;
+  const dirs = envPath.split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    for (const bin of bins) {
+      try {
+        fs.accessSync(path.join(dir, bin), fs.constants.X_OK);
+        return true;
+      } catch {
+        // Not executable in this PATH directory.
+      }
+    }
+  }
+  return false;
+}
 
 const STANDALONE_BOOLEAN_PROBE_BINS = new Set([
   "rg",
@@ -606,7 +643,10 @@ export function createStaleVerificationTracker() {
     { readonly dev?: bigint; readonly ino?: bigint }
   >();
   let sessionDeliverablesByRel = new Map<string, DeliverableCandidate>();
-  let mutatedVisualDeliverables = new Set<string>();
+  let mutatedVisualDeliverables = new Map<string, number>();
+  let visualDeliverableMutationSeq = 0;
+  let lastImageInspectionSeq = 0;
+  let sawAnyImageInspection = false;
   let physicalSettlementRemindersEmitted = 0;
   let failedPostEditExecRemindersEmitted = 0;
   let visionSettleRemindersEmitted = 0;
@@ -614,6 +654,7 @@ export function createStaleVerificationTracker() {
     readonly seq: number;
     readonly exitCode: number;
     readonly command: string;
+    readonly scopeKey: string;
   } | null = null;
   let lastCallVerification: {
     readonly toolCallId: string;
@@ -692,7 +733,10 @@ export function createStaleVerificationTracker() {
     artifactCausalSeq = 0;
     sessionCreatedScratchRels = new Map();
     sessionDeliverablesByRel = new Map();
-    mutatedVisualDeliverables = new Set();
+    mutatedVisualDeliverables = new Map();
+    visualDeliverableMutationSeq = 0;
+    lastImageInspectionSeq = 0;
+    sawAnyImageInspection = false;
     physicalSettlementRemindersEmitted = 0;
     failedPostEditExecRemindersEmitted = 0;
     visionSettleRemindersEmitted = 0;
@@ -776,7 +820,8 @@ export function createStaleVerificationTracker() {
         !isWorkspaceScratchFilePath(normRel) &&
         VISUAL_DELIVERABLE_EXT_RE.test(normRel)
       ) {
-        mutatedVisualDeliverables.add(normRel);
+        visualDeliverableMutationSeq += 1;
+        mutatedVisualDeliverables.set(normRel, visualDeliverableMutationSeq);
       }
       if (
         normRel &&
@@ -943,8 +988,14 @@ export function createStaleVerificationTracker() {
             coveredSeq,
           );
           if (exitCode === 0) {
+            const scopeKey =
+              typeof command === "string"
+                ? `${event.toolName}:${command.trim()}`
+                : undefined;
             if (
               latestPostEditNonVerifFailure &&
+              scopeKey !== undefined &&
+              scopeKey === latestPostEditNonVerifFailure.scopeKey &&
               coveredSeq >= latestPostEditNonVerifFailure.seq
             ) {
               latestPostEditNonVerifFailure = null;
@@ -965,6 +1016,7 @@ export function createStaleVerificationTracker() {
               seq: coveredSeq,
               exitCode,
               command: summarizeCommand(command),
+              scopeKey: `${event.toolName}:${command.trim()}`,
             };
           }
         }
@@ -996,7 +1048,6 @@ export function createStaleVerificationTracker() {
       if (evidence.outcome === "passed") {
         hasPassingVerification = true;
         verifiedUpToMutationSeq = Math.max(verifiedUpToMutationSeq, coveredSeq);
-        latestPostEditNonVerifFailure = null;
         const scopeInfo = scopeKindsOf(command);
         lastCallVerification = {
           toolCallId: event.toolCallId,
@@ -1201,7 +1252,8 @@ export function createStaleVerificationTracker() {
     }
     if (!clean || isWorkspaceScratchFilePath(clean)) return;
     if (VISUAL_DELIVERABLE_EXT_RE.test(clean)) {
-      mutatedVisualDeliverables.add(clean);
+      visualDeliverableMutationSeq += 1;
+      mutatedVisualDeliverables.set(clean, visualDeliverableMutationSeq);
     }
     const isCreated = options?.created === true;
     if (!isApplicableDeliverablePath(clean, isCreated)) return;
@@ -1239,6 +1291,11 @@ export function createStaleVerificationTracker() {
     }
   };
 
+  const observeImageInspection = () => {
+    sawAnyImageInspection = true;
+    lastImageInspectionSeq = visualDeliverableMutationSeq;
+  };
+
   const checkBeforeSettle = (options?: {
     readonly allowUnexecutedFallback?: boolean;
     readonly allowStaleScopeReminder?: boolean;
@@ -1248,6 +1305,7 @@ export function createStaleVerificationTracker() {
     readonly isProjectTrusted?: boolean;
     readonly modelSupportsImages?: boolean;
     readonly sawImageInspection?: boolean;
+    readonly envPath?: string;
   }): string | null => {
     if (
       sawTerminatingStructuredOutput ||
@@ -1489,18 +1547,51 @@ export function createStaleVerificationTracker() {
         return physicalNotices.join("\n");
       }
     }
-    // 5. Multimodal Vision-in-the-Loop fact: spatial/CAD/visual deliverables were
-    // written on a vision-capable model without any image inspection in this run.
+    // 5. Multimodal Vision-in-the-Loop fact (mutation-relative + renderer-aware):
+    // spatial/CAD/visual deliverables were modified without a subsequent image
+    // inspection on a vision-capable model AND a matching renderer exists on PATH.
+    const staleVisualPaths =
+      options?.sawImageInspection === true
+        ? []
+        : [...mutatedVisualDeliverables.entries()]
+            .filter(([, seq]) => seq > lastImageInspectionSeq)
+            .map(([p]) => p);
     if (
       options?.allowUnexecutedFallback !== false &&
       options?.modelSupportsImages === true &&
-      options?.sawImageInspection === false &&
       visionSettleRemindersEmitted < 1 &&
-      mutatedVisualDeliverables.size > 0
+      staleVisualPaths.length > 0
     ) {
-      visionSettleRemindersEmitted += 1;
-      remindersEmitted += 1;
-      return `[workspace] Spatial/visual deliverable(s) (${summarizePaths([...mutatedVisualDeliverables])}) were written and this model supports image input, but 0 rendered images were visually inspected. If a renderer is available in this environment, render orthographic/cross-section views or UI screenshots and inspect them via read/image() before finishing.`;
+      const envPath =
+        options.envPath !== undefined ? options.envPath : process.env.PATH;
+      const cadPaths = staleVisualPaths.filter((p) =>
+        CAD_DELIVERABLE_EXT_RE.test(p),
+      );
+      const webPaths = staleVisualPaths.filter((p) =>
+        WEB_VISUAL_DELIVERABLE_EXT_RE.test(p),
+      );
+      const inspectable: string[] = [];
+      const hasCadRenderer =
+        cadPaths.length > 0 &&
+        hasAnyExecutableOnPath(CAD_RENDERER_BINS, envPath);
+      if (hasCadRenderer) inspectable.push(...cadPaths);
+      if (
+        webPaths.length > 0 &&
+        hasAnyExecutableOnPath(WEB_RENDERER_BINS, envPath)
+      ) {
+        inspectable.push(...webPaths);
+      }
+      if (inspectable.length > 0) {
+        visionSettleRemindersEmitted += 1;
+        remindersEmitted += 1;
+        const timingFact = sawAnyImageInspection
+          ? "were modified after the last image inspection"
+          : "were written and this model supports image input, but 0 rendered images were visually inspected";
+        const guidance = hasCadRenderer
+          ? "Render orthographic/cross-section views (e.g. +X/+Y/+Z/iso) alongside measured bbox, volume, and solid count, and inspect via read/image() before finishing."
+          : "Render screenshots and inspect them via read/image() before finishing.";
+        return `[workspace] Spatial/visual deliverable(s) (${summarizePaths(inspectable)}) ${timingFact}. ${guidance}`;
+      }
     }
     return null;
   };
@@ -1517,6 +1608,7 @@ export function createStaleVerificationTracker() {
     observeShellWorkspaceMutations,
     observeSessionCreatedScratchFile,
     observeSessionDeliverable,
+    observeImageInspection,
     checkBeforeSettle,
     getDeliverySnapshot,
   };

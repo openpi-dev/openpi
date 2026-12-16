@@ -1024,10 +1024,31 @@ export function projectTurn0ShellOutput(options: {
 
   // Stage 0 (OpenCode / Codex-inspired): Clip monster single lines (minified JS, .js.map, giant JSON blobs)
   // while preserving BOTH head and tail (plus any interior fatal/error snippet) so trailing errors never vanish.
+  // Never clip structured JSON object/array return values from `codemode` scripts (Pi serializes
+  // returned objects via single-line `JSON.stringify(value)` with 0 newlines).
+  const MAX_CODEMODE_STRUCTURED_JSON_CHARS = 24 * 1024;
+  const isStructuredCodemodeJsonLine = (line: string): boolean => {
+    if (toolName !== "codemode") return false;
+    if (line.length > MAX_CODEMODE_STRUCTURED_JSON_CHARS) return false;
+    const trimmed = line.trim();
+    if (
+      !(trimmed.startsWith("{") && trimmed.endsWith("}")) &&
+      !(trimmed.startsWith("[") && trimmed.endsWith("]"))
+    ) {
+      return false;
+    }
+    try {
+      JSON.parse(trimmed);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   let clippedLineCount = 0;
   let monsterSavedChars = 0;
   const lines = rawLines.map((line) => {
     if (line.length <= MAX_TURN0_SINGLE_LINE_CHARS) return line;
+    if (isStructuredCodemodeJsonLine(line)) return line;
     const head = line.slice(0, CLIPPED_LINE_PREVIEW_CHARS);
     const tail = line.slice(-CLIPPED_LINE_TAIL_CHARS);
     const interior = line.slice(

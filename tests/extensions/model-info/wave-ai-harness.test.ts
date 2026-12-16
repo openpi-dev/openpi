@@ -57,13 +57,7 @@ test("Wave AI-1: soft-split uses Pi toolSnippets, preserves overrides/MCP/setup 
     isChildSession: false,
   });
   assert.ok(plan, "expected soft-split plan");
-  assert.deepEqual(plan.omittedSnippetTools, [
-    "read",
-    "bash",
-    "grep",
-    "find",
-    "ls",
-  ]);
+  assert.deepEqual(plan.omittedSnippetTools, ["read", "grep", "find", "ls"]);
   assert.ok(
     plan.codemodeToolsSection.includes('type: "image"') &&
       plan.codemodeToolsSection.includes("image()"),
@@ -253,10 +247,16 @@ test("Wave AI-2: model-info mutates Pi toolSnippets without freezing sections.to
     .filter(([, snippet]) => Boolean(snippet))
     .map(([name]) => name)
     .sort();
-  assert.deepEqual(visibleAfterMerge, ["agent", "codemode", "edit", "write"]);
+  assert.deepEqual(visibleAfterMerge, [
+    "agent",
+    "bash",
+    "codemode",
+    "edit",
+    "write",
+  ]);
   assert.ok(
     parentEvent.systemPromptOptions.sections.codemode_tools?.includes(
-      "### `bash`",
+      "### `read`",
     ),
   );
   assert.ok(

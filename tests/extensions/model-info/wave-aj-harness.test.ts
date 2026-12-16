@@ -80,15 +80,15 @@ test("Wave AJ-P0: context-folding clamps compaction ceiling below provider cost 
     }),
   ];
 
-  // At 230K tokens on a 400K window with openai-codex-responses (80% WS delta freeze):
-  // - Without tier cliff: ceiling = 384K -> occupancy = 59.9% < 80% -> frozen (0 historical edits).
-  // - With 272K tier cliff: ceiling = 272K - 8192 = 263,808 -> occupancy = 87.2% >= 80% -> folds historical duplicate r1!
+  // At 240K tokens on a 400K window with openai-codex-responses (90% WS delta / #12367 freeze):
+  // - Without tier cliff: ceiling = 384K -> occupancy = 62.5% < 90% -> frozen (0 historical edits).
+  // - With 272K tier cliff: ceiling = 272K - 8192 = 263,808 -> occupancy = 91.0% >= 90% -> folds historical duplicate r1!
   const withoutTier = planTurnEndContextFolding({
     contextEntries: contextEntries as never,
     currentTurnToolResultIds: new Set(["r3"]),
     alreadyEditedTargetIds: new Set(),
     canReadWorkspaceFiles: true,
-    contextTokens: 230_000,
+    contextTokens: 240_000,
     contextWindow: 400_000,
     reserveTokens: 16_000,
     providerApi: "openai-codex-responses",
@@ -100,7 +100,7 @@ test("Wave AJ-P0: context-folding clamps compaction ceiling below provider cost 
     currentTurnToolResultIds: new Set(["r3"]),
     alreadyEditedTargetIds: new Set(),
     canReadWorkspaceFiles: true,
-    contextTokens: 230_000,
+    contextTokens: 240_000,
     contextWindow: 400_000,
     reserveTokens: 16_000,
     costTierThreshold: 272_000,
@@ -202,23 +202,35 @@ test("Wave AJ-P0: verification-guard catches non-whitelist post-edit non-zero ex
     }),
     null,
   );
-  // Vision-capable parent with 0 image inspections gets one factual reminder
-  const visionNotice = guard.checkBeforeSettle({
-    allowUnexecutedFallback: true,
-    modelSupportsImages: true,
-    sawImageInspection: false,
-  });
-  assert.ok(visionNotice?.includes("answer_base.FCStd"));
-  assert.ok(visionNotice?.includes("0 rendered images"));
-  // Never loops a second time
-  assert.equal(
-    guard.checkBeforeSettle({
+  // Vision-capable parent with 0 image inspections gets one factual reminder (with deterministic CAD renderer fixture)
+  const rendererDir = makeTempDir("openpi-wave-aj-bin-");
+  try {
+    fs.writeFileSync(
+      path.join(rendererDir, "freecadcmd"),
+      "#!/bin/sh\nexit 0\n",
+      { mode: 0o755 },
+    );
+    const visionNotice = guard.checkBeforeSettle({
       allowUnexecutedFallback: true,
       modelSupportsImages: true,
       sawImageInspection: false,
-    }),
-    null,
-  );
+      envPath: rendererDir,
+    });
+    assert.ok(visionNotice?.includes("answer_base.FCStd"));
+    assert.ok(visionNotice?.includes("0 rendered images"));
+    // Never loops a second time
+    assert.equal(
+      guard.checkBeforeSettle({
+        allowUnexecutedFallback: true,
+        modelSupportsImages: true,
+        sawImageInspection: false,
+        envPath: rendererDir,
+      }),
+      null,
+    );
+  } finally {
+    fs.rmSync(rendererDir, { recursive: true, force: true });
+  }
 });
 
 test("Wave AJ-P0: thrash-sensor detects command-agnostic post-edit non-zero failure loops (Lean/Coq/CAD) without false positives on rg", () => {
@@ -372,11 +384,11 @@ test("Wave AJ-P0: soft-split codemode documents store/load persistent experiment
     codemodeMode: "on",
   });
   assert.ok(plan);
-  assert.ok(plan.codemodeToolsSection.includes("store(key, value)"));
-  assert.ok(plan.codemodeToolsSection.includes("load(key)"));
+  assert.ok(plan.codemodeToolsSection.includes("store(k, v)"));
+  assert.ok(plan.codemodeToolsSection.includes("load(k)"));
   assert.ok(
     INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE.includes(
-      "physical/unit/sign sanity",
+      "executable negative control",
     ),
   );
 });

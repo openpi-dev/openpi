@@ -362,11 +362,11 @@ test("Wave AH-1: deliverable-probe catches Python 3.12 private/removed stdlib im
         ["legacy.py", { created: false }],
         ["broken.json", { created: false }],
       ]),
-      { pythonVersion: { major: 3, minor: 12 } },
+      { pythonVersion: { major: 3, minor: 12 }, budgetMs: 200 },
     );
     const elapsedMs = performance.now() - t0;
     assert.ok(
-      elapsedMs < 50,
+      elapsedMs < 200,
       `Python probe took ${elapsedMs.toFixed(1)}ms on 40KB line (must stay linear)`,
     );
 

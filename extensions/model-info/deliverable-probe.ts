@@ -343,11 +343,30 @@ function probeCsvFromFd(
   let expectedCols: number | null = null;
   let recordIndex = 0;
   let inQuotes = false;
+  let fieldWasQuoted = false;
   let atFieldStart = true;
+  let fieldBuf = "";
+  const nonFiniteState: {
+    first: { readonly literal: string; readonly line: number } | null;
+  } = { first: null };
   let cols = 1;
   let hasContentInRecord = false;
   let recordStartLine = 1;
   let currentLine = 1;
+
+  const checkCompletedField = () => {
+    if (nonFiniteState.first !== null || recordIndex === 0 || fieldWasQuoted)
+      return;
+    const trimmed = fieldBuf.trim();
+    if (
+      trimmed === "NaN" ||
+      trimmed === "Infinity" ||
+      trimmed === "+Infinity" ||
+      trimmed === "-Infinity"
+    ) {
+      nonFiniteState.first = { literal: trimmed, line: recordStartLine };
+    }
+  };
 
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
@@ -366,29 +385,43 @@ function probeCsvFromFd(
 
     if (ch === '"' && atFieldStart) {
       inQuotes = true;
+      fieldWasQuoted = true;
       atFieldStart = false;
       hasContentInRecord = true;
     } else if (ch === delimiter) {
+      checkCompletedField();
+      fieldBuf = "";
+      fieldWasQuoted = false;
       cols += 1;
       atFieldStart = true;
       hasContentInRecord = true;
     } else if (ch === "\r" || ch === "\n") {
       if (ch === "\r" && text[i + 1] === "\n") i += 1;
       if (hasContentInRecord) {
+        checkCompletedField();
         recordIndex += 1;
         if (expectedCols === null) {
           expectedCols = cols;
         } else if (cols !== expectedCols) {
           return `${sanitizeDisplayName(file.rel)} has ragged row at line ${recordStartLine} (${cols} cols vs header ${expectedCols})`;
         }
-        if (recordIndex >= MAX_CSV_RECORDS) return null;
+        if (recordIndex >= MAX_CSV_RECORDS) {
+          return nonFiniteState.first
+            ? `${sanitizeDisplayName(file.rel)} contains non-finite numeric literal (${nonFiniteState.first.literal}) at line ${nonFiniteState.first.line}`
+            : null;
+        }
       }
+      fieldBuf = "";
+      fieldWasQuoted = false;
       currentLine += 1;
       recordStartLine = currentLine;
       cols = 1;
       atFieldStart = true;
       hasContentInRecord = false;
     } else {
+      if (!fieldWasQuoted && fieldBuf.length < 24) {
+        fieldBuf += ch;
+      }
       atFieldStart = false;
       hasContentInRecord = true;
     }
@@ -398,9 +431,13 @@ function probeCsvFromFd(
     return `${sanitizeDisplayName(file.rel)} has an unterminated quoted field starting at line ${recordStartLine}`;
   }
   if (hasContentInRecord && recordIndex < MAX_CSV_RECORDS) {
+    checkCompletedField();
     if (expectedCols !== null && cols !== expectedCols) {
       return `${sanitizeDisplayName(file.rel)} has ragged row at line ${recordStartLine} (${cols} cols vs header ${expectedCols})`;
     }
+  }
+  if (nonFiniteState.first !== null) {
+    return `${sanitizeDisplayName(file.rel)} contains non-finite numeric literal (${nonFiniteState.first.literal}) at line ${nonFiniteState.first.line}`;
   }
   return null;
 }
@@ -671,10 +708,17 @@ export function probeDeliverableInvariants(
   deliverables: ReadonlyMap<string, DeliverableCandidate>,
   options?: {
     readonly pythonVersion?: { major: number; minor: number } | null;
+    readonly budgetMs?: number;
   },
 ): string[] {
   if (!cwd || deliverables.size === 0) return [];
-  const deadlineMs = performance.now() + 15;
+  const budgetMs =
+    typeof options?.budgetMs === "number" &&
+    Number.isFinite(options.budgetMs) &&
+    options.budgetMs > 0
+      ? options.budgetMs
+      : 15;
+  const deadlineMs = performance.now() + budgetMs;
   const findings: string[] = [];
   let applicableProbed = 0;
 
