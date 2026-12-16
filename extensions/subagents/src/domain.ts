@@ -50,7 +50,16 @@ export interface ParentContext {
   readonly modelRegistry?: ModelRegistry;
 }
 
+export interface ExplorationGroup {
+  readonly groupId: string;
+  readonly index: number;
+  readonly count: number;
+  readonly topic: string;
+  readonly angle?: string;
+}
+
 export interface SpawnTask {
+  readonly explorationGroup?: ExplorationGroup;
   readonly fork?: InheritedContext;
   /** Omitted for normal tool-driven spawns. */
   readonly origin?: SubagentOrigin;
@@ -280,6 +289,7 @@ export interface SubagentSpend {
  * everything the tools, footer status, and both TUI views read.
  */
 export interface SubagentSnapshot {
+  readonly explorationGroup?: ExplorationGroup;
   readonly id: string;
   readonly origin: SubagentOrigin;
   readonly backend: BackendName;

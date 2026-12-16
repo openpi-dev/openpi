@@ -32,6 +32,7 @@ import {
   type InteractiveTerminalService,
 } from "../../web/host/interactive-terminal.ts";
 import type { WebHostOptions } from "../../web/host/web-host.ts";
+import { SIDE_ACTION_MAX_BYTES } from "../../web/protocol/side-conversation.ts";
 import { WEB_TURN_TIMING_ENTRY } from "../../web/protocol/turn-timing.ts";
 import {
   WEB_PROMPT_IMAGE_MAX_BYTES,
@@ -1292,6 +1293,81 @@ test("serves workspaces through a runtime isolated from terminal sessions", asyn
       },
     });
     assert.deepEqual(capabilityActions, ["spawn-btw"]);
+    const sideBody = {
+      sessionId: sessionManager.getSessionId(),
+      sessionPath: mutationSessionPath(sessionManager),
+      kind: "subagents",
+    };
+    const postSide = (fields: Record<string, unknown>) =>
+      fetch(`${launched.origin}/api/capabilities/action`, {
+        method: "POST",
+        headers: authorized,
+        body: JSON.stringify({ ...sideBody, ...fields }),
+      });
+    const copy = join(cwd, "copy.jsonl");
+    const originalFile = sessionManager.getSessionFile;
+    sessionManager.getSessionFile = () => join(cwd, "active.jsonl");
+    try {
+      assert.equal(
+        (
+          await postSide({
+            action: "spawn-btw",
+            prompt: "missing path",
+            sessionPath: undefined,
+          })
+        ).status,
+        409,
+      );
+      for (const action of [
+        { action: "spawn-btw", prompt: "read", contextual: true },
+        { action: "spawn-explore", topic: "review" },
+        { action: "send-btw", id: "btw-web", text: "follow up" },
+        { action: "cancel-btw", id: "btw-web" },
+      ])
+        assert.equal(
+          (await postSide({ ...action, sessionPath: copy })).status,
+          409,
+        );
+      const wrongDetail = await fetch(
+        `${launched.origin}/api/capabilities/detail?side=true&kind=subagents&id=btw-web&sessionId=${sideBody.sessionId}&sessionPath=${encodeURIComponent(copy)}`,
+        { headers: authorized },
+      );
+      assert.equal(wrongDetail.status, 409);
+    } finally {
+      sessionManager.getSessionFile = originalFile;
+    }
+    assert.deepEqual(capabilityActions, ["spawn-btw"]);
+    const maxExplore = await postSide({
+      action: "spawn-explore",
+      topic: "探".repeat(12000),
+      angles: Array(3).fill("索".repeat(1000)),
+    });
+    assert.equal(maxExplore.status, 200);
+    assert.equal((await maxExplore.json()).sessionPath, sideBody.sessionPath);
+    assert.equal(
+      (
+        await postSide({
+          action: "spawn-btw",
+          prompt: "读".repeat(12000),
+          contextual: true,
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await postSide({
+          action: "spawn-btw",
+          prompt: "x".repeat(SIDE_ACTION_MAX_BYTES),
+        })
+      ).status,
+      413,
+    );
+    assert.deepEqual(capabilityActions, [
+      "spawn-btw",
+      "spawn-explore",
+      "spawn-btw",
+    ]);
     const unavailableModel = await fetch(`${launched.origin}/api/model`, {
       method: "POST",
       headers: authorized,

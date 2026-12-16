@@ -1,3 +1,4 @@
+import { parseSideAction, SIDE_ACTION_MAX_BYTES } from "../protocol/side-conversation.ts";
 import { webRuntimeStartup } from "./runtime-info.ts";
 import { execFile } from "node:child_process";
 import { registerWebBrowserBridge } from "../../extensions/browser/web-bridge.ts";
@@ -32,7 +33,6 @@ import {
 import {
   runWebCapabilityAction,
   subscribeWebCapabilities,
-  type WebCapabilityActionRequest,
   webCapabilityDetail,
   webCapabilitySnapshot,
 } from "../../extensions/shared/web-observer-registry.ts";
@@ -394,6 +394,16 @@ type PromptAdmission = {
   result?: PromptAdmissionResponse;
   state?: WebPromptAdmissionState;
 };
+
+function matchesSideSession(
+  manager: WebRuntimeController["sessionManager"],
+  id: unknown,
+  path: unknown,
+) {
+  const file = manager.getSessionFile();
+  return id === manager.getSessionId() &&
+    (path === undefined ? file === undefined : path === (file ?? `current:${id}`));
+}
 
 function validSessionPath(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && !value.includes("\u0000");
@@ -2368,59 +2378,20 @@ export class WebHost {
       url.pathname === "/api/capabilities/action" &&
       request.method === "POST"
     ) {
-      const body = await this.readJson(request);
-      const keys = Object.keys(body);
+      const body = await this.readJson(request, SIDE_ACTION_MAX_BYTES);
       const sessionId = body.sessionId;
-      const kind = body.kind;
-      const action = body.action;
-      const id = body.id;
-      const prompt = body.prompt;
-      const text = body.text;
-      const validBase =
-        typeof sessionId === "string" &&
-        sessionId.length > 0 &&
-        sessionId.length <= 128 &&
-        kind === "subagents";
-      const validId =
-        typeof id === "string" &&
-        id.length > 0 &&
-        id.length <= 160 &&
-        !/[\u0000-\u001f\u007f]/u.test(id);
-      const validPrompt =
-        typeof prompt === "string" &&
-        prompt.trim().length > 0 &&
-        prompt.length <= 12_000;
-      const validText =
-        typeof text === "string" &&
-        text.trim().length > 0 &&
-        text.length <= 12_000;
-      const validAction =
-        (action === "spawn-btw" &&
-          validPrompt &&
-          keys.length === 4 &&
-          keys.every((key) =>
-            ["sessionId", "kind", "action", "prompt"].includes(key),
-          )) ||
-        (action === "send-btw" &&
-          validId &&
-          validText &&
-          keys.length === 5 &&
-          keys.every((key) =>
-            ["sessionId", "kind", "action", "id", "text"].includes(key),
-          )) ||
-        (action === "cancel-btw" &&
-          validId &&
-          keys.length === 4 &&
-          keys.every((key) =>
-            ["sessionId", "kind", "action", "id"].includes(key),
-          ));
-      if (!validBase || !validAction) {
+      const requestAction = parseSideAction(body);
+      if (typeof sessionId !== "string" || !sessionId || sessionId.length > 128 || !requestAction) {
         return this.json(response, 400, {
           code: "INVALID_CAPABILITY_ACTION",
           error: "a bounded action for the active Session is required",
         });
       }
-      if (sessionId !== this.runtime.sessionManager.getSessionId()) {
+      const scope = this.runtime.sessionManager;
+      const sessionPath = body.sessionPath;
+      const current = () => scope === this.runtime.sessionManager &&
+        matchesSideSession(scope, sessionId, sessionPath);
+      if (!current()) {
         return this.json(response, 409, {
           code: "SESSION_CHANGED",
           error: "The active Session changed. Reopen the tool panel.",
@@ -2437,36 +2408,14 @@ export class WebHost {
       request.once("aborted", abort);
       response.once("close", abort);
       try {
-        let requestAction: WebCapabilityActionRequest;
-        if (action === "spawn-btw" && typeof prompt === "string") {
-          requestAction = {
-            kind: "subagents",
-            action,
-            prompt: prompt.trim(),
-          };
-        } else if (
-          action === "send-btw" &&
-          typeof id === "string" &&
-          typeof text === "string"
-        ) {
-          requestAction = {
-            kind: "subagents",
-            action,
-            id,
-            text: text.trim(),
-          };
-        } else if (action === "cancel-btw" && typeof id === "string") {
-          requestAction = { kind: "subagents", action, id };
-        } else {
-          return this.json(response, 400, {
-            code: "INVALID_CAPABILITY_ACTION",
-            error: "a bounded action for the active Session is required",
-          });
-        }
         const detail = await runWebCapabilityAction(
-          this.runtime.sessionManager,
+          scope,
           requestAction,
           controller.signal,
+          () => {
+            if (!current() || !this.runtime.workspaceSelected)
+              throw new Error("The active Session changed. Reopen the tool panel.");
+          },
         );
         if (!detail) {
           return this.json(response, 501, {
@@ -2474,7 +2423,8 @@ export class WebHost {
             error: "This Session does not expose the requested action",
           });
         }
-        return this.json(response, 200, { sessionId, detail });
+        if (!current()) return this.json(response, 409, { code: "SESSION_CHANGED", error: "The active Session changed" });
+        return this.json(response, 200, { sessionId, sessionPath, detail });
       } catch (error) {
         return this.json(response, 409, {
           code: "CAPABILITY_ACTION_FAILED",
@@ -2892,6 +2842,25 @@ export class WebHost {
         });
       }
       const sessionPath = url.searchParams.get("sessionPath");
+      // Side controls only read the currently running manager. Historical
+      // inspection below retains its separate, exact saved-session lookup.
+      const side = url.searchParams.get("side");
+      if (side !== null || (kind === "subagents" && id.startsWith("btw-") &&
+          (sessionPath === null || diagnosticSession === this.runtime.sessionManager.getSessionId()))) {
+        if ((side !== null && side !== "true") || !id || id.length > 160 ||
+          /[\u0000-\u001f\u007f]/u.test(id) ||
+          [...url.searchParams.keys()].some(key =>
+            !["kind", "id", "sessionId", "sessionPath", "side"].includes(key) ||
+            url.searchParams.getAll(key).length !== 1))
+          return this.json(response, 400, { code: "INVALID_CAPABILITY_DETAIL_TARGET", error: "An exact Session and child identity are required" });
+        const manager = this.runtime.sessionManager;
+        if (kind !== "subagents" || !matchesSideSession(manager, diagnosticSession, sessionPath ?? undefined))
+          return this.json(response, 409, { code: "SESSION_CHANGED", error: "The active Session changed" });
+        const receipt = webCapabilityDetail(manager, kind, id);
+        if (receipt.status !== "found" || receipt.detail.kind !== "subagents" || receipt.detail.origin !== "btw")
+          return this.json(response, 404, { code: "CAPABILITY_NOT_FOUND", error: "Side conversation unavailable" });
+        return this.json(response, 200, { sessionId: diagnosticSession, sessionPath, detail: receipt.detail });
+      }
       if (sessionPath !== null) {
         if (!diagnosticSession || !validSessionPath(sessionPath) || !id || id.length > 160 || /[\u0000-\u001f\u007f]/u.test(id) ||
           ["kind", "id", "sessionId", "sessionPath"].some((key) => url.searchParams.getAll(key).length !== 1) ||

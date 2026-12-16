@@ -78,7 +78,7 @@ export default function (
       unregisterLazyWebActions?.();
       unregisterLazyWebActions = undefined;
       const next = createLazyExtensionDelegate(pi);
-      mod.default(next.delegatePi, options, boundaries.inherit);
+      mod.default(next.delegatePi, options, boundaries);
       bridge = next;
       if (sawPlanModeEvent) {
         next.emitChannel(PLAN_MODE_CHANNEL, lastPlanModeState);
@@ -164,11 +164,16 @@ export default function (
       unregisterLazyWebActions?.();
       unregisterLazyWebActions = registerWebCapabilityActions(scope, {
         kind: "subagents",
-        run: async (request, signal) => {
+        run: async (request, signal, assertCurrent) => {
           unregisterLazyWebActions?.();
           unregisterLazyWebActions = undefined;
           await ensureRuntimeAsync();
-          const detail = await runWebCapabilityAction(scope, request, signal);
+          const detail = await runWebCapabilityAction(
+            scope,
+            request,
+            signal,
+            assertCurrent,
+          );
           if (!detail) {
             throw new Error(
               "The active Session changed. Reopen side conversation.",
@@ -219,6 +224,15 @@ export default function (
       });
     }
   }
+
+  pi.registerCommand("explore", {
+    description:
+      "Explore a topic along two or three read-only paths using current context.",
+    handler: async (args, ctx) => {
+      const cmd = (await ensureRuntimeAsync()).captured.commands.get("explore");
+      await cmd?.handler?.(args, ctx);
+    },
+  });
 
   pi.registerCommand("btw", {
     description:

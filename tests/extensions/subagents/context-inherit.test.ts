@@ -1,3 +1,8 @@
+import {
+  webCapabilitySnapshot,
+  webCapabilityDetail,
+} from "../../../extensions/shared/web-observer-registry.ts";
+import { fixture } from "../../support/context-inherit.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -17,8 +22,6 @@ import {
   createAgentSession,
   createSyntheticSourceInfo,
   DefaultResourceLoader,
-  type ExtensionAPI,
-  type ExtensionContext,
   type ExtensionToolContext,
   ModelRuntime,
   SessionManager,
@@ -291,120 +294,6 @@ test("Pi lazy first delegation forks one projected request, narrows authority an
   assert.match(JSON.stringify(results().at(-1)?.content), /stable.*fresh/);
 });
 
-function fixture(cwd = process.cwd()) {
-  const hooks = new Map<string, Array<(...args: unknown[]) => unknown>>();
-  const channels = new Map<string, (state: unknown) => void>();
-  const tools = new Map<
-    string,
-    { execute: (...args: unknown[]) => Promise<unknown> }
-  >();
-  const commands = new Map<
-    string,
-    { handler: (args: string, ctx: ExtensionContext) => Promise<void> }
-  >();
-  const active = ["read", "bash", "edit", "write", "agent"];
-  const sessionManager = SessionManager.inMemory(cwd);
-  const question = { role: "user" as const, content: "stable", timestamp: 0 };
-  sessionManager.appendMessage({ ...question });
-  const model = {
-    ...fauxProvider({
-      models: [{ id: "fixture", contextWindow: 32000 }],
-    }).getModel(),
-    api: "openai-codex-responses",
-  };
-  const state = { trusted: true, tokens: 500 };
-  const notices: string[] = [];
-  const sent: unknown[] = [];
-  const aside = Promise.withResolvers<void>();
-  const sources = active.map((name) => ({
-    name,
-    sourceInfo: createSyntheticSourceInfo(`builtin:${name}`, {
-      source: "builtin",
-    }),
-  }));
-  const pi = {
-    events: {
-      emit() {},
-      on: (name: string, handler: (value: unknown) => void) =>
-        channels.set(name, handler),
-    },
-    on(name: string, handler: (...args: unknown[]) => unknown) {
-      hooks.set(name, [...(hooks.get(name) ?? []), handler]);
-    },
-    registerTool(tool: {
-      name: string;
-      execute: (...args: unknown[]) => Promise<unknown>;
-    }) {
-      tools.set(tool.name, tool);
-    },
-    registerCommand(
-      name: string,
-      command: {
-        handler: (args: string, ctx: ExtensionContext) => Promise<void>;
-      },
-    ) {
-      commands.set(name, command);
-    },
-    registerMessageRenderer() {},
-    registerEntryRenderer() {},
-    appendEntry(type: string, data: unknown) {
-      sessionManager.appendCustomEntry(type, data);
-      if (type === "btw-result") aside.resolve();
-    },
-    sendMessage: (message: unknown) => sent.push(message),
-    getThinkingLevel: () => "off",
-    getActiveTools: () => active,
-    getAllTools: () => sources,
-  } as unknown as ExtensionAPI;
-  const ctx = {
-    cwd,
-    sessionManager,
-    model,
-    modelRegistry: { find: () => model },
-    isProjectTrusted: () => state.trusted,
-    getContextUsage: () => ({
-      tokens: state.tokens,
-      contextWindow: model.contextWindow,
-    }),
-    mode: "tui",
-    hasUI: true,
-    ui: {
-      notify: (msg: string) => notices.push(msg),
-      setStatus() {},
-      setWidget() {},
-      getToolsExpanded: () => false,
-      custom: async () => null,
-    },
-  } as unknown as ExtensionContext;
-  const emit = async (name: string, event: unknown = {}) => {
-    let messages;
-    for (const handler of hooks.get(name) ?? []) {
-      const result = await handler(event, ctx);
-      if (result && typeof result === "object" && "messages" in result)
-        messages = result.messages;
-    }
-    return messages;
-  };
-  const capture = () => emit("context_with_system", { messages: [question] });
-  return {
-    pi,
-    ctx,
-    emit,
-    channels,
-    sessionManager,
-    sources,
-    active,
-    state,
-    tools,
-    commands,
-    notices,
-    sent,
-    aside,
-    capture,
-    question,
-  };
-}
-
 test("inheritance rejects incomplete exchanges, stale calls, setup, trust, model and window failures", async () => {
   const {
     pi,
@@ -622,6 +511,21 @@ test("Codex inherited asides use SSE and read authority only, escaped questions 
     notices.join("\n"),
   );
   await aside.promise;
+  const activity = webCapabilitySnapshot(ctx.sessionManager).subagents!
+    .items[0]!;
+  const receipt = webCapabilityDetail(
+    ctx.sessionManager,
+    "subagents",
+    activity.id,
+  );
+  assert.equal(receipt.status, "found");
+  assert.equal(receipt.detail.kind, "subagents");
+  for (const projection of [activity, receipt.detail]) {
+    assert.equal(projection.contextMode, "inherit");
+    assert.equal(projection.inheritedContextTokens, 500);
+    assert.ok(projection.forkEntryId);
+    assert.equal(projection.generation, 1);
+  }
   await btw.handler("-- --inherit literally", ctx);
   assert.deepEqual(
     prompts.map((p) => p.split("\n").at(-1)),

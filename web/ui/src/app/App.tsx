@@ -217,6 +217,7 @@ export function App() {
     sessionId: string;
     path: string;
     revision: number;
+    exploration?: string;
     feedback?: DiffLineReference | PlanTextReference;
   }>();
   const [resizingPane, setResizingPane] = useState(false);
@@ -1953,6 +1954,28 @@ export function App() {
                   review={gitReview}
                   reviewTurn={reviewTurn ?? undefined}
                   onWorkspaceReview={() => setReviewTurn(null)}
+                  onBringIntoChat={(exploration) => {
+                    const current = webStore.getState();
+                    const session = current.snapshot?.selectedSession;
+                    if (
+                      current.workspaceDraft ||
+                      current.sessionSwitching ||
+                      current.selectedPath !== selected.path ||
+                      session?.id !== selected.id ||
+                      session.path !== selected.path ||
+                      !isControlledSession(current.snapshot, session)
+                    )
+                      return;
+                    setView("chat");
+                    setCenterCollapsed(false);
+                    setWorkbarFullscreen(false);
+                    setAddSourcesRequest({
+                      sessionId: selected.id,
+                      path: selected.path,
+                      revision: nextRequestRevision(),
+                      exploration,
+                    });
+                  }}
                   onReferenceLine={(feedback) => {
                     const current = webStore.getState();
                     const session = current.snapshot?.selectedSession;

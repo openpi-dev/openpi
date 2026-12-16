@@ -60,7 +60,7 @@ export { MAX_RUNNING };
  * model pool means a hung btw session can never consume a slot the model needs,
  * and the model's "max N" error can honestly reflect only the model's own pool.
  */
-export const MAX_RUNNING_BTW = 2;
+export const MAX_RUNNING_BTW = 3;
 export const MAX_TRACKED = 64;
 const STOP_TIMEOUT_MS = 5_000;
 /** Session abort/shutdown (5s) plus bounded direct-worktree cleanup (4s). */
@@ -96,6 +96,7 @@ function appendTranscript(snapshot: MutableSnapshot, item: TranscriptItem) {
 
 /** Mutable snapshot; exposed to readers via the readonly SubagentSnapshot type. */
 interface MutableSnapshot {
+  explorationGroup?: SubagentSnapshot["explorationGroup"];
   id: string;
   origin: SubagentOrigin;
   backend: BackendName;
@@ -215,6 +216,7 @@ export interface SubagentManagerShape {
   spawn(
     backend: BackendName,
     task: SpawnTask,
+    authorize?: () => void,
   ): Effect.Effect<
     SubagentSnapshot,
     SpawnError | ConcurrencyLimitError | BackendUnavailableError
@@ -233,7 +235,11 @@ export interface SubagentManagerShape {
   cancel(
     ids: ReadonlyArray<string>,
   ): Effect.Effect<ReadonlyArray<CancelResult>>;
-  send(id: string, text: string): Effect.Effect<void, SendError>;
+  send(
+    id: string,
+    text: string,
+    authorize?: () => void,
+  ): Effect.Effect<void, SendError>;
   get(id: string): Effect.Effect<SubagentSnapshot | undefined>;
   readonly list: Effect.Effect<ReadonlyArray<SubagentSnapshot>>;
   readonly disposeAll: Effect.Effect<void>;
@@ -665,7 +671,31 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
       notify(s.id);
     };
 
-    const spawn = (backendName: BackendName, task: SpawnTask) =>
+    // The availability check and acquisition run in one JS turn. Explore
+    // never queues behind a sibling that the operator may leave running.
+    const acquireSlot = (
+      admission: ChildExecutionAdmission,
+      origin: SubagentOrigin,
+      signal: AbortSignal,
+      immediate: boolean,
+    ) => {
+      if (immediate) {
+        const { held, limit, queued } = admission.snapshot();
+        if (queued || (limit !== undefined && held >= limit))
+          return Promise.reject(
+            new Error(
+              `No shared child execution slot available (${held}/${limit} active).`,
+            ),
+          );
+      }
+      return admission.acquire(origin === "btw" ? "btw" : "direct", signal);
+    };
+
+    const spawn = (
+      backendName: BackendName,
+      task: SpawnTask,
+      authorize?: () => void,
+    ) =>
       Effect.gen(function* () {
         const origin: SubagentOrigin = task.origin ?? "model";
         let admissionLease: ChildExecutionLease | undefined;
@@ -702,13 +732,17 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
               // fiber resumes: an interrupt can land after admission granted
               // the permit but before this fiber runs again, and the
               // finalizer below must still find (or already have released) it.
-              try: (signal) =>
-                admission
-                  .acquire(origin === "btw" ? "btw" : "direct", signal)
-                  .then((lease) => {
-                    if (admissionAbandoned) lease.release();
-                    else admissionLease = lease;
-                  }),
+              try: (signal) => {
+                return acquireSlot(
+                  admission,
+                  origin,
+                  signal,
+                  !!task.explorationGroup,
+                ).then((lease) => {
+                  if (admissionAbandoned) lease.release();
+                  else admissionLease = lease;
+                });
+              },
               catch: (error) =>
                 new SpawnError({
                   message:
@@ -726,9 +760,20 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
             });
           }
           const scope = yield* Scope.make();
-          const session = yield* Scope.provide(backend.spawn(task), scope).pipe(
-            Effect.onError(() => Scope.close(scope, Exit.void)),
-          );
+          const session = yield* Scope.provide(
+            Effect.suspend(() => {
+              try {
+                authorize?.();
+                return backend.spawn(task);
+              } catch (error) {
+                return new SpawnError({
+                  message:
+                    error instanceof Error ? error.message : String(error),
+                });
+              }
+            }),
+            scope,
+          ).pipe(Effect.onError(() => Scope.close(scope, Exit.void)));
           if (disposed) {
             yield* Scope.close(scope, Exit.void);
             return yield* new SpawnError({
@@ -743,6 +788,9 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
             snapshot: {
               id,
               origin,
+              ...(task.explorationGroup
+                ? { explorationGroup: task.explorationGroup }
+                : {}),
               backend: backendName,
               title: task.title,
               prompt: task.prompt,
@@ -1010,7 +1058,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
         );
       });
 
-    const send = (id: string, text: string) =>
+    const send = (id: string, text: string, authorize?: () => void) =>
       Effect.suspend((): Effect.Effect<void, SendError> => {
         const entry = entries.get(id);
         if (!entry || disposed) {
@@ -1065,11 +1113,12 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
                   signal.addEventListener("abort", abortForEffect, {
                     once: true,
                   });
-                  return admission
-                    .acquire(
-                      origin === "btw" ? "btw" : "direct",
-                      admissionAbort.signal,
-                    )
+                  return acquireSlot(
+                    admission,
+                    origin,
+                    admissionAbort.signal,
+                    !!entry.snapshot.explorationGroup,
+                  )
                     .then((lease) => {
                       if (admissionAbandoned || admissionAbort.signal.aborted) {
                         lease.release();
@@ -1102,6 +1151,11 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
               }
               entry.admissionAbort = undefined;
             }
+            if (authorize)
+              yield* Effect.try({
+                try: authorize,
+                catch: (error) => new SendError({ message: String(error) }),
+              });
             return yield* entry.session.send(text);
           }).pipe(
             Effect.onExit((exit) =>
@@ -1129,6 +1183,11 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
                   }),
             ),
           );
+        }
+        try {
+          authorize?.();
+        } catch (error) {
+          return new SendError({ message: String(error) });
         }
         return entry.session.send(text).pipe(
           Effect.onExit((exit) =>

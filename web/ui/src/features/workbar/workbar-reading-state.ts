@@ -1,3 +1,4 @@
+import type { WebExploreSummary } from "../../../../../extensions/shared/web-observer-registry.ts";
 import { createContext, useContext } from "react";
 import type { WebGitReviewSource } from "../../../../protocol/types.ts";
 import type { WorkbarTabsState } from "./workbar-tabs.ts";
@@ -66,6 +67,9 @@ export interface WorkbarReadingState {
   sideConversation?: {
     selectedId: string | null;
     drafts: Record<string, string>;
+    mode?: string;
+    receipts?: WebExploreSummary[];
+    owner?: string;
   };
 }
 

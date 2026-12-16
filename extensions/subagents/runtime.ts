@@ -25,6 +25,7 @@
  */
 
 import { spawn as spawnChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
@@ -175,7 +176,12 @@ import {
 } from "./src/by-the-way.ts";
 import { subagentCompletion } from "./src/completion.ts";
 import { registerContextInheritance } from "./src/context-inherit.ts";
-import type { SubagentSnapshot, SubagentSpend } from "./src/domain.ts";
+import { parseExplore, resolveExplore } from "./src/explore.ts";
+import type {
+  ExplorationGroup,
+  SubagentSnapshot,
+  SubagentSpend,
+} from "./src/domain.ts";
 import {
   BACKEND_NAMES,
   formatElapsed,
@@ -658,12 +664,12 @@ function trialJson(value: unknown) {
 export default function (
   pi: ExtensionAPI,
   options: SubagentExtensionOptions = {},
-  resolveFork?: ReturnType<typeof registerContextInheritance>["inherit"],
+  boundaries?: ReturnType<typeof registerContextInheritance>,
 ) {
-  const localBoundaries = resolveFork
+  const localBoundaries = boundaries
     ? undefined
     : registerContextInheritance(pi);
-  const inherit = resolveFork ?? localBoundaries!.inherit;
+  const { inherit, prepareAside } = boundaries ?? localBoundaries!;
   const getResultDisplay =
     options.getResultDisplay ??
     (() => loadSetupConfig().ui.subagentResultDisplay);
@@ -923,13 +929,16 @@ export default function (
     return managerPromise;
   };
 
-  const spawnBtw = async (
-    prompt: string,
+  const prepareBtw = (
     ctx: ExtensionContext,
-    signal?: AbortSignal,
-    contextual = false,
+    contextualPrompt?: string,
+    assertCurrent?: () => void,
   ) => {
-    const fork = contextual ? inherit(ctx, prompt) : undefined;
+    const aside =
+      contextualPrompt === undefined
+        ? undefined
+        : prepareAside(ctx, contextualPrompt);
+    const fork = aside?.fork;
     const branch = ctx.sessionManager?.getBranch?.() ?? [];
     if (restorePlanModeState(branch).planning) {
       throw new Error(
@@ -958,14 +967,30 @@ export default function (
         : undefined;
     if (fork && !inherited)
       throw new Error("Cannot verify parent inspection tools for --inherit.");
-    const manager = await getManager();
-    const snap = await runToolAsync(
-      await getRuntime(),
-      manager.spawn("pi", {
-        origin: "btw",
+    const originEntryId = activeOriginEntryId(ctx);
+    const sessionId = ctx.sessionManager?.getSessionId?.();
+    const sessionFile = ctx.sessionManager?.getSessionFile?.();
+    const authorize = () => {
+      assertCurrent?.();
+      if (
+        sessionContext?.sessionManager !== ctx.sessionManager ||
+        sessionId !== ctx.sessionManager?.getSessionId?.() ||
+        sessionFile !== ctx.sessionManager?.getSessionFile?.() ||
+        (originEntryId && !activeBranchEntryIds(ctx)?.has(originEntryId))
+      )
+        throw new Error("The active Session or branch changed before launch.");
+      if (!aside) return;
+      aside.revalidate();
+      const names = pi.getActiveTools();
+      if (!inherited || inherited.tools.some((name) => !names.includes(name)))
+        throw new Error("Parent inspection tools changed before launch.");
+      verifyInspectionSources(inherited.tools, pi.getAllTools());
+    };
+    return {
+      authorize,
+      task: {
+        origin: "btw" as const,
         fork,
-        prompt,
-        title: normalizeSubagentTitle(deriveBtwTitle(prompt), "by the way"),
         cwd: ctx.cwd,
         ...(inherited
           ? {
@@ -976,8 +1001,8 @@ export default function (
           : {}),
         parent: {
           parentCwd: ctx.cwd,
-          sessionId: ctx.sessionManager?.getSessionId?.(),
-          originEntryId: activeOriginEntryId(ctx),
+          sessionId,
+          originEntryId,
           projectTrusted: ctx.isProjectTrusted(),
           inheritedModel: ctx.model
             ? { provider: ctx.model.provider, id: ctx.model.id }
@@ -985,7 +1010,35 @@ export default function (
           inheritedThinkingLevel: pi.getThinkingLevel(),
           modelRegistry: ctx.modelRegistry,
         },
-      }),
+      },
+    };
+  };
+
+  const spawnBtw = async (
+    prompt: string,
+    prepared: ReturnType<typeof prepareBtw>,
+    signal?: AbortSignal,
+    explorationGroup?: ExplorationGroup,
+  ) => {
+    const manager = await getManager();
+    const snap = await runToolAsync(
+      await getRuntime(),
+      manager.spawn(
+        "pi",
+        {
+          ...prepared.task,
+          fork: prepared.task.fork && structuredClone(prepared.task.fork),
+          prompt,
+          explorationGroup,
+          title: normalizeSubagentTitle(
+            explorationGroup
+              ? `Explore ${"ABC"[explorationGroup.index]} · ${explorationGroup.angle}`
+              : deriveBtwTitle(prompt),
+            "by the way",
+          ),
+        },
+        prepared.authorize,
+      ),
       {
         signal,
         interruptMessage: "Side conversation start aborted.",
@@ -993,6 +1046,58 @@ export default function (
     );
     persistId(snap.id);
     return { manager, snap };
+  };
+
+  const explore = async (
+    { topic, angles, count }: ReturnType<typeof resolveExplore>,
+    ctx: ExtensionContext,
+    signal?: AbortSignal,
+    assertCurrent?: () => void,
+  ) => {
+    const prompts = angles.map(
+      (angle) => `${topic}\n\nExploration angle: ${angle}`,
+    );
+    // Validate the largest request once, before handing independent copies to Pi.
+    const prepared = prepareBtw(
+      ctx,
+      prompts.reduce((a, b) => (a.length >= b.length ? a : b)),
+      assertCurrent,
+    );
+    const fork = prepared.task.fork!;
+    const groupId = randomUUID();
+    const results = await Promise.allSettled(
+      prompts.map((prompt, index) =>
+        spawnBtw(prompt, prepared, signal, {
+          groupId,
+          index,
+          count,
+          topic,
+          angle: angles[index],
+        }),
+      ),
+    );
+    const started: { index: number; id: string }[] = [];
+    const failed: { index: number; error: string }[] = [];
+    results.forEach((result, index) => {
+      if (result.status === "fulfilled")
+        started.push({ index, id: result.value.snap.id });
+      else
+        failed.push({
+          index,
+          error:
+            result.reason instanceof Error
+              ? result.reason.message
+              : String(result.reason),
+        });
+    });
+    return {
+      kind: "explore" as const,
+      id: groupId,
+      forkEntryId: fork.anchor,
+      inheritedContextTokens: fork.tokens,
+      started,
+      failed,
+    };
   };
 
   const stripEntry = () =>
@@ -1198,18 +1303,41 @@ export default function (
     unregisterWebCapabilityActions?.();
     unregisterWebCapabilityActions = registerWebCapabilityActions(scope, {
       kind: "subagents",
-      run: async (request, signal) => {
+      run: async (request, signal, assertCurrent) => {
         if (sessionContext?.sessionManager !== scope) {
           throw new Error(
             "The active Session changed. Reopen side conversation.",
           );
         }
         if (request.action === "spawn-btw") {
-          const { snap } = await spawnBtw(request.prompt, ctx, signal);
+          if (
+            typeof request.prompt !== "string" ||
+            !request.prompt.trim() ||
+            request.prompt.length > 12000
+          )
+            throw new Error("Invalid side conversation prompt");
+          if (
+            request.contextual !== undefined &&
+            typeof request.contextual !== "boolean"
+          )
+            throw new Error("Invalid contextual flag");
+          const { snap } = await spawnBtw(
+            request.prompt,
+            prepareBtw(
+              ctx,
+              request.contextual ? request.prompt : undefined,
+              assertCurrent,
+            ),
+            signal,
+          );
           return projectSubagentDetail(snap);
         }
 
+        if (request.action === "spawn-explore")
+          return explore(resolveExplore(request), ctx, signal, assertCurrent);
         const manager = await getManager();
+        const activeRuntime = await getRuntime();
+        assertCurrent?.();
         const existing = manager.view.get(request.id);
         if (
           !existing ||
@@ -1220,8 +1348,8 @@ export default function (
         }
         if (request.action === "send-btw") {
           await runToolAsync(
-            await getRuntime(),
-            manager.send(request.id, request.text),
+            activeRuntime,
+            manager.send(request.id, request.text, assertCurrent),
             {
               signal,
               interruptMessage: "Side conversation send aborted.",
@@ -1229,7 +1357,7 @@ export default function (
           );
           resultDelivery.consume([request.id]);
         } else {
-          await runToolAsync(await getRuntime(), manager.cancel([request.id]), {
+          await runToolAsync(activeRuntime, manager.cancel([request.id]), {
             signal,
             interruptMessage: "Side conversation cancellation aborted.",
           });
@@ -3196,7 +3324,10 @@ export default function (
     let manager: SubagentManagerShape;
     let snap: SubagentSnapshot;
     try {
-      ({ manager, snap } = await spawnBtw(prompt, ctx, undefined, contextual));
+      ({ manager, snap } = await spawnBtw(
+        prompt,
+        prepareBtw(ctx, contextual ? prompt : undefined),
+      ));
     } catch (error) {
       ctx.ui.notify(
         error instanceof Error ? error.message : String(error),
@@ -3209,6 +3340,32 @@ export default function (
       badge: forkLabel(snap) || "by the way",
     });
   };
+
+  pi.registerCommand("explore", {
+    description:
+      "Explore a topic along two or three read-only paths using current context.",
+    handler: async (args, ctx) => {
+      try {
+        const result = await explore(parseExplore(args), ctx);
+        const { started, failed } = result;
+        ctx.ui.notify(
+          [
+            `Explore · started ${started.length}/${started.length + failed.length} · read-only · inherited ${result.inheritedContextTokens} tokens at ${result.forkEntryId}`,
+            ...started.map(({ index, id }) => `${"ABC"[index]}: ${id}`),
+            ...failed.map(
+              ({ index, error }) => `${"ABC"[index]} failed: ${error}`,
+            ),
+          ].join("\n"),
+          failed.length ? (started.length ? "warning" : "error") : "info",
+        );
+      } catch (error) {
+        ctx.ui.notify(
+          error instanceof Error ? error.message : String(error),
+          "error",
+        );
+      }
+    },
+  });
 
   pi.registerCommand("btw", {
     description:

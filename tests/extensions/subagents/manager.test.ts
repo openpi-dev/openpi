@@ -1100,7 +1100,7 @@ describe("subagent manager", {
           runtime,
           manager.spawn("pi", { ...task("another aside"), origin: "btw" }),
         ),
-        /Max 2 by-the-way sessions/,
+        /Max 3 by-the-way sessions/,
       );
     });
   });

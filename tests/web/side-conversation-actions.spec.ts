@@ -45,7 +45,11 @@ const detail: WebSubagentDetail = {
 function panel(running = false) {
   const read = vi
     .spyOn(WebClient.prototype, "subagentDetail")
-    .mockResolvedValue({ sessionId: "parent", detail });
+    .mockResolvedValue({
+      sessionId: "parent",
+      sessionPath: "/workspace/session.jsonl",
+      detail,
+    });
   const view = render(
     createElement(
       Providers,
@@ -158,7 +162,11 @@ it("submits ordinary Enter once through the native action", () => {
 it("preserves the displayed child while refreshing after a successful send", async () => {
   const action = vi
     .spyOn(WebClient.prototype, "subagentAction")
-    .mockResolvedValue({ sessionId: "parent", detail });
+    .mockResolvedValue({
+      sessionId: "parent",
+      sessionPath: "/workspace/session.jsonl",
+      detail,
+    });
   const { container, form, read, input } = panel();
   await screen.findAllByText("Child thinking");
   const thinking =
@@ -186,3 +194,43 @@ it("preserves the displayed child while refreshing after a successful send", asy
   );
   expect(viewport.scrollTop).toBe(150);
 });
+
+it.each(["inherit", "2", "3"])(
+  "starts the selected side conversation mode %s from the current topic",
+  async (mode) => {
+    const action = vi
+      .spyOn(WebClient.prototype, "subagentAction")
+      .mockImplementation(() => new Promise(() => {}));
+    panel();
+    fireEvent.click(
+      screen.getByRole("button", { name: i18n.t("backToSideConversations") }),
+    );
+    fireEvent.change(
+      screen.getByRole("combobox", { name: i18n.t("sideMode") }),
+      { target: { value: mode } },
+    );
+    const topic = screen.getByPlaceholderText<HTMLTextAreaElement>(
+      i18n.t("startSideConversation"),
+    );
+    fireEvent.change(topic, { target: { value: "Compare storage" } });
+    fireEvent.submit(topic.form!);
+    expect(action).toHaveBeenCalledExactlyOnceWith(
+      "parent",
+      mode === "inherit"
+        ? {
+            kind: "subagents",
+            action: "spawn-btw",
+            prompt: "Compare storage",
+            contextual: true,
+          }
+        : {
+            kind: "subagents",
+            action: "spawn-explore",
+            topic: "Compare storage",
+            count: Number(mode),
+          },
+      expect.any(AbortSignal),
+      "/workspace/session.jsonl",
+    );
+  },
+);

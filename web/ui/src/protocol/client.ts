@@ -1,5 +1,6 @@
 import type {
   WebCapabilityActionRequest,
+  WebExploreSummary,
   WebSubagentDetail,
   WebWorkflowAgentDetail,
 } from "../../../../extensions/shared/web-observer-registry.ts";
@@ -1115,9 +1116,14 @@ export class WebClient {
     id: string,
     signal: AbortSignal,
     sessionPath?: string,
+    side = false,
   ) {
-    return this.request<{ sessionId: string; detail: WebSubagentDetail }>(
-      `/api/capabilities/detail?kind=subagents&id=${encodeURIComponent(id)}&sessionId=${encodeURIComponent(sessionId)}${sessionPath ? `&sessionPath=${encodeURIComponent(sessionPath)}` : ""}`,
+    return this.request<{
+      sessionId: string;
+      sessionPath?: string;
+      detail: WebSubagentDetail;
+    }>(
+      `/api/capabilities/detail?kind=subagents&${side ? "side=true&" : ""}id=${encodeURIComponent(id)}&sessionId=${encodeURIComponent(sessionId)}${sessionPath ? `&sessionPath=${encodeURIComponent(sessionPath)}` : ""}`,
       { signal },
     );
   }
@@ -1134,19 +1140,23 @@ export class WebClient {
     );
   }
 
-  subagentAction(
+  subagentAction<T extends WebCapabilityActionRequest>(
     sessionId: string,
-    action: WebCapabilityActionRequest,
-    signal?: AbortSignal,
+    action: T,
+    signal: AbortSignal,
+    sessionPath: string,
   ) {
-    return this.request<{ sessionId: string; detail: WebSubagentDetail }>(
-      "/api/capabilities/action",
-      {
-        method: "POST",
-        body: JSON.stringify({ sessionId, ...action }),
-        signal,
-      },
-    );
+    return this.request<{
+      sessionId: string;
+      sessionPath: string;
+      detail: T extends { action: "spawn-explore" }
+        ? WebExploreSummary
+        : WebSubagentDetail;
+    }>("/api/capabilities/action", {
+      method: "POST",
+      body: JSON.stringify({ sessionId, sessionPath, ...action }),
+      signal,
+    });
   }
 
   modelDefaults(sessionId: string, signal?: AbortSignal) {

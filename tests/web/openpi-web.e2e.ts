@@ -1112,6 +1112,7 @@ test("workbar exposes its tools and completes a side conversation lifecycle", as
     await route.fulfill({ response, json: snapshot });
   });
   type SideAction = {
+    sessionPath: string;
     sessionId: string;
     kind: "subagents";
     action: "spawn-btw" | "send-btw" | "cancel-btw";
@@ -1164,14 +1165,26 @@ test("workbar exposes its tools and completes a side conversation lifecycle", as
       status = "done";
     }
     await route.fulfill({
-      json: { sessionId: action.sessionId, detail: detail() },
+      json: {
+        sessionId: action.sessionId,
+        sessionPath: action.sessionPath,
+        detail: detail(),
+      },
     });
   });
   await page.route("**/api/capabilities/detail?**", async (route) => {
     const sessionId = new URL(route.request().url()).searchParams.get(
       "sessionId",
     );
-    await route.fulfill({ json: { sessionId, detail: detail() } });
+    await route.fulfill({
+      json: {
+        sessionId,
+        sessionPath: new URL(route.request().url()).searchParams.get(
+          "sessionPath",
+        ),
+        detail: detail(),
+      },
+    });
   });
 
   await page.setViewportSize({ width: 1440, height: 900 });

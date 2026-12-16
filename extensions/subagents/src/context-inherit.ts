@@ -263,5 +263,28 @@ export function registerContextInheritance(pi: ExtensionAPI) {
       reject("insufficient remaining context window for child work");
     return { ...fork, entries: structuredClone(fork.entries) };
   }
-  return { inherit, clear, reset };
+  function prepareAside(ctx: ExtensionContext, prompt: string) {
+    const fork = inherit(ctx, prompt);
+    const captured = latest;
+    const revision = epoch;
+    return {
+      fork,
+      revalidate() {
+        if (
+          epoch !== revision ||
+          latest !== captured ||
+          !captured ||
+          !ctx.isProjectTrusted() ||
+          ctx.sessionManager.getSessionId() !== fork.sessionId ||
+          ctx.model?.provider !== fork.provider ||
+          ctx.model.id !== fork.model
+        )
+          reject("the parent authorization changed before launch");
+        const branch = ctx.sessionManager.getBranch();
+        if (privileged(branch) || !current(captured, branch))
+          reject("the original conversation boundary is no longer eligible");
+      },
+    };
+  }
+  return { inherit, prepareAside, clear, reset };
 }
