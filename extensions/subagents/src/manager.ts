@@ -438,6 +438,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
       s.settledAt = Date.now();
       s.completionGeneration = s.runGeneration;
       s.executionUncertain = !releaseAdmission;
+      if (!releaseAdmission) s.spend = undefined;
       switch (outcome._tag) {
         case "Completed":
           s.status = "done";
@@ -515,6 +516,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
           if (s.status !== "running") {
             s.runTranscriptStart = s.transcriptVersion;
           }
+          s.spend = undefined;
           s.evidence = undefined;
           s.runStartEntryId = event.startEntryId;
           entry.restarting = false;
@@ -628,11 +630,12 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
           s.queued = event.queued;
           break;
         case "UsageChanged":
+          if (s.executionUncertain) return;
           s.usage = {
             tokens: event.tokens ?? s.usage.tokens,
             contextWindow: event.contextWindow ?? s.usage.contextWindow,
           };
-          s.spend = event.spend ?? s.spend;
+          if (event.spend !== undefined) s.spend = event.spend ?? undefined;
           break;
         case "MetaChanged":
           s.meta = { ...s.meta, ...event.meta };

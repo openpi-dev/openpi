@@ -11,6 +11,7 @@ import { Data } from "effect";
 import type { ChildToolSources } from "../../shared/child-session.ts";
 import type { ToolArgumentPreview } from "../../shared/tool-arguments.ts";
 import type { WorkspaceHandoffSummary } from "../../shared/workspace-handoff.ts";
+import type { InheritedContext } from "./context-inherit.ts";
 
 import {
   BACKEND_NAMES,
@@ -50,6 +51,7 @@ export interface ParentContext {
 }
 
 export interface SpawnTask {
+  readonly fork?: InheritedContext;
   /** Omitted for normal tool-driven spawns. */
   readonly origin?: SubagentOrigin;
   readonly prompt: string;
@@ -108,7 +110,13 @@ export interface SpawnTask {
   readonly parent: ParentContext;
 }
 
-export interface SubagentMeta {
+export interface ForkProvenance {
+  readonly contextMode?: "inherit";
+  readonly inheritedContextTokens?: number;
+  readonly forkEntryId?: string;
+}
+
+export interface SubagentMeta extends ForkProvenance {
   readonly backend: BackendName;
   /** Requested model hint when explicitly supplied or configured by role. */
   readonly requestedModel?: string;
@@ -246,7 +254,8 @@ export type SubagentEvent =
       readonly _tag: "UsageChanged";
       readonly tokens?: number;
       readonly contextWindow?: number;
-      readonly spend?: SubagentSpend;
+      /** null invalidates a prior measurement when the baseline no longer reconciles. */
+      readonly spend?: SubagentSpend | null;
     }
   | { readonly _tag: "MetaChanged"; readonly meta: Partial<SubagentMeta> }
   /** Non-fatal diagnostics. Fatal failures arrive as a RunSettled outcome. */
@@ -320,12 +329,12 @@ export interface SubagentSnapshot {
 }
 
 /** Private owner binding, persisted only in the parent's subagent-finished entry. */
-export interface DirectEvidenceBinding {
+export interface DirectEvidenceBinding extends ForkProvenance {
   readonly generation: number;
   readonly sessionId: string;
   readonly sessionPath?: string;
   /** SessionManager's file name alone is not proof that evidence reached disk. */
-  readonly sessionPersistence?: "unknown";
+  readonly sessionPersistence?: "unknown" | "memory";
   readonly startEntryId: string | null;
   readonly endEntryId: string | null;
   readonly finalEntryId?: string;

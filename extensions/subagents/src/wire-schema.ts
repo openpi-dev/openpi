@@ -2,7 +2,7 @@ import { Type } from "typebox";
 import { MAX_RUNNING, REASONING_EFFORTS } from "./domain-helpers.ts";
 
 /** Describes the unified agent tool, including the fixed concurrency cap and synchronous wait boundary. */
-export const AGENT_TOOL_DESCRIPTION = `Fresh-context subagents (op="spawn", prompt; no skill read for built-ins). Max ${MAX_RUNNING} running at once. wait only if user explicitly asks to keep this response open or non-interactive.`;
+export const AGENT_TOOL_DESCRIPTION = `Spawn fresh or context=inherit. Max ${MAX_RUNNING} running at once. Wait only if user explicitly asks to keep this response open or non-interactive.`;
 export const SUBAGENT_SPAWN_TOOL_DESCRIPTION = AGENT_TOOL_DESCRIPTION;
 
 export const AGENT_TYPE_PARAMETER_DESCRIPTION =
@@ -14,7 +14,7 @@ export const SUBAGENT_SPAWN_PROMPT_SNIPPET =
 
 /** Guides the parent model to delegate standalone tasks and avoid unnecessary blocking waits. */
 export const SUBAGENT_SPAWN_PROMPT_GUIDELINES = [
-  "Batch reads/searches; handle small work directly; reuse via send. In TUI, end your turn if idle (never poll or wait if a later step depends on it).",
+  "Batch reads; do small tasks directly; reuse via send. In TUI, end your turn if idle (never poll or wait if a later step depends on it).",
 ];
 
 /** Model-facing schema descriptions for agent task and execution options. */
@@ -59,6 +59,9 @@ export function createAgentToolSurface(
     parameters: Type.Object({
       op: Type.Enum(AGENT_OPERATIONS, { type: "string" }),
       agent_type: createAgentTypeParameterSchema(),
+      context: Type.Optional(
+        Type.Enum(["fresh", "inherit"] as const, { type: "string" }),
+      ),
       prompt: Type.Optional(Type.String()),
       name: Type.Optional(Type.String()),
       working_dir: Type.Optional(Type.String()),

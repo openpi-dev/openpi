@@ -747,6 +747,34 @@ function isNativeToolSource(name: string, source?: SourceInfo) {
   );
 }
 
+/** Matching parent and child sources alone cannot establish read-only semantics. */
+export function verifyInspectionSources(
+  names: readonly string[],
+  tools: readonly ChildToolInfo[],
+) {
+  const sources = new Map(tools.map((tool) => [tool.name, tool.sourceInfo]));
+  const git = canonicalExistingPath(OPENPI_OWNER_SOURCE_PATHS.gitRead);
+  for (const name of names) {
+    const source = sources.get(name);
+    if (
+      source &&
+      ["read", "grep", "find", "ls"].includes(name) &&
+      isNativeToolSource(name, source)
+    )
+      continue;
+    if (
+      git &&
+      source?.path &&
+      ["git_show", "git_diff", "git_log"].includes(name) &&
+      canonicalExistingPath(source.path) === git
+    )
+      continue;
+    throw new Error(
+      `Cannot verify canonical read-only source for ${name} in /btw --inherit.`,
+    );
+  }
+}
+
 function sameToolSource(name: string, parent?: SourceInfo, child?: SourceInfo) {
   if (isNativeToolSource(name, parent) && isNativeToolSource(name, child)) {
     return true;
@@ -1161,6 +1189,7 @@ export function shutdownAndDisposeChildSession(
     timeoutMs?: number;
     abort?: boolean;
     abortOperation?: Promise<unknown>;
+    beforeDispose?: () => void;
   } = {},
 ) {
   const existing = childShutdowns.get(session);
@@ -1204,6 +1233,7 @@ export function shutdownAndDisposeChildSession(
     }
 
     try {
+      options.beforeDispose?.();
       session.dispose();
     } catch (error) {
       errors.push(`Child session disposal failed: ${shutdownError(error)}`);

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type {
   ExtensionToolContext,
   SessionEntry,
+  SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import type { DelegationCompletion } from "../../shared/delegation-completion.ts";
 import {
@@ -10,6 +11,19 @@ import {
   type WorkspaceHandoffArtifact,
 } from "../../shared/workspace-handoff.ts";
 import type { DirectEvidenceBinding } from "./domain.ts";
+
+// Parent records persist only the locator. Keep the live child reachable
+// through its owner while the session exists, never serialize the seed.
+const liveSessions = new WeakMap<
+  DirectEvidenceBinding,
+  WeakRef<SessionManager>
+>();
+export function bindMemoryEvidence(
+  binding: DirectEvidenceBinding,
+  manager: SessionManager,
+) {
+  liveSessions.set(binding, new WeakRef(manager));
+}
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const DIRECT_EVIDENCE_MAX_BYTES = 16 * 1024;
@@ -228,6 +242,13 @@ export async function queryDirectEvidence(
       status: "available" as const,
       generation: binding.generation,
       completion: data.completion,
+      ...(binding.contextMode
+        ? {
+            contextMode: binding.contextMode,
+            inheritedContextTokens: binding.inheritedContextTokens,
+            forkEntryId: binding.forkEntryId,
+          }
+        : {}),
     };
 
   if (query.evidence === "handoff" || query.evidence === "patch") {
@@ -320,67 +341,7 @@ export async function queryDirectEvidence(
     return page;
   }
 
-  if (!binding.sessionPath) return unavailable("missing-session-binding");
-  const source = await readPagedLines({
-    ctx,
-    path: binding.sessionPath,
-    signal,
-    validateFirstLine: (firstLine) => {
-      if (!firstLine) return "invalid-or-oversized-session";
-      try {
-        const header = JSON.parse(firstLine) as {
-          type?: unknown;
-          id?: unknown;
-        };
-        if (header?.type !== "session" || header.id !== binding.sessionId) {
-          return "session-identity-mismatch";
-        }
-        return undefined;
-      } catch {
-        return "invalid-or-oversized-session";
-      }
-    },
-  });
-  if (source.status !== "available") return source;
-
-  let entries: SessionEntry[];
-  try {
-    const nonEmpty = source.lines.filter((line) => line.trim().length > 0);
-    const parsedLines = nonEmpty.map((line) => JSON.parse(line));
-    if (
-      parsedLines[0]?.type !== "session" ||
-      parsedLines[0].id !== binding.sessionId
-    )
-      return unavailable("session-identity-mismatch");
-    const parsed: unknown[] = parsedLines.slice(1);
-    if (!parsed.every(isEvidenceEntry)) return unavailable("invalid-session");
-    entries = parsed;
-  } catch {
-    return unavailable("invalid-or-oversized-session");
-  }
-  const byId = new Map(entries.map((entry) => [entry.id, entry]));
-  if (byId.size !== entries.length) return unavailable("invalid-session");
-  const run: SessionEntry[] = [];
-  const seen = new Set<string>();
-  let id = binding.endEntryId;
-  while (id !== binding.startEntryId) {
-    if (id === null || seen.has(id))
-      return unavailable("missing-or-pruned-anchors");
-    seen.add(id);
-    const entry = byId.get(id);
-    if (
-      !entry ||
-      (typeof entry.parentId !== "string" && entry.parentId !== null)
-    )
-      return unavailable("missing-or-pruned-anchors");
-    run.push(entry);
-    id = entry.parentId;
-  }
-  if (binding.startEntryId !== null && !byId.has(binding.startEntryId))
-    return unavailable("missing-or-pruned-anchors");
-  run.reverse();
-  let text: string;
-  if (query.evidence === "structured") {
+  const readStructured = async () => {
     if (
       binding.structured.status !== "saved" ||
       !binding.structured.path ||
@@ -404,8 +365,97 @@ export async function queryDirectEvidence(
       binding.structured.digest
     )
       return unavailable("artifact-identity-mismatch");
-    text = artifactText;
-  } else if (query.evidence === "final") {
+    return pageEvidence(query, binding.generation, [artifactText]);
+  };
+
+  let byId: Map<string, SessionEntry> | undefined;
+  const manager = liveSessions.get(binding)?.deref();
+  if (binding.sessionPersistence === "memory") {
+    if (query.evidence === "structured") return readStructured();
+    if (!manager) return unavailable("ephemeral-session-expired");
+  } else {
+    if (!binding.sessionPath) return unavailable("missing-session-binding");
+    const source = await readPagedLines({
+      ctx,
+      path: binding.sessionPath,
+      signal,
+      validateFirstLine: (firstLine) => {
+        if (!firstLine) return "invalid-or-oversized-session";
+        try {
+          const header = JSON.parse(firstLine) as {
+            type?: unknown;
+            id?: unknown;
+          };
+          if (header?.type !== "session" || header.id !== binding.sessionId) {
+            return "session-identity-mismatch";
+          }
+          return undefined;
+        } catch {
+          return "invalid-or-oversized-session";
+        }
+      },
+    });
+    if (source.status !== "available") return source;
+
+    let entries: SessionEntry[];
+    try {
+      const nonEmpty = source.lines.filter((line) => line.trim().length > 0);
+      const parsedLines = nonEmpty.map((line) => JSON.parse(line));
+      if (
+        parsedLines[0]?.type !== "session" ||
+        parsedLines[0].id !== binding.sessionId
+      )
+        return unavailable("session-identity-mismatch");
+      const parsed: unknown[] = parsedLines.slice(1);
+      if (!parsed.every(isEvidenceEntry)) return unavailable("invalid-session");
+      entries = parsed;
+    } catch {
+      return unavailable("invalid-or-oversized-session");
+    }
+    byId = new Map(entries.map((entry) => [entry.id, entry]));
+    if (byId.size !== entries.length) return unavailable("invalid-session");
+  }
+  const run: SessionEntry[] = [];
+  const seen = new Set<string>();
+  let id = binding.endEntryId;
+  while (id !== binding.startEntryId) {
+    if (id === null || seen.has(id))
+      return unavailable("missing-or-pruned-anchors");
+    seen.add(id);
+    if (seen.size > 65536) return unavailable("oversized");
+    const entry = manager ? manager.getEntry(id) : byId?.get(id);
+    if (
+      !entry ||
+      (typeof entry.parentId !== "string" && entry.parentId !== null)
+    )
+      return unavailable("missing-or-pruned-anchors");
+    run.push(entry);
+    id = entry.parentId;
+  }
+  if (
+    binding.startEntryId !== null &&
+    !(manager
+      ? manager.getEntry(binding.startEntryId)
+      : byId?.has(binding.startEntryId))
+  )
+    return unavailable("missing-or-pruned-anchors");
+  if (query.evidence === "structured") return readStructured();
+  run.reverse();
+
+  const chunks: string[] = [];
+  let remaining = PAGED_SOURCE_MAX_BYTES;
+  const append = (value: unknown) => {
+    // Refuse giant strings and deep or wide tool data before JSON.stringify
+    // can allocate a copy. Enforce the exact UTF-8 budget after escaping.
+    if (manager && !fitsSource(value, remaining)) return false;
+    const line = JSON.stringify(value);
+    remaining -= Buffer.byteLength(line) + (chunks.length ? 1 : 0);
+    if (remaining < 0) return false;
+    if (chunks.length) chunks.push("\n");
+    chunks.push(line);
+    return true;
+  };
+  if (query.evidence === "final") {
     const final = run.find((entry) => entry.id === binding.finalEntryId);
     if (
       !final ||
@@ -413,40 +463,72 @@ export async function queryDirectEvidence(
       final.message.role !== "assistant"
     )
       return unavailable("missing-final-identity");
-    text = JSON.stringify(final.message);
+    if (!append(final.message)) return unavailable("oversized");
   } else {
-    text = run.map((entry) => JSON.stringify(entry)).join("\n");
+    for (const entry of run)
+      if (!append(entry)) return unavailable("oversized");
   }
-  const points = Array.from(text);
+  return pageEvidence(query, binding.generation, chunks);
+}
+
+function fitsSource(value: unknown, budget: number) {
+  function visit(item: unknown, depth: number): boolean {
+    if (depth > 128 || --budget < 0) return false;
+    if (typeof item === "string") budget -= item.length;
+    else if (item && typeof item === "object") {
+      if (Array.isArray(item) && item.length > budget) return false;
+      for (const key in item) {
+        if (!Object.hasOwn(item, key)) continue;
+        if (!Array.isArray(item)) budget -= key.length;
+        if (!visit((item as Record<string, unknown>)[key], depth + 1))
+          return false;
+      }
+    }
+    return budget >= 0;
+  }
+  return visit(value, 0);
+}
+
+function pageEvidence(
+  query: DirectEvidenceQuery,
+  generation: number,
+  chunks: string[],
+) {
   const offset = query.offset ?? 0;
   const limit = query.limit ?? 2048;
   if (
     !Number.isSafeInteger(offset) ||
     offset < 0 ||
-    offset > points.length ||
     !Number.isSafeInteger(limit) ||
     limit < 1 ||
     limit > 4096
   )
     return unavailable("invalid-pagination");
-  let end = Math.min(points.length, offset + limit);
+  const points: string[] = [];
+  let total = 0;
+  for (const chunk of chunks)
+    for (const point of chunk) {
+      if (total >= offset && points.length < limit) points.push(point);
+      total++;
+    }
+  if (offset > total) return unavailable("invalid-pagination");
   const page = {
     status: "available" as const,
-    generation: binding.generation,
+    generation,
     evidence: query.evidence,
     offset,
-    text: points.slice(offset, end).join(""),
-    nextOffset: end < points.length ? end : undefined,
-    total: points.length,
+    text: points.join(""),
+    nextOffset:
+      offset + points.length < total ? offset + points.length : undefined,
+    total,
   };
-  // JSON escaping, not just source bytes, counts toward the tool output cap.
   while (
     Buffer.byteLength(JSON.stringify(page)) > DIRECT_EVIDENCE_MAX_BYTES &&
-    end > offset
+    points.length
   ) {
-    end--;
-    page.text = points.slice(offset, end).join("");
-    page.nextOffset = end;
+    points.length = Math.floor(points.length * 0.9);
+    page.text = points.join("");
+    page.nextOffset = offset + points.length;
   }
   return page;
 }

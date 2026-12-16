@@ -67,6 +67,7 @@ import {
 import {
   inheritedChildToolAllowlist,
   resolveStandaloneChildProjectTrust,
+  verifyInspectionSources,
 } from "../shared/child-session.ts";
 import { completionOwnerFor } from "../shared/completion-inbox.ts";
 import {
@@ -163,6 +164,7 @@ import {
   agentTypeToolAllowlist,
   formatAgentTypeNotices,
   loadAgentTypes,
+  READ_ONLY_AGENT_TOOLS,
   roleModelForAgentType,
   selectSubagentModel,
 } from "./src/agent-types.ts";
@@ -172,6 +174,7 @@ import {
   isModelVisible,
 } from "./src/by-the-way.ts";
 import { subagentCompletion } from "./src/completion.ts";
+import { registerContextInheritance } from "./src/context-inherit.ts";
 import type { SubagentSnapshot, SubagentSpend } from "./src/domain.ts";
 import {
   BACKEND_NAMES,
@@ -309,6 +312,24 @@ interface BtwResultData {
   readonly sessionFilePath?: string;
 }
 
+function provenance(snap: SubagentSnapshot) {
+  const { contextMode, inheritedContextTokens, forkEntryId } = snap.meta;
+  return contextMode
+    ? {
+        contextMode,
+        inheritedContextTokens,
+        forkEntryId,
+        ...(snap.status !== "running" ? { spend: snap.spend ?? null } : {}),
+      }
+    : {};
+}
+
+function forkLabel(snap: SubagentSnapshot) {
+  return snap.meta.contextMode
+    ? `Inherited ~${snap.meta.inheritedContextTokens} tokens at ${snap.meta.forkEntryId}${snap.status !== "running" && !snap.spend ? " (child spend unknown)" : ""}`
+    : "";
+}
+
 function describeSubagent(snap: SubagentSnapshot) {
   const modelDisplay = snap.meta.modelLabel
     ? snap.meta.thinkingLevel && snap.meta.thinkingLevel !== "off"
@@ -317,6 +338,7 @@ function describeSubagent(snap: SubagentSnapshot) {
     : "?";
   const details = [
     `${snap.backend}: ${modelDisplay}`,
+    forkLabel(snap),
     formatContextUtilization(snap.usage),
     formatSubagentSpend(snap.spend),
     formatElapsed(snap),
@@ -394,14 +416,16 @@ export function createSubagentResultDispatcher(
 ) {
   return (snaps: readonly SubagentSnapshot[]) => {
     if (snaps.length === 0) return;
-    const handoffHeaders = snaps.map((snap) =>
-      snap.evidence?.handoff
-        ? `${formatWorkspaceHandoffHeader(
-            snap.id,
-            snap.completionGeneration ?? snap.runGeneration ?? 1,
-            snap.evidence.handoff,
-          )}\n\n`
-        : "",
+    const handoffHeaders = snaps.map(
+      (snap) =>
+        (forkLabel(snap) ? forkLabel(snap) + "\n" : "") +
+        (snap.evidence?.handoff
+          ? `${formatWorkspaceHandoffHeader(
+              snap.id,
+              snap.completionGeneration ?? snap.runGeneration ?? 1,
+              snap.evidence.handoff,
+            )}\n\n`
+          : ""),
     );
     const emptyMessages = snaps.map((snap, index) =>
       buildSubagentResultDisplayMessage({
@@ -472,6 +496,7 @@ export function createSubagentResultDispatcher(
     const details: SubagentResultDetails =
       snaps.length === 1
         ? {
+            ...provenance(snaps[0]!),
             completion: subagentCompletion(snaps[0]!),
             id: snaps[0]!.id,
             title: snaps[0]!.title,
@@ -497,6 +522,7 @@ export function createSubagentResultDispatcher(
         : {
             count: snaps.length,
             results: snaps.map((snap, index) => ({
+              ...provenance(snap),
               completion: subagentCompletion(snap),
               id: snap.id,
               title: snap.title,
@@ -632,7 +658,12 @@ function trialJson(value: unknown) {
 export default function (
   pi: ExtensionAPI,
   options: SubagentExtensionOptions = {},
+  resolveFork?: ReturnType<typeof registerContextInheritance>["inherit"],
 ) {
+  const localBoundaries = resolveFork
+    ? undefined
+    : registerContextInheritance(pi);
+  const inherit = resolveFork ?? localBoundaries!.inherit;
   const getResultDisplay =
     options.getResultDisplay ??
     (() => loadSetupConfig().ui.subagentResultDisplay);
@@ -896,26 +927,43 @@ export default function (
     prompt: string,
     ctx: ExtensionContext,
     signal?: AbortSignal,
+    contextual = false,
   ) => {
+    const fork = contextual ? inherit(ctx, prompt) : undefined;
     const branch = ctx.sessionManager?.getBranch?.() ?? [];
     if (restorePlanModeState(branch).planning) {
       throw new Error(
         "Legacy Plan Mode state is active; run `/plan off` before starting a side conversation.",
       );
     }
+    const active = pi.getActiveTools?.();
+    const available = pi.getAllTools?.();
+    if (fork && active && available)
+      verifyInspectionSources(
+        active.filter((name) => READ_ONLY_AGENT_TOOLS.includes(name)),
+        available,
+      );
     const inherited =
-      typeof pi.getActiveTools === "function" &&
-      typeof pi.getAllTools === "function"
-        ? inheritedChildToolAllowlist(pi.getActiveTools(), undefined, {
-            availableTools: pi.getAllTools(),
-            cwd: ctx.cwd,
-          })
+      active && available
+        ? inheritedChildToolAllowlist(
+            active,
+            fork
+              ? READ_ONLY_AGENT_TOOLS.filter((name) => active.includes(name))
+              : undefined,
+            {
+              availableTools: available,
+              cwd: ctx.cwd,
+            },
+          )
         : undefined;
+    if (fork && !inherited)
+      throw new Error("Cannot verify parent inspection tools for --inherit.");
     const manager = await getManager();
     const snap = await runToolAsync(
       await getRuntime(),
       manager.spawn("pi", {
         origin: "btw",
+        fork,
         prompt,
         title: normalizeSubagentTitle(deriveBtwTitle(prompt), "by the way"),
         cwd: ctx.cwd,
@@ -923,7 +971,7 @@ export default function (
           ? {
               tools: inherited.tools,
               toolSources: inherited.toolSources,
-              inheritedTools: true,
+              inheritedTools: !fork,
             }
           : {}),
         parent: {
@@ -1074,6 +1122,7 @@ export default function (
       status: snap.status,
       errorText: snap.errorText,
       prompt: snap.prompt,
+      ...provenance(snap),
       answer: truncatedOutput(snap),
       sessionFilePath: snap.meta.sessionFilePath,
     });
@@ -1135,6 +1184,7 @@ export default function (
   };
 
   pi.on("session_start", (_event, ctx) => {
+    localBoundaries?.reset();
     admission = sessionChildExecutionAdmission(ctx.sessionManager, {
       maxActive: loadSetupConfig().childExecutions.maxActive,
     });
@@ -1208,6 +1258,7 @@ export default function (
   });
 
   pi.on("session_tree", (_event, ctx) => {
+    localBoundaries?.clear();
     sessionContext = ctx;
     restoredIdCounters = restoreSubagentIdCounters(
       ctx.sessionManager.getBranch(),
@@ -1256,6 +1307,7 @@ export default function (
   };
 
   pi.on("session_shutdown", async () => {
+    localBoundaries?.reset();
     trialRecordByReceipt.clear();
     if (navigationLayerRegistered) {
       removeEditorLayer(pi, "subagents");
@@ -1368,7 +1420,10 @@ export default function (
     ...initialAgentSurface,
     promptSnippet: SUBAGENT_SPAWN_PROMPT_SNIPPET,
     promptGuidelines: SUBAGENT_SPAWN_PROMPT_GUIDELINES,
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      if (params.context !== undefined && params.op !== "spawn") {
+        throw new Error('context is only supported with op: "spawn".');
+      }
       if (params.view !== undefined && params.op !== "check") {
         throw new Error(
           'view is only supported with op: "check" (e.g. agent({ op: "check", view: "models" }) or view: "roles").',
@@ -1419,6 +1474,7 @@ export default function (
           const verb = snap.status === "error" ? "failed" : "finished";
           let header = `## ${snap.id} "${snap.title}" ${verb}`;
           if (snap.errorText) header += `\nError: ${snap.errorText}`;
+          if (forkLabel(snap)) header += `\n${forkLabel(snap)}`;
           if (snap.evidence?.handoff) {
             header += `\n\n${formatWorkspaceHandoffHeader(
               snap.id,
@@ -1510,7 +1566,12 @@ export default function (
                 settledById.get(id)?.snapshot ?? manager.view.get(id);
               return {
                 id,
-                ...(snap ? { completion: subagentCompletion(snap) } : {}),
+                ...(snap
+                  ? {
+                      ...provenance(snap),
+                      completion: subagentCompletion(snap),
+                    }
+                  : {}),
                 title: snap?.title,
                 status: snap?.status,
                 ...(snap?.outcome ? { outcome: snap.outcome } : {}),
@@ -1598,6 +1659,12 @@ export default function (
           ),
         );
 
+        const fork =
+          params.context === "inherit"
+            ? inherit(ctx, params.prompt, toolCallId, model)
+            : undefined;
+        if (fork && !projectTrusted)
+          throw new Error('Untrusted child project. Use context: "fresh".');
         const manager = await getManager();
         if (
           params.isolation === "worktree" ||
@@ -1679,6 +1746,7 @@ export default function (
         ];
 
         const spawn = manager.spawn(harness, {
+          fork,
           prompt: params.prompt,
           title,
           cwd: childCwd,
@@ -1863,6 +1931,7 @@ export default function (
           ],
           details: {
             op: "spawn" as const,
+            ...provenance(snap),
             id: snap.id,
             title: snap.title,
             cwd: childCwd,
@@ -2947,6 +3016,7 @@ export default function (
           id: snap.id,
           status: snap.status,
           turns: snap.turns,
+          ...provenance(snap),
           completion,
         },
       };
@@ -3107,6 +3177,16 @@ export default function (
     }
 
     let prompt = rawArgs.trim();
+    const contextual = /^--inherit(?:\s|$)/.test(prompt);
+    if (!contextual && prompt.startsWith("--inherit")) {
+      ctx.ui.notify(
+        "Usage: /btw --inherit <question> (read-only) or /btw -- <literal question>",
+        "error",
+      );
+      return;
+    }
+    if (contextual) prompt = prompt.slice("--inherit".length).trimStart();
+    prompt = prompt.replace(/^--(?:\s+|$)/, "");
     if (!prompt) {
       const input = await ctx.ui.input("by the way", "Ask a one-off question…");
       prompt = input?.trim() ?? "";
@@ -3116,7 +3196,7 @@ export default function (
     let manager: SubagentManagerShape;
     let snap: SubagentSnapshot;
     try {
-      ({ manager, snap } = await spawnBtw(prompt, ctx));
+      ({ manager, snap } = await spawnBtw(prompt, ctx, undefined, contextual));
     } catch (error) {
       ctx.ui.notify(
         error instanceof Error ? error.message : String(error),
@@ -3126,13 +3206,13 @@ export default function (
     }
     const { openSubagentTakeover } = await import("./src/ui/takeover.ts");
     await openSubagentTakeover(ctx, manager.view, snap.id, {
-      badge: "by the way",
+      badge: forkLabel(snap) || "by the way",
     });
   };
 
   pi.registerCommand("btw", {
     description:
-      "Ask a one-off side question while the main agent keeps working",
+      "Ask a side question. Use --inherit for read-only conversation context.",
     handler: runByTheWay,
   });
 

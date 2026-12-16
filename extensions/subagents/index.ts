@@ -13,6 +13,7 @@ import {
   registerWebCapabilityActions,
   runWebCapabilityAction,
 } from "../shared/web-observer-registry.ts";
+import { registerContextInheritance } from "./src/context-inherit.ts";
 import {
   createAgentToolSurface,
   SUBAGENT_SPAWN_PROMPT_GUIDELINES,
@@ -63,6 +64,7 @@ export default function (
   pi: ExtensionAPI,
   options?: Parameters<typeof import("./runtime.ts").default>[1],
 ) {
+  const boundaries = registerContextInheritance(pi);
   let bridge: ReturnType<typeof createLazyExtensionDelegate> | undefined;
   let lastSessionStart:
     | { readonly event: unknown; readonly ctx: ExtensionContext }
@@ -76,7 +78,7 @@ export default function (
       unregisterLazyWebActions?.();
       unregisterLazyWebActions = undefined;
       const next = createLazyExtensionDelegate(pi);
-      mod.default(next.delegatePi, options);
+      mod.default(next.delegatePi, options, boundaries.inherit);
       bridge = next;
       if (sawPlanModeEvent) {
         next.emitChannel(PLAN_MODE_CHANNEL, lastPlanModeState);
@@ -142,6 +144,7 @@ export default function (
   });
 
   pi.on("session_start", (event, ctx) => {
+    boundaries.reset();
     lastSessionStart = { event, ctx };
     if (bridge) {
       bridge.invokeHooks("session_start", event, ctx);
@@ -178,6 +181,7 @@ export default function (
   });
 
   pi.on("session_tree", (event, ctx) => {
+    boundaries.clear();
     bridge?.invokeHooks("session_tree", event, ctx);
   });
 
@@ -186,6 +190,7 @@ export default function (
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
+    boundaries.reset();
     lastSessionStart = undefined;
     unregisterLazyWebActions?.();
     unregisterLazyWebActions = undefined;
@@ -217,7 +222,7 @@ export default function (
 
   pi.registerCommand("btw", {
     description:
-      "Ask a one-off side question while the main agent keeps working",
+      "Ask a side question. Use --inherit for read-only conversation context.",
     handler: async (args, ctx) => {
       const cmd = (await ensureRuntimeAsync()).captured.commands.get("btw");
       await cmd?.handler?.(args, ctx);
