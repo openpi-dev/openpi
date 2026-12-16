@@ -12,6 +12,11 @@ const SOURCEMAP_EXT_RE = /\.map$/iu;
 const JSONL_EXT_RE = /\.(?:jsonl|ndjson)$/iu;
 const CSV_EXT_RE = /\.(?:csv|tsv)$/iu;
 const PYTHON_EXT_RE = /\.py$/iu;
+const FCSTD_EXT_RE = /\.fcstd$/iu;
+const STL_EXT_RE = /\.stl$/iu;
+const STEP_EXT_RE = /\.(?:step|stp)$/iu;
+const MAX_CAD_PROBE_BYTES = 100 * 1024 * 1024;
+const MAX_ZIP_EOCD_SCAN_BYTES = 65_557;
 const MAX_PYTHON_PROBE_BYTES = 128 * 1024;
 const PY312_REMOVED_STDLIB_RE =
   /^[ \t]*(?:from[ \t]+(distutils|imp|asynchat|asyncore|smtpd)\b|import[ \t]+(?:[\w.]+[ \t]*,[ \t]*)*(distutils|imp|asynchat|asyncore|smtpd)\b)/mu;
@@ -49,7 +54,10 @@ function isStructuredDataDeliverableBase(base: string): boolean {
     JSON_EXT_RE.test(base) ||
     SOURCEMAP_EXT_RE.test(base) ||
     JSONL_EXT_RE.test(base) ||
-    CSV_EXT_RE.test(base)
+    CSV_EXT_RE.test(base) ||
+    FCSTD_EXT_RE.test(base) ||
+    STL_EXT_RE.test(base) ||
+    STEP_EXT_RE.test(base)
   );
 }
 
@@ -484,6 +492,175 @@ function probePythonStdlibCompatFromFd(
   return null;
 }
 
+function probeFcstdFromFd(
+  file: VerifiedOpenFile,
+  created: boolean,
+): string | null {
+  const label = sanitizeDisplayName(file.rel);
+  if (file.size === 0) {
+    return created ? `${label} is empty (0 bytes)` : null;
+  }
+  if (file.size > MAX_CAD_PROBE_BYTES) return null;
+  if (file.size < 22) {
+    return `${label} is truncated (${file.size} bytes, too small for a valid FreeCAD ZIP archive)`;
+  }
+  try {
+    const magic = Buffer.alloc(4);
+    const n = fs.readSync(file.fd, magic, 0, 4, 0);
+    if (
+      n < 4 ||
+      magic[0] !== 0x50 ||
+      magic[1] !== 0x4b ||
+      (magic[2] !== 0x03 && magic[2] !== 0x05) ||
+      (magic[3] !== 0x04 && magic[3] !== 0x06)
+    ) {
+      return `${label} lacks a valid ZIP header for a FreeCAD .FCStd archive`;
+    }
+    const tailLen = Math.min(file.size, MAX_ZIP_EOCD_SCAN_BYTES);
+    const tailOffset = file.size - tailLen;
+    const tail = Buffer.alloc(tailLen);
+    const tailRead = fs.readSync(file.fd, tail, 0, tailLen, tailOffset);
+    let eocdPos = -1;
+    for (let i = tailRead - 22; i >= 0; i--) {
+      if (
+        tail[i] === 0x50 &&
+        tail[i + 1] === 0x4b &&
+        tail[i + 2] === 0x05 &&
+        tail[i + 3] === 0x06
+      ) {
+        eocdPos = i;
+        break;
+      }
+    }
+    if (eocdPos < 0) {
+      return `${label} has no ZIP end-of-central-directory record (truncated or corrupt archive)`;
+    }
+    const cdSize = tail.readUInt32LE(eocdPos + 12);
+    const cdOffset = tail.readUInt32LE(eocdPos + 16);
+    if (cdSize === 0) {
+      return `${label} ZIP archive is empty and missing Document.xml`;
+    }
+    if (cdSize <= 2 * 1024 * 1024 && cdOffset + cdSize <= file.size) {
+      const cd = Buffer.alloc(cdSize);
+      const cdRead = fs.readSync(file.fd, cd, 0, cdSize, cdOffset);
+      if (cdRead === cdSize) {
+        let pos = 0;
+        let parsed = 0;
+        let foundDocumentXml = false;
+        while (pos + 46 <= cd.length && parsed < 4096) {
+          if (
+            cd[pos] !== 0x50 ||
+            cd[pos + 1] !== 0x4b ||
+            cd[pos + 2] !== 0x01 ||
+            cd[pos + 3] !== 0x02
+          ) {
+            break;
+          }
+          const nameLen = cd.readUInt16LE(pos + 28);
+          const extraLen = cd.readUInt16LE(pos + 30);
+          const commentLen = cd.readUInt16LE(pos + 32);
+          const nameStart = pos + 46;
+          const nameEnd = nameStart + nameLen;
+          if (nameEnd > cd.length) break;
+          if (
+            cd.subarray(nameStart, nameEnd).toString("utf8") === "Document.xml"
+          ) {
+            foundDocumentXml = true;
+            break;
+          }
+          pos = nameEnd + extraLen + commentLen;
+          parsed += 1;
+        }
+        if (!foundDocumentXml && parsed < 4096) {
+          return `${label} ZIP archive is missing Document.xml`;
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function probeStlFromFd(
+  file: VerifiedOpenFile,
+  created: boolean,
+): string | null {
+  const label = sanitizeDisplayName(file.rel);
+  if (file.size === 0) {
+    return created ? `${label} is empty (0 bytes)` : null;
+  }
+  if (file.size > MAX_CAD_PROBE_BYTES) return null;
+  try {
+    const headLen = Math.min(file.size, 512);
+    const head = Buffer.alloc(headLen);
+    const n = fs.readSync(file.fd, head, 0, headLen, 0);
+    if (n < 5) {
+      return `${label} is truncated (${file.size} bytes)`;
+    }
+    const headText = head.subarray(0, n).toString("utf8");
+    const looksAscii =
+      /^\s*solid\b/u.test(headText) && /\bfacet\s+normal\b/iu.test(headText);
+    if (looksAscii) {
+      const tailLen = Math.min(file.size, 512);
+      const tail = Buffer.alloc(tailLen);
+      const tRead = fs.readSync(file.fd, tail, 0, tailLen, file.size - tailLen);
+      if (!/\bendsolid\b/iu.test(tail.subarray(0, tRead).toString("utf8"))) {
+        return `${label} ASCII STL is missing closing endsolid marker`;
+      }
+      return null;
+    }
+    if (file.size < 84) {
+      return `${label} is too small (${file.size} bytes) for a valid binary STL mesh`;
+    }
+    const triCount = head.readUInt32LE(80);
+    if (triCount === 0) {
+      return `${label} binary STL contains 0 triangles`;
+    }
+    const expectedBytes = 84 + 50 * triCount;
+    if (expectedBytes !== file.size) {
+      return `${label} binary STL size (${file.size} bytes) disagrees with header triangle count (${triCount} -> expected ${expectedBytes} bytes)`;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function probeStepFromFd(
+  file: VerifiedOpenFile,
+  created: boolean,
+): string | null {
+  const label = sanitizeDisplayName(file.rel);
+  if (file.size === 0) {
+    return created ? `${label} is empty (0 bytes)` : null;
+  }
+  if (file.size > MAX_CAD_PROBE_BYTES) return null;
+  try {
+    const headLen = Math.min(file.size, 512);
+    const head = Buffer.alloc(headLen);
+    const hRead = fs.readSync(file.fd, head, 0, headLen, 0);
+    if (
+      !/^(?:\uFEFF)?\s*ISO-10303-21;/u.test(
+        head.subarray(0, hRead).toString("utf8"),
+      )
+    ) {
+      return `${label} lacks required STEP header ISO-10303-21;`;
+    }
+    const tailLen = Math.min(file.size, 512);
+    const tail = Buffer.alloc(tailLen);
+    const tRead = fs.readSync(file.fd, tail, 0, tailLen, file.size - tailLen);
+    if (
+      !tail.subarray(0, tRead).toString("utf8").includes("END-ISO-10303-21;")
+    ) {
+      return `${label} lacks closing STEP marker END-ISO-10303-21;`;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /**
  * Deterministic, zero-LLM-cost, zero-subprocess physical invariant probe for
  * session-mutated deliverables. Reads directly from verified O_NOFOLLOW +
@@ -552,6 +729,15 @@ export function probeDeliverableInvariants(
         if (f) findings.push(f);
       } else if (CSV_EXT_RE.test(base)) {
         const f = probeCsvFromFd(file, meta.created);
+        if (f) findings.push(f);
+      } else if (FCSTD_EXT_RE.test(base)) {
+        const f = probeFcstdFromFd(file, meta.created);
+        if (f) findings.push(f);
+      } else if (STL_EXT_RE.test(base)) {
+        const f = probeStlFromFd(file, meta.created);
+        if (f) findings.push(f);
+      } else if (STEP_EXT_RE.test(base)) {
+        const f = probeStepFromFd(file, meta.created);
         if (f) findings.push(f);
       } else if (PYTHON_EXT_RE.test(base)) {
         const f = probePythonStdlibCompatFromFd(

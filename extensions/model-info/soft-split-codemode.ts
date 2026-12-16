@@ -44,7 +44,7 @@ const WORKSPACE_TOOL_CODEMODE_DOCS: Readonly<
 };
 
 export const INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE =
-  "Before finishing non-trivial work, run an independent executable acceptance check in codemode derived directly from the prompt's user-visible requirements (not copied from your implementation): verify required outputs, identifiers, and invariants; test malformed/boundary inputs; and for algorithmic or numerical logic cross-check against a simple brute-force/reference oracle on small cases, printing only compact pass counts or the first counterexample.";
+  "Before finishing non-trivial work, run an independent executable acceptance check in codemode derived directly from the prompt's user-visible requirements (not copied from your implementation): verify required outputs, identifiers, physical/unit/sign sanity, and invariants; test malformed/boundary inputs; and for algorithmic or numerical logic cross-check against a simple brute-force/reference oracle on small cases, printing only compact pass counts or the first counterexample.";
 
 function isBuiltinToolInfo(info: SoftSplitToolInfo | undefined): boolean {
   if (!info || info.sourceInfo === undefined) return true;
@@ -122,7 +122,7 @@ export function buildSoftSplitCodemodePlan(options: {
   if (remainingPrimary.length === 0) return null;
 
   const codemodeDocs = [
-    "Scripts can call workspace tools via `tools.<name>(args)` (use `Promise.allSettled` to batch independent reads/searches/checks in one turn):",
+    "Scripts can call workspace tools via `tools.<name>(args)` (use `Promise.allSettled` to batch independent reads/searches/checks in one turn; use `store(key, value)`/`load(key)` for branch-local JSON state across calls, and batch multi-candidate sweeps in one script returning only compact summaries or the first counterexample):",
     ...eligibleWorkspaceTools.map((name) => WORKSPACE_TOOL_CODEMODE_DOCS[name]),
   ].join("\n\n");
 

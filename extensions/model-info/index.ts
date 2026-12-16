@@ -68,59 +68,41 @@ import {
   createStaleVerificationTracker,
   extractShellExitCode,
   extractToolOutputText,
+  isBenignBooleanProbeExit1,
   STALE_VERIFICATION_CUSTOM_TYPE,
 } from "./verification-guard.ts";
 import { buildWorkspaceMap } from "./workspace-map.ts";
 
-const STANDALONE_BOOLEAN_PROBE_BINS = new Set([
-  "rg",
-  "grep",
-  "egrep",
-  "fgrep",
-  "diff",
-  "cmp",
-  "test",
-]);
-const SHELL_COMPOUND_OR_META_RE = /[;&|<>`$\r\n]/u;
-const PROBE_STDERR_ERROR_RE =
-  /(?:permission denied|no such file|invalid option|unrecognized option|syntax error|fatal:|error:|usage:)/iu;
-
-function isBenignBooleanProbeExit1(
-  command: string | undefined,
-  toolName: string,
-  exitCode: number | undefined,
-  rawOutput: string,
-): boolean {
-  if (toolName !== "bash" || exitCode !== 1 || !command) return false;
-  const trimmed = command.trim();
-  if (!trimmed || SHELL_COMPOUND_OR_META_RE.test(trimmed)) {
-    return false;
-  }
-  const tokens = trimmed.split(/\s+/u);
-  const bin = tokens[0];
-  if (!bin) return false;
-  let isProbe = false;
-  if (STANDALONE_BOOLEAN_PROBE_BINS.has(bin)) {
-    isProbe = true;
-  } else if (bin === "[" && tokens.at(-1) === "]") {
-    isProbe = true;
-  } else if (bin === "git") {
-    const sub = tokens[1];
-    if (
-      sub === "grep" &&
-      !tokens.some((t) => t === "-c" || t.startsWith("--output"))
-    ) {
-      isProbe = true;
-    } else if (
-      sub === "diff" &&
-      tokens.includes("--quiet") &&
-      !tokens.some((t) => t === "-c" || t.startsWith("--output"))
-    ) {
-      isProbe = true;
+function resolveModelCostTierThreshold(model: unknown): number | undefined {
+  if (!model || typeof model !== "object") return undefined;
+  const tiers = (model as { cost?: { tiers?: unknown } }).cost?.tiers;
+  if (!Array.isArray(tiers)) return undefined;
+  let minThreshold: number | undefined;
+  for (const tier of tiers) {
+    const above =
+      tier && typeof tier === "object"
+        ? (tier as { inputTokensAbove?: unknown }).inputTokensAbove
+        : undefined;
+    if (typeof above === "number" && Number.isFinite(above) && above > 0) {
+      minThreshold =
+        minThreshold === undefined ? above : Math.min(minThreshold, above);
     }
   }
-  if (!isProbe) return false;
-  return !PROBE_STDERR_ERROR_RE.test(rawOutput);
+  return minThreshold;
+}
+
+function hasImageContentBlock(content: unknown): boolean {
+  if (!Array.isArray(content)) return false;
+  for (const part of content) {
+    if (
+      part &&
+      typeof part === "object" &&
+      (part as { type?: unknown }).type === "image"
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const CODEMODE_TRUNC_PREAMBLE_RE =
@@ -447,6 +429,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   let pendingBranchLessons: PendingBranchLessons | undefined;
   const cachedBranchLessons = new Map<string, string>();
   let runStartedAt: number | null = null;
+  let sawImageToolResult = false;
   let externalDeadline: ExternalDeadline | null = null;
   let workspaceMutationProbe:
     | ReturnType<
@@ -514,6 +497,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     resourceMeter.reset();
     staleVerification.reset();
     thrashSensor.reset();
+    sawImageToolResult = false;
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
     verificationDelta.reset();
@@ -602,6 +586,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     staleVerification.reset();
     thrashSensor.reset();
     evalMetrics.reset();
+    sawImageToolResult = false;
     currentTurnIndex = 0;
     observedTurnMsEma = null;
     resourceMeter.resetPromptPacing();
@@ -1372,6 +1357,13 @@ export default function modelInfo(pi: ExtensionAPI) {
       }
     }
 
+    if (
+      event.parentToolCallId === undefined &&
+      !event.isError &&
+      hasImageContentBlock(event.content)
+    ) {
+      sawImageToolResult = true;
+    }
     staleVerification.observeToolResult(event, verificationEvidence);
     let shellDiff:
       | ReturnType<
@@ -2279,6 +2271,11 @@ export default function modelInfo(pi: ExtensionAPI) {
               contextTokens: baselineContextTokens,
               contextWindow: state.contextWindow,
               reserveTokens: effectiveReserveTokens,
+              ...(resolveModelCostTierThreshold(ctx.model) !== undefined
+                ? {
+                    costTierThreshold: resolveModelCostTierThreshold(ctx.model),
+                  }
+                : {}),
               compactionEnabled: effectiveCompactionEnabled,
               ...(cacheReadCostRatio !== undefined
                 ? { cacheReadCostRatio }
@@ -2457,6 +2454,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     resourceMeter.reset();
     staleVerification.reset();
     thrashSensor.reset();
+    sawImageToolResult = false;
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
     verificationDelta.reset();
@@ -2638,6 +2636,8 @@ export default function modelInfo(pi: ExtensionAPI) {
       typeof ctx?.isProjectTrusted === "function"
         ? ctx.isProjectTrusted() === true
         : false;
+    const modelSupportsImages =
+      Array.isArray(ctx?.model?.input) && ctx.model.input.includes("image");
     const notice = staleVerification.checkBeforeSettle({
       allowUnexecutedFallback: !isChild,
       allowStaleScopeReminder: !isChild,
@@ -2645,6 +2645,8 @@ export default function modelInfo(pi: ExtensionAPI) {
       p75TurnMs: pacingAtSettle.p75TurnMs,
       cwd: ctx.cwd,
       isProjectTrusted,
+      modelSupportsImages,
+      sawImageInspection: sawImageToolResult,
     });
     if (!notice) return undefined;
     return {
@@ -2673,6 +2675,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     }
     staleVerification.reset();
     thrashSensor.reset();
+    sawImageToolResult = false;
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
     state = { ...state, generating: false };
@@ -2689,6 +2692,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     resourceMeter.reset();
     staleVerification.reset();
     thrashSensor.reset();
+    sawImageToolResult = false;
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
     verificationDelta.reset();

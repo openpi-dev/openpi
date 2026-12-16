@@ -783,6 +783,8 @@ export function planTurnEndContextFolding(options: {
   readonly contextTokens?: number | null;
   readonly contextWindow?: number;
   readonly reserveTokens?: number;
+  /** Optional provider pricing tier cliff (e.g. 272_000 input tokens on OpenAI Codex). */
+  readonly costTierThreshold?: number;
   readonly compactionEnabled?: boolean;
   readonly cacheReadCostRatio?: number;
   readonly providerApi?: string;
@@ -824,9 +826,32 @@ export function planTurnEndContextFolding(options: {
     options.providerApi === "openai-responses"
       ? WEBSOCKET_DELTA_FREEZE_OCCUPANCY
       : MIN_HISTORICAL_FOLD_OCCUPANCY;
+  const COST_TIER_CLIFF_MARGIN_TOKENS = 8_192;
+  const computeEffectiveCeiling = (
+    contextWindow: number | undefined,
+    reserveTokens: number,
+    costTierThreshold: number | undefined,
+  ) => {
+    const windowCeiling = (contextWindow ?? 0) - reserveTokens;
+    if (
+      costTierThreshold === undefined ||
+      !Number.isFinite(costTierThreshold) ||
+      costTierThreshold <= COST_TIER_CLIFF_MARGIN_TOKENS
+    ) {
+      return windowCeiling;
+    }
+    const tierCeiling = costTierThreshold - COST_TIER_CLIFF_MARGIN_TOKENS;
+    return windowCeiling > 0
+      ? Math.min(windowCeiling, tierCeiling)
+      : tierCeiling;
+  };
   const preReserveTokens =
     options.reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
-  const preCompactionCeiling = (options.contextWindow ?? 0) - preReserveTokens;
+  const preCompactionCeiling = computeEffectiveCeiling(
+    options.contextWindow,
+    preReserveTokens,
+    options.costTierThreshold,
+  );
   const guaranteedHistoricalFreeze =
     (options.contextWindow != null && options.contextTokens == null) ||
     (options.contextTokens != null &&
@@ -1774,7 +1799,11 @@ export function planTurnEndContextFolding(options: {
   const compactionEnabled = options.compactionEnabled ?? true;
   const reserveTokens =
     options.reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
-  const compactionCeiling = (options.contextWindow ?? 0) - reserveTokens;
+  const compactionCeiling = computeEffectiveCeiling(
+    options.contextWindow,
+    reserveTokens,
+    options.costTierThreshold,
+  );
 
   // Never allow negative Turn-0 `savedTokens` (from diagnostics) to inflate context pressure
   // and accidentally trigger historical prefix rewrites!

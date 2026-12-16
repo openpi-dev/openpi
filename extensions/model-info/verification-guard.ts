@@ -20,6 +20,60 @@ const MAX_REMINDERS_PER_PROMPT = 2;
 const DOC_ONLY_PATH_RE =
   /(?:^|[\\/])(?:LICENSE|CHANGELOG|NOTICE)(?:\.[a-z0-9]+)?$|\.(?:md|mdx|txt|rst)$/iu;
 
+const VISUAL_DELIVERABLE_EXT_RE =
+  /\.(?:fcstd|step|stp|stl|obj|glb|gltf|svg|html|htm|tsx|jsx|css)$/iu;
+
+const STANDALONE_BOOLEAN_PROBE_BINS = new Set([
+  "rg",
+  "grep",
+  "egrep",
+  "fgrep",
+  "diff",
+  "cmp",
+  "test",
+]);
+const SHELL_COMPOUND_OR_META_RE = /[;&|<>`$\r\n]/u;
+const PROBE_STDERR_ERROR_RE =
+  /(?:permission denied|no such file|invalid option|unrecognized option|syntax error|fatal:|error:|usage:)/iu;
+
+export function isBenignBooleanProbeExit1(
+  command: string | undefined,
+  toolName: string,
+  exitCode: number | undefined,
+  rawOutput: string,
+): boolean {
+  if (toolName !== "bash" || exitCode !== 1 || !command) return false;
+  const trimmed = command.trim();
+  if (!trimmed || SHELL_COMPOUND_OR_META_RE.test(trimmed)) {
+    return false;
+  }
+  const tokens = trimmed.split(/\s+/u);
+  const bin = tokens[0];
+  if (!bin) return false;
+  let isProbe = false;
+  if (STANDALONE_BOOLEAN_PROBE_BINS.has(bin)) {
+    isProbe = true;
+  } else if (bin === "[" && tokens.at(-1) === "]") {
+    isProbe = true;
+  } else if (bin === "git") {
+    const sub = tokens[1];
+    if (
+      sub === "grep" &&
+      !tokens.some((t) => t === "-c" || t.startsWith("--output"))
+    ) {
+      isProbe = true;
+    } else if (
+      sub === "diff" &&
+      tokens.includes("--quiet") &&
+      !tokens.some((t) => t === "-c" || t.startsWith("--output"))
+    ) {
+      isProbe = true;
+    }
+  }
+  if (!isProbe) return false;
+  return !PROBE_STDERR_ERROR_RE.test(rawOutput);
+}
+
 const SCRATCH_REPRO_PATH_RE =
   /^(?:\/tmp\/|\/private\/tmp\/|\/var\/tmp\/)|(?:^|[\\/])(?:repro(?:duce)?(?:[_-][^\\/]+)?|tmp[_-][^\\/]+|scratch[_-][^\\/]+)\.[a-z0-9]+$/iu;
 
@@ -552,7 +606,15 @@ export function createStaleVerificationTracker() {
     { readonly dev?: bigint; readonly ino?: bigint }
   >();
   let sessionDeliverablesByRel = new Map<string, DeliverableCandidate>();
+  let mutatedVisualDeliverables = new Set<string>();
   let physicalSettlementRemindersEmitted = 0;
+  let failedPostEditExecRemindersEmitted = 0;
+  let visionSettleRemindersEmitted = 0;
+  let latestPostEditNonVerifFailure: {
+    readonly seq: number;
+    readonly exitCode: number;
+    readonly command: string;
+  } | null = null;
   let lastCallVerification: {
     readonly toolCallId: string;
     readonly mutationSeqAtStart: number;
@@ -630,7 +692,11 @@ export function createStaleVerificationTracker() {
     artifactCausalSeq = 0;
     sessionCreatedScratchRels = new Map();
     sessionDeliverablesByRel = new Map();
+    mutatedVisualDeliverables = new Set();
     physicalSettlementRemindersEmitted = 0;
+    failedPostEditExecRemindersEmitted = 0;
+    visionSettleRemindersEmitted = 0;
+    latestPostEditNonVerifFailure = null;
     lastCallVerification = null;
   };
 
@@ -704,6 +770,14 @@ export function createStaleVerificationTracker() {
         workspaceMutationCount += 1;
       }
       const normRel = normalizeWorkspaceRelPath(targetPath);
+      if (
+        normRel &&
+        !isScratchPath &&
+        !isWorkspaceScratchFilePath(normRel) &&
+        VISUAL_DELIVERABLE_EXT_RE.test(normRel)
+      ) {
+        mutatedVisualDeliverables.add(normRel);
+      }
       if (
         normRel &&
         !isScratchPath &&
@@ -868,6 +942,31 @@ export function createStaleVerificationTracker() {
             executedUpToMutationSeq,
             coveredSeq,
           );
+          if (exitCode === 0) {
+            if (
+              latestPostEditNonVerifFailure &&
+              coveredSeq >= latestPostEditNonVerifFailure.seq
+            ) {
+              latestPostEditNonVerifFailure = null;
+            }
+          } else if (
+            !verifClass.isVerification &&
+            typeof command === "string" &&
+            latestExecutableMutationSeq > 0 &&
+            coveredSeq >= latestExecutableMutationSeq &&
+            !isBenignBooleanProbeExit1(
+              command,
+              event.toolName,
+              exitCode,
+              extractToolOutputText(event) ?? "",
+            )
+          ) {
+            latestPostEditNonVerifFailure = {
+              seq: coveredSeq,
+              exitCode,
+              command: summarizeCommand(command),
+            };
+          }
         }
         if (isScratchOnlyShellCommand(command)) {
           sawScratchActivity = true;
@@ -897,6 +996,7 @@ export function createStaleVerificationTracker() {
       if (evidence.outcome === "passed") {
         hasPassingVerification = true;
         verifiedUpToMutationSeq = Math.max(verifiedUpToMutationSeq, coveredSeq);
+        latestPostEditNonVerifFailure = null;
         const scopeInfo = scopeKindsOf(command);
         lastCallVerification = {
           toolCallId: event.toolCallId,
@@ -985,6 +1085,7 @@ export function createStaleVerificationTracker() {
       if (trimmed) {
         sessionArtifactsByRel.delete(trimmed);
         sessionDeliverablesByRel.delete(trimmed);
+        mutatedVisualDeliverables.delete(trimmed);
       }
     }
     for (const raw of options?.deletedPaths ?? []) {
@@ -993,6 +1094,7 @@ export function createStaleVerificationTracker() {
       sessionArtifactsByRel.delete(trimmed);
       causalSourceHistory.delete(trimmed);
       sessionCreatedScratchRels.delete(trimmed);
+      mutatedVisualDeliverables.delete(trimmed);
       sessionDeliverablesByRel.delete(trimmed);
       if (SCRATCH_REPRO_PATH_RE.test(trimmed)) continue;
       totalWorkspaceChanges += 1;
@@ -1098,6 +1200,9 @@ export function createStaleVerificationTracker() {
       clean = normalizeWorkspaceRelPath(rel);
     }
     if (!clean || isWorkspaceScratchFilePath(clean)) return;
+    if (VISUAL_DELIVERABLE_EXT_RE.test(clean)) {
+      mutatedVisualDeliverables.add(clean);
+    }
     const isCreated = options?.created === true;
     if (!isApplicableDeliverablePath(clean, isCreated)) return;
     const prev = sessionDeliverablesByRel.get(clean);
@@ -1141,6 +1246,8 @@ export function createStaleVerificationTracker() {
     readonly p75TurnMs?: number | null;
     readonly cwd?: string;
     readonly isProjectTrusted?: boolean;
+    readonly modelSupportsImages?: boolean;
+    readonly sawImageInspection?: boolean;
   }): string | null => {
     if (
       sawTerminatingStructuredOutput ||
@@ -1201,6 +1308,32 @@ export function createStaleVerificationTracker() {
           ? summarizePaths(unexecutedPaths)
           : "workspace files";
       return `[verification] No command execution was observed after the latest edit to ${filesLabel}. If permitted and behavior-affecting, check the final behavior against the request; otherwise report what remains unverified.`;
+    }
+    // 2b. Command-agnostic non-zero post-edit execution fact (e.g. `lake`, `coqc`,
+    // `g++`, `freecadcmd`, `python3` exited non-zero after edits with no clean run since).
+    if (
+      options?.allowUnexecutedFallback !== false &&
+      failedPostEditExecRemindersEmitted < 1 &&
+      latestExecutableMutationSeq > 0 &&
+      latestPostEditNonVerifFailure !== null &&
+      latestPostEditNonVerifFailure.seq >= latestExecutableMutationSeq &&
+      remindedMutationSeq < latestExecutableMutationSeq
+    ) {
+      remindedMutationSeq = latestExecutableMutationSeq;
+      remindersEmitted += 1;
+      failedPostEditExecRemindersEmitted += 1;
+      const affectedPaths = [...mutatedPaths.entries()]
+        .filter(
+          ([label, seq]) =>
+            seq >= latestExecutableMutationSeq &&
+            isL1ExecutableCodeOrConfigPath(label),
+        )
+        .map(([label]) => label);
+      const filesLabel =
+        affectedPaths.length > 0
+          ? summarizePaths(affectedPaths)
+          : "workspace files";
+      return `[verification] Latest post-edit command (\`${latestPostEditNonVerifFailure.command}\`) exited with code ${latestPostEditNonVerifFailure.exitCode} after editing ${filesLabel}, and no clean run succeeded afterward. Fix or verify before finishing, or report the failure explicitly.`;
     }
     // 3. Stale-scope fact: another check covered the latest executable edit, but a
     // narrower check kind that passed earlier (e.g. tests) was not re-run after it.
@@ -1355,6 +1488,19 @@ export function createStaleVerificationTracker() {
         remindersEmitted += 1;
         return physicalNotices.join("\n");
       }
+    }
+    // 5. Multimodal Vision-in-the-Loop fact: spatial/CAD/visual deliverables were
+    // written on a vision-capable model without any image inspection in this run.
+    if (
+      options?.allowUnexecutedFallback !== false &&
+      options?.modelSupportsImages === true &&
+      options?.sawImageInspection === false &&
+      visionSettleRemindersEmitted < 1 &&
+      mutatedVisualDeliverables.size > 0
+    ) {
+      visionSettleRemindersEmitted += 1;
+      remindersEmitted += 1;
+      return `[workspace] Spatial/visual deliverable(s) (${summarizePaths([...mutatedVisualDeliverables])}) were written and this model supports image input, but 0 rendered images were visually inspected. If a renderer is available in this environment, render orthographic/cross-section views or UI screenshots and inspect them via read/image() before finishing.`;
     }
     return null;
   };

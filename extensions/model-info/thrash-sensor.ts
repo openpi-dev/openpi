@@ -8,10 +8,12 @@ import {
   classifyVerificationCommand,
   extractShellExitCode,
   extractToolOutputText,
+  isBenignBooleanProbeExit1,
   isCodeOrConfigPath,
   isL1ExecutableCodeOrConfigPath,
   isVerificationCommand,
 } from "./verification-guard.ts";
+import { shellCommandMayMutate } from "./workspace-mutation-probe.ts";
 import { sanitizeDisplayName } from "./workspace-map.ts";
 
 export const THRASH_SENSOR_CUSTOM_TYPE = "openpi-thrash-sensor";
@@ -62,6 +64,11 @@ export function createThrashSensorTracker() {
   const failedEditsByPath = new Map<string, number>();
   const failedEditCountedForRootPath = new Set<string>();
   const failedVerificationCountedForRootScope = new Set<string>();
+  let consecutiveFailedCommands = 0;
+  let lastFailedCmdScope: string | undefined;
+  let lastFailedCmdDisplay: string | undefined;
+  let mutatedSinceLastFailedCmd = false;
+  const failedCmdCountedForRootScope = new Set<string>();
   let nudgesEmitted = 0;
   let lastNudgeTurnIndex = -999;
   const evalStagnationByScope = new Map<
@@ -85,6 +92,11 @@ export function createThrashSensorTracker() {
     failedEditsByPath.clear();
     failedEditCountedForRootPath.clear();
     failedVerificationCountedForRootScope.clear();
+    consecutiveFailedCommands = 0;
+    lastFailedCmdScope = undefined;
+    lastFailedCmdDisplay = undefined;
+    mutatedSinceLastFailedCmd = false;
+    failedCmdCountedForRootScope.clear();
     nudgesEmitted = 0;
     lastNudgeTurnIndex = -999;
     evalStagnationByScope.clear();
@@ -213,6 +225,7 @@ export function createThrashSensorTracker() {
           }
           sawMutationSincePass = true;
           mutatedSinceLastFailedVerification = true;
+          mutatedSinceLastFailedCmd = true;
           mutationsSincePassByPath.set(
             clean,
             (mutationsSincePassByPath.get(clean) ?? 0) + 1,
@@ -225,8 +238,53 @@ export function createThrashSensorTracker() {
     if (event.toolName === "bash" || event.toolName === "powershell") {
       const cmd = pending?.command;
       const verifClass = classifyVerificationCommand(cmd);
-      if (!verifClass.isVerification || typeof cmd !== "string") return;
       const exitCode = extractShellExitCode(event);
+      if (!verifClass.isVerification || typeof cmd !== "string") {
+        if (
+          typeof cmd === "string" &&
+          exitCode !== undefined &&
+          shellCommandMayMutate(cmd, event.toolName)
+        ) {
+          const scopeKey = `${event.toolName}:${cmd.trim()}`;
+          if (exitCode === 0) {
+            consecutiveFailedCommands = 0;
+            lastFailedCmdScope = undefined;
+            lastFailedCmdDisplay = undefined;
+            mutatedSinceLastFailedCmd = false;
+          } else if (
+            sawMutationSincePass &&
+            !isBenignBooleanProbeExit1(
+              cmd,
+              event.toolName,
+              exitCode,
+              extractToolOutputText(event) ?? "",
+            )
+          ) {
+            const nestedKey =
+              event.parentToolCallId !== undefined
+                ? `${event.parentToolCallId}\0${scopeKey}`
+                : undefined;
+            const alreadyCounted =
+              nestedKey !== undefined &&
+              failedCmdCountedForRootScope.has(nestedKey);
+            if (nestedKey !== undefined) {
+              failedCmdCountedForRootScope.add(nestedKey);
+            }
+            if (
+              !alreadyCounted &&
+              (consecutiveFailedCommands === 0 ||
+                mutatedSinceLastFailedCmd ||
+                lastFailedCmdScope === scopeKey)
+            ) {
+              consecutiveFailedCommands += 1;
+            }
+            mutatedSinceLastFailedCmd = false;
+            lastFailedCmdScope = scopeKey;
+            lastFailedCmdDisplay = shortCommand(cmd);
+          }
+        }
+        return;
+      }
       const evidence =
         precomputedEvidence ??
         analyzeVerificationExecution({
@@ -239,6 +297,10 @@ export function createThrashSensorTracker() {
         });
       if (evidence.outcome === "passed") {
         consecutiveFailedVerifications = 0;
+        consecutiveFailedCommands = 0;
+        lastFailedCmdScope = undefined;
+        lastFailedCmdDisplay = undefined;
+        mutatedSinceLastFailedCmd = false;
         lastFailedVerificationCmd = undefined;
         lastFailedScopeKey = undefined;
         lastFailedCount = undefined;
@@ -381,18 +443,33 @@ export function createThrashSensorTracker() {
       churnHotspot !== undefined;
     const triggeredByFailedEdits = failedEditHotspot !== undefined;
     const triggeredByEvalStagnation = evalStagnationHotspot !== undefined;
+    const triggeredByRepeatedCmdFail = consecutiveFailedCommands >= 3;
 
     if (
       !triggeredByRepeatedTestFail &&
       !triggeredByFileChurn &&
       !triggeredByFailedEdits &&
-      !triggeredByEvalStagnation
+      !triggeredByEvalStagnation &&
+      !triggeredByRepeatedCmdFail
     ) {
       return null;
     }
 
     nudgesEmitted += 1;
     lastNudgeTurnIndex = options.turnIndex;
+
+    if (
+      triggeredByRepeatedCmdFail &&
+      !triggeredByRepeatedTestFail &&
+      !triggeredByFileChurn &&
+      !triggeredByFailedEdits &&
+      !triggeredByEvalStagnation
+    ) {
+      const failCount = consecutiveFailedCommands;
+      const failedCmd = lastFailedCmdDisplay;
+      consecutiveFailedCommands = 0;
+      return `[thrash-sensor] Observed ${failCount} consecutive post-edit non-zero exits${failedCmd ? ` (\`${failedCmd}\`)` : ""}. Consider batching multiple candidate hypotheses in one codemode script or re-checking assumptions.`;
+    }
 
     if (
       triggeredByFailedEdits &&
@@ -435,6 +512,7 @@ export function createThrashSensorTracker() {
       }
       sawMutationSincePass = true;
       mutatedSinceLastFailedVerification = true;
+      mutatedSinceLastFailedCmd = true;
       mutationsSincePassByPath.set(
         clean,
         (mutationsSincePassByPath.get(clean) ?? 0) + 1,
