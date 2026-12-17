@@ -1899,6 +1899,7 @@ export async function applyWorkspaceHandoff(options: {
   readonly dryRun?: boolean;
   readonly expect?: ExpectTrialBinding;
   readonly signal?: AbortSignal;
+  readonly authorize?: () => void;
 }): Promise<ApplyHandoffResult> {
   options.signal?.throwIfAborted();
   const commonDir = await resolveGitCommonDir(options.targetCwd);
@@ -2220,6 +2221,7 @@ export async function applyWorkspaceHandoff(options: {
 
       // Phase 2: Apply 3-way merge to target working tree using ephemeral seed index
       // (preserving targetRoot's real `.git/index` byte-for-byte!).
+      options.authorize?.();
       const applied = await runGitWithEnv(
         ["apply", "-p1", "--3way", tmpPatchPath],
         targetRoot,

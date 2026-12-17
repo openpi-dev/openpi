@@ -1,3 +1,4 @@
+import { prepareTestLoadout } from "../../support/extension-tool-context.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type {
@@ -28,9 +29,12 @@ function harness() {
     ui: { notify() {}, setStatus() {} },
   } as unknown as ExtensionContext;
   planMode({
-    registerTool() {},
+    registerTool: prepareTestLoadout,
     registerCommand() {},
     getActiveTools: () => [],
+    getAllTools: () => [
+      { name: "read", sourceInfo: { source: "builtin", path: "builtin:read" } },
+    ],
     setActiveTools() {},
     events: { emit() {} },
     on: (

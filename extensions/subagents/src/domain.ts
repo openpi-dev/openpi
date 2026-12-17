@@ -9,6 +9,7 @@
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { Data } from "effect";
 import type { ChildToolSources } from "../../shared/child-session.ts";
+import type { ExecutionAuthority } from "../../shared/execution-authority.ts";
 import type { ToolArgumentPreview } from "../../shared/tool-arguments.ts";
 import type { WorkspaceHandoffSummary } from "../../shared/workspace-handoff.ts";
 import type { InheritedContext } from "./context-inherit.ts";
@@ -59,6 +60,8 @@ export interface ExplorationGroup {
 }
 
 export interface SpawnTask {
+  readonly authority?: ExecutionAuthority;
+  readonly canWakeParent?: () => boolean;
   readonly explorationGroup?: ExplorationGroup;
   readonly fork?: InheritedContext;
   /** Omitted for normal tool-driven spawns. */
@@ -215,6 +218,7 @@ export type SubagentEvent =
   // lifecycle (a session can run multiple turns via send())
   | {
       readonly _tag: "RunStarted";
+      readonly canWakeParent?: () => boolean;
       readonly generation?: number;
       readonly startEntryId?: string | null;
     }
@@ -289,6 +293,7 @@ export interface SubagentSpend {
  * everything the tools, footer status, and both TUI views read.
  */
 export interface SubagentSnapshot {
+  readonly canWakeParent?: () => boolean;
   readonly explorationGroup?: ExplorationGroup;
   readonly id: string;
   readonly origin: SubagentOrigin;

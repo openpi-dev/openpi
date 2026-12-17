@@ -1,3 +1,8 @@
+import planMode from "../../../extensions/plan-mode/index.ts";
+import {
+  AUTHORITY_CHANNEL,
+  sessionAuthority,
+} from "../../../extensions/shared/execution-authority.ts";
 import { sessionChildExecutionAdmission } from "../../../extensions/shared/child-execution-admission.ts";
 import { PLAN_MODE_CHANNEL } from "../../../extensions/shared/plan-mode-state.ts";
 import { OPENPI_SETUP_EPISODE_CHANNEL } from "../../../extensions/shared/setup-episode-state.ts";
@@ -76,7 +81,7 @@ test("Web accepts only bounded typed side conversation requests", () => {
     assert.equal(parseSideAction(body), undefined);
 });
 
-async function setup(t: test.TestContext) {
+async function setup(t: test.TestContext, order?: "first" | "last") {
   const f = fixture();
   const tasks: SpawnTask[] = [];
   const stub = makeStubBackend({
@@ -99,7 +104,15 @@ async function setup(t: test.TestContext) {
     await f.emit("session_shutdown");
     __setSubagentTestBackends(undefined);
   });
+  if (order) {
+    f.pi.events.emit = (channel, data) => f.channels.get(channel)?.(data);
+    f.pi.setActiveTools = (names) => {
+      f.active.splice(0, f.active.length, ...names);
+    };
+  }
+  if (order === "first") planMode(f.pi);
   subagents(f.pi);
+  if (order === "last") planMode(f.pi);
   await f.emit("session_start");
   return {
     ...f,
@@ -286,3 +299,116 @@ for (const change of [
     assert.equal(admission.snapshot().queued, 0);
   });
 }
+
+for (const order of ["first", "last"] as const) {
+  test(`CLI and Web BTW honor revocation with Plan registered ${order}, including provider loss`, async (t) => {
+    const f = await setup(t, order);
+    const spawn = (contextual = false) =>
+      runWebCapabilityAction(f.sessionManager, {
+        kind: "subagents",
+        action: "spawn-btw",
+        prompt: "HANG: aside",
+        contextual,
+      });
+    const session = sessionAuthority(f.pi.events)!;
+    await f.capture();
+    await spawn();
+    const side = f.tasks[0]!;
+    assert.ok(side.tools?.includes("write"));
+    side.authority!.authorize();
+    await f.commands.get("pause-writes")!.handler("", f.ctx);
+    assert.throws(side.authority!.authorize, /revoked/);
+    const id = webCapabilitySnapshot(f.sessionManager).subagents!.items[0]!.id;
+    await assert.rejects(
+      runWebCapabilityAction(f.sessionManager, {
+        kind: "subagents",
+        action: "send-btw",
+        id,
+        text: "again",
+      }),
+      /denied|revoked/,
+    );
+    await assert.rejects(spawn(), /denied|revoked/);
+    await f.commands.get("btw")!.handler("ordinary", f.ctx);
+    assert.match(f.notices.at(-1)!, /denied|revoked/);
+    assert.equal(f.tasks.length, 1);
+    await spawn(true);
+    assert.deepEqual(f.tasks[1]!.tools, ["read"]);
+    session.resumeWrites();
+    assert.throws(side.authority!.authorize, /revoked/);
+    f.channels.delete(AUTHORITY_CHANNEL);
+    await assert.rejects(spawn(), /authority unavailable/);
+    await assert.rejects(
+      f.tools
+        .get("agent")!
+        .execute("orphan", { op: "check" }, undefined, undefined, f.ctx),
+      /authority unavailable/,
+    );
+  });
+}
+
+test("standalone BTW accepts writable work until a Plan bridge requires attribution", async (t) => {
+  const f = await setup(t);
+  const spawn = () =>
+    runWebCapabilityAction(f.sessionManager, {
+      kind: "subagents",
+      action: "spawn-btw",
+      prompt: "HANG: aside",
+    });
+  await spawn();
+  f.tasks[0]!.authority!.authorize();
+  f.channels.get(PLAN_MODE_CHANNEL)!({ planning: false });
+  await assert.rejects(spawn(), /authority unavailable/);
+});
+
+test("tree navigation revokes both a running writer and a queued restart", async (t) => {
+  const f = await setup(t, "first");
+  const admission = sessionChildExecutionAdmission(f.sessionManager, {});
+  admission.configure({ maxActive: 1 });
+  const spawn = (prompt: string) =>
+    runWebCapabilityAction(f.sessionManager, {
+      kind: "subagents",
+      action: "spawn-btw",
+      prompt,
+    });
+  await spawn("finish");
+  await f.aside.promise;
+  const id = webCapabilitySnapshot(f.sessionManager).subagents!.items[0]!.id;
+  await spawn("HANG: writing");
+  const writer = f.tasks[1]!.authority!;
+  writer.authorize();
+  const queued = Promise.withResolvers<void>();
+  const unsubscribe = admission.subscribe(() => {
+    if (admission.snapshot().queued === 1) queued.resolve();
+  });
+  const pending = runWebCapabilityAction(f.sessionManager, {
+    kind: "subagents",
+    action: "send-btw",
+    id,
+    text: "restart",
+  });
+  await queued.promise;
+  unsubscribe();
+  const running = webCapabilitySnapshot(f.sessionManager).subagents!.items.find(
+    (item) => item.id !== id,
+  )!;
+  const original = f.sessionManager.getLeafId()!;
+  f.sessionManager.resetLeaf();
+  f.sessionManager.appendMessage({
+    role: "user",
+    content: "different branch",
+    timestamp: 1,
+  });
+  await f.emit("session_tree");
+  assert.throws(writer.authorize, /revoked/);
+  assert.equal(writer.signal.aborted, true);
+  f.sessionManager.branch(original);
+  await f.emit("session_tree");
+  await runWebCapabilityAction(f.sessionManager, {
+    kind: "subagents",
+    action: "cancel-btw",
+    id: running.id,
+  });
+  await assert.rejects(pending, /revoked/);
+  assert.equal(admission.snapshot().held, 0);
+});

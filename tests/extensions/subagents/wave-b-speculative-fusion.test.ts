@@ -6,8 +6,14 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  createBashTool,
+  createSyntheticSourceInfo,
+  type ToolDefinition,
+  type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 import { Effect, Exit, Layer, ManagedRuntime, Stream } from "effect";
+import { createExecutionAuthority } from "../../../extensions/shared/execution-authority.ts";
 import {
   OPENPI_OWNER_SOURCE_PATHS,
   patchOwnedTools,
@@ -700,12 +706,38 @@ test("wave E: Racy-Git same-second dirty snapshot immunity, sequential sibling C
     assert.ok(!artifact1.patch.includes("SECRET_TOKEN"));
     assert.ok(!artifact1.patch.includes("120000"));
 
-    // Apply Child 1 (`P -> P'`)
+    // Revoke during preflight. Phase 2 must not dispatch under the old grant.
+    const authority = createExecutionAuthority();
+    const prior = authority.captureAuthority();
+    const blocked = applyWorkspaceHandoff({
+      patchText: artifact1.patch,
+      targetCwd: repoDir,
+      authorize: prior.authorize,
+    });
+    authority.pauseWrites();
+    authority.resumeWrites();
+    await assert.rejects(blocked, /revoked/);
+    assert.match(
+      await fs.readFile(path.join(repoDir, "src/sibling.ts"), "utf8"),
+      /SIBLING = 'v1'/,
+    );
+    // Revocation queued immediately after final synchronous admission runs
+    // after Git dispatch and before the child process result.
+    const current = authority.captureAuthority();
     const app1 = await applyWorkspaceHandoff({
+      authorize() {
+        current.authorize();
+        queueMicrotask(() => authority.pauseWrites());
+      },
       patchText: artifact1.patch,
       targetCwd: repoDir,
     });
     assert.equal(app1.ok, true);
+    assert.equal(current.signal.aborted, true);
+    assert.match(
+      await fs.readFile(path.join(repoDir, "src/sibling.ts"), "utf8"),
+      /v2-from-sa1/,
+    );
 
     // 3. Child 2 edits both the dirty tracked file `src/rate.ts` AND the untracked file `src/untracked.ts`.
     await fs.writeFile(
@@ -1701,11 +1733,13 @@ test("trial evidence binds credit to complete executor output and unchanged HEAD
     endEntryId: "end",
     handoff: { artifactPath: "fixture", artifactDigest },
   };
+  const bash = createBashTool(cwd);
   const ctx = {
     cwd,
     isProjectTrusted: () => false,
     sessionManager: {
       getSessionId: () => "parent",
+      getSessionFile: () => undefined,
       getBranch: () => [
         { id: "origin" },
         {
@@ -1715,41 +1749,16 @@ test("trial evidence binds credit to complete executor output and unchanged HEAD
         },
       ],
     },
-    executeTool(name: string, args: { command: string }) {
-      if (name === "bash" && args.command.includes("bun test")) {
-        const drift = args.command.includes("drift");
-        const output = drift
-          ? execFileSync(
-              "sh",
-              [
-                "-c",
-                args.command.replace(
-                  "bun test drift",
-                  "git reset -q --hard HEAD^ && test -z \"$(git status --porcelain)\" && echo 'Tests: 2 passed'",
-                ),
-              ],
-              { cwd, encoding: "utf8" },
-            )
-          : "log\n".repeat(150) + "Tests: 2 passed";
+    async executeTool(name: string, args: { command: string }) {
+      if (name === "read")
         return {
           isError: false,
-          result: {
-            structuredContent: {
-              exit_code: 0,
-              output,
-              truncated: args.command.includes("| cat"),
-            },
-          },
+          result: { content: [{ type: "text", text: artifact }] },
         };
-      }
-      const text =
-        name === "read"
-          ? artifact
-          : execFileSync("sh", ["-c", args.command], { cwd, encoding: "utf8" });
-      return {
-        isError: false,
-        result: { content: [{ type: "text", text }], details: { exitCode: 0 } },
-      };
+      const result = await bash.execute("trial", args);
+      if (args.command.includes("| cat"))
+        Object.assign(result.structuredContent!, { truncated: true });
+      return { isError: result.isError === true, result };
     },
   };
   const entries: { type: string; customType: string; data: unknown }[] = [];
@@ -1770,8 +1779,36 @@ test("trial evidence binds credit to complete executor output and unchanged HEAD
     registerEntryRenderer() {},
     registerMessageRenderer() {},
     getActiveTools: () => ["bash", "edit", "read"],
-    registerTool(tool: { name: string; execute: Execute }) {
-      if (tool.name === "agent") execute = tool.execute;
+    getAllTools: () => [
+      {
+        name: "bash",
+        sourceInfo: createSyntheticSourceInfo("builtin:bash", {
+          source: "builtin",
+        }),
+      },
+    ],
+    getSettings: () => ({
+      shellCommandPrefix: `echo "noisy prefix"; echo "openpi-pgid=2147483647" >&2
+bun() {
+  if [ "$2" = drift ]; then
+    git reset -q --hard HEAD^ && test -z "$(git status --porcelain)" || return 1
+  else
+    printf 'log\\n%.0s' {1..150}
+  fi
+  echo 'Tests: 2 passed'
+}`,
+    }),
+    registerTool(tool: ToolDefinition) {
+      if (tool.name !== "agent") return;
+      execute = tool.execute as Execute;
+      tool.prepareLoadout!({
+        registered: [bash],
+        declared: [bash],
+        callable: [bash],
+        getExposure: () => "direct",
+        getNamespace: () => undefined,
+        getPromptGuidelines: () => [],
+      });
     },
     appendEntry(customType: string, data: unknown) {
       entries.push({ type: "custom", customType, data });
@@ -1785,6 +1822,13 @@ test("trial evidence binds credit to complete executor output and unchanged HEAD
     "bun test complete",
   ]) {
     const trial = await invoke({ op: "trial", id: "sa-1", command });
+    assert.match(trial.content[0]!.text, /noisy prefix/);
+    if (process.platform === "win32")
+      assert.match(
+        trial.content[0]!.text,
+        /termination unknown; checkout preserved/,
+      );
+    else assert.doesNotMatch(trial.content[0]!.text, /checkout preserved/);
     const records = new Map<string, TrialVerificationRecord>();
     restoreTrialRecordsFromBranch(
       JSON.parse(JSON.stringify(entries.slice(-1))),
@@ -1798,12 +1842,14 @@ test("trial evidence binds credit to complete executor output and unchanged HEAD
     if (command.includes("complete")) {
       assert.equal(record.outputTruncated, true);
       assert.equal(record.upstreamTruncated, false);
-      assert.ok(
-        resolveVerifiedTrialForApply(records, {
-          dryRun: false,
-          expect: record.receipt,
-        }),
-      );
+      const verified = resolveVerifiedTrialForApply(records, {
+        dryRun: false,
+        expect: record.receipt,
+      });
+      if (process.platform === "win32") {
+        assert.equal(record.executionInconclusive, true);
+        assert.equal(verified, undefined);
+      } else assert.ok(verified);
       continue;
     }
     if (command.includes("drift"))
@@ -2577,6 +2623,7 @@ test("fallback refuses pre-cancelled work and stops descendants on abort and tim
     }
     const result = await pending;
     assert.equal(result.termination, reason);
+    if (process.platform === "win32") assert.equal(result.quiescent, false);
     const pid = Number(await fs.readFile(marker, "utf8"));
     assert.ok(pid > 0);
     if (process.platform !== "win32") {

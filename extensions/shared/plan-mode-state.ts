@@ -33,6 +33,10 @@ export const PLAN_MODE_CHILD_TOOLS: readonly string[] = [
   "git_log",
 ];
 
+/** Only native selections need direct restoration after a read-only boundary.
+ * The Code Mode extension reconciles its own default against live settings. */
+export const CODE_MODE_OWNERSHIP_CHANNEL = "openpi:codemode-ownership";
+
 /** Broadcast when the session's planning stance changes. */
 export const PLAN_MODE_CHANNEL = "my-pi-setup:plan-mode";
 

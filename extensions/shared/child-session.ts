@@ -737,7 +737,7 @@ const PI_NATIVE_TOOL_NAMES = new Set([
   "powershell",
 ]);
 
-function isNativeToolSource(name: string, source?: SourceInfo) {
+export function isNativeToolSource(name: string, source?: SourceInfo) {
   return (
     PI_NATIVE_TOOL_NAMES.has(name) &&
     (source === undefined ||
@@ -747,28 +747,26 @@ function isNativeToolSource(name: string, source?: SourceInfo) {
   );
 }
 
+export function isCanonicalInspection(
+  name: string,
+  tools: readonly ChildToolInfo[],
+) {
+  const source = tools.find((tool) => tool.name === name)?.sourceInfo;
+  if (!source) return false;
+  if (["read", "grep", "find", "ls"].includes(name))
+    return isNativeToolSource(name, source);
+  if (!["git_show", "git_diff", "git_log"].includes(name)) return false;
+  const git = canonicalExistingPath(OPENPI_OWNER_SOURCE_PATHS.gitRead);
+  return !!git && !!source.path && canonicalExistingPath(source.path) === git;
+}
+
 /** Matching parent and child sources alone cannot establish read-only semantics. */
 export function verifyInspectionSources(
   names: readonly string[],
   tools: readonly ChildToolInfo[],
 ) {
-  const sources = new Map(tools.map((tool) => [tool.name, tool.sourceInfo]));
-  const git = canonicalExistingPath(OPENPI_OWNER_SOURCE_PATHS.gitRead);
   for (const name of names) {
-    const source = sources.get(name);
-    if (
-      source &&
-      ["read", "grep", "find", "ls"].includes(name) &&
-      isNativeToolSource(name, source)
-    )
-      continue;
-    if (
-      git &&
-      source?.path &&
-      ["git_show", "git_diff", "git_log"].includes(name) &&
-      canonicalExistingPath(source.path) === git
-    )
-      continue;
+    if (isCanonicalInspection(name, tools)) continue;
     throw new Error(
       `Cannot verify canonical read-only source for ${name} in /btw --inherit.`,
     );

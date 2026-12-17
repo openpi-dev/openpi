@@ -33,6 +33,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { Cause, Scope } from "effect";
 import { Effect, Queue, Stream } from "effect";
+import { planBashDecision } from "../../../plan-mode/bash-policy.ts";
 import { createAgentToolRenderLedger } from "../../../shared/agent-tool-renderer.ts";
 import {
   bindChildSessionExtensions,
@@ -40,6 +41,8 @@ import {
   childToolPolicy,
   createChildResources,
   shutdownAndDisposeChildSession,
+  isCanonicalInspection,
+  isNativeToolSource,
   verifyInspectionSources,
 } from "../../../shared/child-session.ts";
 import {
@@ -481,7 +484,40 @@ const makePiSession = (
       Queue.offerUnsafe(events, event);
     };
 
-    const toolTimeout = createToolCallTimeoutGuard();
+    const authority = task.authority;
+    const observational = (name: string, params: unknown) =>
+      isCanonicalInspection(name, session.getAllTools()) ||
+      (name === structuredOutputTool?.name &&
+        session.getToolDefinition(name) === structuredOutputTool) ||
+      (name === "bash" &&
+        session
+          .getAllTools()
+          .some(
+            (tool) =>
+              tool.name === name &&
+              !!tool.sourceInfo &&
+              isNativeToolSource(name, tool.sourceInfo),
+          ) &&
+        !session.settingsManager?.getShellCommandPrefix() &&
+        planBashDecision((params as { command?: unknown })?.command).allowed);
+    if (authority && session.agent) {
+      const before = session.agent.beforeToolCall;
+      session.agent.beforeToolCall = async (context, signal) => {
+        const decision = await before?.(context, signal);
+        if (
+          decision?.block ||
+          observational(context.toolCall.name, context.args)
+        )
+          return decision;
+        return authority.isEffectAuthorized() ? decision : authority.deny();
+      };
+    }
+    // Recheck at execute too: Pi can prepare parallel calls before dispatch.
+    const toolTimeout = createToolCallTimeoutGuard(
+      undefined,
+      undefined,
+      authority ? { authority, observational } : undefined,
+    );
     toolTimeout.apply(session);
     const toolRenderer = createAgentToolRenderLedger(session);
 
@@ -664,7 +700,8 @@ const makePiSession = (
       // Final cumulative spend before the settled snapshot is read.
       emitUsage();
       const keepLease = Boolean(
-        state.pendingRestart &&
+        !toolTimeout.hasUnsettledExecution &&
+          state.pendingRestart &&
           !state.pendingRestart.cancelled &&
           !state.closed,
       );
@@ -1040,7 +1077,9 @@ const makePiSession = (
           timeoutMs: options.shutdownTimeoutMs ?? CHILD_SHUTDOWN_TIMEOUT_MS,
         });
         const promptQuiescent =
-          state.activePrompt === undefined || state.activePrompt.promptSettled;
+          !toolTimeout.hasUnsettledExecution &&
+          (state.activePrompt === undefined ||
+            state.activePrompt.promptSettled);
         const cleanupMessages = [...shutdown.errors];
         let cleanupUncertain =
           shutdown.errors.length > 0 || shutdown.timedOut || !promptQuiescent;
@@ -1048,7 +1087,7 @@ const makePiSession = (
           cleanupMessages.push("cleanup deadline exceeded");
         if (!promptQuiescent) {
           cleanupMessages.push(
-            "active prompt did not quiesce before session shutdown",
+            "active prompt did not quiesce before session shutdown (including underlying tools)",
           );
         }
 
@@ -1098,7 +1137,7 @@ const makePiSession = (
     startupOwned = false;
 
     /** Start a fresh run (v1 manager.run): fire-and-forget, errors -> events. */
-    const startRun = (text: string) => {
+    const startRun = (text: string, canWakeParent?: () => boolean) => {
       if (state.activePrompt) {
         throw new Error(
           "Cannot start a Pi prompt while another prompt is active.",
@@ -1132,6 +1171,7 @@ const makePiSession = (
       state.settled = false;
       emit({
         _tag: "RunStarted",
+        canWakeParent,
         generation: activePrompt.generation,
         startEntryId: activePrompt.startEntryId,
       });
@@ -1190,6 +1230,7 @@ const makePiSession = (
             !state.closed &&
             !activePrompt.cancelled &&
             !activePrompt.lifecycleAborted &&
+            !toolTimeout.hasUnsettledExecution &&
             task.worktree
           ) {
             const wt = task.worktree;
@@ -1247,14 +1288,22 @@ const makePiSession = (
     ).pipe(Effect.ignore);
 
     emit({ _tag: "MetaChanged", meta: currentMeta() });
-    startRun(initialPrompt);
+    const writable =
+      authority &&
+      (task.tools ?? session.getActiveToolNames()).some(
+        (name) => !observational(name, {}),
+      );
+    if (writable && !authority.isEffectAuthorized())
+      return yield* new SpawnError({ message: authority.deny().reason });
+    startRun(initialPrompt, task.canWakeParent);
 
     return {
       toolRenderer,
+      unsettledExecutions: toolTimeout.unsettledExecutions,
       cleanupReceipt: () => cleanupReceipt,
       meta: Effect.sync(currentMeta),
       events: Stream.fromQueue(events),
-      send: (text) =>
+      send: (text, authorize, canWakeParent) =>
         Effect.suspend((): Effect.Effect<void, SendError> => {
           if (state.closed) {
             return new SendError({ message: "Subagent session is closed." });
@@ -1278,7 +1327,11 @@ const makePiSession = (
             // render it, message_end(user) lands it in the transcript. A
             // rejected steer is a real send failure, not a diagnostic.
             return Effect.tryPromise({
-              try: () => session.steer(text),
+              try: async () => {
+                authorize?.();
+                if (writable) authority.authorize();
+                await session.steer(text);
+              },
               catch: (error) => new SendError({ message: boundedError(error) }),
             }).pipe(Effect.asVoid);
           }
@@ -1292,6 +1345,10 @@ const makePiSession = (
                 "Subagent prompt is still starting; wait for it to run or settle before sending.",
             });
           }
+          if (toolTimeout.hasUnsettledExecution)
+            return new SendError({
+              message: "Previous tool execution remains unsettled.",
+            });
           const prepareRestartText = async (
             rawText: string,
           ): Promise<string> => {
@@ -1378,7 +1435,11 @@ const makePiSession = (
                   return;
                 }
                 state.pendingRestart = undefined;
-                startRun(effectiveText);
+                if (toolTimeout.hasUnsettledExecution)
+                  throw new Error("Previous tool execution remains unsettled.");
+                authorize?.();
+                if (writable) authority.authorize();
+                startRun(effectiveText, canWakeParent);
               } finally {
                 signal.removeEventListener("abort", cancelPendingRestart);
                 if (state.pendingRestart === restart) {

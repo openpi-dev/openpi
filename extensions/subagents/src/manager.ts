@@ -96,6 +96,7 @@ function appendTranscript(snapshot: MutableSnapshot, item: TranscriptItem) {
 
 /** Mutable snapshot; exposed to readers via the readonly SubagentSnapshot type. */
 interface MutableSnapshot {
+  canWakeParent?: () => boolean;
   explorationGroup?: SubagentSnapshot["explorationGroup"];
   id: string;
   origin: SubagentOrigin;
@@ -141,6 +142,7 @@ interface Entry {
   /** Idle restart dispatched but RunStarted not folded yet; counts as running
    * so concurrent restarts cannot race past the cap. */
   restarting?: boolean;
+  restartWake?: () => boolean;
   admissionLease?: ChildExecutionLease;
   admissionAbort?: AbortController;
   /** A timed-out stop has no trustworthy terminal evidence: retain its lease. */
@@ -239,6 +241,7 @@ export interface SubagentManagerShape {
     id: string,
     text: string,
     authorize?: () => void,
+    canWakeParent?: () => boolean,
   ): Effect.Effect<void, SendError>;
   get(id: string): Effect.Effect<SubagentSnapshot | undefined>;
   readonly list: Effect.Effect<ReadonlyArray<SubagentSnapshot>>;
@@ -349,7 +352,8 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
     const runningCount = (origin?: SubagentOrigin) =>
       [...entries.values()].filter(
         (e) =>
-          isBusy(e) && (origin === undefined || e.snapshot.origin === origin),
+          (isBusy(e) || e.snapshot.executionUncertain) &&
+          (origin === undefined || e.snapshot.origin === origin),
       ).length;
 
     /** Per-pool capacity: model asides and user "by the way" asides never mix. */
@@ -406,7 +410,12 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
     const pruneSettled = () => {
       if (entries.size <= MAX_TRACKED) return;
       const candidates = [...entries.values()]
-        .filter((e) => !isBusy(e) && !retentionPins.has(e.snapshot.id))
+        .filter(
+          (e) =>
+            !isBusy(e) &&
+            !e.snapshot.executionUncertain &&
+            !retentionPins.has(e.snapshot.id),
+        )
         .sort(
           (a, b) =>
             (a.snapshot.settledAt ?? a.snapshot.createdAt) -
@@ -436,6 +445,8 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
         // manager. Its RunSettled still belongs to the new run, not the old
         // settled snapshot, so promote the lifecycle before applying it.
         if (s.runGeneration !== undefined) s.runGeneration++;
+        if (entry.restartWake) s.canWakeParent = entry.restartWake;
+        entry.restartWake = undefined;
         s.runTranscriptStart = s.transcriptVersion;
         s.status = "running";
         s.settledAt = undefined;
@@ -443,7 +454,25 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
       }
       s.settledAt = Date.now();
       s.completionGeneration = s.runGeneration;
-      s.executionUncertain = !releaseAdmission;
+      const pending = entry.session.unsettledExecutions?.();
+      s.executionUncertain = !releaseAdmission || !!pending;
+      if (pending && releaseAdmission && !keepLease) {
+        releaseAdmission = false;
+        void pending.then(
+          () => {
+            if (entry.admissionUncertain) return;
+            s.executionUncertain = false;
+            entry.admissionLease?.release();
+            entry.admissionLease = undefined;
+            notify(s.id);
+          },
+          () => {
+            // A failed drain cannot certify termination. Keep the lease.
+            entry.admissionUncertain = true;
+            notify(s.id);
+          },
+        );
+      }
       if (!releaseAdmission) s.spend = undefined;
       switch (outcome._tag) {
         case "Completed":
@@ -525,6 +554,9 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
           s.spend = undefined;
           s.evidence = undefined;
           s.runStartEntryId = event.startEntryId;
+          s.canWakeParent =
+            event.canWakeParent ?? entry.restartWake ?? s.canWakeParent;
+          entry.restartWake = undefined;
           entry.restarting = false;
           s.status = "running";
           s.outcome = undefined;
@@ -787,6 +819,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
           const entry: Entry = {
             snapshot: {
               id,
+              canWakeParent: task.canWakeParent,
               origin,
               ...(task.explorationGroup
                 ? { explorationGroup: task.explorationGroup }
@@ -1049,7 +1082,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
                   title: snapshot?.title ?? "?",
                   status: snapshot?.status ?? "error",
                   cancelled: runningIds.includes(id),
-                  ...(entry?.admissionUncertain
+                  ...(entry?.snapshot.executionUncertain
                     ? { terminationUncertain: true }
                     : {}),
                 };
@@ -1058,7 +1091,12 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
         );
       });
 
-    const send = (id: string, text: string, authorize?: () => void) =>
+    const send = (
+      id: string,
+      text: string,
+      authorize?: () => void,
+      canWakeParent?: () => boolean,
+    ) =>
       Effect.suspend((): Effect.Effect<void, SendError> => {
         const entry = entries.get(id);
         if (!entry || disposed) {
@@ -1072,6 +1110,11 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
               "A subagent restart is waiting for a shared child execution slot.",
           });
         }
+        if (entry.snapshot.executionUncertain && !entry.admissionUncertain)
+          return new SendError({
+            message:
+              "Child tool termination uncertain. Wait for the underlying execution to settle before restarting.",
+          });
         if (entry.admissionUncertain) {
           return new SendError({
             message:
@@ -1156,7 +1199,8 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
                 try: authorize,
                 catch: (error) => new SendError({ message: String(error) }),
               });
-            return yield* entry.session.send(text);
+            entry.restartWake = canWakeParent;
+            return yield* entry.session.send(text, authorize, canWakeParent);
           }).pipe(
             Effect.onExit((exit) =>
               Exit.isSuccess(exit)
@@ -1172,6 +1216,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
                         restartLease !== undefined &&
                         entry.admissionLease === restartLease)
                     ) {
+                      entry.restartWake = undefined;
                       entry.restarting = false;
                       entry.admissionAbort = undefined;
                     }
@@ -1189,7 +1234,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
         } catch (error) {
           return new SendError({ message: String(error) });
         }
-        return entry.session.send(text).pipe(
+        return entry.session.send(text, authorize, canWakeParent).pipe(
           Effect.onExit((exit) =>
             Exit.isSuccess(exit)
               ? Effect.void

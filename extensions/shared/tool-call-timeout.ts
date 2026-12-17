@@ -1,5 +1,7 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 
+import type { ExecutionAuthority } from "./execution-authority.ts";
+
 export const CHILD_TOOL_CALL_TIMEOUT_MS = 3 * 60 * 1_000;
 export const MAX_CHILD_EXPLICIT_TIMEOUT_MS = 30 * 60 * 1_000;
 const EXPLICIT_TIMEOUT_GRACE_MS = 5_000;
@@ -121,26 +123,96 @@ export async function runWithToolCallTimeout<T>(
 export function createToolCallTimeoutGuard(
   timeoutMs = CHILD_TOOL_CALL_TIMEOUT_MS,
   onBoundary?: (toolCallId: string, outcome: "timeout" | "cancelled") => void,
+  guard?: {
+    authority: ExecutionAuthority;
+    observational(name: string, params: unknown): boolean;
+  },
 ) {
   const wrapped = new WeakSet<ToolDefinition>();
+  const pending = new Set<Promise<void>>();
 
   const wrap = (definition: ToolDefinition) => {
     if (wrapped.has(definition)) return;
     wrapped.add(definition);
 
     const execute = definition.execute;
-    definition.execute = async (toolCallId, params, signal, onUpdate, ctx) =>
-      runWithToolCallTimeout(
-        definition.name,
-        resolveChildToolCallTimeoutMs(definition.name, params, timeoutMs),
-        signal,
-        (signal) =>
-          execute.call(definition, toolCallId, params, signal, onUpdate, ctx),
-        (outcome) => onBoundary?.(toolCallId, outcome),
-      );
+    definition.execute = async (toolCallId, params, signal, onUpdate, ctx) => {
+      const authority = guard?.authority;
+      const effectful = guard && !guard.observational(definition.name, params);
+      if (effectful && authority) {
+        authority.authorize();
+        signal = signal
+          ? AbortSignal.any([signal, authority.signal])
+          : authority.signal;
+      }
+      let effect: symbol | undefined;
+      let underlying: Promise<void> | undefined;
+      try {
+        return await runWithToolCallTimeout(
+          definition.name,
+          resolveChildToolCallTimeoutMs(definition.name, params, timeoutMs),
+          signal,
+          (executionSignal) => {
+            if (effectful) effect = authority?.registerEffect("child_write");
+            const execution = (async () =>
+              execute.call(
+                definition,
+                toolCallId,
+                params,
+                executionSignal,
+                onUpdate,
+                ctx,
+              ))();
+            underlying = (async () => {
+              let outcome: "completed" | "failed" | "cancelled" = "failed";
+              try {
+                const result = await execution;
+                if (
+                  result &&
+                  typeof result === "object" &&
+                  Array.isArray(result.content) &&
+                  result.isError !== true
+                )
+                  outcome = "completed";
+              } catch (error) {
+                if (error instanceof Error && error.name === "AbortError")
+                  outcome = "cancelled";
+              } finally {
+                try {
+                  if (effect) authority?.settleEffect(effect, outcome);
+                } finally {
+                  if (underlying) pending.delete(underlying);
+                  underlying = undefined;
+                }
+              }
+            })().catch(() => {
+              // Never let bookkeeping override the original execution result.
+            });
+            pending.add(underlying);
+            return execution;
+          },
+          (outcome) => onBoundary?.(toolCallId, outcome),
+        );
+      } finally {
+        // A timeout/abort result does not settle the original execution.
+        if (underlying && authority) {
+          effect ??= authority.registerEffect("child_write");
+          authority.markUnknown(effect);
+        }
+      }
+    };
   };
 
   return {
+    get hasUnsettledExecution() {
+      return pending.size > 0;
+    },
+    unsettledExecutions() {
+      if (!pending.size) return;
+      return (async () => {
+        while (pending.size) await Promise.all(pending);
+      })();
+    },
     apply(session: ToolRegistry) {
       for (const { name } of session.getAllTools()) {
         const definition = session.getToolDefinition(name);

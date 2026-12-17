@@ -42,7 +42,11 @@ export interface SubagentSession {
    * Steer the active run, or start a fresh run when idle (v1 `manager.send`
    * semantics — the "is a run active" decision is backend-native state).
    */
-  send(text: string): Effect.Effect<void, SendError>;
+  send(
+    text: string,
+    authorize?: () => void,
+    canWakeParent?: () => boolean,
+  ): Effect.Effect<void, SendError>;
   /**
    * Interrupt the active run. Resolves once the backend acknowledges; the
    * corresponding RunSettled(Interrupted) arrives on `events`. Callers bound
@@ -52,6 +56,7 @@ export interface SubagentSession {
   /** Ephemeral Pi-native tool projection for the operator-facing child page. */
   readonly toolRenderer?: AgentToolRenderer;
   /** Cleanup receipt populated when scope teardown cannot prove safety. */
+  readonly unsettledExecutions?: () => Promise<void> | undefined;
   readonly cleanupReceipt?: () => SubagentCleanupReceipt | undefined;
 }
 

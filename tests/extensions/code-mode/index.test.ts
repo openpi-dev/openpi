@@ -252,6 +252,7 @@ test("wave V.1: Plan Mode suspends codemode to avoid native only-mode deadlock, 
   await writeFile(
     join(agentDir, "settings.json"),
     JSON.stringify({
+      codemode: { mode: "only" },
       retry: { enabled: false },
       compaction: { enabled: false },
     }),
@@ -313,8 +314,18 @@ test("wave V.1: Plan Mode suspends codemode to avoid native only-mode deadlock, 
 
   assert.equal(session.getActiveToolNames().includes("codemode"), true);
 
+  await session.prompt("/pause-writes");
+  await applySetupConfiguration({ events });
+  assert.equal(session.getActiveToolNames().includes("codemode"), false);
+  assert.ok(session.getActiveToolNames().includes("read"));
+  await session.reload();
+  assert.equal(session.getActiveToolNames().includes("codemode"), false);
+  await session.prompt("/resume-writes");
+  assert.ok(session.getActiveToolNames().includes("codemode"));
+  await session.prompt("/pause-writes");
   // Entering Plan Mode suspends codemode; setup updates during planning do not re-activate it.
   await session.prompt("/plan");
+  await session.prompt("/resume-writes");
   assert.equal(session.getActiveToolNames().includes("codemode"), false);
   assert.equal(session.getActiveToolNames().includes("plan_ready"), true);
   config = { ...DEFAULT_SETUP_CONFIG, codeMode: { enabled: true } };

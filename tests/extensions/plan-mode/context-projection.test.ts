@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
@@ -42,7 +42,7 @@ afterEach(() => restoreAgentDirectory());
 
 test("plan reminders anchor at their state entry so every request stays a prefix of the next", {
   timeout: 60_000,
-}, async () => {
+}, async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "openpi-plan-anchor-"));
   const cwd = path.join(root, "workspace");
   const agentDir = path.join(root, "agent");
@@ -153,6 +153,48 @@ test("plan reminders anchor at their state entry so every request stays a prefix
       ),
     );
     assert.equal(new Set(positions).size, 1);
+    await t.test(
+      "headless Pi reload preserves pause until explicit resume",
+      async () => {
+        const write = async (content: string) => {
+          provider.setResponses([
+            fauxAssistantMessage(
+              [
+                fauxToolCall(
+                  "write",
+                  { path: "probe.txt", content },
+                  { id: content },
+                ),
+              ],
+              { stopReason: "toolUse" },
+            ),
+            fauxAssistantMessage("done"),
+          ]);
+          await session.prompt("write the probe");
+          const result = session.messages.find(
+            (message) =>
+              message.role === "toolResult" && message.toolCallId === content,
+          );
+          assert.ok(result?.role === "toolResult");
+          return result;
+        };
+        await session.prompt("/pause-writes");
+        await session.reload();
+        const denied = await write("stale");
+        assert.equal(denied.isError, true);
+        assert.match(JSON.stringify(denied.content), /Writes denied/);
+        assert.equal(
+          await readFile(path.join(cwd, "probe.txt"), "utf8"),
+          "hello probe\n",
+        );
+        await session.prompt("/resume-writes");
+        assert.equal((await write("fresh")).isError, false);
+        assert.equal(
+          await readFile(path.join(cwd, "probe.txt"), "utf8"),
+          "fresh",
+        );
+      },
+    );
   } finally {
     session.dispose();
     await rm(root, { recursive: true, force: true });

@@ -1,5 +1,14 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
+
+import {
+  createBashToolDefinition,
+  type ExtensionAPI,
+  type ExtensionToolContext,
+  getShellConfig,
+  type ToolLoadout,
+} from "@earendil-works/pi-coding-agent";
 
 function groupStopped(pid: number) {
   try {
@@ -10,29 +19,36 @@ function groupStopped(pid: number) {
   }
 }
 
-// Only used by direct execution contexts without Pi's bash executor.
 export async function runTrialShell(
   command: string,
   cwd: string,
   signal?: AbortSignal,
   timeoutMs = 120_000,
+  options?: {
+    shellPath?: string;
+    env?: NodeJS.ProcessEnv;
+    onData?: (chunk: Buffer) => void;
+  },
 ) {
+  const windows = process.platform === "win32";
   if (signal?.aborted)
     return {
       termination: "cancelled" as const,
       code: null,
       output: "",
-      quiescent: true,
+      quiescent: !windows,
     };
-  const windows = process.platform === "win32";
-  const child = spawn("sh", ["-c", command], {
+  const { shell, args } = getShellConfig(options?.shellPath);
+  const child = spawn(shell, [...args, command], {
+    env: options?.env,
     cwd,
     detached: !windows,
     stdio: ["ignore", "pipe", "pipe"],
   });
   const chunks: Buffer[] = [];
-  child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
-  child.stderr.on("data", (chunk: Buffer) => chunks.push(chunk));
+  const onData = options?.onData ?? ((chunk: Buffer) => chunks.push(chunk));
+  child.stdout.on("data", onData);
+  child.stderr.on("data", onData);
   let termination: "cancelled" | "timeout" | undefined;
   let killTree: Promise<boolean> | undefined;
   let deadline: NodeJS.Timeout | undefined;
@@ -74,7 +90,7 @@ export async function runTrialShell(
   try {
     const code = await promise;
     const killed = killTree ? await killTree : true;
-    const quiescent = killed && !!pid && (windows || groupStopped(pid));
+    const quiescent = !windows && killed && !!pid && groupStopped(pid);
     return {
       code,
       termination,
@@ -86,4 +102,85 @@ export async function runTrialShell(
     clearTimeout(deadline);
     signal?.removeEventListener("abort", onAbort);
   }
+}
+
+// Preserve Pi's nested hooks, argument validation, shell environment and
+// output limits. Only the executor owning this exact invocation can publish
+// termination evidence. Other Bash calls retain their original executor.
+export function createTrialDispatcher(pi: ExtensionAPI) {
+  type Evidence = Awaited<ReturnType<typeof runTrialShell>>;
+  type Request = {
+    command: string;
+    cwd: string;
+    ctx: ExtensionToolContext;
+    authorize: () => void;
+    evidence?: Evidence;
+  };
+  const current = new AsyncLocalStorage<Request>();
+  const wrapped = new WeakSet<object>();
+  return {
+    prepareLoadout({ registered }: ToolLoadout) {
+      const bash = registered.find((tool) => tool.name === "bash");
+      if (!bash || wrapped.has(bash)) return;
+      const execute = bash.execute;
+      bash.execute = async (id, params, signal, update, ...rest) => {
+        const request = current.getStore();
+        if (!request)
+          return execute.call(bash, id, params, signal, update, ...rest);
+        const source = pi
+          .getAllTools()
+          .find((tool) => tool.name === "bash")?.sourceInfo;
+        if (
+          source?.source !== "builtin" ||
+          source.path !== "builtin:bash" ||
+          (params as { command?: unknown }).command !== request.command
+        )
+          throw new Error("Trial requires an unchanged native Bash call.");
+        const settings = pi.getSettings();
+        const owned = createBashToolDefinition(request.cwd, {
+          commandPrefix: settings.shellCommandPrefix,
+          operations: {
+            async exec(command, _cwd, options) {
+              request.authorize();
+              const result = await runTrialShell(
+                command,
+                request.cwd,
+                options.signal,
+                120_000,
+                {
+                  shellPath: settings.shellPath,
+                  env: options.env,
+                  onData: options.onData,
+                },
+              );
+              request.evidence = result;
+              return { exitCode: result.code };
+            },
+          },
+        });
+        return owned.execute(
+          id,
+          { command: request.command, timeout: 120 },
+          signal,
+          update,
+          request.ctx,
+        );
+      };
+      wrapped.add(bash);
+      return undefined;
+    },
+    async run(
+      ctx: ExtensionToolContext,
+      cwd: string,
+      command: string,
+      authorize: () => void,
+      signal?: AbortSignal,
+    ) {
+      const request: Request = { ctx, cwd, command, authorize };
+      const outcome = await current.run(request, () =>
+        ctx.executeTool("bash", { command, timeout: 120 }, { signal }),
+      );
+      return { outcome, evidence: request.evidence };
+    },
+  };
 }

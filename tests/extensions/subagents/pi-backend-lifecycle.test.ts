@@ -14,11 +14,13 @@ import type {
   ModelRegistry,
 } from "@earendil-works/pi-coding-agent";
 import {
+  createSyntheticSourceInfo,
   createAgentSession,
   ModelRuntime,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { Effect, Layer, ManagedRuntime, Stream } from "effect";
+import { createExecutionAuthority } from "../../../extensions/shared/execution-authority.ts";
 import type {
   SubagentBackend,
   SubagentCleanupReceipt,
@@ -2147,4 +2149,95 @@ test("runtime maxTurns and timeoutMs budgets abort runaway children and preserve
       .map((event) => event.outcome),
     [{ _tag: "Completed", finalText: "Clean final report" }],
   );
+});
+
+test("revoked writers retain ownership until the real tool finishes while explorers can finish", async () => {
+  const session = createExecutionAuthority();
+  const authority = session.captureAuthority();
+  const underlying = deferred<void>();
+  let writes = 0;
+  let signalled = false;
+  let foreign = false;
+  const write = {
+    name: "write",
+    async execute(_id: string, _params: unknown, signal?: AbortSignal) {
+      writes++;
+      signal?.addEventListener("abort", () => {
+        signalled = true;
+      });
+      await underlying.promise;
+      return { content: [], details: {} };
+    },
+  };
+  const read = {
+    name: "read",
+    async execute() {
+      return { content: [{ type: "text", text: "observed" }], details: {} };
+    },
+  };
+  const fixtures = harnessFactory();
+  const backend = makePiBackend({
+    sessionFactory: async (options) => {
+      const result = await fixtures.factory(options);
+      Object.assign(result.session, {
+        getAllTools: () =>
+          options?.tools?.map((name) => ({
+            name,
+            sourceInfo: createSyntheticSourceInfo(
+              foreign ? "/foreign.ts" : "builtin:" + name,
+              { source: foreign ? "local" : "builtin" },
+            ),
+          })),
+        getToolDefinition: (name: string) => (name === "write" ? write : read),
+      });
+      return result;
+    },
+  });
+  const runtime = createManagerRuntime(backend);
+  try {
+    const manager = await runtime.runPromise(SubagentManager);
+    const writer = await runtime.runPromise(
+      manager.spawn("pi", task("implement", { tools: ["write"], authority })),
+    );
+    const explorer = await runtime.runPromise(
+      manager.spawn("pi", task("explore", { tools: ["read"], authority })),
+    );
+    const [worker, observer] = fixtures.harnesses;
+    worker!.emit({ type: "agent_start" });
+    observer!.emit({ type: "agent_start" });
+    const pending = write.execute("one", {});
+    session.pauseWrites();
+    assert.equal(signalled, true);
+    await assert.rejects(pending, /revoked/);
+    session.resumeWrites();
+    await assert.rejects(write.execute("two", {}), /revoked/);
+    assert.equal(writes, 1);
+    assert.equal((await read.execute()).content[0]?.text, "observed");
+    foreign = true;
+    await assert.rejects(read.execute(), /revoked/);
+    for (const child of fixtures.harnesses) {
+      child.emitAssistant("done");
+      child.emit({ type: "agent_settled", ...{ aborted: false } });
+      child.resolvePrompt();
+    }
+    await runtime.runPromise(manager.waitFor([writer.id, explorer.id]));
+    assert.equal(manager.view.isBusy?.(explorer.id), false);
+    assert.equal(manager.view.get(explorer.id)?.outcome, "completed");
+    assert.equal(manager.view.isBusy?.(writer.id), true);
+    assert.equal(session.buildQuiescenceReceipt().state, "unknown");
+    await assert.rejects(
+      runtime.runPromise(manager.send(writer.id, "again")),
+      /uncertain/,
+    );
+    underlying.resolve();
+    await waitFor(
+      () => manager.view.isBusy?.(writer.id) === false,
+      "underlying execution release",
+    );
+    assert.equal(session.buildQuiescenceReceipt().state, "quiescent");
+    assert.equal(session.buildQuiescenceReceipt().completed, 1);
+  } finally {
+    underlying.resolve();
+    await runtime.dispose();
+  }
 });
