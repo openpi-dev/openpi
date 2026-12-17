@@ -259,6 +259,7 @@ export function sessionAuthority(events: {
 export function createDispatchGuard(
   resolve: () => SessionAuthority,
   observational: (name: string, params: Record<string, unknown>) => boolean,
+  nativeCodeMode: (name: string) => boolean,
 ) {
   const wrapped = new WeakSet<object>();
   return ({ registered }: ToolLoadout) => {
@@ -267,16 +268,21 @@ export function createDispatchGuard(
       const execute = tool.execute;
       tool.execute = async (id, params, signal, ...rest) => {
         const session = resolve();
+        const controlled = session.isControlled(id);
         if (
-          session.isControlled(id) ||
+          controlled ||
           !observational(tool.name, params as Record<string, unknown>)
         ) {
           const token = session.forCall(id);
           token.authorize();
-          signal = signal
-            ? AbortSignal.any([signal, token.signal])
-            : token.signal;
-          signal.throwIfAborted();
+          // A script needs a live grant to start. Once admitted, Pi owns
+          // sandbox cancellation and each nested effect gets its own signal.
+          if (controlled || !nativeCodeMode(tool.name)) {
+            signal = signal
+              ? AbortSignal.any([signal, token.signal])
+              : token.signal;
+          }
+          signal?.throwIfAborted();
         }
         return execute.call(tool, id, params, signal, ...rest);
       };

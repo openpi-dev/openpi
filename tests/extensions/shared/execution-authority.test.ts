@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+import { piSession } from "../../support/pi-tool-session.ts";
 import { prepareTestLoadout } from "../../support/extension-tool-context.ts";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
@@ -81,7 +84,7 @@ test("Pi commands revoke a parent batch and nested script, isolate switches and 
     events,
     getActiveTools: () => ["agent"],
     getAllTools: () => [
-      ...["bash", "read"].map((name) => ({
+      ...["bash", "read", "codemode"].map((name) => ({
         name,
         sourceInfo: {
           source: "builtin",
@@ -122,7 +125,12 @@ test("Pi commands revoke a parent batch and nested script, isolate switches and 
   assert.equal(call("codemode", "script"), undefined);
   assert.equal(call("write", "one", "script"), undefined);
   await command("pause-writes");
-  assert.match(messages[0]!, /generation 2.*draining\n.*running 2/u);
+  assert.match(messages[0]!, /generation 2.*draining\n.*running 1/u);
+  assert.equal(call("codemode", "new")?.block, true);
+  assert.equal(call("write", "paused", "script")?.block, true);
+  emit("tool_execution_end", { toolCallId: "one", isError: false });
+  assert.equal(session.snapshot().quiescence, "quiescent");
+  assert.equal(session.snapshot().counts.completed, 1);
   assert.equal(
     call("bash", "status", "script", { command: "git status" }),
     undefined,
@@ -147,7 +155,7 @@ test("Pi commands revoke a parent batch and nested script, isolate switches and 
     true,
   );
   assert.equal(call("write", "orphan", "missing")?.block, true);
-  assert.equal(session.buildQuiescenceReceipt().blocked, 6);
+  assert.equal(session.buildQuiescenceReceipt().blocked, 8);
   assert.equal(call("write", "fresh"), undefined);
   const prior = session.captureAuthority();
   await command("plan");
@@ -220,7 +228,7 @@ test("Pi parallel agentLoop refuses prepared parent and nested writes after paus
       hooks.set(name, [...(hooks.get(name) ?? []), handler]);
     },
     getAllTools: () =>
-      ["write", "read"].map((name) => ({
+      ["write", "read", "codemode"].map((name) => ({
         name,
         sourceInfo: { source: "builtin", path: "builtin:" + name },
       })),
@@ -228,14 +236,16 @@ test("Pi parallel agentLoop refuses prepared parent and nested writes after paus
   subagents(pi);
   planMode(pi);
   const executed: string[] = [];
+  let sandbox: AbortSignal | undefined;
   let running: AbortSignal | undefined;
-  const tools: AgentTool[] = ["write", "read"].map((name) => ({
+  const tools: AgentTool[] = ["write", "read", "codemode"].map((name) => ({
     name,
     label: name,
     description: name,
     parameters: Type.Object({}),
     async execute(id, _, signal) {
       executed.push(id);
+      if (id === "script") sandbox = signal;
       if (id === "in-flight") running = signal;
       return { content: [], details: {} };
     },
@@ -259,7 +269,11 @@ test("Pi parallel agentLoop refuses prepared parent and nested writes after paus
     );
   for (const hook of hooks.get("agent_start")!) hook({}, ctx);
   const session = sessionAuthority(events)!;
-  assert.equal(call("write", "in-flight"), undefined);
+  const stop = new AbortController();
+  assert.equal(call("codemode", "script"), undefined);
+  await tools[2]!.execute("script", {}, stop.signal);
+  assert.equal(call("codemode", "prepared"), undefined);
+  assert.equal(call("write", "in-flight", "script"), undefined);
   await tools[0]!.execute("in-flight", {}, new AbortController().signal);
   assert.equal(running?.aborted, false);
   const prepared: string[] = [];
@@ -283,7 +297,7 @@ test("Pi parallel agentLoop refuses prepared parent and nested writes after paus
         prepared.push(toolCall.name);
         if (toolCall.name === "read") {
           assert.equal(session.generation, 1);
-          assert.equal(call("write", "nested", "write"), undefined);
+          assert.equal(call("write", "nested", "script"), undefined);
           for (const name of ["pause-writes", "resume-writes"])
             await commands.get(name)!.handler("", ctx);
         }
@@ -305,7 +319,11 @@ test("Pi parallel agentLoop refuses prepared parent and nested writes after paus
   const results = await loop.result();
   assert.equal(session.generation, 3);
   assert.deepEqual(prepared, ["write", "read"]);
-  assert.deepEqual(executed, ["in-flight", "read"], JSON.stringify(results));
+  assert.deepEqual(
+    executed,
+    ["script", "in-flight", "read"],
+    JSON.stringify(results),
+  );
   assert.ok(
     results.some(
       (m) =>
@@ -316,6 +334,10 @@ test("Pi parallel agentLoop refuses prepared parent and nested writes after paus
     ),
   );
   assert.equal(running?.aborted, true);
+  assert.equal(sandbox?.aborted, false);
+  stop.abort();
+  assert.equal(sandbox?.aborted, true);
+  await assert.rejects(tools[2]!.execute("prepared", {}), /revoked/);
   await assert.rejects(tools[0]!.execute("nested", {}), /revoked/);
 });
 
@@ -356,3 +378,145 @@ test("empty revocation ignores history and lost effects never imply settlement",
   assert.equal(authority.resumeWrites().unknown, 1);
   assert.deepEqual(revisions, [2, 3, 4, 5, 6, 7, 8, 9]);
 });
+
+for (const native of [true, false])
+  test(native
+    ? "running Pi sandbox drains a paused write, reads, rejects stale dispatch and stops on session abort"
+    : "a running non-builtin codemode is itself revoked by Pause", {
+    timeout: 15000,
+  }, async (t) => {
+    const started = Promise.withResolvers<AbortSignal>();
+    const paused = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const inspected = Promise.withResolvers<string>();
+    const stale = Promise.withResolvers<void>();
+    const executions: string[] = [];
+    let api!: ExtensionAPI;
+    let settled: string | undefined;
+    let ended = false;
+    let failed = false;
+    const probe = (pi: ExtensionAPI) => {
+      api = pi;
+      const name = native ? "write" : "codemode";
+      pi.registerTool({
+        name,
+        label: name,
+        description: "Hold a controlled effect until released",
+        parameters: Type.Object(
+          native
+            ? { path: Type.String(), content: Type.String() }
+            : { code: Type.String() },
+        ),
+        async execute(id, _params, signal) {
+          executions.push(id);
+          assert.ok(signal);
+          started.resolve(signal);
+          await release.promise;
+          signal.throwIfAborted();
+          return { content: [], details: {} };
+        },
+      });
+      pi.on("tool_call", async (e) => {
+        if (e.toolName === "read" && e.input.path === "gate")
+          await paused.promise;
+      });
+      pi.on("tool_result", (e) => {
+        if (
+          e.toolName !== "read" ||
+          e.parentToolCallId !== "script" ||
+          e.isError
+        )
+          return;
+        if (e.input.path === "during")
+          inspected.resolve(JSON.stringify(e.content));
+        if (e.input.path === "blocked") stale.resolve();
+      });
+      pi.on("tool_execution_end", (e) => {
+        if (e.toolCallId === "script") {
+          ended = true;
+          failed = e.isError;
+        }
+        if (
+          e.toolName === "write" &&
+          e.parentToolCallId === "script" &&
+          e.toolCallId === executions[0]
+        ) {
+          const owner = sessionAuthority(pi.events)!;
+          settled = owner.snapshot().quiescence;
+          owner.resumeWrites();
+        }
+      });
+    };
+    const { session, provider, cwd } = await piSession(
+      t,
+      [subagents, planMode, probe],
+      ["agent", "codemode", "read", "write"],
+      native,
+    );
+    fs.writeFileSync(path.join(cwd, "gate"), "ready");
+    fs.writeFileSync(path.join(cwd, "during"), "still readable");
+    fs.writeFileSync(path.join(cwd, "blocked"), "confirmed");
+    const owner = sessionAuthority(api.events)!;
+    const code = `
+    const pending=tools.write({path:"first",content:"pending"}).catch(()=>{});
+    await tools.read({path:"gate"});
+    await tools.read({path:"during"});
+    await pending;
+    try { await tools.write({path:"late",content:"stale"}); }
+    catch(error) {
+      if(!String(error).includes("generation 3")) throw error;
+      await tools.read({path:"blocked"});
+      while(true){}
+    }`;
+    provider.setResponses([
+      fauxAssistantMessage(
+        [fauxToolCall("codemode", { code }, { id: "script" })],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("done"),
+    ]);
+    const running = session.prompt("run");
+    const premature = running.then(() => {
+      throw Error(
+        "Script ended before reaching the expected checkpoint: " +
+          JSON.stringify(session.messages),
+      );
+    });
+    try {
+      const signal = await Promise.race([started.promise, premature]);
+      assert.equal(signal.aborted, false);
+      assert.equal(owner.generation, 1);
+      const receipt = owner.pauseWrites();
+      assert.equal(receipt.generation, 2);
+      assert.equal(receipt.state, "draining");
+      assert.equal(receipt.running, 1);
+      assert.equal(signal.aborted, true);
+      paused.resolve();
+      if (native) {
+        assert.match(
+          await Promise.race([inspected.promise, premature]),
+          /still readable/,
+        );
+        assert.equal(owner.snapshot().quiescence, "draining");
+      }
+      release.resolve();
+      if (native) {
+        await Promise.race([stale.promise, premature]);
+        assert.equal(settled, "quiescent");
+        assert.equal(owner.generation, 3);
+        assert.equal(owner.snapshot().counts.blocked, 1);
+        assert.equal(executions.length, 1);
+        assert.equal(ended, false);
+        await session.abort();
+      }
+      await running;
+      assert.equal(ended, true);
+      assert.equal(failed, true);
+      assert.equal(owner.snapshot().counts.running, 0);
+    } finally {
+      paused.resolve();
+      release.resolve();
+      await session.abort();
+      await running;
+    }
+  });

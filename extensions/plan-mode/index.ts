@@ -269,9 +269,17 @@ export default function planMode(pi: ExtensionAPI) {
               : undefined;
     return !!owner && !!source && isOwnedToolAvailable(pi, owner, name);
   };
+  const nativeCodeMode = (name: string) => {
+    if (name !== "codemode") return false;
+    const source = pi
+      .getAllTools?.()
+      .find((tool) => tool.name === name)?.sourceInfo;
+    return source?.source === "builtin" && source.path === "builtin:codemode";
+  };
   const guard = createDispatchGuard(
     () => authority,
     (name, input) => canonical(name) && !planToolCallDecision(name, input),
+    nativeCodeMode,
   );
   let guarded = new Set<string>();
   const prepareLoadout: typeof guard = (loadout) => {
@@ -767,6 +775,9 @@ export default function planMode(pi: ExtensionAPI) {
           block: true,
           reason: "Execution guard unavailable. Writes denied.",
         };
+      // Keep the original grant bound for nested dispatch. Only the nested
+      // effects count toward draining, even while the script is still running.
+      if (nativeCodeMode(event.toolName)) return;
       const kind =
         event.toolName === "agent" &&
         (event.input.op === "apply" || event.input.op === "trial")

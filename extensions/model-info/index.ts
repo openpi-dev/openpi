@@ -11,6 +11,7 @@ import {
   getAgentDir,
   getPackageDir,
 } from "@earendil-works/pi-coding-agent";
+import { isCanonicalInspection } from "../shared/child-session.ts";
 import {
   filterHeadlessChildPromptSkills,
   isBoundChildSessionManager,
@@ -471,20 +472,28 @@ export default function modelInfo(pi: ExtensionAPI) {
     const tools = pi.getActiveTools?.() ?? [];
     // An active codemode cannot invoke an inactive direct tool.
     const active = new Set(tools);
+    const registered = pi.getAllTools?.() ?? [];
+    const source = registered.find((t) => t.name === "codemode")?.sourceInfo;
+    if (source?.source !== "builtin" || source.path !== "builtin:codemode")
+      active.delete("codemode");
     if (active.has("codemode")) {
-      for (const tool of pi.getAllTools?.() ?? []) {
+      for (const tool of registered) {
         if (tool.exposure === "codemode" || tool.exposure === "deferred")
           active.add(tool.name);
       }
     }
-    return (kind: string) => active.has(kind);
+    return (kind: string) =>
+      active.has(kind) &&
+      (kind === "codemode" || isCanonicalInspection(kind, registered));
   }
   function canSampleWorkspace() {
     // Preserve legacy diagnostic behavior on hosts without exposure metadata.
     // Observation registration always requires positive tool evidence.
     if (!pi.getActiveTools) return true;
-    if (!pi.getAllTools && pi.getActiveTools().includes("codemode"))
-      return true;
+    if (!pi.getAllTools) {
+      const active = pi.getActiveTools();
+      return active.includes("read") || active.includes("codemode");
+    }
     return workspaceAccess()("read");
   }
   const coherence = createObservationCoherence(workspaceAccess);

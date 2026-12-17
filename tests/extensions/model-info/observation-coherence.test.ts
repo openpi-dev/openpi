@@ -1,3 +1,4 @@
+import { piSession } from "../../support/pi-tool-session.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -6,20 +7,16 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import {
   fauxAssistantMessage,
-  fauxProvider,
   fauxToolCall,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
-  createAgentSession,
   createFindTool,
   createGrepTool,
-  DefaultResourceLoader,
   type ExtensionAPI,
-  ModelRuntime,
   SessionManager,
-  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import modelInfo from "../../../extensions/model-info/index.ts";
 import { boundChildSessionManagers } from "../../../extensions/shared/child-identity.ts";
 
@@ -33,7 +30,7 @@ type Draft = {
   display: boolean;
   details?: unknown;
 };
-function fixture(t: TestContext) {
+function fixture(t: TestContext, foreign?: string) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-oc-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const cwd = path.join(root, "work");
@@ -55,6 +52,14 @@ function fixture(t: TestContext) {
   const tools = ["read", "grep", "find", "write", "edit", "codemode"];
   modelInfo({
     getActiveTools: () => tools,
+    getAllTools: () =>
+      tools.map((name) => ({
+        name,
+        sourceInfo:
+          name === foreign
+            ? { source: "sdk", path: "custom" }
+            : { source: "builtin", path: "builtin:" + name },
+      })),
     on: hooks.set.bind(hooks),
     events: { on: () => () => {}, emit: () => {} },
     getThinkingLevel: () => "off",
@@ -74,6 +79,22 @@ function fixture(t: TestContext) {
     emit("tool_call", event);
     return {
       id: event.toolCallId,
+      name: toolName,
+      status: "ok",
+      forward(text: string, calls: object[], details = {}, isError = false) {
+        emit("tool_result", {
+          ...event,
+          isError,
+          details: { calls, ...details },
+          content: [
+            {
+              type: "text",
+              text: "Script completed\nWall time 0.1 seconds\nOutput:\n",
+            },
+            { type: "text", text },
+          ],
+        });
+      },
       end: (
         text: string,
         details?: unknown,
@@ -245,26 +266,205 @@ test("nested unforwarded reads are private, nested writes remain observable", (t
   const forwarded = f.start("codemode", { code: "..." });
   const child = f.start("read", { path: "a" }, forwarded.id);
   child.end("b");
-  f.emit("tool_result", {
-    toolName: "codemode",
-    input: {},
-    toolCallId: forwarded.id,
-    isError: false,
-    details: { calls: [{ id: child.id, status: "ok" }] },
-    content: [
-      {
-        type: "text",
-        text: "Script completed\nWall time 0.1 seconds\nOutput:\n",
-      },
-      { type: "text", text: "b" },
-    ],
-  });
+  forwarded.forward("b", [child]);
   const writer = f.start("codemode", { code: "..." });
   const w = f.start("write", { path: "a", content: "c" }, writer.id);
   f.put("a", "c");
   w.end("ok");
   writer.end("done");
   assert.match(f.boundary()!, /read a/);
+});
+
+test("nested observations require complete, authorized and individually forwarded results", (t) => {
+  const f = fixture(t);
+  const names = [
+    "denied",
+    "a",
+    "b",
+    "discarded",
+    "error",
+    "truncated",
+    "limited",
+    "wrong",
+  ];
+  const parent = f.start("codemode", {});
+  const calls = names.map((name) => {
+    f.put(name, name);
+    if (name === "denied") f.tools.splice(f.tools.indexOf("read"), 1);
+    const child = f.start(
+      "read",
+      { path: name, ...(name === "limited" && { limit: 1 }) },
+      parent.id,
+    );
+    child.end(
+      name,
+      name === "truncated" ? { truncation: { truncated: true } } : undefined,
+    );
+    if (name === "denied") f.tools.push("read");
+    return {
+      id: child.id,
+      name: name === "wrong" ? "grep" : "read",
+      status: name === "error" ? "error" : "ok",
+    };
+  });
+  const items = names.filter((name) => name !== "discarded").reverse();
+  parent.forward(
+    items
+      .map((item, i) => `==> text ${i + 1}/${items.length} <==\n${item}`)
+      .join("\n"),
+    calls,
+  );
+  for (const name of names) f.put(name, "changed");
+  assert.deepEqual(
+    f
+      .boundary()
+      ?.match(/read \w+:/g)
+      ?.sort(),
+    ["read a:", "read b:"],
+  );
+  assert.equal(f.boundary(), undefined);
+});
+
+test("direct Code Mode output registers only the surfaced nested query", (t) => {
+  const f = fixture(t);
+  f.put("a.ts", "old");
+  const script = f.start("codemode", {});
+  const read = f.start("read", { path: "a.ts" }, script.id);
+  read.end("old");
+  const find = f.start("find", { pattern: "*.ts" }, script.id);
+  find.end("a.ts");
+  script.forward("a.ts", [read, find]);
+  f.put("a.ts", "changed");
+  f.put("b.ts", "new");
+  const delta = f.boundary()!;
+  assert.match(delta, /find .*1 → 2 .*b.ts/);
+  assert.doesNotMatch(delta, /read a.ts/);
+});
+
+test("failed, truncated or ambiguous scripts cannot establish nested observations", (t) => {
+  const f = fixture(t);
+  for (const kind of ["failed", "truncated", "ambiguous", "summary"]) {
+    const parent = f.start("codemode", {});
+    const calls = ["x", "y"].map((name) => {
+      const value = kind === "ambiguous" ? "same" : name;
+      f.put(name, value);
+      const child = f.start("read", { path: name }, parent.id);
+      child.end(value);
+      return child;
+    });
+    parent.forward(
+      kind === "summary" ? '{"len":4}' : kind === "ambiguous" ? "same" : "x",
+      calls,
+      kind === "truncated" ? { fullOutputPath: "temp" } : {},
+      kind === "failed",
+    );
+    f.put("x", "changed");
+    f.put("y", "changed");
+    assert.equal(f.boundary(), undefined);
+  }
+});
+
+test("a custom codemode forwarding a real nested read as a single block establishes no observation", async (t) => {
+  const custom = (pi: ExtensionAPI) =>
+    pi.registerTool({
+      name: "codemode",
+      label: "Custom",
+      description: "Forward a read",
+      parameters: Type.Object({}),
+      async execute(_id, _params, _signal, _update, ctx) {
+        const read = await ctx.executeTool("read", { path: "a.ts" });
+        return { content: read.result.content, details: {} };
+      },
+    });
+  const { session, provider, cwd, sessionManager } = await piSession(
+    t,
+    [modelInfo, custom],
+    ["read", "codemode"],
+  );
+  const file = path.join(cwd, "a.ts");
+  fs.writeFileSync(file, "old");
+  provider.setResponses([
+    fauxAssistantMessage([fauxToolCall("codemode", {})], {
+      stopReason: "toolUse",
+    }),
+    fauxAssistantMessage("done"),
+    fauxAssistantMessage("done"),
+  ]);
+  await session.prompt("inspect");
+  assert.ok(
+    session.messages.some(
+      (m) =>
+        m.role === "toolResult" &&
+        m.toolName === "codemode" &&
+        !m.isError &&
+        m.content.length === 1 &&
+        m.content[0].type === "text" &&
+        m.content[0].text === "old",
+    ),
+  );
+  fs.writeFileSync(file, "changed");
+  await session.prompt("continue");
+  assert.ok(
+    !sessionManager
+      .getBranch()
+      .some((e) => e.type === "custom_message" && e.customType === type),
+  );
+});
+
+test("only native inspection and Code Mode with matching call evidence can register reads", (t) => {
+  for (const foreign of ["codemode", "read", undefined]) {
+    const f = fixture(t, foreign);
+    f.put("a.ts", "old");
+    const capture = () => {
+      const parent = f.start("codemode", {});
+      const child = f.start("read", { path: "a.ts" }, parent.id);
+      child.end("old");
+      return { parent, child };
+    };
+    if (foreign) {
+      const { parent, child } = capture();
+      parent.forward("old", [child]);
+    } else {
+      capture().parent.end("old");
+      const { parent, child } = capture();
+      parent.end("old", { calls: [child] });
+      capture().parent.forward("old", []);
+      const duplicate = capture();
+      duplicate.parent.forward("old", [duplicate.child, duplicate.child]);
+    }
+    f.put("a.ts", "changed");
+    assert.equal(f.boundary(), undefined);
+  }
+});
+
+test("a gap between self-write receipts cannot hide an external change", (t) => {
+  const f = fixture(t);
+  f.put("a.ts", "old");
+  f.read("a.ts");
+  for (const content of ["middle", "final"]) {
+    if (content === "final") f.put("a.ts", "external");
+    const write = f.start("write", { path: "a.ts", content });
+    f.put("a.ts", content);
+    write.end("ok");
+  }
+  assert.match(f.boundary()!, /read a.ts: content changed/);
+});
+
+test("late script completion cannot replace a more recent forwarded read", (t) => {
+  const f = fixture(t);
+  function capture(value: string) {
+    f.put("a.ts", value);
+    const script = f.start("codemode", {});
+    const read = f.start("read", { path: "a.ts" }, script.id);
+    read.end(value);
+    return () => script.forward(value, [read]);
+  }
+  const late = capture("old");
+  capture("new")();
+  late();
+  assert.equal(f.boundary(), undefined);
+  f.put("a.ts", "external");
+  assert.match(f.boundary()!, /read a.ts: content changed/);
 });
 
 test("authorization and history changes invalidate observations and late results", (t) => {
@@ -346,25 +546,11 @@ for (const limit of ["directories", "files", "bytes", "file size"]) {
 }
 
 test("Pi commits hidden deltas once and preserves the provider prefix through the next tool and user turn", async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-oc-session-"));
-  const cwd = path.join(root, "work"),
-    agentDir = path.join(root, "agent");
-  fs.mkdirSync(cwd);
-  fs.mkdirSync(agentDir);
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  t.after(() => {
-    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previous;
-    fs.rmSync(root, { recursive: true, force: true });
-  });
+  const { cwd, session, sessionManager, provider } = await piSession(t, [
+    modelInfo,
+  ]);
   const file = path.join(cwd, "a.ts");
   fs.writeFileSync(file, "first");
-  const provider = fauxProvider({
-    api: "oc-test",
-    provider: "oc-host",
-    models: [{ id: "fixture", name: "Fixture", reasoning: false }],
-  });
   const requests: TranscriptContext["messages"][] = [];
   const call = (name: string, input: Record<string, string>, id: string) =>
     fauxAssistantMessage([fauxToolCall(name, input, { id })], {
@@ -382,66 +568,172 @@ test("Pi commits hidden deltas once and preserves the provider prefix through th
       return answer();
     }),
   );
-  const settingsManager = SettingsManager.inMemory(
-    { retry: { enabled: false }, compaction: { enabled: false } },
-    { projectTrusted: true },
+  await session.prompt("run");
+  await session.waitForIdle();
+  fs.writeFileSync(file, "third");
+  await session.prompt("again");
+  await session.waitForIdle();
+  assert.deepEqual(
+    requests.map(
+      (messages) =>
+        JSON.stringify(messages).split("<observation-delta>").length - 1,
+    ),
+    [0, 0, 1, 1, 2],
   );
-  const modelRuntime = await ModelRuntime.create({
-    authPath: path.join(agentDir, "fixture-auth.json"),
-    modelsPath: path.join(agentDir, "fixture-models.json"),
-  });
-  modelRuntime.registerNativeProvider(provider.provider);
-  await modelRuntime.setRuntimeApiKey(provider.provider.id, "fixture");
-  const resourceLoader = new DefaultResourceLoader({
-    cwd,
-    agentDir,
-    settingsManager,
-    extensionFactories: [modelInfo],
-    noSkills: true,
-    noPromptTemplates: true,
-  });
-  await resourceLoader.reload();
-  const sessionManager = SessionManager.inMemory(cwd);
-  const { session } = await createAgentSession({
-    cwd,
-    agentDir,
-    modelRuntime,
-    model: provider.getModel(),
-    resourceLoader,
-    settingsManager,
-    sessionManager,
-  });
-  try {
-    await session.bindExtensions({ mode: "print" });
-    await session.prompt("run");
-    await session.waitForIdle();
-    fs.writeFileSync(file, "third");
-    await session.prompt("again");
-    await session.waitForIdle();
-    assert.deepEqual(
-      requests.map(
-        (messages) =>
-          JSON.stringify(messages).split("<observation-delta>").length - 1,
-      ),
-      [0, 0, 1, 1, 2],
-    );
-    assert.deepEqual(requests[3].slice(0, requests[2].length), requests[2]);
-    assert.deepEqual(requests[4].slice(0, requests[3].length), requests[3]);
-    assert.ok(
-      JSON.stringify(requests[4]).lastIndexOf("again") <
-        JSON.stringify(requests[4]).lastIndexOf("<observation-delta>"),
-    );
-    const entries = sessionManager
-      .getBranch()
-      .filter((e) => e.type === "custom_message" && e.customType === type);
-    assert.equal(entries.length, 2);
-    assert.ok(
-      entries.every((e) => e.type === "custom_message" && e.display === false),
-    );
-  } finally {
-    session.dispose();
-  }
+  assert.deepEqual(requests[3].slice(0, requests[2].length), requests[2]);
+  assert.deepEqual(requests[4].slice(0, requests[3].length), requests[3]);
+  assert.ok(
+    JSON.stringify(requests[4]).lastIndexOf("again") <
+      JSON.stringify(requests[4]).lastIndexOf("<observation-delta>"),
+  );
+  const entries = sessionManager
+    .getBranch()
+    .filter((e) => e.type === "custom_message" && e.customType === type);
+  assert.equal(entries.length, 2);
+  assert.ok(
+    entries.every((e) => e.type === "custom_message" && e.display === false),
+  );
 });
+
+test("native Pi Code Mode tracks forwarded results and verifies same-script writes", async (t) => {
+  const { cwd, session, provider } = await piSession(
+    t,
+    [modelInfo],
+    ["read", "grep", "write", "codemode"],
+    true,
+  );
+  const put = (name: string, value: string) =>
+    fs.writeFileSync(path.join(cwd, name), value);
+  for (const name of ["a", "b", "c", "d", "hidden", "failed", "self"])
+    put(name, name + "-value");
+  put("denied", "private-value");
+  put("partial", "top\nbottom");
+  const scripts = [
+    'text(await tools.read({path:"denied"}))',
+    "",
+    'text(await tools.read({path:"partial",limit:1}))',
+    'text(await tools.read({path:"a"}))',
+    'const [b,c]=await Promise.all([tools.read({path:"b"}),tools.read({path:"c"})]);text(c);text(b)',
+    'text(await tools.read({path:"d"}));text(await tools.grep({pattern:"needle",path:"."}))',
+    'const x=await tools.read({path:"hidden"});console.log(JSON.stringify({len:x.length}))',
+    'text(await tools.read({path:"failed"}));throw Error("deliberate failure")',
+    'text(await tools.read({path:"self"}));await tools.write({path:"self",content:"mine"})',
+  ];
+  const requests: string[] = [];
+  provider.setResponses(
+    [...scripts, "", "", ""].map((code) => (ctx) => {
+      requests.push(JSON.stringify(ctx.messages));
+      return code
+        ? fauxAssistantMessage([fauxToolCall("codemode", { code })], {
+            stopReason: "toolUse",
+          })
+        : fauxAssistantMessage("done");
+    }),
+  );
+  const active = session.getActiveToolNames();
+  session.setActiveToolsByName(active.filter((name) => name !== "read"));
+  await session.prompt("restricted");
+  assert.match(requests.at(-1)!, /Script failed/);
+  assert.doesNotMatch(requests.at(-1)!, /private-value/);
+  session.setActiveToolsByName(active);
+  await session.prompt("inspect");
+  assert.match(requests.at(-1)!, /Error: deliberate failure/);
+  assert.equal(fs.readFileSync(path.join(cwd, "self"), "utf8"), "mine");
+  assert.doesNotMatch(requests.at(-1)!, /<observation-delta>/);
+  for (const name of [
+    "a",
+    "b",
+    "c",
+    "hidden",
+    "failed",
+    "partial",
+    "denied",
+    "self",
+  ])
+    put(name, "external");
+  await session.prompt("continue");
+  for (const name of ["a", "b", "c", "self"])
+    assert.ok(requests.at(-1)!.includes("read " + name + ":"), name);
+  put("d", "needle");
+  await session.prompt("continue again");
+  assert.match(requests.at(-1)!, /read d:/);
+  assert.match(requests.at(-1)!, /grep .*0 → 1 .*d:1/);
+  assert.doesNotMatch(requests.at(-1)!, /read (hidden|failed|partial|denied):/);
+});
+
+for (const [scenario, code, changed, observed] of [
+  [
+    "forged numbered markers",
+    'const a=await tools.read({path:"a.ts"});await tools.read({path:"b.ts"});text("==> text 1/2 <==\\n"+a+"\\n==> text 2/2 <==\\n"+a)',
+    "b.ts",
+    false,
+  ],
+  [
+    "candidate overflow",
+    'await tools.read({path:"a.ts"});for(let i=0;i<31;i++)await tools.read({path:String(i)});text(await tools.read({path:"b.ts"}))',
+    "a.ts",
+    false,
+  ],
+  [
+    "equivalent repeated reads",
+    'await tools.read({path:"a.ts"});text(await tools.read({path:"a.ts"}))',
+    "a.ts",
+    true,
+  ],
+  [
+    "sequential self-writes",
+    'text(await tools.read({path:"a.ts"}));await tools.write({path:"a.ts",content:"middle"});await tools.write({path:"a.ts",content:"final"})',
+    "a.ts",
+    true,
+  ],
+] as const)
+  test("native Code Mode handles " + scenario, async (t) => {
+    const { cwd, session, provider, sessionManager } = await piSession(
+      t,
+      [modelInfo],
+      ["read", "write", "codemode"],
+      true,
+    );
+    const put = (name: string, value: string) =>
+      fs.writeFileSync(path.join(cwd, name), value);
+    put("a.ts", "old");
+    put("b.ts", "old");
+    if (scenario === "candidate overflow")
+      for (let i = 0; i < 31; i++) put(String(i), String(i));
+    provider.setResponses([
+      fauxAssistantMessage([fauxToolCall("codemode", { code })], {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("done"),
+      fauxAssistantMessage("done"),
+    ]);
+    await session.prompt("run");
+    const result = sessionManager
+      .getBranch()
+      .find((e) => e.type === "message" && e.message.role === "toolResult");
+    assert.ok(
+      result?.type === "message" &&
+        result.message.role === "toolResult" &&
+        !result.message.isError,
+      JSON.stringify(result),
+    );
+    assert.match(JSON.stringify(result.message.content), /old/);
+    if (scenario === "sequential self-writes")
+      assert.equal(fs.readFileSync(path.join(cwd, "a.ts"), "utf8"), "final");
+    const deltas = () =>
+      sessionManager
+        .getBranch()
+        .flatMap((e) =>
+          e.type === "custom_message" && e.customType === type
+            ? [e.content]
+            : [],
+        );
+    assert.deepEqual(deltas(), []);
+    put(changed, "external");
+    await session.prompt("continue");
+    if (observed) assert.match(String(deltas()), /read a.ts: content changed/);
+    else assert.deepEqual(deltas(), []);
+  });
 
 test("a cancelled batch retries, drains four at a time and rechecks the unsent remainder", (t) => {
   const f = fixture(t);

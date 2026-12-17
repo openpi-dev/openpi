@@ -33,7 +33,7 @@ type Observation = ReadObservation | QueryObservation;
 type WriteReceipt = {
   name: string;
   preDigest?: string;
-  read?: Observation;
+  reads: Set<ReadObservation>;
   queries: Set<QueryObservation>;
   newParents: string[];
   expected: string;
@@ -44,7 +44,17 @@ type DeltaIdentity = {
   to?: Observation;
   line: string;
 };
+type Candidate = {
+  sequence: number;
+  callId: string;
+  hash: string;
+  joinedHash: string;
+  id: string;
+  value: Observation;
+};
 type Call = {
+  candidates?: Candidate[];
+  overflow?: boolean;
   tool: string;
   parent?: string;
   receipt?: WriteReceipt;
@@ -52,37 +62,100 @@ type Call = {
 };
 const missing = "absent";
 
-// Pi's codemode puts the completion header and visible output in separate blocks.
-// Require one successful, identified nested call and the entire unmodified output.
-function forwarded(event: ToolResultEvent, callId: string) {
+// A duplicate ID cannot prove which invocation succeeded.
+function successfulCalls(details: unknown) {
+  const index = new Map<string, string | undefined>();
+  if (
+    details &&
+    typeof details === "object" &&
+    "calls" in details &&
+    Array.isArray(details.calls)
+  ) {
+    for (const call of details.calls) {
+      if (typeof call?.id !== "string") continue;
+      index.set(
+        call.id,
+        !index.has(call.id) &&
+          call.status === "ok" &&
+          typeof call.name === "string"
+          ? call.name
+          : undefined,
+      );
+    }
+  }
+  return index;
+}
+
+function forwarded(event: ToolResultEvent, candidates: Candidate[]) {
   const { content, details } = event;
+  const [header, output] = content;
   if (
     event.isError !== false ||
     content.length !== 2 ||
+    header.type !== "text" ||
+    !/^Script completed\nWall time \d+\.\d+ seconds\nOutput:\n$/.test(
+      header.text,
+    ) ||
+    output.type !== "text" ||
     !details ||
     typeof details !== "object" ||
     Object.keys(details).length !== 1 ||
     !("calls" in details)
   )
-    return;
-  const calls = details.calls;
+    return [];
+  const text = output.text;
   if (
-    !Array.isArray(calls) ||
-    calls.length !== 1 ||
-    calls[0]?.id !== callId ||
-    calls[0].status !== "ok"
+    !text ||
+    text.length > 128 * 1024 ||
+    text.startsWith("Warning: truncated output")
   )
-    return;
-  const [header, output] = content;
+    return [];
+  const successful = successfulCalls(details);
+  const markers = [...text.matchAll(/^==> text (\d+)\/(\d+) <==\n/gm)];
   if (
-    header.type === "text" &&
-    /^Script completed\nWall time [0-9.]+ seconds\nOutput:\n$/.test(
-      header.text,
-    ) &&
-    output.type === "text" &&
-    output.text.length <= 128 * 1024
+    markers.length &&
+    (markers.length < 2 ||
+      markers[0].index !== 0 ||
+      markers.some(
+        (m, i) => m[1] !== String(i + 1) || m[2] !== String(markers.length),
+      ))
   )
-    return output.text;
+    return [];
+  const items = markers.length
+    ? markers.map((m, i) =>
+        digest(text.slice(m.index + m[0].length, markers[i + 1]?.index)),
+      )
+    : [digest(text)];
+  const last = items.pop();
+  // Numbered delimiters are ordinary script text. Even repeated visible
+  // items cannot disambiguate different paths or versions. Pi adds a newline
+  // between items, so group by the joined representation conservatively.
+  const visible = new Set(items);
+  const groups = new Map<string, Candidate | null>();
+  for (const candidate of candidates) {
+    const { joinedHash, value } = candidate;
+    const previous = groups.get(joinedHash);
+    if (previous === null) continue;
+    if (
+      previous &&
+      (previous.id !== candidate.id ||
+        previous.value.digest !== value.digest ||
+        ("name" in value &&
+          "name" in previous.value &&
+          previous.value.version !== value.version))
+    ) {
+      groups.set(joinedHash, null);
+      continue;
+    }
+    groups.set(joinedHash, candidate);
+  }
+  return [...groups.values()].filter(
+    (c): c is Candidate =>
+      !!c &&
+      (visible.has(c.joinedHash) || last === c.hash) &&
+      successful.get(c.callId) ===
+        ("query" in c.value ? c.value.query.kind : "read"),
+  );
 }
 function completeText(event: ToolResultEvent) {
   const { details, content } = event;
@@ -194,7 +267,12 @@ export function createObservationCoherence(
 ) {
   const receipts = new Map<
     string,
-    { tool: string; receipt: WriteReceipt; anchor: string | null }
+    {
+      tool: string;
+      parent?: string;
+      receipt: WriteReceipt;
+      anchor: string | null;
+    }
   >();
   let cursor: string | null = null;
   let allowed = (_kind: string) => false;
@@ -203,10 +281,6 @@ export function createObservationCoherence(
   const compacted = new Set<string>();
   const registry = new Map<string, Observation>();
   const calls = new Map<string, Call>();
-  const nested = new Map<
-    string,
-    { callId: string; hash: string; id: string; value: Observation } | null
-  >();
   const forced = new Set<string>();
   let epoch = 0,
     session = "",
@@ -223,7 +297,6 @@ export function createObservationCoherence(
   function clearCalls() {
     receipts.clear();
     calls.clear();
-    nested.clear();
   }
   function invalidateCalls() {
     epoch++;
@@ -239,7 +312,11 @@ export function createObservationCoherence(
     forced.clear();
     session = root = "";
   }
-  function install(id: string, value: Observation) {
+  let sequence = 0;
+  const installed = new WeakMap<Observation, number>();
+  function install(id: string, value: Observation, captured = ++sequence) {
+    const prior = registry.get(id);
+    if (prior && (installed.get(prior) ?? 0) > captured) return;
     const queries = [...registry].flatMap(([key, v]) =>
       key !== id && "query" in v ? [v] : [],
     );
@@ -261,6 +338,7 @@ export function createObservationCoherence(
     }
     registry.delete(id);
     registry.set(id, value);
+    installed.set(value, captured);
   }
 
   // Inspect new branch entries even without a draft: boundary compactions
@@ -349,11 +427,14 @@ export function createObservationCoherence(
       pending.changes = pending.changes.filter((c) => permitted(c.from));
       if (!pending.changes.length && !compacted.size) pending = undefined;
     }
-    for (const [id, v] of nested)
-      if (v && !permitted(v.value)) nested.delete(id);
     for (const [id, call] of calls) {
-      if (["read", "grep", "find"].includes(call.tool) && !allowed(call.tool))
+      if (
+        ["read", "grep", "find", "codemode"].includes(call.tool) &&
+        !allowed(call.tool)
+      )
         calls.delete(id);
+      if (call.candidates)
+        call.candidates = call.candidates.filter((c) => permitted(c.value));
       if (!allowed("read")) call.receipt = undefined;
     }
     if (!allowed("read")) receipts.clear();
@@ -387,7 +468,8 @@ export function createObservationCoherence(
       ].includes(tool)
     )
       return;
-    if (["read", "grep", "find"].includes(tool) && !allowed(tool)) return;
+    if (["read", "grep", "find", "codemode"].includes(tool) && !allowed(tool))
+      return;
     const call: Call = { tool, parent, concurrent: false };
     const mutates = (name: string) =>
       ["edit", "write", "bash", "agent"].includes(name);
@@ -396,8 +478,6 @@ export function createObservationCoherence(
         if (mutates(other.tool)) other.concurrent = call.concurrent = true;
     calls.set(id, call);
     if (
-      parent ||
-      !registry.size ||
       !allowed("read") ||
       call.concurrent ||
       (tool !== "write" && tool !== "edit")
@@ -406,8 +486,14 @@ export function createObservationCoherence(
     try {
       const input: Record<string, unknown> = event.input;
       const name = relativeName(ctx.cwd, input.path);
+      const script = parent ? calls.get(parent) : undefined;
+      if (parent && script?.tool !== "codemode") return;
+      const observations = [
+        ...registry.values(),
+        ...(script?.candidates ?? []).map((c) => c.value),
+      ];
       if (
-        ![...registry.values()].some((v) =>
+        !observations.some((v) =>
           "name" in v ? v.name === name : within(v.query.scope, name),
         )
       )
@@ -416,7 +502,7 @@ export function createObservationCoherence(
 
       const pre = ws.read(name);
       const queries = new Set<QueryObservation>();
-      for (const old of registry.values()) {
+      for (const old of observations) {
         if (
           "query" in old &&
           within(old.query.scope, name) &&
@@ -433,7 +519,11 @@ export function createObservationCoherence(
       ws.check();
       call.receipt = {
         name,
-        read: registry.get("read:" + name),
+        reads: new Set(
+          observations.filter(
+            (v): v is ReadObservation => "name" in v && v.name === name,
+          ),
+        ),
         preDigest: pre?.digest,
         queries,
         newParents,
@@ -465,24 +555,19 @@ export function createObservationCoherence(
         if (allowed("read"))
           receipts.set(id, {
             tool,
+            parent,
             receipt: r,
             anchor: ctx.sessionManager.getLeafId(),
           });
         return;
       }
-      const output = completeText(event);
       if (tool === "codemode") {
-        const candidate = nested.get(id);
-        nested.delete(id);
-        if (
-          !parent &&
-          candidate &&
-          candidate.hash ===
-            digest(forwarded(event, candidate.callId) ?? output ?? "")
-        )
-          install(candidate.id, candidate.value);
+        if (!parent && !call.overflow && call.candidates)
+          for (const candidate of forwarded(event, call.candidates))
+            install(candidate.id, candidate.value, candidate.sequence);
         return;
       }
+      const output = completeText(event);
       if (output === undefined) return;
       let key: string, value: Observation;
       if (tool === "read") {
@@ -506,13 +591,22 @@ export function createObservationCoherence(
         value = evaluateQueryDelta(begin(ctx), q, undefined, undefined, output);
       } else return;
       if (!parent) install(key, value);
-      else if (calls.get(parent)?.tool === "codemode" && output) {
-        nested.set(
-          parent,
-          nested.has(parent)
-            ? null
-            : { callId: id, hash: digest(output), id: key, value },
-        );
+      else {
+        const script = calls.get(parent);
+        if (script?.tool !== "codemode" || !output) return;
+        const candidates = (script.candidates ??= []);
+        if (candidates.length >= 32) {
+          script.overflow = true;
+          return;
+        }
+        candidates.push({
+          sequence: ++sequence,
+          callId: id,
+          hash: digest(output),
+          joinedHash: digest(output.endsWith("\n") ? output : output + "\n"),
+          id: key,
+          value,
+        });
       }
     } catch {
       /* Incomplete, unsupported or unknown. Never replace a proven observation. */
@@ -543,44 +637,80 @@ export function createObservationCoherence(
     const staged = [...receipts];
     receipts.clear();
     const branch = ctx.sessionManager.getBranch();
-    for (const [id, { tool, receipt: r, anchor }] of staged) {
-      const start =
-        anchor === null ? -1 : branch.findIndex((e) => e.id === anchor);
-      if (anchor !== null && start < 0) continue;
-      const entry = branch
-        .slice(start + 1)
-        .find(
-          (e) =>
-            e.type === "message" &&
-            e.message.role === "toolResult" &&
-            e.message.toolCallId === id,
-        );
-      if (
-        entry?.type !== "message" ||
-        entry.message.role !== "toolResult" ||
-        entry.message.toolName !== tool ||
-        entry.message.isError !== false
-      )
+    const positions = new Map(branch.map((entry, i) => [entry.id, i]));
+    const wanted = new Set(staged.map(([id, r]) => r.parent ?? id));
+    const results = new Map<
+      string,
+      {
+        position: number;
+        tool: string;
+        calls: ReturnType<typeof successfulCalls>;
+      }
+    >();
+    for (const [position, entry] of branch.entries()) {
+      if (entry.type !== "message" || entry.message.role !== "toolResult")
         continue;
+      const message = entry.message;
+      if (!wanted.has(message.toolCallId) || message.isError !== false)
+        continue;
+      results.set(message.toolCallId, {
+        position,
+        tool: message.toolName,
+        calls: successfulCalls(message.details),
+      });
+    }
+    // Nonconcurrent receipts arrive in execution order. A broken link or
+    // missing terminal record invalidates the entire file's chain.
+    const chains = new Map<string, WriteReceipt[] | null>();
+    for (const [id, { tool, parent, receipt: r, anchor }] of staged) {
+      const chain = chains.get(r.name);
+      if (chain === null) continue;
+      const start = anchor === null ? -1 : positions.get(anchor);
+      const result = results.get(parent ?? id);
+      if (
+        start === undefined ||
+        !result ||
+        result.position <= start ||
+        result.tool !== (parent ? "codemode" : tool) ||
+        (parent && result.calls.get(id) !== tool) ||
+        (chain && chain.at(-1)!.expected !== r.preDigest)
+      ) {
+        chains.set(r.name, null);
+        continue;
+      }
+      if (chain) chain.push(r);
+      else chains.set(r.name, [r]);
+    }
+    // A verified update to another path preserves the original query's
+    // pre-image evidence without rewriting all remaining receipts.
+    const origins = new Map<QueryObservation, QueryObservation>();
+    for (const [name, chain] of chains) {
+      if (!chain) continue;
       try {
-        const post = ws.read(r.name);
-        if (post?.digest !== r.expected) continue;
+        const post = ws.read(name);
+        if (!post || post.digest !== chain.at(-1)!.expected) continue;
         for (const [key, old] of [...registry]) {
           if ("name" in old) {
-            if (old === r.read && old.digest === (r.preDigest ?? missing))
+            if (
+              old.name === name &&
+              chain.some(
+                (r) =>
+                  r.reads.has(old) && old.digest === (r.preDigest ?? missing),
+              )
+            )
               install(key, {
-                name: r.name,
+                name,
                 digest: post.digest,
                 version: post.version,
               });
-          } else if (r.queries.has(old)) {
+          } else {
+            const origin = origins.get(old) ?? old;
+            const first = chain.find((r) => r.queries.has(origin));
+            if (!first) continue;
             try {
-              const next = advanceWrite(ws, old, r.name, r.newParents);
+              const next = advanceWrite(ws, old, name, first.newParents);
               install(key, next);
-              // Carry only this verified transition into subsequent receipts.
-              for (const [, later] of staged)
-                if (later.receipt.queries.delete(old))
-                  later.receipt.queries.add(next);
+              origins.set(next, origin);
             } catch {
               /* No proof for this scope. */
             }
