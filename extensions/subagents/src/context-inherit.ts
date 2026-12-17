@@ -92,7 +92,14 @@ function complete(messages: Message[]) {
 function project(messages: Message[]) {
   let parentId: string | null = null;
   const timestamp = new Date().toISOString();
-  return structuredClone(messages).map((message): SessionMessageEntry => {
+  // Parent workspace invalidations are scoped to the observing session.
+  return structuredClone(
+    messages.filter(
+      (message) =>
+        message.role !== "custom" ||
+        message.customType !== "openpi-observation-delta",
+    ),
+  ).map((message): SessionMessageEntry => {
     const entry = {
       type: "message" as const,
       id: randomUUID(),
