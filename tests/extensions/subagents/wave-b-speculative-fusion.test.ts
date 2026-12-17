@@ -50,6 +50,7 @@ import {
   retainTrialMeasurement,
   TRIAL_EVIDENCE_ENTRY_TYPE,
   type TrialVerificationRecord,
+  trialExecutionEvidence,
 } from "../../../extensions/subagents/src/trial-evidence.ts";
 import {
   captureWorkspaceCheckpoint,
@@ -1778,6 +1779,9 @@ test("partial trial suggestions replay the exact filters through CAS with and wi
       );
       const [record] = restored.values();
       assert.ok(record);
+      assert.equal(record.termination, "exited");
+      assert.equal(record.outputTruncated, false);
+      assert.ok(record.outputDigest);
       assert.equal(record.artifactDigest, artifactDigest);
       assert.equal(record.mergedTreeSha, trial.details.mergedTree);
       assert.equal(record.baseTreeSha, trial.details.baseTree);
@@ -2051,6 +2055,148 @@ function replayTrials(...rows: TrialVerificationRecord[]) {
   );
   return records;
 }
+
+function failedExecution(cmdOutputText: string) {
+  return trialExecutionEvidence({
+    cmdOutputText,
+    exitCode: 1,
+    cmdIsError: true,
+  });
+}
+
+test("editor layer assertion and test double crash shift failures at exit 1 across replay, baseline and ablation", () => {
+  const full = {
+    ...observation([1, 2], true),
+    ...failedExecution("AssertionError: duplicated editor layer"),
+  };
+  const partial = {
+    ...observation([1], true),
+    ...failedExecution("TypeError: pi.on is not a function"),
+  };
+  assert.equal(full.failureIdentity?.kind, "assertion");
+  assert.equal(partial.failureIdentity?.kind, "runtime_error");
+  const baseline = {
+    ...full,
+    receipt: computeBaselineReceipt(full.baseTreeSha!, undefined, full.command),
+  };
+  const text = formatTrialComparison(
+    replayTrials(baseline, full, partial).values(),
+    full.command,
+  );
+  const pair = text.split("[trial compare")[0]!;
+  assert.match(
+    pair,
+    /baseline \(unpatched parent\).*AssertionError: duplicated editor layer/u,
+  );
+  assert.match(pair, /candidate .*TypeError: pi\.on is not a function/u);
+  assert.match(pair, /failure shifted/u);
+  assert.match(text, /minus #2: FAIL -> FAIL · failure shifted/u);
+  for (const change of [
+    failedExecution("AssertionError: missing editor layer"),
+    { failingCases: ["other case"] },
+  ]) {
+    const other = {
+      ...partial,
+      ...failedExecution("AssertionError: duplicated editor layer"),
+      ...change,
+      subagentId: "sa-2",
+    };
+    assert.match(
+      formatTrialComparison([full, other], full.command),
+      /failure shifted vs current/u,
+    );
+  }
+});
+
+test("failure diagnostics normalize volatile locations while preserving distinct messages", () => {
+  const identity = (text: string) => failedExecution(text).failureIdentity;
+  const a = identity(
+    "TypeError: bad   input /tmp/trial-a-12345678/src/a.ts:10:2 at 12:02:11",
+  );
+  assert.ok(a?.fingerprint);
+  assert.equal(
+    a.fingerprint,
+    identity(
+      "TypeError: bad input /repo/trial-b-abcdef01/src/a.ts:22:9 at 14:00:12",
+    )?.fingerprint,
+  );
+  for (const line of [
+    "SyntaxError: invalid token",
+    "Error [ERR_MODULE_NOT_FOUND]: no entry",
+    "Error: Cannot find module 'x'",
+    "src/a.ts(1,2): error TS2304: missing name",
+  ])
+    assert.equal(identity(line)?.kind, "syntax_or_module", line);
+  assert.equal(
+    identity("error: expect(received).toEqual(expected)")?.kind,
+    "assertion",
+  );
+  const matcher = "expect(received).toEqual(expected)\nExpected: 1\nReceived: ";
+  assert.notEqual(
+    identity(matcher + "2")?.fingerprint,
+    identity(matcher + "3")?.fingerprint,
+  );
+  assert.equal(identity("unrecognized problem")?.kind, "exit_only");
+});
+
+test("exit-zero probes compare complete output across candidates and flag truncated observations", () => {
+  const probe = (id: number, cmdOutputText: string) => ({
+    ...observation([id]),
+    subagentId: "sa-" + id,
+    command: "node probe.js",
+    ...trialExecutionEvidence({
+      cmdOutputText,
+      exitCode: 0,
+      cmdIsError: false,
+    }),
+  });
+  const a = probe(1, "layers=1");
+  const b = probe(2, "layers=2");
+  assert.notEqual(a.outputDigest, b.outputDigest);
+  assert.match(
+    formatTrialComparison(replayTrials(a, b).values(), a.command),
+    /output differs/u,
+  );
+  for (const outputDigest of [a.outputDigest, b.outputDigest]) {
+    const text = formatTrialComparison(
+      replayTrials(a, { ...b, outputTruncated: true, outputDigest }).values(),
+      a.command,
+    );
+    assert.match(text, /output truncated/u);
+    assert.doesNotMatch(text, /output differs|same output/u);
+  }
+});
+
+test("non-exits block credit even when replay claims a pass and a sibling command passed", () => {
+  for (const [cmdOutputText, expected] of [
+    ["Command timed out after 120 seconds", "timeout"],
+    ["Command aborted", "cancelled"],
+    ["spawn sh ENOENT", "execution_error"],
+    ["Command terminated without an exit code", "unknown"],
+  ] as const) {
+    const execution = trialExecutionEvidence({
+      cmdOutputText,
+      cmdIsError: true,
+    });
+    assert.equal(execution.termination, expected);
+    const row = { ...observation([1]), ...execution };
+    const records = replayTrials(row, {
+      ...observation([1]),
+      command: "bun run check",
+    });
+    assert.equal(
+      resolveVerifiedTrialForApply(records, {
+        dryRun: false,
+        expect: row.receipt,
+      }),
+      undefined,
+    );
+    assert.deepEqual(
+      deriveTrialContrasts(records.values(), observation([1, 2])),
+      [],
+    );
+  }
+});
 
 test("restored neighbors must agree on paths and a single full artifact identity", () => {
   const full = { ...observation([1, 2, 3]), fullSelection: true };

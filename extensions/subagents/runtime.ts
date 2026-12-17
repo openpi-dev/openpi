@@ -155,6 +155,7 @@ const reclaimWorktree: typeof import("../shared/worktree.ts")["reclaimWorktree"]
 const runGitWithEnv: typeof import("../shared/worktree.ts")["runGitWithEnv"] = (
   ...args
 ) => getWorktree().runGitWithEnv(...args);
+
 import {
   normalizeSubagentTitle,
   SubagentStripWidget,
@@ -176,7 +177,6 @@ import {
 } from "./src/by-the-way.ts";
 import { subagentCompletion } from "./src/completion.ts";
 import { registerContextInheritance } from "./src/context-inherit.ts";
-import { parseExplore, resolveExplore } from "./src/explore.ts";
 import type {
   ExplorationGroup,
   SubagentSnapshot,
@@ -192,6 +192,7 @@ import {
   queryDirectEvidence,
   resolveVerifiedHandoffArtifact,
 } from "./src/evidence.ts";
+import { parseExplore, resolveExplore } from "./src/explore.ts";
 import {
   restoreSubagentIdCounters,
   SUBAGENT_ID_WATERMARK_ENTRY_TYPE,
@@ -199,21 +200,6 @@ import {
   subagentIdWatermark,
 } from "./src/id-sequence.ts";
 import type { SubagentManagerShape } from "./src/manager.ts";
-import {
-  computeBaselineReceipt,
-  evaluateTrialOutcome,
-  evictOldestTrialReceipts,
-  extractTrialMetricLines,
-  formatTrialComparison,
-  resolveTrialApplyBlocker,
-  resolveVerifiedTrialForApply,
-  restoreTrialRecordsFromBranch,
-  retainTrialMeasurement,
-  summarizeTrialSideEffects,
-  TRIAL_EVIDENCE_ENTRY_TYPE,
-  type TrialVerificationRecord,
-  trialMeasurementKey,
-} from "./src/trial-evidence.ts";
 import {
   buildRoleDirectory,
   buildSubagentResultBatchMessage,
@@ -235,6 +221,23 @@ import {
 } from "./src/result-artifact.ts";
 import { createSubagentResultDelivery } from "./src/result-delivery.ts";
 import type { SubagentRuntime } from "./src/runtime.ts";
+import {
+  computeBaselineReceipt,
+  evaluateTrialOutcome,
+  evictOldestTrialReceipts,
+  extractTrialMetricLines,
+  formatTrialComparison,
+  formatTrialExecution,
+  resolveTrialApplyBlocker,
+  resolveVerifiedTrialForApply,
+  restoreTrialRecordsFromBranch,
+  retainTrialMeasurement,
+  summarizeTrialSideEffects,
+  TRIAL_EVIDENCE_ENTRY_TYPE,
+  type TrialVerificationRecord,
+  trialExecutionEvidence,
+  trialMeasurementKey,
+} from "./src/trial-evidence.ts";
 import {
   renderWaitResult,
   renderWaitResultPreview,
@@ -2277,6 +2280,8 @@ export default function (
           let exitCode: number | undefined;
           let cmdOutputText = "";
           let cmdIsError = false;
+          let termination: TrialVerificationRecord["termination"];
+          let outputTruncated = false;
           let durationMs = 0;
           let sideEffects: string[] = [];
           // Tracked candidate files the command itself rewrote: the run then verified a
@@ -2287,75 +2292,98 @@ export default function (
 
           try {
             const startedAt = performance.now();
-            if (typeof ctx.executeTool === "function") {
-              const quotedCwd = `'${checkedOut.execCwd.replace(/'/g, "'\\''")}'`;
-              const wrappedCommand = `(cd -- ${quotedCwd} && (\n${opts.command}\n)); exit $?`;
-              const outcome = await ctx.executeTool(
-                "bash",
-                { command: wrappedCommand, timeout: 120 },
-                { signal },
-              );
-              quiescent = true;
-              durationMs = Math.round(performance.now() - startedAt);
-              cmdIsError = outcome.isError;
-              const structuredExit = (
-                outcome.result.structuredContent as
-                  | { exit_code?: unknown }
-                  | undefined
-              )?.exit_code;
-              const detailsExit = (
-                outcome.result.details as { exitCode?: unknown } | undefined
-              )?.exitCode;
-              exitCode =
-                typeof structuredExit === "number" &&
-                Number.isFinite(structuredExit)
-                  ? structuredExit
-                  : typeof detailsExit === "number" &&
-                      Number.isFinite(detailsExit)
-                    ? detailsExit
-                    : undefined;
-              cmdOutputText = extractToolOutputText(outcome.result) ?? "";
-            } else {
-              // Fallback for direct unit-test execution contexts without `ctx.executeTool`.
-              const direct = await new Promise<{
-                code: number | null;
-                output: string;
-              }>((resolve, reject) => {
-                const child = spawnChildProcess("sh", ["-c", opts.command], {
-                  cwd: checkedOut.execCwd,
-                  stdio: ["ignore", "pipe", "pipe"],
-                });
-                const chunks: Buffer[] = [];
-                const onAbort = () => {
-                  child.kill("SIGKILL");
-                };
-                signal?.addEventListener("abort", onAbort, { once: true });
-                const timer = setTimeout(() => {
-                  child.kill("SIGKILL");
-                }, 120_000);
-                child.stdout.on("data", (d: Buffer) => chunks.push(d));
-                child.stderr.on("data", (d: Buffer) => chunks.push(d));
-                child.on("error", (err) => {
-                  clearTimeout(timer);
-                  signal?.removeEventListener("abort", onAbort);
-                  reject(err);
-                });
-                child.on("close", (code) => {
-                  clearTimeout(timer);
-                  signal?.removeEventListener("abort", onAbort);
-                  resolve({
-                    code,
-                    output: Buffer.concat(chunks).toString("utf8"),
+            try {
+              if (typeof ctx.executeTool === "function") {
+                const quotedCwd = `'${checkedOut.execCwd.replace(/'/g, "'\\''")}'`;
+                const wrappedCommand = `(cd -- ${quotedCwd} && (\n${opts.command}\n)); exit $?`;
+                const outcome = await ctx.executeTool(
+                  "bash",
+                  { command: wrappedCommand, timeout: 120 },
+                  { signal },
+                );
+                quiescent = true;
+                cmdIsError = outcome.isError;
+                const structured = outcome.result.structuredContent as
+                  | {
+                      exit_code?: unknown;
+                      truncated?: boolean;
+                      output?: unknown;
+                    }
+                  | undefined;
+                const details = outcome.result.details as
+                  | { exitCode?: unknown; truncation?: { truncated?: boolean } }
+                  | undefined;
+                const structuredExit = structured?.exit_code;
+                const detailsExit = details?.exitCode;
+                outputTruncated =
+                  structured?.truncated === true ||
+                  (typeof structured?.output !== "string" &&
+                    details?.truncation?.truncated === true);
+                exitCode =
+                  typeof structuredExit === "number" &&
+                  Number.isFinite(structuredExit)
+                    ? structuredExit
+                    : typeof detailsExit === "number" &&
+                        Number.isFinite(detailsExit)
+                      ? detailsExit
+                      : undefined;
+                cmdOutputText = extractToolOutputText(outcome.result) ?? "";
+              } else {
+                // Fallback for direct unit-test execution contexts without `ctx.executeTool`.
+                const direct = await new Promise<{
+                  code: number | null;
+                  output: string;
+                }>((resolve, reject) => {
+                  const child = spawnChildProcess("sh", ["-c", opts.command], {
+                    cwd: checkedOut.execCwd,
+                    stdio: ["ignore", "pipe", "pipe"],
+                  });
+                  const chunks: Buffer[] = [];
+                  const onAbort = () => {
+                    termination ??= "cancelled";
+                    child.kill("SIGKILL");
+                  };
+                  signal?.addEventListener("abort", onAbort, { once: true });
+                  if (signal?.aborted) onAbort();
+                  const timer = setTimeout(() => {
+                    termination ??= "timeout";
+                    child.kill("SIGKILL");
+                  }, 120_000);
+                  child.stdout.on("data", (d: Buffer) => chunks.push(d));
+                  child.stderr.on("data", (d: Buffer) => chunks.push(d));
+                  child.on("error", (err) => {
+                    clearTimeout(timer);
+                    signal?.removeEventListener("abort", onAbort);
+                    reject(err);
+                  });
+                  child.on("close", (code) => {
+                    clearTimeout(timer);
+                    signal?.removeEventListener("abort", onAbort);
+                    resolve({
+                      code,
+                      output: Buffer.concat(chunks).toString("utf8"),
+                    });
                   });
                 });
-              });
-              quiescent = true;
-              durationMs = Math.round(performance.now() - startedAt);
-              exitCode = direct.code ?? undefined;
-              cmdIsError = exitCode !== 0;
-              cmdOutputText = direct.output;
+                quiescent = true;
+                exitCode = direct.code ?? undefined;
+                if (direct.code === null) termination ??= "unknown";
+                cmdIsError = exitCode !== 0;
+                cmdOutputText = direct.output;
+              }
+            } catch (error) {
+              cmdIsError = true;
+              if (error instanceof Error && error.name === "AbortError")
+                termination = "cancelled";
+              if (error instanceof Error && error.name === "TimeoutError")
+                termination = "timeout";
+              cmdOutputText =
+                error instanceof Error ? error.message : String(error);
+              // A rejected executor gives no assurance that descendants stopped.
+              sideEffectsUnverified = true;
             }
-
+            durationMs = Math.round(performance.now() - startedAt);
+            if (signal?.aborted) termination ??= "cancelled";
             const sideStatus = await runGitWithEnv(
               ["status", "--porcelain=v1"],
               checkedOut.worktreePath,
@@ -2380,7 +2408,20 @@ export default function (
               cleanupWarning = `trial process did not quiesce; checkout preserved at ${checkedOut.worktreePath}`;
             }
           }
+          const projection = projectTrialOutput(cmdOutputText);
+          const execution = trialExecutionEvidence({
+            cmdOutputText: cmdOutputText.replaceAll(
+              checkedOut.worktreePath,
+              "<trial>",
+            ),
+            cmdIsError,
+            exitCode,
+            termination,
+            outputTruncated: outputTruncated || projection.truncated,
+          });
           return {
+            execution,
+            projectedOutput: projection.text,
             exitCode,
             cmdIsError,
             cmdOutputText,
@@ -2454,9 +2495,12 @@ export default function (
               projectedTrialOut = bounded.content;
             }
           }
-          return projectedTrialOut
-            ? `\n\nCommand output:\n${projectedTrialOut}${trialTruncated ? "\n[... trial output bounded ...]" : ""}`
-            : "";
+          return {
+            truncated: trialTruncated,
+            text: projectedTrialOut
+              ? `\n\nCommand output:\n${projectedTrialOut}${trialTruncated ? "\n[... trial output bounded ...]" : ""}`
+              : "",
+          };
         };
 
         const formatTrialNotes = (
@@ -2475,7 +2519,7 @@ export default function (
           const warnNote = run.cleanupWarning
             ? `\nWarning: ${run.cleanupWarning}`
             : "";
-          return `${anomalyNote}${sideNote}${warnNote}`;
+          return `\n${formatTrialExecution(run.execution)}${anomalyNote}${sideNote}${warnNote}`;
         };
 
         const summarizeTrialVerification = (
@@ -2487,6 +2531,7 @@ export default function (
           run: Awaited<ReturnType<typeof runTrialCommand>>,
           metrics: readonly string[],
         ) => ({
+          ...run.execution,
           status: verificationStatus,
           command,
           ...(run.exitCode !== undefined ? { exitCode: run.exitCode } : {}),
@@ -2547,6 +2592,7 @@ export default function (
             subagentId: "parent",
             generation: 0,
             command: trimmedCmd,
+            ...run.execution,
             status: verificationStatus,
             ...(run.exitCode !== undefined ? { exitCode: run.exitCode } : {}),
             durationMs: run.durationMs,
@@ -2574,7 +2620,7 @@ export default function (
             content: [
               {
                 type: "text",
-                text: `Baseline trial [${verificationStatus.toUpperCase()}] on unpatched parent snapshot ${snap.treeSha.slice(0, 12)} · exit=${run.exitCode ?? "unknown"} · ${run.durationMs}ms. Later candidate trials of the same command on this parent snapshot are paired with it.${formatTrialNotes(verifiedEvidence, run)}${metricSection}${projectTrialOutput(run.cmdOutputText)}`,
+                text: `Baseline trial [${verificationStatus.toUpperCase()}] on unpatched parent snapshot ${snap.treeSha.slice(0, 12)} · exit=${run.exitCode ?? "unknown"} · ${run.durationMs}ms. Later candidate trials of the same command on this parent snapshot are paired with it.${formatTrialNotes(verifiedEvidence, run)}${metricSection}${run.projectedOutput}`,
               },
             ],
             details: {
@@ -2689,6 +2735,7 @@ export default function (
           subagentId: params.id,
           generation: resolved.generation,
           command: trimmedCmd,
+          ...run.execution,
           status: verificationStatus,
           ...(pipelineVerified ? { pipelineVerified: true } : {}),
           ...(exitCode !== undefined ? { exitCode } : {}),
@@ -2745,7 +2792,7 @@ export default function (
           content: [
             {
               type: "text",
-              text: `Counterfactual trial [${verificationStatus.toUpperCase()}] for ${params.id} (gen ${resolved.generation}) · exit=${exitCode ?? "unknown"} · ${durationMs}ms · ${prep.touchedPaths.length} file(s) (${prep.touchedPaths.map(trialJson).join(", ")}), ${prep.selectedHunks.length} hunk(s).\nReceipt: ${prep.receipt}${formatTrialNotes(verifiedEvidence, run)}${compareSection}${applyHint}${baselineHint}${projectTrialOutput(run.cmdOutputText)}`,
+              text: `Counterfactual trial [${verificationStatus.toUpperCase()}] for ${params.id} (gen ${resolved.generation}) · exit=${exitCode ?? "unknown"} · ${durationMs}ms · ${prep.touchedPaths.length} file(s) (${prep.touchedPaths.map(trialJson).join(", ")}), ${prep.selectedHunks.length} hunk(s).\nReceipt: ${prep.receipt}${formatTrialNotes(verifiedEvidence, run)}${compareSection}${applyHint}${baselineHint}${run.projectedOutput}`,
             },
           ],
           details: {
@@ -2765,6 +2812,11 @@ export default function (
                 ? {
                     baseline: {
                       status: baseline.status,
+                      termination: baseline.termination,
+                      failureIdentity: baseline.failureIdentity,
+                      failingCases: baseline.failingCases,
+                      outputDigest: baseline.outputDigest,
+                      outputTruncated: baseline.outputTruncated,
                       ...(baseline.exitCode !== undefined
                         ? { exitCode: baseline.exitCode }
                         : {}),

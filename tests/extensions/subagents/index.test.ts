@@ -1028,6 +1028,39 @@ test("wave R: id-less agent trial measures a baseline on the unpatched live pare
       invoke({ op: "trial", command: "sh check.sh", paths: ["x"] }),
       /a baseline trial takes only command/,
     );
+    // Pi can return a bounded structured stream even when the displayed text is short.
+    Object.assign(ctx, {
+      executeTool: () => ({
+        isError: true,
+        result: {
+          content: [{ type: "text", text: "Command exited with code 1" }],
+          structuredContent: {
+            exit_code: 1,
+            output: "TypeError: pi.on is not a function",
+            truncated: true,
+          },
+        },
+      }),
+    });
+    const failed = await invoke({ op: "trial", command: "bun test" });
+    assert.match(
+      failed.content[0]!.text,
+      /runtime_error .*TypeError: pi\.on is not a function/u,
+    );
+    assert.match(failed.content[0]!.text, /output truncated/u);
+    Object.assign(ctx, {
+      executeTool: () => ({
+        isError: true,
+        result: {
+          content: [
+            { type: "text", text: "Command timed out after 120 seconds" },
+          ],
+        },
+      }),
+    });
+    const timedOut = await invoke({ op: "trial", command: "bun test" });
+    assert.match(timedOut.content[0]!.text, /termination=timeout/u);
+
     activeTools = [];
     await assert.rejects(
       invoke({ op: "trial", command: "sh check.sh" }),

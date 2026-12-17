@@ -45,7 +45,31 @@ const VALID_VERIFICATION_OUTCOMES = new Set<string>([
   "unknown",
 ]);
 
+const TERMINATIONS = [
+  "exited",
+  "cancelled",
+  "timeout",
+  "execution_error",
+  "unknown",
+] as const;
+type Termination = (typeof TERMINATIONS)[number];
+const FAILURE_KINDS = [
+  "assertion",
+  "runtime_error",
+  "syntax_or_module",
+  "exit_only",
+] as const;
+interface FailureIdentity {
+  readonly kind: (typeof FAILURE_KINDS)[number];
+  readonly fingerprint?: string;
+  readonly summary?: string;
+}
+
 export interface TrialVerificationRecord {
+  readonly termination?: Termination;
+  readonly failureIdentity?: FailureIdentity;
+  readonly outputDigest?: string;
+  readonly outputTruncated?: boolean;
   readonly receipt: string;
   readonly subagentId: string;
   readonly generation: number;
@@ -313,7 +337,39 @@ export function restoreTrialRecordsFromBranch(
       typeof d.subdir === "string" && d.subdir.length > 0
         ? d.subdir
         : undefined;
+    const identity = d.failureIdentity;
     retainTrialMeasurement(target, {
+      ...(d.termination !== undefined
+        ? {
+            termination: TERMINATIONS.includes(d.termination)
+              ? d.termination
+              : "unknown",
+          }
+        : {}),
+      ...(identity && FAILURE_KINDS.includes(identity.kind)
+        ? {
+            failureIdentity: {
+              kind: identity.kind,
+              ...(typeof identity.fingerprint === "string"
+                ? { fingerprint: identity.fingerprint.slice(0, 64) }
+                : {}),
+              ...(typeof identity.summary === "string"
+                ? {
+                    summary: identity.summary
+                      .replace(/\s+/gu, " ")
+                      .slice(0, 200),
+                  }
+                : {}),
+            },
+          }
+        : {}),
+      ...(typeof d.outputDigest === "string" &&
+      /^[a-f0-9]{16}$/u.test(d.outputDigest)
+        ? { outputDigest: d.outputDigest }
+        : {}),
+      ...(d.outputTruncated !== undefined
+        ? { outputTruncated: d.outputTruncated !== false }
+        : {}),
       ...(d.contrastHistory === "conflict" ||
       d.contrastHistory === "passed" ||
       d.contrastHistory === "failed"
@@ -399,6 +455,101 @@ export function restoreTrialRecordsFromBranch(
   quarantineInconsistentSelections(target);
 }
 
+function shortDigest(text: string) {
+  return createHash("sha256").update(text).digest("hex").slice(0, 16);
+}
+
+function normalizeOutput(text: string) {
+  return text
+    .replace(ANSI_ESCAPE_RE, "")
+    .replace(/\r\n?/gu, "\n")
+    .replace(
+      /\b(?:\d{4}-\d\d-\d\d[T ])?\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)?\b/gu,
+      "<time>",
+    )
+    .trim();
+}
+
+// Prefer explicit diagnostics over stack frames, source excerpts and test names.
+function identifyFailure(output: string): FailureIdentity {
+  const lines = output.split("\n");
+  for (const [index, raw] of lines.entries()) {
+    const line = raw
+      .trim()
+      .replace(/^(?:[❯×✗✕✖●#]\s*|(?:[Ee]rror|uncaught):\s*)+/u, "");
+    let kind: FailureIdentity["kind"];
+    if (
+      /^AssertionError\b|\bERR_ASSERTION\b|^expect\(.*\)\.(?:not\.)?(?:to|rejects\.|resolves\.)\w+/u.test(
+        line,
+      )
+    )
+      kind = "assertion";
+    else if (
+      /^SyntaxError\b|\bERR_MODULE_NOT_FOUND\b|^Cannot find (?:module|package)\b|(?:^|error )TS\d+\b/u.test(
+        line,
+      )
+    )
+      kind = "syntax_or_module";
+    else if (/^(?:Type|Reference|Range|URI|Eval|Aggregate)Error\b/u.test(line))
+      kind = "runtime_error";
+    else continue;
+    const details =
+      kind === "assertion"
+        ? lines
+            .slice(index + 1, index + 6)
+            .filter((part) => /^\s*(?:Expected|Received|Actual):/iu.test(part))
+        : [];
+    const summary = [line, ...details]
+      .join(" ")
+      .replace(
+        /(^|[\s"'(])(?:file:\/\/)?(?:[A-Za-z]:)?[\\/](?:[^\s"'()\\/]+[\\/])+/gu,
+        "$1",
+      )
+      .replace(/(\.[a-zA-Z]\w*)(?::\d+(?::\d+)?|\(\d+,\d+\))/gu, "$1")
+      .replace(/\s+/gu, " ")
+      .trim();
+    return {
+      kind,
+      fingerprint: shortDigest(summary),
+      summary: summary.slice(0, 200),
+    };
+  }
+  return { kind: "exit_only" };
+}
+
+export function trialExecutionEvidence(run: {
+  cmdOutputText: string;
+  cmdIsError: boolean;
+  exitCode?: number;
+  termination?: Termination;
+  outputTruncated?: boolean;
+}) {
+  const output = normalizeOutput(run.cmdOutputText);
+  // Pi reports aborts/timeouts as a terminal diagnostic without an exit code.
+  const termination: Termination =
+    run.termination ??
+    (run.exitCode !== undefined
+      ? "exited"
+      : !run.cmdIsError ||
+          /(?:^|\n)Command terminated without an exit code$/u.test(output)
+        ? "unknown"
+        : /(?:^|\n)Command aborted$/u.test(output)
+          ? "cancelled"
+          : /(?:^|\n)Command timed out after [\d.]+ seconds$/u.test(output)
+            ? "timeout"
+            : "execution_error");
+  return {
+    termination,
+    outputDigest: shortDigest(output),
+    outputTruncated: run.outputTruncated ?? false,
+    ...(termination === "exited" &&
+    run.exitCode !== undefined &&
+    run.exitCode !== 0
+      ? { failureIdentity: identifyFailure(output) }
+      : {}),
+  };
+}
+
 /** Last distinct metric lines of a trial output (ANSI-stripped, trimmed, capped). */
 export function extractTrialMetricLines(
   output: string,
@@ -433,12 +584,73 @@ export function computeBaselineReceipt(
   return `${BASELINE_RECEIPT_PREFIX}${digest.slice(0, 32)}`;
 }
 
+export function formatTrialExecution(
+  rec: Pick<
+    TrialVerificationRecord,
+    "termination" | "failureIdentity" | "outputDigest" | "outputTruncated"
+  >,
+) {
+  const identity = rec.failureIdentity;
+  return [
+    rec.termination && "termination=" + rec.termination,
+    identity &&
+      [identity.kind, identity.fingerprint, identity.summary]
+        .filter(Boolean)
+        .join(" "),
+    rec.outputDigest && "output=" + rec.outputDigest,
+    rec.outputTruncated && "output truncated (comparison incomplete)",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function comparisonEvidence(rec: TrialVerificationRecord) {
+  const facts = formatTrialExecution(rec);
+  return (
+    (facts ? " · " + facts : "") +
+    (rec.failingCases.length ? " [" + rec.failingCases.join(", ") + "]" : "")
+  );
+}
+
+function observedDifference(
+  a: TrialVerificationRecord,
+  b: TrialVerificationRecord,
+) {
+  if (!exited(a) || !exited(b)) return;
+  const outputDiffers =
+    a.exitCode === 0 &&
+    b.exitCode === 0 &&
+    !a.outputTruncated &&
+    !b.outputTruncated &&
+    a.outputDigest &&
+    b.outputDigest &&
+    a.outputDigest !== b.outputDigest;
+  const outputNote = outputDiffers ? "output differs" : undefined;
+  if (a.status !== "failed" || b.status !== "failed") return outputNote;
+  const x = a.failureIdentity;
+  const y = b.failureIdentity;
+  if (
+    (x &&
+      y &&
+      (x.kind !== y.kind ||
+        (x.fingerprint && y.fingerprint
+          ? x.fingerprint !== y.fingerprint
+          : x.summary && y.summary && x.summary !== y.summary))) ||
+    JSON.stringify([...a.failingCases].sort()) !==
+      JSON.stringify([...b.failingCases].sort())
+  )
+    return outputDiffers
+      ? "failure shifted · output differs"
+      : "failure shifted";
+  return outputNote;
+}
+
 function formatPairRow(label: string, rec: TrialVerificationRecord) {
   const countStr = rec.counts
     ? ` (${rec.counts.passed} passed, ${rec.counts.failed} failed${rec.counts.skipped > 0 ? `, ${rec.counts.skipped} skipped` : ""})`
     : "";
   const metricLines = (rec.metrics ?? []).map((m) => `\n    ${m}`).join("");
-  return `- ${label}: ${rec.status}${countStr} · exit=${rec.exitCode ?? "unknown"} · ${rec.durationMs}ms${metricLines}`;
+  return `- ${label}: ${rec.status}${countStr} · exit=${rec.exitCode ?? "unknown"} · ${rec.durationMs}ms${comparisonEvidence(rec)}${metricLines}`;
 }
 
 /**
@@ -449,7 +661,8 @@ export function formatBaselinePair(
   baseline: TrialVerificationRecord,
   candidate: TrialVerificationRecord,
 ) {
-  return `\n[baseline vs candidate · \`${candidate.command}\`]\n${formatPairRow("baseline (unpatched parent)", baseline)}\n${formatPairRow(`candidate ${candidate.subagentId} (gen ${candidate.generation})`, candidate)}`;
+  const difference = observedDifference(baseline, candidate);
+  return `\n[baseline vs candidate · \`${candidate.command}\`]\n${formatPairRow("baseline (unpatched parent)", baseline)}\n${formatPairRow(`candidate ${candidate.subagentId} (gen ${candidate.generation})`, candidate)}${difference ? "\n" + difference : ""}`;
 }
 
 function sameMeasurement(
@@ -472,8 +685,13 @@ function sameArtifact(a: TrialVerificationRecord, b: TrialVerificationRecord) {
   );
 }
 
+function exited(rec: TrialVerificationRecord) {
+  return rec.termination === undefined || rec.termination === "exited";
+}
+
 function cleanObservation(rec: TrialVerificationRecord) {
   if (
+    !exited(rec) ||
     rec.executionInconclusive ||
     (rec.contrastHistory !== undefined && rec.contrastHistory !== rec.status)
   )
@@ -525,6 +743,7 @@ interface TrialContrast {
   from: SelectedTrial;
   to: SelectedTrial;
   removed: number;
+  difference?: ReturnType<typeof observedDifference>;
 }
 
 /** Compare only measured one-hunk neighbors. Never extrapolate a joint result. */
@@ -581,6 +800,7 @@ export function deriveTrialContrasts(
       contrasts.push({
         from,
         to,
+        difference: observedDifference(from, to),
         removed: from.selectedHunks.find((h) => !kept.has(h))!,
       });
     }
@@ -637,9 +857,9 @@ export function formatTrialComparison(
   );
   const inconsistent = inconsistentFullSelection(relatedSelections);
   const contrasts = deriveTrialContrasts(candidates, current);
-  const flipped = new Set<TrialVerificationRecord>(
+  const changed = new Set<TrialVerificationRecord>(
     contrasts
-      .filter((c) => c.from.status !== c.to.status)
+      .filter((c) => c.from.status !== c.to.status || c.difference)
       .flatMap((c) => [c.from, c.to]),
   );
   const currentSet = new Set(current.selectedHunks);
@@ -660,7 +880,7 @@ export function formatTrialComparison(
           ? 0
           : related && rec.fullSelection && !inconsistent
             ? 1
-            : flipped.has(rec)
+            : changed.has(rec)
               ? 2
               : rec.status === "failed"
                 ? 3
@@ -704,10 +924,9 @@ export function formatTrialComparison(
     const countStr = rec.counts
       ? ` (${rec.counts.passed} passed, ${rec.counts.failed} failed${rec.counts.skipped > 0 ? `, ${rec.counts.skipped} skipped` : ""})`
       : "";
-    const failPreview =
-      rec.failingCases.length > 0
-        ? ` [${rec.failingCases.slice(0, 2).join(", ")}]`
-        : "";
+    const difference =
+      rec === current ? undefined : observedDifference(current, rec);
+    const note = difference ? " · " + difference + " vs current" : "";
     const sideStr =
       rec.sideEffectCount > 0 ? ` · ${rec.sideEffectCount} side-effect` : "";
     const selection =
@@ -716,7 +935,7 @@ export function formatTrialComparison(
       !(inconsistent && sameArtifact(rec, current))
         ? ` · ${rec.fullSelection ? "full " : ""}hunks [${hunkList(rec.selectedHunks)}]`
         : "";
-    return `- ${rec.subagentId} (gen ${rec.generation})${receiptTag}: ${rec.status}${countStr}${failPreview} · ${rec.durationMs}ms · ${rec.touchedFileCount} file(s)${sideStr}${selection}`;
+    return `- ${rec.subagentId} (gen ${rec.generation})${receiptTag}: ${rec.status}${countStr}${comparisonEvidence(rec)} · ${rec.durationMs}ms · ${rec.touchedFileCount} file(s)${sideStr}${selection} · exit=${rec.exitCode ?? "unknown"}${note}`;
   });
   const notes: string[] = [];
   const outcome = (rec: TrialVerificationRecord) =>
@@ -728,9 +947,9 @@ export function formatTrialComparison(
     if (!edges.length || !from.selectedHunks) continue;
     const label = `${from.subagentId} (gen ${from.generation}) ${tag(from)} ${from.fullSelection ? "full" : `[${hunkList(from.selectedHunks)}]`}`;
     const passing: number[] = [];
-    for (const { to, removed } of edges) {
+    for (const { to, removed, difference } of edges) {
       notes.push(
-        `- ${label} minus #${removed}: ${outcome(from)} -> ${outcome(to)}`,
+        `- ${label} minus #${removed}: ${outcome(from)} -> ${outcome(to)}${difference ? " · " + difference : ""}`,
       );
       if (from.status === "passed" && to.status === "passed")
         passing.push(removed);
@@ -778,6 +997,7 @@ export function evaluateTrialOutcome(
     cmdIsError: boolean;
     exitCode: number | undefined;
     cmdOutputText: string;
+    execution?: { termination: Termination };
   },
 ) {
   const { isVerification, exitCodeReliable } =
@@ -792,15 +1012,25 @@ export function evaluateTrialOutcome(
         rawOutput: run.cmdOutputText,
       })
     : undefined;
-  const verificationStatus: VerificationOutcome = verifiedEvidence
-    ? verifiedEvidence.outcome
-    : run.exitCode === 0 && !run.cmdIsError
-      ? "passed"
-      : run.exitCode !== undefined || run.cmdIsError
-        ? "failed"
-        : "unknown";
+  const termination = run.execution?.termination;
+  const verificationStatus: VerificationOutcome =
+    termination === "cancelled" || termination === "timeout"
+      ? "cancelled"
+      : termination === "unknown"
+        ? "unknown"
+        : termination === "execution_error"
+          ? "failed"
+          : verifiedEvidence
+            ? verifiedEvidence.outcome
+            : run.exitCode === 0 && !run.cmdIsError
+              ? "passed"
+              : run.exitCode !== undefined || run.cmdIsError
+                ? "failed"
+                : "unknown";
   const pipelineVerified =
-    !exitCodeReliable && verifiedEvidence?.outcome === "passed";
+    !exitCodeReliable &&
+    verificationStatus === "passed" &&
+    verifiedEvidence?.outcome === "passed";
   return { verifiedEvidence, verificationStatus, pipelineVerified };
 }
 
@@ -866,7 +1096,8 @@ export function resolveVerifiedTrialForApply(
   if (matched.length === 0) return undefined;
   // Fail closed: any non-passing trial command recorded against this exact
   // candidate tree blocks apply credit even if another command later passed.
-  if (matched.some((rec) => rec.status !== "passed")) return undefined;
+  if (matched.some((rec) => !exited(rec) || rec.status !== "passed"))
+    return undefined;
   let eligible: TrialVerificationRecord | undefined;
   for (const rec of matched) {
     if (isEligibleVerificationPass(rec)) eligible = rec;
@@ -921,6 +1152,7 @@ export function summarizeTrialSideEffects(porcelain: string) {
  * split fall back to the total side-effect count.
  */
 export function trialCreditBlocker(rec: TrialVerificationRecord) {
+  if (!exited(rec)) return "trial termination=" + rec.termination;
   if (rec.exitCode !== 0) {
     return `trial exit=${rec.exitCode ?? "unknown"}`;
   }
