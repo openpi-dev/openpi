@@ -419,6 +419,54 @@ test("assistant settlement survives failed compaction and clears after recovery"
   );
 });
 
+test("a reused operator reports only the current activation's preview and usage", async () => {
+  const sessionManager = SessionManager.inMemory(process.cwd());
+  const activate = async (answer: string, input: number) => {
+    const previews: string[] = [];
+    const harness = runnerHarness({
+      prompt: async () => {
+        const message = assistantTextMessage(answer);
+        message.usage = {
+          ...zeroUsage,
+          input,
+          output: 3,
+          cacheRead: 2,
+          cacheWrite: 1,
+          totalTokens: input + 6,
+          cost: { ...zeroUsage.cost, total: 0.25 },
+        };
+        sessionManager.appendMessage(message);
+        harness.messages.push(message);
+        harness.emit({ type: "message_end", message });
+      },
+    });
+    harness.replaceMessages(sessionManager.buildSessionContext().messages);
+    const outcome = await runHarnessAgent(harness, {
+      sessionManager,
+      onProgress: (event) => previews.push(event.preview),
+    });
+    return { outcome, previews };
+  };
+  const first = await activate("first", 19);
+  assert.equal(first.outcome.output, "first");
+  const { outcome: second, previews } = await activate("", 7);
+  assert.equal(second.ok, true);
+  assert.ok(previews.length > 0);
+  assert.ok(previews.every((preview) => preview === ""));
+  assert.equal(second.output, "");
+  assert.deepEqual(
+    [
+      second.usage.turns,
+      second.usage.input,
+      second.usage.output,
+      second.usage.cacheRead,
+      second.usage.cacheWrite,
+      second.usage.cost,
+    ],
+    [1, 7, 3, 2, 1, 0.25],
+  );
+});
+
 test("schema-less agents fail when prompt resolves without an assistant response", async () => {
   const harness = runnerHarness({});
 

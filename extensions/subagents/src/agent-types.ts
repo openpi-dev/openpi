@@ -283,7 +283,7 @@ function readToolList(
   | { readonly error: string; readonly tools?: undefined }
   | { readonly tools: string[]; readonly error?: undefined }
   | undefined {
-  if (value === undefined || value === null) return undefined;
+  if (value === undefined) return undefined;
   const raw = Array.isArray(value)
     ? value
     : typeof value === "string"

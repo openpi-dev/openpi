@@ -179,6 +179,17 @@ test("omitting tools inherits the normal tool set rather than emptying it", () =
   assert.equal(result.agentType.tools, undefined);
 });
 
+test("explicit null tools cannot grant inherited tools", () => {
+  for (const declaration of ["tools:", "tools: null"]) {
+    const result = parseAgentType(
+      `---\nname: writer\ndescription: Writer.\n${declaration}\n---\nBody.`,
+      "writer",
+    );
+    assert.equal(result.agentType, undefined);
+    assert.match(result.diagnostics[0]?.message ?? "", /tools/);
+  }
+});
+
 test("malformed agent types are reported, never thrown", () => {
   const cases: Array<{ source: string; stem: string; expected: RegExp }> = [
     {

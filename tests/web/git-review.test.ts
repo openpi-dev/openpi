@@ -72,6 +72,15 @@ async function repository() {
 describe("git review", {
   concurrency: process.env.CI || process.platform === "win32" ? 1 : 4,
 }, () => {
+  test("Git review reads tracked changes without invoking repository helpers", async () => {
+    const root = await repository();
+    await writeFile(join(root, "base.txt"), "changed\n");
+    await git(root, "config", "core.fsmonitor", "echo ran > .git/helper; :");
+    const result = await readGitReview(root, { source: "unstaged" });
+    assert.equal(result.ok, true);
+    await assert.rejects(lstat(join(root, ".git/helper")), { code: "ENOENT" });
+  });
+
   test("Git review combines branch, staged, unstaged, and untracked changes", async () => {
     const root = await repository();
     await git(root, "checkout", "-b", "feature/review");

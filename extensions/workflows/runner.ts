@@ -531,8 +531,18 @@ export async function runAgent(
     return snapshot;
   };
 
+  let activationStart = 0;
+  let historyTail: AgentMessage | undefined;
   const reconcileProjection = () => {
-    projection.replace(childSession.messages, sampleContextTokens());
+    const messages = childSession.messages;
+    // Compaction can drop a prefix, including the entire restored history.
+    if (historyTail && messages[activationStart - 1] !== historyTail) {
+      activationStart = messages.lastIndexOf(historyTail) + 1;
+    }
+    projection.replace(
+      activationStart ? messages.slice(activationStart) : messages,
+      sampleContextTokens(),
+    );
     return snapshotProjection();
   };
 
@@ -630,10 +640,15 @@ export async function runAgent(
   let cleanupErrors: string[] = [];
   let promptPending = false;
   try {
-    // Operator reuse may restore messages before this activation subscribes.
-    // Hydrate both bounded projections once; ordinary progress never rescans it.
-    projection.replace(childSession.messages, sampleContextTokens());
-    captureToolRenderData(childSession.messages);
+    // Restored operator history belongs to Pi's context, not this activation.
+    const initialMessages = childSession.messages;
+    if (options.sessionManager) {
+      activationStart = initialMessages.length;
+      historyTail = initialMessages.at(-1);
+    }
+    const current = activationStart ? [] : initialMessages;
+    projection.replace(current, sampleContextTokens());
+    captureToolRenderData(current);
     snapshotProjection();
     if (!aborted) {
       timing.promptStarted();

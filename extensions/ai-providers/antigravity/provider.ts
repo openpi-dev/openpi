@@ -839,13 +839,22 @@ export function streamAntigravity(
             requestOptions?.signal?.removeEventListener("abort", onAbort);
           }
         }
-        await requestOptions?.onResponse?.(
-          {
-            status: attempt.status,
-            headers: Object.fromEntries(attempt.headers.entries()),
-          },
-          model,
-        );
+        try {
+          await requestOptions?.onResponse?.(
+            {
+              status: attempt.status,
+              headers: Object.fromEntries(attempt.headers.entries()),
+            },
+            model,
+          );
+        } catch (error) {
+          try {
+            await attempt.body?.cancel?.();
+          } catch {
+            // Preserve the hook failure even if transport cleanup fails.
+          }
+          throw error;
+        }
         if (!attempt.ok) {
           let errorText: string;
           try {
@@ -898,6 +907,7 @@ export function streamAntigravity(
 
       stream.push({ type: "start", partial: output });
 
+      const usedToolCallIds = new Set<string>();
       let sawFinishReason = false;
       let sawMeaningfulContent = false;
       const contentIndex = () => output.content.length - 1;
@@ -1020,18 +1030,14 @@ export function streamAntigravity(
             sawMeaningfulContent = true;
             closeOpenBlock();
             const call = part.functionCall;
-            const providedId = call.id;
-            const duplicated =
-              providedId !== undefined &&
-              output.content.some(
-                (b) => b.type === "toolCall" && b.id === providedId,
-              );
+            let id = call.id;
+            while (!id || usedToolCallIds.has(id)) {
+              id = `call_${call.name ?? "tool"}_${++toolCallCounter}`;
+            }
+            usedToolCallIds.add(id);
             const toolCall: ToolCall = {
               type: "toolCall",
-              id:
-                providedId && !duplicated
-                  ? providedId
-                  : `call_${call.name ?? "tool"}_${++toolCallCounter}`,
+              id,
               name: call.name ?? "",
               arguments: call.args ?? {},
               ...(part.thoughtSignature

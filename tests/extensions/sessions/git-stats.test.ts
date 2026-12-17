@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, symlink } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -15,6 +17,66 @@ const makeSessions = (count: number): SessionInfoLike[] =>
     firstMessage: "test",
     path: `/tmp/session-${index}.jsonl`,
   }));
+
+test("cached viewport reentry refreshes pending stats without rerunning Git", async () => {
+  const sessions = makeSessions(1);
+  const session = sessions[0]!;
+  let calls = 0;
+  const loader = createSessionStatsLoader({
+    canonicalizeCwd: async (cwd) => cwd,
+    runGit: async () => {
+      calls++;
+      return "";
+    },
+  });
+  await loader.reconcile(sessions, sessions, () => {});
+  await loader.reconcile([], sessions, () => {});
+  let rendered;
+  const pending = loader.reconcile(sessions, sessions, () => {
+    rendered = loader.get(session)?.status;
+  });
+  assert.equal(loader.get(session)?.status, "pending");
+  await pending;
+  assert.equal(rendered, "ready");
+  assert.equal(calls, 2);
+});
+
+test("session stats read changes without invoking repository helpers", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "openpi-stats-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd });
+  git("init", "-b", "main");
+  await writeFile(join(cwd, "file.txt"), "original\n");
+  git("add", "file.txt");
+  git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.invalid",
+    "-c",
+    "commit.gpgsign=false",
+    "commit",
+    "-m",
+    "base",
+  );
+  await writeFile(join(cwd, "file.txt"), "original\nadded\n");
+  await writeFile(join(cwd, ".gitattributes"), "*.txt diff=probe\n");
+  git("config", "diff.probe.textconv", "echo ran > .git/helper; cat");
+  git("config", "core.fsmonitor", "echo ran > .git/helper; :");
+  const session = {
+    ...makeSessions(1)[0]!,
+    cwd,
+    created: new Date(0),
+    modified: new Date(Date.now() + 60000),
+  };
+  const loader = createSessionStatsLoader();
+  await loader.reconcile([session], [session], () => {});
+  assert.equal(existsSync(join(cwd, ".git/helper")), false);
+  assert.deepEqual(loader.get(session), {
+    status: "ready",
+    stats: { add: 2, mod: 0, del: 0 },
+  });
+});
 
 test("Git work is bounded by the requested viewport at 10, 120, and 1,000 sessions", async () => {
   for (const count of [10, 120, 1_000]) {

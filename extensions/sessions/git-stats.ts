@@ -113,7 +113,19 @@ const runGit = (args: string[], cwd: string, signal: AbortSignal) =>
     try {
       execFile(
         "git",
-        args,
+        [
+          "--no-pager",
+          "--no-optional-locks",
+          "-c",
+          "core.fsmonitor=false",
+          "-c",
+          "core.hooksPath=/dev/null",
+          "-c",
+          "log.showSignature=false",
+          ...args,
+          "--no-ext-diff",
+          "--no-textconv",
+        ],
         {
           cwd,
           encoding: "utf8",
@@ -382,6 +394,10 @@ export function createSessionStatsLoader(options: StatsLoaderOptions = {}) {
       if (!wanted.has(key)) cancelKey(key);
     }
 
+    const restoredCache = requests.some(
+      ({ session, request }) =>
+        pathKeys.get(session.path) !== request.key && cache.has(request.key),
+    );
     pathKeys.clear();
     const pending: Promise<void>[] = [];
     for (const { session, request } of requests) {
@@ -390,6 +406,7 @@ export function createSessionStatsLoader(options: StatsLoaderOptions = {}) {
       const current = active.get(request.key) ?? start(request);
       pending.push(current.promise);
     }
+    if (restoredCache) notify();
     await Promise.all(pending);
   };
 

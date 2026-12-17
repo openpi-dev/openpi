@@ -87,7 +87,11 @@ interface GitReviewBaselineLimits {
 async function git(cwd: string, args: string[], environment?: GitEnvironment) {
   const { stdout } = await execFileAsync(
     "git",
-    ["-C", cwd, ...args],
+    [
+      "-C", cwd, "--no-pager", "--no-optional-locks",
+      "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+      ...args,
+    ],
     {
       encoding: "utf8",
       timeout: GIT_TIMEOUT_MS,
@@ -137,7 +141,7 @@ async function dirtyWorkingTreeBytes(root: string, limit: number) {
   const tracked = await git(
     root,
     hasHead
-      ? ["diff", "--name-only", "-z", "HEAD", "--"]
+      ? ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "HEAD", "--"]
       : ["ls-files", "-z", "--cached"],
   );
   const untracked = await git(root, [
