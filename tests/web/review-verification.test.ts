@@ -157,6 +157,16 @@ test("the explicit executed test alone earns a pass and every content boundary m
     projected.files.map((f) => f.status),
     ["fresh", "unverified"],
   );
+  assert.equal(
+    project(branch, hash, { undo: new Map([[path, "changes"]]) }).files[0]
+      ?.status,
+    "inconclusive",
+  );
+  assert.equal(
+    project(branch, hash, { undo: new Map([[path, "write"]]) }).files[0]
+      ?.status,
+    "fresh",
+  );
   assert.ok(!JSON.stringify(projected).includes(hash));
   assert.equal(project(branch, other).files[0]?.status, "inconclusive");
   assert.equal(project(branch, other).partial, true);
@@ -479,6 +489,66 @@ test("sensitive shell words stay redacted through escapes and summary limits", (
     assert.equal(
       safeReviewText(summary),
       "Failure " + "note ".repeat(31) + " [redacted]",
+    );
+  }
+});
+
+test("Pi receipts survive reopen and invalidate earlier sibling verification without retaining contents", async (t) => {
+  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { invalidateUndo, undoBoundary, UNDO_INVALIDATION } = await import(
+    "../../web/runtime/undo-invalidation.ts"
+  );
+  const root = await mkdtemp(join(tmpdir(), "undo-evidence-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sibling = SessionManager.inMemory(root);
+  const manager = SessionManager.create(root, root);
+  manager.appendMessage({
+    role: "user",
+    content: "change",
+    timestamp: Date.now(),
+  });
+  const leaf = manager.appendMessage({
+    role: "assistant",
+    content: [],
+    api: "openai-responses",
+    provider: "fixture",
+    model: "fixture",
+    stopReason: "stop",
+    timestamp: Date.now(),
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+  });
+  const timestamp = invalidateUndo(manager, [path], leaf);
+  const reopened = SessionManager.open(manager.getSessionFile()!, root);
+  const entry = reopened.getEntries().at(-1);
+  assert.ok(entry?.type === "custom" && entry.customType === UNDO_INVALIDATION);
+  assert.deepEqual(entry.data, { paths: [path], timestamp, leaf });
+  assert.equal(
+    project([
+      ...branch,
+      { ...entry, data: { paths: [path], timestamp, leaf: "changes" } },
+    ]).files[0]?.status,
+    "inconclusive",
+  );
+  for (const session of [sibling, reopened]) {
+    const undo = undoBoundary(session.getCwd());
+    const earlier = branch.map((e) => ({
+      ...e,
+      timestamp: new Date(timestamp - 1).toISOString(),
+    }));
+    assert.equal(project(earlier).files[0]?.status, "fresh");
+    assert.equal(
+      project(earlier, hash, { undo }).files[0]?.status,
+      "inconclusive",
     );
   }
 });

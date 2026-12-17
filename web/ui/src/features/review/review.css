@@ -1247,3 +1247,29 @@
   color: var(--subtle);
   cursor: not-allowed;
 }
+
+.turn-undo,
+.turn-undo-dialog button {
+  padding: 4px 8px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--sidebar-active);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.turn-undo-dialog {
+  width: min(420px, 90vw);
+  max-height: 75vh;
+  margin: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 20px;
+  background: var(--bg, Canvas);
+  color: var(--text);
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.turn-undo-dialog::backdrop { background: rgb(0 0 0 / 32%); }
+.turn-undo-dialog p { margin: 12px 0; }
+.turn-undo-dialog footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.turn-undo-dialog button:disabled { opacity: 0.5; cursor: default; }

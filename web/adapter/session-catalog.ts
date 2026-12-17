@@ -1,3 +1,4 @@
+import { restoreInvalidation, UNDO_INVALIDATION } from "../runtime/undo-invalidation.ts";
 import { open, readdir, stat, type FileHandle } from "node:fs/promises";
 import { basename, join, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -533,6 +534,8 @@ export class SessionCatalog {
         return;
       }
       if (header.invalid) return;
+      if (entry.type === "custom" && entry.customType === UNDO_INVALIDATION && typeof header.cwd === "string")
+        restoreInvalidation(header.cwd, entry.data);
       if (entry.type === "session_info") {
         name = typeof entry.name === "string" ? entry.name.trim() || undefined : undefined;
       }

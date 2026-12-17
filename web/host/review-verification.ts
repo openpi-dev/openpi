@@ -1,3 +1,4 @@
+import { UNDO_INVALIDATION } from "../runtime/undo-invalidation.ts";
 import { isAbsolute, relative } from "node:path";
 import { isForkSnapshotToolBoundary } from "../protocol/session-fork.ts";
 import { classifyVerificationKind } from "../../extensions/model-info/verification-evidence.ts";
@@ -234,7 +235,7 @@ function sequenceKey(
 
 export function collectReviewEvidence(
   branch: readonly Entry[],
-  limits: { sessionId: string; cwd?: string; events?: number; runs?: number },
+  limits: { undo?: ReadonlyMap<string, string | number>; sessionId: string; cwd?: string; events?: number; runs?: number },
 ) {
   const window = limit(limits.events, REVIEW_EVENTS);
   const tail = branch.slice(Math.max(0, branch.length - window));
@@ -282,6 +283,7 @@ export function collectReviewEvidence(
   const trialOrder = new Map<string, number>();
   const runs: WebReviewRun[] = [];
   const attempts = new Map<string, Map<string, Attempt>>();
+  const localUndo = new Map<string,number>();
   const trialEntries: Entry[] = [];
   let prompt = "";
   let mutations = 0;
@@ -341,6 +343,13 @@ export function collectReviewEvidence(
       }
     }
     if (entry.type !== "custom") continue;
+    if (entry.customType === UNDO_INVALIDATION) {
+      const {paths,leaf} = object(entry.data);
+      // Branch order is stronger than a wall clock (including clock rollback).
+      if (!Array.isArray(paths) || !paths.length || paths.length > 64 ||
+          !paths.every(validPath) || leaf !== entries[order-1]?.id) localUndo.set("",order);
+      else for (const path of paths) localUndo.set(path,order);
+    }
     if (entry.customType === TRIAL_EVIDENCE_ENTRY_TYPE) {
       const trial = object(entry.data);
       if (
@@ -546,7 +555,15 @@ export function collectReviewEvidence(
       bySequence.get(
         sequenceKey(prompts, target.mutationPrompt, target.mutationSeq),
       );
+    const specific = limits.undo?.get(path);
+    const global = limits.undo?.get("");
+    const watermark = typeof specific === "number" && typeof global === "number" ? Math.max(specific, global) : specific ?? global;
+    const barrier = watermark ? entries.findIndex((entry) => entry.id === watermark) : -1;
     const bound =
+      call.order > Math.max(localUndo.get(path) ?? -1, localUndo.get("") ?? -1) &&
+      (!watermark || (typeof watermark === "number"
+        ? Date.parse(entries[call.order]?.timestamp ?? "") > watermark
+        : barrier >= 0 && call.order > barrier)) &&
       !!write &&
       write.order < start &&
       (write.next === undefined || write.next > end) &&

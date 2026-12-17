@@ -704,6 +704,10 @@ export interface WebExecutionAuthorityState {
   };
 }
 
+export interface WebTurnUndoEvent {
+  type: "turn_changes";
+  detail: { sessionId: string; sessionPath: string; revision: number };
+}
 export interface WebExecutionAuthorityEvent {
   type: "execution_authority_changed";
   detail: { sessionId: string; sessionPath: string; executionAuthority: WebExecutionAuthorityState | null };
@@ -749,6 +753,7 @@ export interface WebSnapshot {
   /** Optional diagnostic; absent when the runtime cannot report it. */
   thinking?: WebThinkingState;
   runtime: {
+    undoRevision?: number;
     executionAuthority?: WebExecutionAuthorityState;
     setup?: import("./setup-outcome.ts").WebSetupOutcome;
     plan?: "inactive" | "planning" | "ready" | "invalid";

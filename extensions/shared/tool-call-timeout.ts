@@ -1,3 +1,4 @@
+import { cooperatingWorkspace, withWorkspaceWrite } from "./workspace-write.ts";
 import type {
   AgentSession,
   SourceInfo,
@@ -199,7 +200,7 @@ export function createToolCallTimeoutGuard(
           signal,
           (executionSignal) => {
             if (effectful) effect = authority?.registerEffect("child_write");
-            const execution = (async () =>
+            const dispatch = async () =>
               execute.call(
                 definition,
                 toolCallId,
@@ -207,7 +208,20 @@ export function createToolCallTimeoutGuard(
                 executionSignal,
                 onUpdate,
                 ctx,
-              ))();
+              );
+            const workspace = effectful && cooperatingWorkspace(ctx?.cwd);
+            const execution = workspace
+              ? withWorkspaceWrite(ctx.cwd, async () => {
+                  authority?.authorize();
+                  executionSignal.throwIfAborted();
+                  workspace.opaqueGeneration++;
+                  try {
+                    return await dispatch();
+                  } finally {
+                    workspace.opaqueGeneration++;
+                  }
+                })
+              : dispatch();
             underlying = (async () => {
               let outcome: "completed" | "failed" | "cancelled" = "failed";
               try {

@@ -1,3 +1,5 @@
+import { withWorkspaceWrite, workspaceState } from "../runtime/turn-undo-fs.ts";
+import { isTurnUndoRequest } from "../protocol/turn-undo.ts";
 import { parseSideAction, SIDE_ACTION_MAX_BYTES } from "../protocol/side-conversation.ts";
 import { webRuntimeStartup } from "./runtime-info.ts";
 import { execFile } from "node:child_process";
@@ -1037,7 +1039,7 @@ export class WebHost {
     if (pathname === "/api/questions/answer") return true;
     if (pathname.startsWith("/api/browser/")) return true;
     if (pathname === "/api/session/fork") return true;
-    if (pathname === "/api/execution-authority") return true;
+    if (pathname === "/api/execution-authority" || pathname === "/api/turn-undo") return true;
     if (pathname.startsWith("/api/plan")) return true;
     if (pathname === "/api/compact" || pathname === "/api/prompt-queue") return true;
     return pathname.startsWith("/api/workspaces") ||
@@ -1272,6 +1274,7 @@ export class WebHost {
         return this.serializeSessionFileMutation(async () => {
           const cwd = await this.requireActiveToolSession(terminalRequest.sessionId, response);
           if (!cwd) return;
+          workspaceState(cwd).opaqueGeneration++;
           const terminal = await this.interactiveTerminals.create({
             ...terminalRequest,
             cwd,
@@ -1402,7 +1405,8 @@ export class WebHost {
         else if (imported && typeof body.data === "string") mutation = { ...common, kind: "import-file", data: body.data, ...(body.createParents === true ? { createParents: true } : {}) };
         else mutation = { ...common, kind: body.kind === "create-directory" ? "create-directory" : "create-file" };
       } else return this.json(response, 400, { error: "Invalid workspace file operation" });
-      const result = await this.artifacts.mutateFile(body.sessionId, body.sessionPath, mutation);
+      const {sessionId, sessionPath} = body;
+      const result = await withWorkspaceWrite(this.runtime.cwd, () => this.artifacts.mutateFile(sessionId, sessionPath, mutation));
       return this.json(response, 201, result);
     }
     if (url.pathname === "/api/artifacts/trash") {
@@ -1441,7 +1445,8 @@ export class WebHost {
       if (request.method !== "POST") return this.json(response, 405, { error: "Saving requires POST" });
       const body = await this.readJson(request, 6 * 1024 * 1024 + 2048);
       if (body.access !== "write-workspace-file" || typeof body.sessionId !== "string" || typeof body.handle !== "string" || typeof body.revision !== "string" || typeof body.text !== "string") return this.json(response, 400, { error: "An explicit versioned workspace-file save is required" });
-      return this.json(response, 200, await this.artifacts.save(body.handle, body.sessionId, body.revision, body.text));
+      const {handle, sessionId, revision, text} = body;
+      return this.json(response, 200, await withWorkspaceWrite(this.runtime.cwd, () => this.artifacts.save(handle, sessionId, revision, text)));
     }
     if (url.pathname === "/api/artifacts/content") {
       const handle = url.searchParams.get("handle");
@@ -2256,6 +2261,32 @@ export class WebHost {
         return this.json(response, failure.status, { code: failure.code, error: failure.error });
       }
     }
+    if (url.pathname === "/api/turn-undo") {
+      if (request.method !== "POST") return this.json(response, 405, { error: "POST required" });
+      if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json")
+        return this.json(response, 400, { error: "JSON required" });
+      const body = await this.readJson(request, 256 * 1024);
+      if (url.search || !isTurnUndoRequest(body))
+        return this.json(response, 400, { error: "Invalid undo request" });
+      if (this.stopping || !this.runtime.turnUndo)
+        return this.json(response, 501, { error: "Undo unavailable" });
+      if (!this.adapter.isCurrentSession({ id: body.sessionId, path: body.sessionPath }))
+        return this.json(response, 409, { error: "Session changed" });
+      try {
+        const cwd = this.runtime.cwd;
+        const available = () => !this.stopping && cwd === this.runtime.cwd && this.adapter.workspaceVisible(cwd) &&
+          this.interactiveTerminals.hasWorktreeReferences?.(cwd) === false;
+        if (!await this.adapter.requireWorkspace(cwd).catch(() => undefined) || !available())
+          return this.json(response, 409, { mode: body.mode, ok: false, canApply: false, files: [], reason: "busy", refused: [{reason:"busy"}] });
+        const result = await this.runtime.turnUndo(body, available);
+        return this.json(response, result.ok ? 200 : 409, result);
+      } catch (error) {
+        return this.json(response, error instanceof WebRuntimeRequestError ? error.statusCode : 500, {
+          error: "Undo unavailable",
+        });
+      }
+    }
+
     if (url.pathname === "/api/execution-authority" && request.method === "POST") {
       const body = await this.readJson(request, 8192);
       if (!isExecutionAuthorityRequest(body))

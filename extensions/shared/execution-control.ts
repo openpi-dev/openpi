@@ -9,7 +9,8 @@ type Request = {
 type Owner = Pick<
   SessionAuthority,
   "snapshot" | "subscribe" | "updateChildren" | "pauseWrites" | "resumeWrites"
->;
+> &
+  Partial<Pick<SessionAuthority, "captureAuthority">>;
 type Slot = { owner?: Owner; listeners: Set<() => void> };
 const key = Symbol.for("@tt-a1i/openpi/execution-control/v1");
 const existing: unknown = Reflect.get(globalThis, key);
@@ -121,4 +122,16 @@ export function subscribeExecutionControl(scope: object, listener: () => void) {
   const entry = slot(scope);
   entry.listeners.add(listener);
   return () => entry.listeners.delete(listener);
+}
+
+export function captureUndoAuthority(scope: object) {
+  const owner = slots.get(scope)?.owner;
+  const grant = owner?.captureAuthority?.();
+  if (!owner || !grant) return;
+  return {
+    grant,
+    pauseWrites: () => owner.pauseWrites(),
+    current: () =>
+      slots.get(scope)?.owner === owner && grant.isEffectAuthorized(),
+  };
 }

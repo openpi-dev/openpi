@@ -1,3 +1,8 @@
+import { invalidateUndo, undoBoundary, restoreInvalidation, UNDO_INVALIDATION } from "./undo-invalidation.ts";
+import { createTurnUndo } from "./turn-undo.ts";
+import { workspaceObserver, workspaceUndoPublisher } from "./turn-undo-fs.ts";
+import { isTurnUndoRequest, type TurnUndoRequest, type UndoReason } from "../protocol/turn-undo.ts";
+import type { WebTurnUndoEvent } from "../protocol/types.ts";
 import { verificationObserver } from "./verification-receipts.ts";
 import { createContextObservation } from "./context-observation.ts";
 import { randomUUID } from "node:crypto";
@@ -103,6 +108,8 @@ import { applySetupConfiguration } from "../../extensions/shared/setup-apply.ts"
 import { loadSetupConfig } from "../../extensions/shared/setup-config.ts";
 import { resolveWebSearchSupport } from "../../extensions/web-search/support.ts";
 import { createSessionWorktree, inspectSessionWorktree, cleanupSessionWorktree, bindSessionWorktree, listSessionWorktrees, readSessionWorktreeReceipt, sessionWorktreeReleaseTarget, SessionWorktreeError } from "./session-worktree.ts";
+
+const undoOwners = new WeakMap<object, ReturnType<typeof createTurnUndo>>();
 
 const contextObservations = new WeakMap<object, ReturnType<typeof createContextObservation>>();
 
@@ -897,6 +904,7 @@ export class PiWebRuntime implements WebRuntimeController {
       await new DefaultPackageManager({ cwd: this.cwd, agentDir, settingsManager }).resolve(async () => {
         throw new Error("Resolve missing or version-mismatched packages through Pi setup before reloading.");
       });
+      undoOwners.get(this.runtime.services)?.clear();
       await this.runtime.session.reload();
     }));
   }
@@ -1221,6 +1229,58 @@ export class PiWebRuntime implements WebRuntimeController {
   private executionIdentity(manager: AgentSession["sessionManager"]) {
     const sessionId = manager.getSessionId();
     return { sessionId, sessionPath: manager.getSessionFile() ?? `current:${sessionId}` };
+  }
+
+  undoWatermark(manager: SessionManager) {
+    return undoBoundary(manager.getCwd());
+  }
+
+  turnUndo(request: TurnUndoRequest, available = () => true) {
+    return this.serializeControllerMutation(async () => {
+      this.assertActive();
+      this.assertWorkspaceSelected();
+      if (!isTurnUndoRequest(request))
+        throw new WebRuntimeRequestError("Invalid undo request", "INVALID_TURN_UNDO", 400);
+      const owner = this.runtime;
+      const manager = owner.session.sessionManager;
+      const undo = undoOwners.get(owner.services);
+      const branch = manager.getLeafId();
+      // Pi entries are immutable. Rechecking the leaf pins this branch without
+      // rebuilding the entire history on every filesystem await.
+      const hasPrompt = manager.getBranch().some(e => e.id === request.promptEntryId && e.type === "message" && e.message.role === "user");
+      const guard = (): UndoReason | undefined => {
+        const identity = this.executionIdentity(manager);
+        if (
+          !available() || this.disposed ||
+          !this.workspaceSelected ||
+          owner !== this.runtime ||
+          manager !== owner.session.sessionManager ||
+          identity.sessionId !== request.sessionId ||
+          identity.sessionPath !== request.sessionPath ||
+          manager.getLeafId() !== branch ||
+          !hasPrompt
+        )
+          return "unavailable";
+        if (
+          owner.session.isBashRunning || this.forkSourceHasWork(owner) ||
+          this.activePromptTrace ||
+          this.pendingPromptTraces.length ||
+          this.retainedRuntimes.size ||
+          this.candidateRuntimes.size ||
+          this.endingSessions?.has(owner.session)
+        )
+          return "busy";
+      };
+      if (!undo || !branch) throw new WebRuntimeRequestError("Undo unavailable", "UNDO_UNAVAILABLE", 409);
+      return undo.run(request, manager, branch, guard, (paths) => {
+        const revision = invalidateUndo(manager, paths, branch);
+        const detail: WebTurnUndoEvent["detail"] = {
+          ...this.executionIdentity(manager),
+          revision,
+        };
+        this.emit("turn_changes", detail);
+      });
+    });
   }
 
   getExecutionAuthority() {
@@ -2644,7 +2704,7 @@ export class PiWebRuntime implements WebRuntimeController {
       }
       const contextObservation = createContextObservation();
       const commandDiscovery = createCommandDiscoveryBridge();
-      const turnChanges = createTurnChangeRecorder(options.sessionManager, options.cwd);
+      const turnChanges = createTurnChangeRecorder(options.sessionManager, options.cwd, { customShell: () => Boolean(settingsManager.getShellCommandPrefix() || settingsManager.getShellPath()) });
       const eventBus = createEventBus();
       const services = await createAgentSessionServices({
         cwd: options.cwd,
@@ -2662,6 +2722,9 @@ export class PiWebRuntime implements WebRuntimeController {
           ],
         },
       });
+      for (const entry of options.sessionManager.getEntries())
+        if (entry.type === "custom" && entry.customType === UNDO_INVALIDATION) restoreInvalidation(options.cwd, entry.data);
+      undoOwners.set(services, createTurnUndo(turnChanges.journal, workspaceObserver(options.cwd), workspaceUndoPublisher(options.cwd)));
       contextObservations.set(services, contextObservation);
       setupEvents.set(services, eventBus);
       registerCommandDiscoveryBridge(services, commandDiscovery);
@@ -3262,6 +3325,7 @@ export class PiWebRuntime implements WebRuntimeController {
   }
 
   private disposeAgentRuntime(runtime: AgentSessionRuntime) {
+    undoOwners.get(runtime.services)?.clear();
     const existing = this.runtimeDisposalPromises.get(runtime);
     if (existing) return existing;
     const disposal = Promise.resolve().then(() => runtime.dispose());
@@ -3280,6 +3344,7 @@ export class PiWebRuntime implements WebRuntimeController {
   }
 
   private retainRuntime(runtime: AgentSessionRuntime) {
+    undoOwners.get(runtime.services)?.clear();
     this.retainedRuntimes.add(runtime);
     const session = runtime.session;
     let progressTimer: ReturnType<typeof setTimeout> | undefined;
@@ -3344,6 +3409,7 @@ export class PiWebRuntime implements WebRuntimeController {
   }
 
   private async promoteRetainedRuntime(runtime: AgentSessionRuntime) {
+    undoOwners.get(runtime.services)?.clear();
     const previous = this.runtime;
     this.retainedSubscriptions.get(runtime)?.();
     this.retainedSubscriptions.delete(runtime);

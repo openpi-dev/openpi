@@ -1,3 +1,11 @@
+import { createExecutionAuthority } from "../../extensions/shared/execution-authority.ts";
+import { registerExecutionControl } from "../../extensions/shared/execution-control.ts";
+import { createTurnUndo, planUndo } from "../../web/runtime/turn-undo.ts";
+import {
+  fileStamp,
+  workspaceObserver,
+  workspaceUndoPublisher,
+} from "../../web/runtime/turn-undo-fs.ts";
 import { verificationObserver } from "../../web/runtime/verification-receipts.ts";
 import {
   collectReviewEvidence,
@@ -9,6 +17,8 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import {
   cp,
+  chmod,
+  stat,
   mkdir,
   mkdtemp,
   open,
@@ -90,16 +100,24 @@ async function sessionDirectory() {
   return directory;
 }
 
-function recorderEvents(manager: SessionManager, root: string) {
+function recorderEvents(
+  manager: SessionManager,
+  root: string,
+  options?: Parameters<typeof createTurnChangeRecorder>[2],
+) {
   const events = new Map<string, (event: unknown) => unknown>();
   const {
+    journal,
     extension: recorder,
     writeTool,
     editTool,
-  } = createTurnChangeRecorder(manager, root);
+  } = createTurnChangeRecorder(manager, root, options);
   if (typeof recorder === "function")
     throw new Error("Expected a named extension");
   recorder.factory({
+    getAllTools: () => [
+      { name: "bash", sourceInfo: { source: "builtin", path: "builtin:bash" } },
+    ],
     on(name: string, callback: (event: unknown) => unknown) {
       events.set(name, callback);
     },
@@ -137,25 +155,38 @@ function recorderEvents(manager: SessionManager, root: string) {
       timestamp: Date.now(),
     });
   return {
+    journal,
     emit,
     prompt,
     answer,
     write: (path: string, content: string, signal?: AbortSignal) =>
-      writeTool.execute(
-        "write",
-        { path, content },
-        signal,
-        undefined,
-        undefined!,
-      ),
+      writeTool
+        .execute("write", { path, content }, signal, undefined, undefined!)
+        .then(async (result) => {
+          await emit("tool_result", {
+            toolName: "write",
+            toolCallId: "write",
+            isError: false,
+          });
+          return result;
+        }),
     edit: (path: string, oldText: string, newText: string) =>
-      editTool.execute(
-        "edit",
-        { path, edits: [{ oldText, newText }] },
-        undefined,
-        undefined,
-        undefined!,
-      ),
+      editTool
+        .execute(
+          "edit",
+          { path, edits: [{ oldText, newText }] },
+          undefined,
+          undefined,
+          undefined!,
+        )
+        .then(async (result) => {
+          await emit("tool_result", {
+            toolName: "edit",
+            toolCallId: "edit",
+            isError: false,
+          });
+          return result;
+        }),
   };
 }
 
@@ -287,7 +318,7 @@ describe("turn changes", {
     const manager = SessionManager.create(root, await sessionDirectory());
     const events = recorderEvents(manager, root);
     await writeFile(join(root, "file.txt"), "private old contents\n");
-    await events.prompt("Rewrite and revise");
+    const promptEntryId = await events.prompt("Rewrite and revise");
     const first = await events.write("file.txt", "known replacement\n");
     assert.ok("evidenceUnavailable" in first.details);
     assert.doesNotMatch(JSON.stringify(first), /private old contents/u);
@@ -302,6 +333,16 @@ describe("turn changes", {
     assert.equal("diff" in interrupted.details, false);
     assert.doesNotMatch(JSON.stringify(interrupted), /outside contents/u);
     await events.emit("agent_settled");
+    const records = events.journal.select({
+      sessionId: manager.getSessionId(),
+      sessionPath: manager.getSessionFile()!,
+      promptEntryId,
+    });
+    assert.ok(Array.isArray(records));
+    assert.deepEqual(
+      records.map((r) => ("reason" in r ? r.reason : "available")),
+      ["concurrent_change", "available", "before_unavailable"],
+    );
     assert.equal(changes(manager)[0]?.files[0]?.diff, "");
     assert.doesNotMatch(
       JSON.stringify(changes(manager)),
@@ -453,7 +494,9 @@ describe("turn changes", {
     const root = await repository();
     const manager = SessionManager.create(root, await sessionDirectory());
     const events = recorderEvents(manager, root);
-    await events.prompt("Write then observe cancellation");
+    const promptEntryId = await events.prompt(
+      "Write then observe cancellation",
+    );
     const path = join(root, "cancelled-after-write.txt");
     const controller = new AbortController();
     // Deliver cancellation once the file exists, without racing a timer against I/O.
@@ -466,6 +509,14 @@ describe("turn changes", {
     await assert.rejects(events.write(path, "written\n", signal), /aborted/u);
     assert.equal(await readFile(path, "utf8"), "written\n");
     await events.emit("agent_settled");
+    assert.equal(
+      events.journal.select({
+        sessionId: manager.getSessionId(),
+        sessionPath: manager.getSessionFile()!,
+        promptEntryId,
+      }),
+      "cancelled_after_write",
+    );
     assert.equal(
       changes(manager)[0]?.files[0]?.path,
       "cancelled-after-write.txt",
@@ -647,10 +698,72 @@ describe("turn changes", {
           assert.equal(details.change, "created");
           assert.match(details.diff ?? "", /^\+hi$/mu);
           assert.doesNotMatch(details.diff ?? "", /hello/u);
+          if (mode === "pass") {
+            const release = registerExecutionControl(
+              manager,
+              createExecutionAuthority(),
+            );
+            try {
+              const undo = createTurnUndo(
+                recorder.journal,
+                workspaceObserver(cwd),
+                workspaceUndoPublisher(cwd),
+              );
+              const request = {
+                sessionId: manager.getSessionId(),
+                sessionPath: manager.getSessionFile()!,
+                promptEntryId: result[0]!.promptEntryId,
+              };
+              const leaf = manager.getLeafId()!;
+              const preview = await undo.run(
+                { ...request, mode: "preview" },
+                manager,
+                leaf,
+                () => undefined,
+                () => assert.fail(),
+              );
+              assert.equal(
+                preview.files[0]?.action,
+                "delete",
+                JSON.stringify(preview),
+              );
+              const applied = await undo.run(
+                {
+                  ...request,
+                  mode: "apply",
+                  previewId: preview.previewId!,
+                  expectedCurrentHashes: {
+                    "hi.txt": preview.files[0]!.currentHash,
+                  },
+                },
+                manager,
+                leaf,
+                () => undefined,
+                (paths) => assert.deepEqual(paths, ["hi.txt"]),
+              );
+              assert.equal(applied.ok, true, JSON.stringify(applied));
+              await assert.rejects(stat(join(cwd, "hi.txt")), {
+                code: "ENOENT",
+              });
+            } finally {
+              release();
+            }
+          }
           await session.prompt("Write and run a test");
           const file = manager.getSessionFile();
           assert.ok(file);
+          const shellScope = {
+            sessionId: manager.getSessionId(),
+            sessionPath: file,
+            promptEntryId: changes(manager).at(-1)!.promptEntryId,
+          };
+          const records = recorder.journal.select(shellScope);
+          assert.equal(records, "opaque_mutation");
           const reopened = SessionManager.open(file, agentDir);
+          assert.equal(
+            createTurnChangeRecorder(reopened, cwd).journal.select(shellScope),
+            "unavailable",
+          );
           const index = collectReviewEvidence(reopened.getBranch(), {
             cwd: manager.getCwd(),
             sessionId: manager.getSessionId(),
@@ -695,4 +808,151 @@ describe("turn changes", {
         }
       },
     );
+});
+
+test("native preimages survive compaction, stay outside history and expire on branch replacement", async () => {
+  const root = await repository();
+  const manager = SessionManager.inMemory(root);
+  const events = recorderEvents(manager, root);
+  const sessionId = manager.getSessionId();
+  const scope = {
+    sessionId,
+    sessionPath: `current:${sessionId}`,
+    promptEntryId: await events.prompt("revise"),
+  };
+  await events.edit("file.txt", "initial", "middle");
+  await events.edit("file.txt", "middle", "last");
+  await events.emit("agent_settled");
+  manager.appendCompaction("summary", manager.getLeafId(), 100);
+  const records = events.journal.select(scope);
+  assert.ok(Array.isArray(records));
+  const current = await workspaceObserver(root)("file.txt");
+  const plan = planUndo(records, new Map([["file.txt", current]]));
+  assert.deepEqual(plan.operations[0]?.bytes, Buffer.from("initial\n"));
+  assert.doesNotMatch(
+    JSON.stringify(changes(manager)),
+    /middle|beforeBytes|previewId/,
+  );
+  const opaque = { ...scope, promptEntryId: await events.prompt("shell") };
+  await events.emit("tool_call", { toolName: "bash", toolCallId: "opaque" });
+  await events.emit("agent_settled");
+  assert.equal(events.journal.select(opaque), "unavailable");
+  assert.equal(
+    events.journal.select({ ...scope, path: "file.txt" }),
+    "opaque_mutation",
+  );
+  await events.emit("session_tree");
+  assert.equal(events.journal.select(scope), "unavailable");
+});
+
+test("created-file deletion requires uninterrupted ownership even when bytes match", async (t) => {
+  const root = await repository();
+  const manager = SessionManager.inMemory(root);
+  const events = recorderEvents(manager, root);
+  t.after(registerExecutionControl(manager, createExecutionAuthority()));
+  const undo = createTurnUndo(
+    events.journal,
+    workspaceObserver(root),
+    workspaceUndoPublisher(root),
+  );
+  const sessionId = manager.getSessionId();
+  const promptEntryId = await events.prompt("create");
+  for (const path of ["replaced", "mode", "returned", "owned"])
+    await events.write(path, "A");
+  await events.emit("agent_settled");
+  const preview = (path: string) =>
+    undo.run(
+      {
+        sessionId,
+        sessionPath: "current:" + sessionId,
+        promptEntryId,
+        path,
+        mode: "preview",
+      },
+      manager,
+      "leaf",
+      () => undefined,
+      () => assert.fail(),
+    );
+  assert.equal((await preview("owned")).files[0]?.action, "delete");
+  await writeFile(join(root, "replacement"), "A");
+  await rename(join(root, "replacement"), join(root, "replaced"));
+  await chmod(join(root, "mode"), 0o711);
+  await events.prompt("edit");
+  await events.edit("returned", "A", "B");
+  await events.emit("agent_settled");
+  await writeFile(join(root, "returned"), "A");
+  for (const path of ["replaced", "mode", "returned"]) {
+    const result = await preview(path);
+    assert.equal(result.reason, "concurrent_change");
+    assert.deepEqual(result.files, []);
+  }
+  assert.equal((await preview("owned")).canApply, true);
+});
+
+test("opaque effects survive narrowing, later turns and out-of-turn bash while inspections stay safe", async () => {
+  const root = await repository();
+  const manager = SessionManager.inMemory(root);
+  const events = recorderEvents(manager, root);
+  const sessionId = manager.getSessionId();
+  for (const kind of ["shell", "child", "outside"]) {
+    const promptEntryId = await events.prompt("create");
+    await events.write(kind, "A");
+    const selection = {
+      sessionId,
+      sessionPath: "current:" + sessionId,
+      promptEntryId,
+      path: kind,
+      mutationSeq: 1,
+    };
+    await events.emit("tool_call", {
+      toolName: "bash",
+      input: { command: "git status" },
+    });
+    if (kind === "shell")
+      await events.emit("tool_call", {
+        toolName: "bash",
+        input: { command: "touch a" },
+      });
+    await events.emit("agent_settled");
+    if (kind !== "shell") {
+      await events.emit("user_bash", { command: "ls" });
+      assert.ok(Array.isArray(events.journal.select(selection)));
+      if (kind === "outside")
+        await events.emit("user_bash", { command: "touch b" });
+      else {
+        await events.prompt("delegate");
+        await events.emit("tool_call", {
+          toolName: "agent",
+          input: { op: "spawn" },
+        });
+        await events.emit("agent_settled");
+      }
+    }
+    assert.equal(events.journal.select(selection), "opaque_mutation");
+  }
+});
+
+test("clearing while the final fingerprint is suspended prevents late evidence", async () => {
+  const root = await repository();
+  const manager = SessionManager.inMemory(root);
+  const entered = Promise.withResolvers<void>(),
+    resume = Promise.withResolvers<void>();
+  const events = recorderEvents(manager, root, {
+    finalFingerprint: async (path) => {
+      entered.resolve();
+      await resume.promise;
+      return fileStamp(await stat(path, { bigint: true }));
+    },
+  });
+  await events.prompt("create");
+  const write = events.write("late", "durable");
+  await entered.promise;
+  events.journal.clear();
+  resume.resolve();
+  await write;
+  await events.emit("agent_settled");
+  assert.equal(await readFile(join(root, "late"), "utf8"), "durable");
+  assert.equal(events.journal.bytes, 0);
+  assert.deepEqual(changes(manager), []);
 });

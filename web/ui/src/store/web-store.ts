@@ -283,6 +283,7 @@ export interface ArchiveNotice {
 }
 
 export interface WebStoreState {
+  undoRevision?: number;
   planSelectionPending: boolean;
   activeTurn: WebSnapshot["runtime"]["activeTurn"] | null;
   turnCancellationPending: boolean;
@@ -950,6 +951,21 @@ export function createWebStore(
           : {}),
       });
 
+      if (event.type === "turn_changes") {
+        const selected = current.snapshot?.selectedSession;
+        if (
+          selected &&
+          selected.id === eventSessionId &&
+          selected.path === detail.sessionPath
+        )
+          set({
+            undoRevision: Math.max(
+              current.undoRevision ?? 0,
+              Number(detail.revision) || event.sequence,
+            ),
+          });
+        return;
+      }
       if (event.type === "execution_authority_changed") {
         const snapshot = current.snapshot;
         if (
@@ -1822,6 +1838,10 @@ export function createWebStore(
               get().cursor === null
                 ? snapshot.cursor
                 : Math.max(get().cursor ?? 0, snapshot.cursor),
+            undoRevision: Math.max(
+              get().undoRevision ?? 0,
+              snapshot.runtime.undoRevision ?? 0,
+            ),
             authorityUnavailable:
               !snapshot.runtime.executionAuthority &&
               Boolean(

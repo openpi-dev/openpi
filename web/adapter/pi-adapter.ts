@@ -812,6 +812,10 @@ export class PiWebAdapter {
     });
   }
 
+  workspaceVisible(path: string) {
+    return !this.hiddenWorkspaces.has(resolve(path));
+  }
+
   async requireWorkspace(path: string) {
     await this.ensureWorkspaceStateLoaded();
     const canonical = resolve(path);
@@ -1684,6 +1688,7 @@ export class PiWebAdapter {
       ...(selectedExecution ? { selectedExecution } : {}),
       ...(usage ? { usage } : {}),
       runtime: {
+        undoRevision: Math.max(0, ...this.runtime.undoWatermark?.(this.runtime.sessionManager)?.values() ?? []),
         executionAuthority: this.runtime.getExecutionAuthority?.(),
         status: this.runtime.isIdle()
           ? ("idle" as const)
@@ -1954,11 +1959,12 @@ export class PiWebAdapter {
     if (summaryOnly) {
       try {
         const leaf = manager.getLeafId();
-        const index = collectReviewEvidence(manager.getBranch(), { sessionId, cwd: summary.cwd });
+        const undo = this.runtime.undoWatermark?.(manager);
+        const index = collectReviewEvidence(manager.getBranch(), { sessionId, cwd: summary.cwd, undo });
         if (index.runs.length || index.writes.size || index.partial) {
           const current = async () => {
             const latest = await this.sessionManagerForSummary(summary);
-            return latest === manager && matches() && latest.getLeafId() === leaf;
+            return latest === manager && matches() && latest.getLeafId() === leaf && undo === this.runtime.undoWatermark?.(manager);
           };
           return { ...summary, evidence: { index, current } };
         }

@@ -87,5 +87,6 @@ export function useTurnReview(
     loading: Boolean(promptEntryId) && state.identity !== identity,
     refresh,
     historical: true,
+    undo: promptEntryId ? { sessionId, sessionPath, promptEntryId } : undefined,
   };
 }

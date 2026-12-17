@@ -7292,3 +7292,17 @@ it("orders write receipts independently of POST, SSE and snapshot completion", a
     actions.stop();
   }
 });
+
+it("retains undo invalidation when the snapshot cursor overtakes its event", async () => {
+  const client = new FakeClient();
+  const initial = snapshot(),
+    latest = snapshot();
+  latest.cursor = initial.cursor + 5;
+  latest.runtime.undoRevision = 42;
+  client.snapshots.push(Promise.resolve(initial), Promise.resolve(latest));
+  const store = createWebStore(client);
+  await store.getState().actions.refreshSnapshot();
+  await store.getState().actions.refreshSnapshot();
+  expect(store.getState().cursor).toBe(latest.cursor);
+  expect(store.getState().undoRevision).toBe(42);
+});

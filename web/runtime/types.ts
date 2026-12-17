@@ -1,3 +1,4 @@
+import type { TurnUndoRequest, TurnUndoResult } from "../protocol/turn-undo.ts";
 import type { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevelMap } from "@earendil-works/pi-ai";
 import type { LiveToolEvidence } from "../protocol/evidence.ts";
@@ -107,6 +108,8 @@ export interface WebRuntimeEvent {
 }
 
 export type WebRuntimeRequestErrorCode =
+  | "INVALID_TURN_UNDO"
+  | "UNDO_UNAVAILABLE"
   | "EXECUTION_AUTHORITY_PRECONDITION_REQUIRED"
   | "EXECUTION_AUTHORITY_CONFLICT"
   | "EXECUTION_AUTHORITY_UNAVAILABLE"
@@ -350,6 +353,8 @@ export interface WebRuntimeController {
   getProjectTrustStatus?(): WebProjectTrustStatus;
   isIdle(): boolean;
   getActiveTurn(): WebActiveTurn | undefined;
+  turnUndo?(request: TurnUndoRequest, available?: () => boolean): Promise<TurnUndoResult>;
+  undoWatermark?(manager: SessionManager): ReadonlyMap<string, number> | undefined;
   getExecutionAuthority?(): WebExecutionAuthorityState | undefined;
   controlExecutionAuthority?(request: WebExecutionAuthorityRequest): WebExecutionAuthorityState;
   getSessionExecution?(sessionId: string, sessionPath: string): WebSessionExecution;

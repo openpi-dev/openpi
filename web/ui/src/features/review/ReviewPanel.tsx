@@ -1,3 +1,5 @@
+import { TurnUndoPreview } from "./TurnUndoPreview.tsx";
+import type { UndoSelection } from "../../../../protocol/turn-undo.ts";
 import {
   reviewStatuses,
   type WebReviewRun,
@@ -122,6 +124,7 @@ export interface GitReviewViewState {
   readCheckpointFile?: GitReviewViewState["readFile"];
   checkpoints?: ReviewCheckpoints;
   historical?: boolean;
+  undo?: UndoSelection;
   loadMore?: () => Promise<void>;
   result: WebGitReviewResult | null;
   loading: boolean;
@@ -764,6 +767,11 @@ export function ReviewPanel({
           className="review-source-picker review-turn-header"
           data-scope="turn"
         >
+          {review.undo && snapshot?.evidenceSource === "file-tools" && (
+            <TurnUndoPreview
+              selection={{ ...review.undo, path: selectedPath ?? undefined }}
+            />
+          )}
           <span className="review-turn-badge" title={comparison ?? undefined}>
             {comparison ?? t("turnChangesReview")}
           </span>

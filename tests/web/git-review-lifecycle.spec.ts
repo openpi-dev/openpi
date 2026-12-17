@@ -566,3 +566,44 @@ it("purges retained review bytes on workspace, Session id and Session path chang
     expect(store.paths("same")).toEqual([]);
   }
 });
+
+it("undo immediately clears fresh badges and rejects an older in-flight response", async () => {
+  vi.useFakeTimers();
+  const fresh = {
+    ...oldResult,
+    snapshot: {
+      ...oldResult.snapshot,
+      verification: {
+        leafEntryId: "entry",
+        runs: [],
+        files: [{ path: "a", status: "fresh" as const }],
+      },
+    },
+  };
+  let finish!: (result: WebGitReviewResult) => void;
+  const read = vi
+    .spyOn(WebClient.prototype, "gitReview")
+    .mockResolvedValueOnce(fresh)
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    )
+    .mockResolvedValue(oldResult);
+  const selected = session("a");
+  const { result, rerender } = renderHook(
+    ({ undoRevision }) => useGitReview(selected, 1, { undoRevision }),
+    { initialProps: { undoRevision: 0 } },
+  );
+  await act(() => vi.advanceTimersByTimeAsync(200));
+  expect(result.current.result).toEqual(fresh);
+  act(() => {
+    void result.current.refresh();
+  });
+  rerender({ undoRevision: 1 });
+  expect(read.mock.calls[1]?.[2]?.aborted).toBe(true);
+  expect(result.current.result).toEqual(oldResult);
+  await act(async () => finish(fresh));
+  expect(result.current.result).toEqual(oldResult);
+});

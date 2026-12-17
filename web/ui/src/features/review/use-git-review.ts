@@ -30,11 +30,13 @@ export function useGitReview(
   session: WebSessionProjection | undefined,
   refreshKey: number | undefined,
   {
+    undoRevision,
     active = true,
     running = false,
     initialSource = "unstaged",
     initialBaseRef,
   }: {
+    undoRevision?: number;
     active?: boolean;
     running?: boolean;
     initialSource?: WebGitReviewSource;
@@ -244,6 +246,17 @@ export function useGitReview(
     t,
     finishRequest,
   ]);
+
+  const lastUndo = useRef(undoRevision);
+  useLayoutEffect(() => {
+    if (lastUndo.current === undoRevision) return;
+    lastUndo.current = undoRevision;
+    request.current?.abort();
+    request.current = null;
+    queued.current = false;
+    setResult(withoutEvidence);
+    void refresh();
+  }, [undoRevision, refresh]);
 
   const loadMore = useCallback(async () => {
     if (

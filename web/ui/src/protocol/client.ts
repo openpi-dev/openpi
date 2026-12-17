@@ -1,4 +1,8 @@
 import type {
+  TurnUndoRequest,
+  TurnUndoResult,
+} from "../../../protocol/turn-undo.ts";
+import type {
   WebCapabilityActionRequest,
   WebExploreSummary,
   WebSubagentDetail,
@@ -191,6 +195,12 @@ export class WebClient {
         code?: string;
       } & T;
       if (controller.signal.aborted) throw new Error("Request aborted");
+      if (
+        path === "/api/turn-undo" &&
+        response.status === 409 &&
+        "refused" in body
+      )
+        return body as T;
       if (!response.ok)
         throw new WebApiError(
           body.error || `Request failed (${response.status})`,
@@ -330,6 +340,13 @@ export class WebClient {
       `/api/session/item?${new URLSearchParams({ sessionId, sessionPath, entryId, cursor: String(cursor), ...(purpose ? { purpose } : {}), ...(partIndex !== undefined ? { partIndex: String(partIndex) } : {}) })}`,
       { signal, timeoutMessage: "Message request timed out. Please retry." },
     );
+  }
+
+  turnUndo(body: TurnUndoRequest) {
+    return this.request<TurnUndoResult>("/api/turn-undo", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
   }
 
   turnChanges(

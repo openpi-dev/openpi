@@ -739,6 +739,36 @@ test("serves workspaces through a runtime isolated from terminal sessions", asyn
       authorityId: "owner",
       action: "pauseWrites",
     };
+    const undo = {
+      sessionId: intervention.sessionId,
+      sessionPath: intervention.sessionPath,
+      promptEntryId: "prompt",
+      mode: "preview",
+    };
+    const postUndo = (
+      patch: object,
+      headers: Record<string, string> = authorized,
+    ) =>
+      fetch(`${launched.origin}/api/turn-undo`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ ...undo, ...patch }),
+      });
+    assert.equal((await postUndo({}, {})).status, 401);
+    assert.equal((await postUndo({ path: "../file" })).status, 400);
+    assert.equal((await postUndo({ mode: "apply" })).status, 400);
+    runtime.turnUndo = async ({ mode }) => ({
+      mode,
+      ok: false,
+      reason: "evicted",
+      canApply: false,
+      files: [],
+      refused: [{ reason: "evicted" }],
+    });
+    assert.equal((await postUndo({ sessionId: "other" })).status, 409);
+    const refusal = await postUndo({});
+    assert.equal(refusal.status, 409);
+    assert.equal((await refusal.json()).reason, "evicted");
     const postWrites = (patch: object, headers = authorized) =>
       fetch(`${launched.origin}/api/execution-authority`, {
         method: "POST",

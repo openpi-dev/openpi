@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import { createElement } from "react";
 import { I18nextProvider } from "react-i18next";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi, onTestFinished } from "vitest";
 import type {
   WebTurnChanges,
   WebTurnChangesDetail,
@@ -455,4 +455,170 @@ it("ignores late evidence from a previous turn and does not steal focus on compl
   );
   expect(screen.queryByText("wrong-turn")).toBeNull();
   expect(document.activeElement).toBe(scope);
+});
+
+it.each([true, false])(
+  "undo confirmation is gated by the entire preview (conflict = %s)",
+  async (conflict) => {
+    const dialog = vi.fn(function (this: HTMLDialogElement) {
+      this.open = true;
+    });
+    Object.defineProperty(HTMLDialogElement.prototype, "showModal", {
+      configurable: true,
+      value: dialog,
+    });
+    onTestFinished(() => {
+      Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
+    });
+    const file = {
+      path: "one",
+      mutationSeq: 1,
+      action: "merge" as const,
+      preservedHunks: 2,
+      currentHash: "a".repeat(64),
+      resultHash: "b".repeat(64),
+    };
+    const undo = vi
+      .spyOn(WebClient.prototype, "turnUndo")
+      .mockResolvedValueOnce({
+        mode: "preview",
+        ok: !conflict,
+        canApply: !conflict,
+        previewId: "id",
+        files: [file],
+        refused: conflict ? [{ path: "two", reason: "conflict" }] : [],
+      })
+      .mockResolvedValueOnce({
+        mode: "apply",
+        ok: true,
+        canApply: false,
+        files: [file],
+        refused: [],
+      });
+    render(
+      withI18n(
+        createElement(TurnChangesCard, {
+          changes: { ...changes, version: 2, source: "file-tools" },
+          sessionPath: "/tmp/session",
+        }),
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("undoTurn") }));
+    await screen.findByText("one");
+    expect(dialog).toHaveBeenCalledOnce();
+    const confirm = screen.getByRole("button", {
+      name: i18n.t("undoConfirm"),
+    }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(conflict);
+    fireEvent.click(confirm);
+    if (conflict) {
+      expect(screen.getByRole("alert").textContent).toContain(
+        i18n.t("undo_conflict"),
+      );
+      expect(undo).toHaveBeenCalledTimes(1);
+    } else {
+      await screen.findByText(i18n.t("undoApplied"));
+      expect(undo.mock.calls[1]?.[0]).toEqual({
+        sessionId: "session",
+        sessionPath: "/tmp/session",
+        promptEntryId: "prompt-1",
+        mode: "apply",
+        expectedCurrentHashes: { one: file.currentHash },
+        previewId: "id",
+      });
+    }
+  },
+);
+
+it("expires stale previews, isolates Escape and keeps an in-flight commit visible", async () => {
+  const { webStore } = await import("../../web/ui/src/store/web-store.ts");
+  const previous = webStore.getState().undoRevision;
+  const proto = HTMLDialogElement.prototype;
+  const saved = ["showModal", "close"].map((key) =>
+    Object.getOwnPropertyDescriptor(proto, key),
+  );
+  Object.defineProperties(proto, {
+    showModal: {
+      configurable: true,
+      value(this: HTMLDialogElement) {
+        this.open = true;
+      },
+    },
+    close: {
+      configurable: true,
+      value(this: HTMLDialogElement) {
+        this.open = false;
+        this.dispatchEvent(new Event("close"));
+      },
+    },
+  });
+  onTestFinished(() => {
+    webStore.setState({ undoRevision: previous });
+    ["showModal", "close"].forEach((key, i) => {
+      const descriptor = saved[i];
+      if (descriptor) Object.defineProperty(proto, key, descriptor);
+      else Reflect.deleteProperty(proto, key);
+    });
+  });
+  const pending = Promise.withResolvers<void>();
+  vi.spyOn(WebClient.prototype, "turnUndo").mockImplementation(
+    async (request) => {
+      if (request.mode === "apply") await pending.promise;
+      return {
+        mode: request.mode,
+        ok: true,
+        canApply: request.mode === "preview",
+        previewId: "id",
+        files: [],
+        refused: [],
+      };
+    },
+  );
+  const parent = vi.fn();
+  render(
+    withI18n(
+      createElement(
+        "div",
+        { onKeyDown: parent },
+        createElement(TurnChangesCard, {
+          changes: { ...changes, version: 2, source: "file-tools" },
+          sessionPath: "/tmp/session",
+        }),
+      ),
+    ),
+  );
+  vi.useFakeTimers();
+  const trigger = screen.getByRole("button", { name: i18n.t("undoTurn") });
+  const show = async () => {
+    await act(async () => {
+      fireEvent.click(trigger);
+    });
+  };
+  await show();
+  const dialog = screen.getByRole("dialog") as HTMLDialogElement;
+  const confirm = screen.getByRole("button", {
+    name: i18n.t("undoConfirm"),
+  }) as HTMLButtonElement;
+  const pressEscape = () => fireEvent.keyDown(dialog, { key: "Escape" });
+  expect(confirm.disabled).toBe(false);
+  act(() => vi.advanceTimersByTime(30001));
+  expect(confirm.disabled).toBe(true);
+  pressEscape();
+  expect(parent).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(trigger);
+  await show();
+  act(() => webStore.setState({ undoRevision: 1234 }));
+  expect(confirm.disabled).toBe(true);
+  pressEscape();
+  await show();
+  fireEvent.click(confirm);
+  const cancel = screen.getByRole("button", {
+    name: i18n.t("undoCancel"),
+  }) as HTMLButtonElement;
+  expect(cancel.disabled).toBe(true);
+  fireEvent.click(cancel);
+  pressEscape();
+  expect(dialog.open).toBe(true);
+  await act(async () => pending.resolve());
+  expect(screen.getByText(i18n.t("undoApplied"))).toBeTruthy();
 });

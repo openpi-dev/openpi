@@ -842,6 +842,7 @@ export function App() {
         state.snapshot?.runtime.status === "running")) ||
     selectedExecution?.status === "running";
   const gitReview = useGitReview(selected, state.snapshot?.cursor, {
+    undoRevision: state.undoRevision,
     active: workbarOpen && workbarActiveTool === "review",
     running: selectedRunning,
     initialSource: workbarTarget?.reading.review?.scope.startsWith("workspace:")

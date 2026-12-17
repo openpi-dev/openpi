@@ -904,6 +904,7 @@ export default function planMode(pi: ExtensionAPI) {
     let unregisterExecution;
     try {
       unregisterExecution = registerExecutionControl(ctx.sessionManager, {
+        captureAuthority: authority.captureAuthority,
         snapshot: authority.snapshot,
         subscribe: authority.subscribe,
         updateChildren: authority.updateChildren,
