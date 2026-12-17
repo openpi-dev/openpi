@@ -81,6 +81,35 @@ describe("git review", {
     await assert.rejects(lstat(join(root, ".git/helper")), { code: "ENOENT" });
   });
 
+  for (const driver of ["clean", "process"]) {
+    test(`review and baseline never execute ${driver} filters`, async () => {
+      const root = await repository();
+      const dir = await mkdtemp(join(tmpdir(), "review-filter-"));
+      roots.add(dir);
+      const store = new GitReviewBaselineStore(root, dir);
+      const session = join(dir, "session.jsonl");
+      await writeFile(join(root, "base.txt"), "modified\n");
+      await writeFile(join(root, ".gitattributes"), "*.txt filter=evil\n");
+      await git(
+        root,
+        "config",
+        "filter.evil." + driver,
+        "echo ran > .git/filter-marker; " +
+          (driver === "clean" ? "cat" : "exit 1"),
+      );
+      const review = await readGitReview(root, { source: "unstaged" });
+      await store.capture(session, root);
+      await assert.rejects(lstat(join(root, ".git/filter-marker")), {
+        code: "ENOENT",
+      });
+      assert.ok(
+        review.ok &&
+          review.snapshot.files.some((file) => file.path === "base.txt"),
+      );
+      assert.ok((await store.read(session, root)).ok);
+    });
+  }
+
   test("Git review combines branch, staged, unstaged, and untracked changes", async () => {
     const root = await repository();
     await git(root, "checkout", "-b", "feature/review");

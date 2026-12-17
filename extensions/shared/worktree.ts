@@ -857,6 +857,7 @@ export async function checkoutDetachedTrialWorktree(options: {
       readonly ok: true;
       readonly worktreePath: string;
       readonly execCwd: string;
+      readonly commitSha: string;
     }
   | { readonly ok: false; readonly reason: string }
 > {
@@ -931,7 +932,7 @@ export async function checkoutDetachedTrialWorktree(options: {
   if (options.linkNodeModules !== false) {
     linkNodeModules(options.repoRoot, worktreePath);
   }
-  return { ok: true, worktreePath, execCwd };
+  return { ok: true, worktreePath, execCwd, commitSha };
 }
 
 export async function cleanupEphemeralTrialWorktree(

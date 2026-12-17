@@ -24,7 +24,6 @@
  * against one shared ManagedRuntime.
  */
 
-import { spawn as spawnChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
@@ -108,6 +107,7 @@ import {
   registerWebCapabilityActions,
 } from "../shared/web-observer-registry.ts";
 import type { Worktree } from "../shared/worktree.ts";
+import { runTrialShell } from "./src/trial-shell.ts";
 
 const SUBAGENTS_MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const subagentsModuleRequire =
@@ -228,6 +228,7 @@ import {
   extractTrialMetricLines,
   formatTrialComparison,
   formatTrialExecution,
+  normalizeTrialPaths,
   resolveTrialApplyBlocker,
   resolveVerifiedTrialForApply,
   restoreTrialRecordsFromBranch,
@@ -2281,7 +2282,7 @@ export default function (
           let cmdOutputText = "";
           let cmdIsError = false;
           let termination: TrialVerificationRecord["termination"];
-          let outputTruncated = false;
+          let upstreamTruncated = false;
           let durationMs = 0;
           let sideEffects: string[] = [];
           // Tracked candidate files the command itself rewrote: the run then verified a
@@ -2315,7 +2316,7 @@ export default function (
                   | undefined;
                 const structuredExit = structured?.exit_code;
                 const detailsExit = details?.exitCode;
-                outputTruncated =
+                upstreamTruncated =
                   structured?.truncated === true ||
                   (typeof structured?.output !== "string" &&
                     details?.truncation?.truncated === true);
@@ -2330,42 +2331,14 @@ export default function (
                 cmdOutputText = extractToolOutputText(outcome.result) ?? "";
               } else {
                 // Fallback for direct unit-test execution contexts without `ctx.executeTool`.
-                const direct = await new Promise<{
-                  code: number | null;
-                  output: string;
-                }>((resolve, reject) => {
-                  const child = spawnChildProcess("sh", ["-c", opts.command], {
-                    cwd: checkedOut.execCwd,
-                    stdio: ["ignore", "pipe", "pipe"],
-                  });
-                  const chunks: Buffer[] = [];
-                  const onAbort = () => {
-                    termination ??= "cancelled";
-                    child.kill("SIGKILL");
-                  };
-                  signal?.addEventListener("abort", onAbort, { once: true });
-                  if (signal?.aborted) onAbort();
-                  const timer = setTimeout(() => {
-                    termination ??= "timeout";
-                    child.kill("SIGKILL");
-                  }, 120_000);
-                  child.stdout.on("data", (d: Buffer) => chunks.push(d));
-                  child.stderr.on("data", (d: Buffer) => chunks.push(d));
-                  child.on("error", (err) => {
-                    clearTimeout(timer);
-                    signal?.removeEventListener("abort", onAbort);
-                    reject(err);
-                  });
-                  child.on("close", (code) => {
-                    clearTimeout(timer);
-                    signal?.removeEventListener("abort", onAbort);
-                    resolve({
-                      code,
-                      output: Buffer.concat(chunks).toString("utf8"),
-                    });
-                  });
-                });
-                quiescent = true;
+                const direct = await runTrialShell(
+                  opts.command,
+                  checkedOut.execCwd,
+                  signal,
+                );
+                quiescent = direct.quiescent;
+                sideEffectsUnverified = !quiescent;
+                termination = direct.termination;
                 exitCode = direct.code ?? undefined;
                 if (direct.code === null) termination ??= "unknown";
                 cmdIsError = exitCode !== 0;
@@ -2389,6 +2362,18 @@ export default function (
               checkedOut.worktreePath,
               { timeoutMs: 2_000 },
             );
+            const identity = await runGitWithEnv(
+              ["--no-replace-objects", "rev-parse", "HEAD", "HEAD^{tree}"],
+              checkedOut.worktreePath,
+              { timeoutMs: 2_000 },
+            );
+            const [head, tree] = identity.stdout.trim().split(/\r?\n/u);
+            if (
+              identity.code !== 0 ||
+              head !== checkedOut.commitSha ||
+              tree !== opts.treeSha
+            )
+              sideEffectsUnverified = true;
             if (sideStatus.code !== 0) {
               sideEffectsUnverified = true;
             } else {
@@ -2409,15 +2394,17 @@ export default function (
             }
           }
           const projection = projectTrialOutput(cmdOutputText);
+          cmdOutputText = normalizeTrialPaths(
+            cmdOutputText,
+            checkedOut.worktreePath,
+          );
           const execution = trialExecutionEvidence({
-            cmdOutputText: cmdOutputText.replaceAll(
-              checkedOut.worktreePath,
-              "<trial>",
-            ),
+            cmdOutputText,
             cmdIsError,
             exitCode,
             termination,
-            outputTruncated: outputTruncated || projection.truncated,
+            upstreamTruncated,
+            outputTruncated: projection.truncated,
           });
           return {
             execution,
@@ -2516,10 +2503,15 @@ export default function (
             run.sideEffects.length > 0
               ? `\nSandbox side-effect files discarded on cleanup: ${run.sideEffects.map(trialJson).join(", ")}`
               : "";
+          const evidenceNote = run.sideEffectsUnverified
+            ? "\nTrial checkout identity or side effects unconfirmed. No Apply verification credit."
+            : run.execution.upstreamTruncated
+              ? "\nExecutor output incomplete. No Apply verification credit."
+              : "";
           const warnNote = run.cleanupWarning
             ? `\nWarning: ${run.cleanupWarning}`
             : "";
-          return `\n${formatTrialExecution(run.execution)}${anomalyNote}${sideNote}${warnNote}`;
+          return `\n${formatTrialExecution(run.execution)}${anomalyNote}${evidenceNote}${sideNote}${warnNote}`;
         };
 
         const summarizeTrialVerification = (
@@ -2532,6 +2524,10 @@ export default function (
           metrics: readonly string[],
         ) => ({
           ...run.execution,
+          ...(run.sideEffectsUnverified ||
+          verifiedEvidence?.executionInconclusive
+            ? { executionInconclusive: true }
+            : {}),
           status: verificationStatus,
           command,
           ...(run.exitCode !== undefined ? { exitCode: run.exitCode } : {}),
@@ -2606,7 +2602,8 @@ export default function (
             ...(run.sideEffectsUnverified
               ? { sideEffectsUnverified: true }
               : {}),
-            ...(verifiedEvidence?.executionInconclusive
+            ...(run.sideEffectsUnverified ||
+            verifiedEvidence?.executionInconclusive
               ? { executionInconclusive: true }
               : {}),
             recordedAt: Date.now(),
@@ -2746,7 +2743,8 @@ export default function (
           failingCases: verifiedEvidence?.failingCases.slice(0, 3) ?? [],
           touchedFileCount: prep.touchedPaths.length,
           sideEffectCount: sideEffects.length,
-          ...(verifiedEvidence?.executionInconclusive
+          ...(run.sideEffectsUnverified ||
+          verifiedEvidence?.executionInconclusive
             ? { executionInconclusive: true }
             : {}),
           trackedSideEffectCount: run.trackedSideEffectCount,

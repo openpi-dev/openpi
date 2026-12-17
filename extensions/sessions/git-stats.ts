@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
+import { disableGitFilters } from "../shared/git-filters.ts";
 import type { SessionInfoLike } from "./sessions.ts";
 
 export interface SessionStats {
@@ -108,8 +109,12 @@ function createQueue(maxConcurrency: number) {
   return { run };
 }
 
-const runGit = (args: string[], cwd: string, signal: AbortSignal) =>
-  new Promise<string>((resolveOutput, reject) => {
+const runGit = async (args: string[], cwd: string, signal: AbortSignal) => {
+  const filters = await disableGitFilters(cwd, {
+    timeout: GIT_STATS_TIMEOUT_MS,
+    signal,
+  });
+  return new Promise<string>((resolveOutput, reject) => {
     try {
       execFile(
         "git",
@@ -122,6 +127,7 @@ const runGit = (args: string[], cwd: string, signal: AbortSignal) =>
           "core.hooksPath=/dev/null",
           "-c",
           "log.showSignature=false",
+          ...filters,
           ...args,
           "--no-ext-diff",
           "--no-textconv",
@@ -141,6 +147,7 @@ const runGit = (args: string[], cwd: string, signal: AbortSignal) =>
       reject(error);
     }
   });
+};
 
 const calculateStats = (outputs: readonly string[]) => {
   let added = 0;

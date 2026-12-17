@@ -45,6 +45,7 @@ import {
   evictOldestTrialReceipts,
   formatTrialComparison,
   MAX_TRIAL_RECORDS,
+  normalizeTrialPaths,
   resolveVerifiedTrialForApply,
   restoreTrialRecordsFromBranch,
   retainTrialMeasurement,
@@ -52,6 +53,7 @@ import {
   type TrialVerificationRecord,
   trialExecutionEvidence,
 } from "../../../extensions/subagents/src/trial-evidence.ts";
+import { runTrialShell } from "../../../extensions/subagents/src/trial-shell.ts";
 import {
   captureWorkspaceCheckpoint,
   computeWarmWorkspaceDelta,
@@ -1662,7 +1664,7 @@ test("wave V.2: multi-command trial measurements preserve earlier failures, keep
   }
 });
 
-test("partial trial suggestions replay the exact filters through CAS with and without a command", async (t) => {
+test("trial evidence binds credit to complete executor output and unchanged HEAD, and replays exact CAS filters", async (t) => {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "trial-hints-"));
   t.after(() => fs.rm(cwd, { recursive: true, force: true }));
   git(cwd, ["init", "-q"]);
@@ -1714,6 +1716,32 @@ test("partial trial suggestions replay the exact filters through CAS with and wi
       ],
     },
     executeTool(name: string, args: { command: string }) {
+      if (name === "bash" && args.command.includes("bun test")) {
+        const drift = args.command.includes("drift");
+        const output = drift
+          ? execFileSync(
+              "sh",
+              [
+                "-c",
+                args.command.replace(
+                  "bun test drift",
+                  "git reset -q --hard HEAD^ && test -z \"$(git status --porcelain)\" && echo 'Tests: 2 passed'",
+                ),
+              ],
+              { cwd, encoding: "utf8" },
+            )
+          : "log\n".repeat(150) + "Tests: 2 passed";
+        return {
+          isError: false,
+          result: {
+            structuredContent: {
+              exit_code: 0,
+              output,
+              truncated: args.command.includes("| cat"),
+            },
+          },
+        };
+      }
       const text =
         name === "read"
           ? artifact
@@ -1751,6 +1779,48 @@ test("partial trial suggestions replay the exact filters through CAS with and wi
   } as unknown as ExtensionAPI);
   const invoke = (params: unknown) =>
     execute("call", params, new AbortController().signal, undefined, ctx);
+  for (const command of [
+    "bun test drift",
+    "bun test | cat",
+    "bun test complete",
+  ]) {
+    const trial = await invoke({ op: "trial", id: "sa-1", command });
+    const records = new Map<string, TrialVerificationRecord>();
+    restoreTrialRecordsFromBranch(
+      JSON.parse(JSON.stringify(entries.slice(-1))),
+      records,
+    );
+    const [record] = records.values();
+    assert.ok(record);
+    assert.equal(record.status, "passed");
+    assert.equal(record.sideEffectCount, 0);
+    assert.equal(record.receipt, trial.details.receipt);
+    if (command.includes("complete")) {
+      assert.equal(record.outputTruncated, true);
+      assert.equal(record.upstreamTruncated, false);
+      assert.ok(
+        resolveVerifiedTrialForApply(records, {
+          dryRun: false,
+          expect: record.receipt,
+        }),
+      );
+      continue;
+    }
+    if (command.includes("drift"))
+      assert.equal(record.executionInconclusive, true);
+    else {
+      assert.equal(record.pipelineVerified, true);
+      assert.equal(record.upstreamTruncated, true);
+    }
+    assert.equal(
+      resolveVerifiedTrialForApply(records, {
+        dryRun: false,
+        expect: trial.details.receipt,
+      }),
+      undefined,
+    );
+  }
+  entries.length = 0;
   for (const [index, command] of [undefined, "grep -qx after b*"].entries()) {
     const selection = { paths: [files[index]!, "c"], hunks: [2, 1] };
     const trial = await invoke({
@@ -2383,4 +2453,159 @@ test("an evicted current receipt remains the transient baseline partner without 
     }),
     undefined,
   );
+});
+
+test("Apply requires trustworthy execution facts both live and after JSON replay", () => {
+  const pass = observation([1]);
+  const resolve = (row: TrialVerificationRecord) => {
+    const opts = { dryRun: false, expect: pass.receipt };
+    return [
+      new Map([[pass.receipt, row]]),
+      replayTrials(JSON.parse(JSON.stringify(row))),
+      replayTrials(row, { ...pass, command: "bun run check" }),
+    ].map((records) => !!resolveVerifiedTrialForApply(records, opts));
+  };
+  assert.deepEqual(resolve(pass), [true, true, true]);
+  assert.deepEqual(
+    resolve({ ...pass, outputTruncated: true, upstreamTruncated: false }),
+    [true, true, true],
+  );
+  for (const change of [
+    { upstreamTruncated: true },
+    { executionInconclusive: true as const },
+    { sideEffectCount: -1 },
+    { sideEffectCount: 0.5 },
+    { trackedSideEffectCount: -1 },
+    { counts: { passed: 3, failed: 2, skipped: 0 } },
+  ])
+    assert.deepEqual(
+      resolve({ ...pass, ...change }),
+      [false, false, false],
+      JSON.stringify(change),
+    );
+  const damaged = JSON.parse(JSON.stringify(pass));
+  delete damaged.sideEffectCount;
+  assert.deepEqual(resolve(damaged), [false, false, false]);
+});
+
+test("truncated failures need positive conflicting diagnostics to report a shift", () => {
+  const full = {
+    ...observation([1, 2], true),
+    ...failedExecution("TypeError: bad"),
+    failingCases: ["test A"],
+  };
+  const compare = (output: string) =>
+    formatTrialComparison(
+      replayTrials(full, {
+        ...observation([1], true),
+        ...failedExecution(output),
+        outputTruncated: true,
+      }).values(),
+      full.command,
+    );
+  for (const output of ["at main.js:1", "TypeError: bad"]) {
+    assert.match(compare(output), /comparison incomplete/u);
+    assert.doesNotMatch(compare(output), /failure shifted/u);
+  }
+  assert.match(compare("AssertionError: mismatch"), /failure shifted/u);
+});
+
+test("TAP paths preserve relative identity across native paths and file URLs", () => {
+  const evidence = (root: string, file: string) => {
+    const cmdOutputText = normalizeTrialPaths(
+      `not ok 1 - ${file}\nTypeError: bad ${file}`,
+      root,
+    );
+    const run = { cmdOutputText, cmdIsError: true, exitCode: 1 };
+    const cases = evaluateTrialOutcome("node --test", run).verifiedEvidence
+      ?.failingCases;
+    return { ...trialExecutionEvidence(run), failingCases: cases ?? [] };
+  };
+  const first = evidence("/tmp/a", "/tmp/a/src/test.js");
+  assert.deepEqual(first.failingCases, ["<trial>/src/test.js"]);
+  for (const [root, file] of [
+    ["/tmp/b", "file:///tmp/b/src/test.js"],
+    ["C:\\tmp\\b", "C:/tmp/b/src/test.js"],
+    ["C:/tmp/b", "C:\\tmp\\b\\src\\test.js"],
+    ["C:\\tmp\\b c", "file:///C:/tmp/b%20c/src/test.js"],
+  ])
+    assert.deepEqual(evidence(root, file), first);
+  assert.notEqual(
+    evidence("/tmp/a", "/tmp/a/lib/test.js").failureIdentity?.fingerprint,
+    first.failureIdentity?.fingerprint,
+  );
+});
+
+test("TAP comments and incidental exception names cannot mask a real diagnostic", () => {
+  const noise =
+    "# TypeError: expected log\nTypeError logged as expected\nlog mentions ERR_ASSERTION\nERR_ASSERTION logged";
+  assert.equal(failedExecution(noise).failureIdentity?.kind, "exit_only");
+  for (const line of [
+    "AssertionError: mismatch",
+    "TypeError: bad",
+    "SyntaxError: unexpected token",
+    "Error [ERR_ASSERTION]: mismatch",
+  ]) {
+    const identity = failedExecution(line).failureIdentity;
+    assert.ok(identity?.fingerprint);
+    assert.deepEqual(
+      failedExecution(noise + "\n" + line).failureIdentity,
+      identity,
+    );
+  }
+});
+
+test("fallback refuses pre-cancelled work and stops descendants on abort and timeout", async (t) => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "trial-shell-"));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const pre = await runTrialShell("touch started", cwd, AbortSignal.abort());
+  assert.equal(pre.termination, "cancelled");
+  assert.equal(existsSync(path.join(cwd, "started")), false);
+  for (const reason of ["cancelled", "timeout"]) {
+    const controller = new AbortController();
+    const marker = path.join(cwd, reason);
+    const pending = runTrialShell(
+      `sleep 10 & echo $! > ${reason}; wait`,
+      cwd,
+      controller.signal,
+      reason === "timeout" ? 500 : 5000,
+    );
+    if (reason === "cancelled") {
+      for (let i = 0; i < 200 && !existsSync(marker); i++)
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      controller.abort();
+    }
+    const result = await pending;
+    assert.equal(result.termination, reason);
+    const pid = Number(await fs.readFile(marker, "utf8"));
+    assert.ok(pid > 0);
+    if (process.platform !== "win32") {
+      for (let i = 0; i < 100; i++) {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    }
+  }
+});
+
+test("a closed shell cannot certify a still-running process group", {
+  skip: process.platform === "win32",
+}, async () => {
+  const result = await runTrialShell(
+    "sleep 10 >/dev/null 2>&1 & echo $!",
+    os.tmpdir(),
+  );
+  const pid = Number(result.output);
+  assert.ok(pid > 0);
+  try {
+    assert.equal(result.code, 0);
+    assert.equal(result.quiescent, false);
+  } finally {
+    process.kill(pid, "SIGKILL");
+  }
 });

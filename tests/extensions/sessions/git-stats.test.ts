@@ -60,7 +60,6 @@ test("session stats read changes without invoking repository helpers", async (t)
     "base",
   );
   await writeFile(join(cwd, "file.txt"), "original\nadded\n");
-  await writeFile(join(cwd, ".gitattributes"), "*.txt diff=probe\n");
   git("config", "diff.probe.textconv", "echo ran > .git/helper; cat");
   git("config", "core.fsmonitor", "echo ran > .git/helper; :");
   const session = {
@@ -69,13 +68,28 @@ test("session stats read changes without invoking repository helpers", async (t)
     created: new Date(0),
     modified: new Date(Date.now() + 60000),
   };
-  const loader = createSessionStatsLoader();
-  await loader.reconcile([session], [session], () => {});
-  assert.equal(existsSync(join(cwd, ".git/helper")), false);
-  assert.deepEqual(loader.get(session), {
-    status: "ready",
-    stats: { add: 2, mod: 0, del: 0 },
-  });
+  await writeFile(
+    join(cwd, ".gitattributes"),
+    "*.txt diff=probe filter=evil\n",
+  );
+  for (const driver of ["clean", "process"]) {
+    git(
+      "config",
+      "filter.evil." + driver,
+      "echo ran > .git/" +
+        driver +
+        "; " +
+        (driver === "clean" ? "cat" : "exit 1"),
+    );
+    const loader = createSessionStatsLoader();
+    await loader.reconcile([session], [session], () => {});
+    assert.equal(existsSync(join(cwd, ".git/" + driver)), false, driver);
+    assert.equal(existsSync(join(cwd, ".git/helper")), false);
+    assert.deepEqual(loader.get(session), {
+      status: "ready",
+      stats: { add: 2, mod: 0, del: 0 },
+    });
+  }
 });
 
 test("Git work is bounded by the requested viewport at 10, 120, and 1,000 sessions", async () => {

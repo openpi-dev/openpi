@@ -22,6 +22,7 @@ import {
   resolve,
 } from "node:path";
 import { promisify } from "node:util";
+import { disableGitFilters } from "../../extensions/shared/git-filters.ts";
 import {
   WEB_MAX_GIT_REVIEW_DIFF_BYTES,
   WEB_MAX_GIT_REVIEW_FILES,
@@ -85,26 +86,31 @@ interface GitReviewBaselineLimits {
 }
 
 async function git(cwd: string, args: string[], environment?: GitEnvironment) {
+  const env = {
+    ...process.env,
+    ...environment,
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "diff.external",
+    GIT_CONFIG_VALUE_0: "",
+    GIT_CONFIG_KEY_1: "diff.trustExitCode",
+    GIT_CONFIG_VALUE_1: "false",
+  };
+  const filters = args[0] === "diff" || args[0] === "add"
+    ? await disableGitFilters(cwd, { timeout: GIT_TIMEOUT_MS, env })
+    : [];
   const { stdout } = await execFileAsync(
     "git",
     [
       "-C", cwd, "--no-pager", "--no-optional-locks",
       "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+      ...filters,
       ...args,
     ],
     {
       encoding: "utf8",
       timeout: GIT_TIMEOUT_MS,
       maxBuffer: GIT_MAX_BUFFER_BYTES,
-      env: {
-        ...process.env,
-        ...environment,
-        GIT_CONFIG_COUNT: "2",
-        GIT_CONFIG_KEY_0: "diff.external",
-        GIT_CONFIG_VALUE_0: "",
-        GIT_CONFIG_KEY_1: "diff.trustExitCode",
-        GIT_CONFIG_VALUE_1: "false",
-      },
+      env,
     },
   );
   return stdout;
@@ -845,7 +851,7 @@ export class GitReviewBaselineStore implements GitReviewService {
         const dirtyBytes = await dirtyWorkingTreeBytes(
           repositoryRoot,
           this.maxBaselineBytes,
-        );
+        ).catch(() => this.maxBaselineBytes);
         if (
           dirtyBytes >= this.maxBaselineBytes ||
           usage.bytes + dirtyBytes > this.maxTotalBytes

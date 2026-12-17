@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   analyzeVerificationExecution,
   classifyVerificationKind,
@@ -70,6 +70,8 @@ export interface TrialVerificationRecord {
   readonly failureIdentity?: FailureIdentity;
   readonly outputDigest?: string;
   readonly outputTruncated?: boolean;
+  /** The executor omitted output before verification could inspect it. */
+  readonly upstreamTruncated?: boolean;
   readonly receipt: string;
   readonly subagentId: string;
   readonly generation: number;
@@ -367,6 +369,9 @@ export function restoreTrialRecordsFromBranch(
       /^[a-f0-9]{16}$/u.test(d.outputDigest)
         ? { outputDigest: d.outputDigest }
         : {}),
+      ...(d.upstreamTruncated !== undefined
+        ? { upstreamTruncated: d.upstreamTruncated !== false }
+        : {}),
       ...(d.outputTruncated !== undefined
         ? { outputTruncated: d.outputTruncated !== false }
         : {}),
@@ -380,9 +385,9 @@ export function restoreTrialRecordsFromBranch(
         !["passed", "failed", "conflict"].includes(d.contrastHistory)) ||
       (d.subdir !== undefined && d.subdir !== subdir) ||
       (d.counts !== undefined && !counts) ||
-      !Number.isSafeInteger(d.sideEffectCount) ||
+      !validCount(d.sideEffectCount) ||
       (d.trackedSideEffectCount !== undefined &&
-        !Number.isSafeInteger(d.trackedSideEffectCount)) ||
+        !validCount(d.trackedSideEffectCount)) ||
       (d.sideEffectsUnverified !== undefined &&
         d.sideEffectsUnverified !== true)
         ? { executionInconclusive: true }
@@ -459,6 +464,27 @@ function shortDigest(text: string) {
   return createHash("sha256").update(text).digest("hex").slice(0, 16);
 }
 
+// Keep the relative file name for both TAP case extraction and diagnostics.
+export function normalizeTrialPaths(text: string, root: string) {
+  const windows = /^[A-Za-z]:[\\/]|^\\\\/u.test(root);
+  const slash = windows ? root.replaceAll("\\", "/") : root;
+  const url = pathToFileURL(root, { windows }).href;
+  const variants = new Set([url, decodeURI(url), slash, root]);
+  if (windows) variants.add(slash.replaceAll("/", "\\"));
+  for (const prefix of variants) {
+    const literal = prefix.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    const pattern = new RegExp(
+      literal + String.raw`(?=$|[\\/\s"':)])(?:[\\/][^\s"'()]*)?`,
+      windows ? "giu" : "gu",
+    );
+    text = text.replace(pattern, (match) => {
+      const suffix = match.slice(prefix.length);
+      return "<trial>" + (windows ? suffix.replaceAll("\\", "/") : suffix);
+    });
+  }
+  return text;
+}
+
 function normalizeOutput(text: string) {
   return text
     .replace(ANSI_ESCAPE_RE, "")
@@ -474,23 +500,24 @@ function normalizeOutput(text: string) {
 function identifyFailure(output: string): FailureIdentity {
   const lines = output.split("\n");
   for (const [index, raw] of lines.entries()) {
+    if (raw.trimStart().startsWith("#")) continue;
     const line = raw
       .trim()
-      .replace(/^(?:[❯×✗✕✖●#]\s*|(?:[Ee]rror|uncaught):\s*)+/u, "");
+      .replace(/^(?:[❯×✗✕✖●]\s*|(?:[Ee]rror|uncaught):\s*)+/u, "");
     let kind: FailureIdentity["kind"];
     if (
-      /^AssertionError\b|\bERR_ASSERTION\b|^expect\(.*\)\.(?:not\.)?(?:to|rejects\.|resolves\.)\w+/u.test(
+      /^AssertionError(?:\s*\[ERR_ASSERTION\])?:|^(?:Error )?(?:\[ERR_ASSERTION\]|ERR_ASSERTION(?::|$))|^expect\(.*\)\.(?:not\.)?(?:to|rejects\.|resolves\.)\w+/u.test(
         line,
       )
     )
       kind = "assertion";
     else if (
-      /^SyntaxError\b|\bERR_MODULE_NOT_FOUND\b|^Cannot find (?:module|package)\b|(?:^|error )TS\d+\b/u.test(
+      /^SyntaxError:|^(?:Error )?(?:\[ERR_MODULE_NOT_FOUND\]|ERR_MODULE_NOT_FOUND(?::|$))|^Cannot find (?:module|package)\b|(?:^|error )TS\d+\b/u.test(
         line,
       )
     )
       kind = "syntax_or_module";
-    else if (/^(?:Type|Reference|Range|URI|Eval|Aggregate)Error\b/u.test(line))
+    else if (/^(?:Type|Reference|Range|URI|Eval|Aggregate)Error:/u.test(line))
       kind = "runtime_error";
     else continue;
     const details =
@@ -523,6 +550,7 @@ export function trialExecutionEvidence(run: {
   exitCode?: number;
   termination?: Termination;
   outputTruncated?: boolean;
+  upstreamTruncated?: boolean;
 }) {
   const output = normalizeOutput(run.cmdOutputText);
   // Pi reports aborts/timeouts as a terminal diagnostic without an exit code.
@@ -541,7 +569,8 @@ export function trialExecutionEvidence(run: {
   return {
     termination,
     outputDigest: shortDigest(output),
-    outputTruncated: run.outputTruncated ?? false,
+    outputTruncated: Boolean(run.outputTruncated || run.upstreamTruncated),
+    upstreamTruncated: run.upstreamTruncated ?? false,
     ...(termination === "exited" &&
     run.exitCode !== undefined &&
     run.exitCode !== 0
@@ -617,11 +646,15 @@ function observedDifference(
   b: TrialVerificationRecord,
 ) {
   if (!exited(a) || !exited(b)) return;
+  const truncated =
+    a.outputTruncated ||
+    b.outputTruncated ||
+    a.upstreamTruncated ||
+    b.upstreamTruncated;
   const outputDiffers =
     a.exitCode === 0 &&
     b.exitCode === 0 &&
-    !a.outputTruncated &&
-    !b.outputTruncated &&
+    !truncated &&
     a.outputDigest &&
     b.outputDigest &&
     a.outputDigest !== b.outputDigest;
@@ -629,13 +662,21 @@ function observedDifference(
   if (a.status !== "failed" || b.status !== "failed") return outputNote;
   const x = a.failureIdentity;
   const y = b.failureIdentity;
+  const diagnosticChanged =
+    x &&
+    y &&
+    (x.fingerprint && y.fingerprint
+      ? x.fingerprint !== y.fingerprint
+      : x.summary && y.summary && x.summary !== y.summary);
+  // Missing cases or an exit-only observation may just be the omitted region.
+  if (truncated) {
+    if (diagnosticChanged && x.kind !== "exit_only" && y.kind !== "exit_only")
+      return "failure shifted";
+    return;
+  }
   if (
-    (x &&
-      y &&
-      (x.kind !== y.kind ||
-        (x.fingerprint && y.fingerprint
-          ? x.fingerprint !== y.fingerprint
-          : x.summary && y.summary && x.summary !== y.summary))) ||
+    diagnosticChanged ||
+    (x && y && x.kind !== y.kind) ||
     JSON.stringify([...a.failingCases].sort()) !==
       JSON.stringify([...b.failingCases].sort())
   )
@@ -689,10 +730,15 @@ function exited(rec: TrialVerificationRecord) {
   return rec.termination === undefined || rec.termination === "exited";
 }
 
+function validCount(value: unknown) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 function cleanObservation(rec: TrialVerificationRecord) {
   if (
     !exited(rec) ||
     rec.executionInconclusive ||
+    rec.upstreamTruncated ||
     (rec.contrastHistory !== undefined && rec.contrastHistory !== rec.status)
   )
     return false;
@@ -711,9 +757,7 @@ function cleanObservation(rec: TrialVerificationRecord) {
   if (rec.counts) {
     const { passed, failed, skipped } = rec.counts;
     if (
-      ![passed, failed, skipped].every(
-        (n) => Number.isSafeInteger(n) && n >= 0,
-      ) ||
+      ![passed, failed, skipped].every(validCount) ||
       (rec.status === "passed" ? passed === 0 || failed !== 0 : failed === 0)
     )
       return false;
@@ -1094,10 +1138,9 @@ export function resolveVerifiedTrialForApply(
   }
   const matched = collectRecordsForReceipt(records, expected);
   if (matched.length === 0) return undefined;
-  // Fail closed: any non-passing trial command recorded against this exact
-  // candidate tree blocks apply credit even if another command later passed.
-  if (matched.some((rec) => !exited(rec) || rec.status !== "passed"))
-    return undefined;
+  // Never let a passing sibling override incomplete or contradictory evidence
+  // on the same receipt. Use the same blockers reported to the caller.
+  if (receiptBlocker(matched)) return undefined;
   let eligible: TrialVerificationRecord | undefined;
   for (const rec of matched) {
     if (isEligibleVerificationPass(rec)) eligible = rec;
@@ -1117,8 +1160,10 @@ export function resolveTrialApplyBlocker(
   if (!expected || expected.startsWith(BASELINE_RECEIPT_PREFIX)) {
     return undefined;
   }
-  const matched = collectRecordsForReceipt(records, expected);
-  if (matched.length === 0) return undefined;
+  return receiptBlocker(collectRecordsForReceipt(records, expected));
+}
+
+function receiptBlocker(matched: readonly TrialVerificationRecord[]) {
   const nonPassing = matched.find((rec) => rec.status !== "passed");
   if (nonPassing) {
     return `trial \`${nonPassing.command}\` ended with status ${nonPassing.status}`;
@@ -1159,6 +1204,22 @@ export function trialCreditBlocker(rec: TrialVerificationRecord) {
   if (rec.sideEffectsUnverified) {
     return "trial side effects could not be inspected";
   }
+  if (rec.upstreamTruncated) return "trial executor output was truncated";
+  if (rec.executionInconclusive) return "trial execution was inconclusive";
+  if (
+    !validCount(rec.sideEffectCount) ||
+    (rec.trackedSideEffectCount !== undefined &&
+      !validCount(rec.trackedSideEffectCount))
+  )
+    return "invalid trial side-effect count";
+  if (
+    rec.counts &&
+    (![rec.counts.passed, rec.counts.failed, rec.counts.skipped].every(
+      validCount,
+    ) ||
+      rec.counts.failed !== 0)
+  )
+    return "invalid or contradictory trial verification counts";
   const tracked = rec.trackedSideEffectCount ?? rec.sideEffectCount;
   if (tracked > 0) {
     return `trial command modified ${tracked} tracked candidate file(s)`;
