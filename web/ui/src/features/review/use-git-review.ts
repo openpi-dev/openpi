@@ -12,7 +12,10 @@ import type {
   WebGitReviewSource,
   WebSessionProjection,
 } from "../../../../protocol/types.ts";
+import { ReviewCheckpoints } from "./review-checkpoints.ts";
 import { WebClient } from "../../protocol/client.ts";
+
+class RevisionChanged extends Error {}
 
 function withoutEvidence(previous: WebGitReviewResult | null) {
   return previous?.ok && previous.snapshot.verification
@@ -48,6 +51,10 @@ export function useGitReview(
   const [result, setResult] = useState<WebGitReviewResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const store = useRef<ReviewCheckpoints | null>(null);
+  if (!store.current) store.current = new ReviewCheckpoints();
+  const checkpoints = store.current;
+  const workspace = session?.cwd;
   const sessionId = session?.id;
   const sessionPath = session?.path;
   const [sourceSelection, setSourceSelection] = useState({
@@ -86,13 +93,21 @@ export function useGitReview(
 
   useLayoutEffect(() => {
     // A new target must not display the previous target's files, even briefly.
+    checkpoints.reset();
+    void workspace;
     void sessionPath;
     void source;
     void baseRef;
     setResult(null);
     setError(null);
     setLoading(Boolean(sessionId));
-  }, [sessionId, sessionPath, source, baseRef]);
+  }, [sessionId, sessionPath, workspace, source, baseRef, checkpoints]);
+
+  const identity = result?.ok ? result.snapshot.comparisonIdentity : undefined;
+  useLayoutEffect(() => {
+    checkpoints.reset(identity);
+    return () => checkpoints.reset();
+  }, [checkpoints, identity]);
 
   const finishRequest = useCallback(
     (controller: AbortController, refreshSummary: () => Promise<void>) => {
@@ -117,6 +132,7 @@ export function useGitReview(
   );
 
   const refresh = useCallback(async () => {
+    void workspace;
     if (!sessionId || !sessionPath) return;
     if (document.visibilityState === "hidden") return;
     if (request.current) {
@@ -163,6 +179,8 @@ export function useGitReview(
           if (
             next.ok &&
             previous?.ok &&
+            next.snapshot.comparisonIdentity ===
+              previous.snapshot.comparisonIdentity &&
             next.snapshot.revision === previous.snapshot.revision
           ) {
             const before = previous.snapshot.verification;
@@ -216,7 +234,16 @@ export function useGitReview(
     } finally {
       finishRequest(controller, refresh);
     }
-  }, [client, sessionId, sessionPath, source, baseRef, t, finishRequest]);
+  }, [
+    client,
+    sessionId,
+    sessionPath,
+    source,
+    baseRef,
+    workspace,
+    t,
+    finishRequest,
+  ]);
 
   const loadMore = useCallback(async () => {
     if (
@@ -298,7 +325,7 @@ export function useGitReview(
     refresh,
   ]);
 
-  const readFile = useCallback(
+  const readCheckpointFile = useCallback(
     async (file: string, signal: AbortSignal, expectedRevision: string) => {
       if (!sessionId || !sessionPath) return;
       const response = await client.gitReview(sessionId, sessionPath, signal, {
@@ -307,25 +334,32 @@ export function useGitReview(
         revision: expectedRevision,
         ...(source === "branch" && baseRef ? { baseRef } : {}),
       });
-      if (!response.ok || response.summaryRevision !== expectedRevision) {
-        if (
-          (response.ok || response.reason === "revision_changed") &&
-          !signal.aborted
-        ) {
+      if (!response.ok && response.reason !== "revision_changed")
+        throw new Error(t("gitReviewFailed"));
+      if (
+        !response.ok ||
+        response.summaryRevision !== expectedRevision ||
+        response.snapshot.comparisonIdentity !== identity
+      )
+        throw new RevisionChanged(t("gitReviewChanged"));
+      return response.snapshot.files.find((entry) => entry.path === file);
+    },
+    [client, sessionId, sessionPath, source, baseRef, identity, t],
+  );
+
+  const readFile = useCallback(
+    async (file: string, signal: AbortSignal, expectedRevision: string) => {
+      try {
+        return await readCheckpointFile(file, signal, expectedRevision);
+      } catch (error) {
+        if (error instanceof RevisionChanged && !signal.aborted) {
           setResult(withoutEvidence);
           void refresh();
         }
-        throw new Error(
-          t(
-            !response.ok && response.reason !== "revision_changed"
-              ? "gitReviewFailed"
-              : "gitReviewChanged",
-          ),
-        );
+        throw error;
       }
-      return response.snapshot.files.find((entry) => entry.path === file);
     },
-    [client, sessionId, sessionPath, source, baseRef, refresh, t],
+    [readCheckpointFile, refresh],
   );
 
   useEffect(() => {
@@ -395,6 +429,9 @@ export function useGitReview(
       baseRef,
       setBaseRef,
       readFile,
+      readCheckpointFile,
+      workspace,
+      checkpoints,
       loadMore,
     }),
     [
@@ -407,6 +444,9 @@ export function useGitReview(
       baseRef,
       setBaseRef,
       readFile,
+      readCheckpointFile,
+      workspace,
+      checkpoints,
       loadMore,
     ],
   );

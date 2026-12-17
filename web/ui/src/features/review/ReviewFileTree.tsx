@@ -26,6 +26,7 @@ export function ReviewFileTree({
   expanded,
   onEvidence,
   needsReview,
+  checkpointStatus,
   viewed,
   onViewedChange,
   viewedLimitReached = false,
@@ -39,6 +40,7 @@ export function ReviewFileTree({
   evidence?: ReadonlyMap<string, WebFileVerification>;
   expanded?: string;
   onEvidence?: (path: string) => void;
+  checkpointStatus?: (path: string) => string | undefined;
   needsReview?: ReadonlySet<string>;
   viewed?: ReadonlySet<string>;
   onViewedChange?: (path: string, checked: boolean) => void;
@@ -160,6 +162,12 @@ export function ReviewFileTree({
                   <small>{t("reviewAgain")}</small>
                 )}
               </button>
+            )}
+            {!status && needsReview?.has(file.path) && (
+              <small>{t("reviewAgain")}</small>
+            )}
+            {checkpointStatus?.(file.path) && (
+              <small role="status">{checkpointStatus(file.path)}</small>
             )}
             {onViewedChange && (
               <label

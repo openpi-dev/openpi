@@ -21,7 +21,15 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  useId,
+} from "react";
 import { useTranslation } from "react-i18next";
 import type {
   WebGitReviewBranches,
@@ -33,6 +41,8 @@ import type {
 import { useWorkbarReadingState } from "../workbar/workbar-reading-state.ts";
 import { DiffCodePreview, type DiffLineReference } from "./DiffCodePreview.tsx";
 import { ReviewBasePicker } from "./ReviewBasePicker.tsx";
+import type { ReviewCheckpoints } from "./review-checkpoints.ts";
+import { incrementalDiff } from "./incremental-diff.ts";
 import { ReviewFileTree } from "./ReviewFileTree.tsx";
 
 function RunDetails({ run }: { run: WebReviewRun }) {
@@ -89,7 +99,28 @@ function failureLabel(
   return t("gitReviewFailed");
 }
 
+const noSubscription = () => () => {};
+const noVersion = () => 0;
+const reasonLabels = {
+  missing: "Missing",
+  evicted: "Evicted",
+  pending: "Pending",
+  scope: "Scope",
+  binary: "Binary",
+  too_large: "TooLarge",
+  deleted: "Path",
+  renamed: "Path",
+  unsupported_source: "Unsupported",
+  unsafe_path: "Path",
+  concurrent_change: "Changed",
+  incomplete: "Incomplete",
+  response_limit: "Incomplete",
+} as const;
+
 export interface GitReviewViewState {
+  workspace?: string;
+  readCheckpointFile?: GitReviewViewState["readFile"];
+  checkpoints?: ReviewCheckpoints;
   historical?: boolean;
   loadMore?: () => Promise<void>;
   result: WebGitReviewResult | null;
@@ -144,7 +175,11 @@ export function ReviewPanel({
   const branches =
     review.result?.branches ??
     (review.loading ? branchChoices.current : undefined);
-  const scope = `${readingScope ?? review.source ?? "unstaged"}:${review.baseRef ?? ""}`;
+  const comparisonScope = readingScope ?? review.source ?? "unstaged";
+  const scope =
+    review.workspace === undefined
+      ? `${comparisonScope}:${review.baseRef ?? ""}`
+      : `${comparisonScope}:${JSON.stringify([review.baseRef, review.workspace])}`;
   const savedReading =
     reading?.review?.scope === scope ? reading.review : undefined;
   const previousScope = useRef(scope);
@@ -295,6 +330,9 @@ export function ReviewPanel({
       listScrollTop.current = null;
       setQuery("");
       setCollapsedDirectories(new Set());
+      setFileError(null);
+      setSince(false);
+      setLoadedFile(null);
       setPinnedSnapshot(null);
       setViewedState(null);
     }
@@ -388,9 +426,113 @@ export function ReviewPanel({
       setViewedState(null);
     }
   }, [revision, scope, viewedState, evidence]);
+  const store = review.historical ? undefined : review.checkpoints;
+  useSyncExternalStore(
+    store?.subscribe ?? noSubscription,
+    store?.snapshot ?? noVersion,
+    noVersion,
+  );
+  const identity = snapshot?.comparisonIdentity;
+  const current = selectedFile?.reviewText;
+  const checkpoint = selectedPath
+    ? store?.lookup(identity, selectedPath, current)
+    : undefined;
+  const baseline = checkpoint?.entry;
+  const statusId = useId();
+  const [since, setSince] = useState(false);
+  const delta = useMemo(() => {
+    if (!baseline || !current?.available) return;
+    return incrementalDiff(
+      new TextDecoder("utf-8", { ignoreBOM: true }).decode(baseline.bytes),
+      current.text,
+    );
+  }, [baseline, current]);
+  const available = delta && delta.kind !== "unavailable";
+  const incremental = since && available;
+  const displayFile =
+    incremental && delta.kind === "diff" && selectedFile
+      ? {
+          ...selectedFile,
+          diff: delta.diff,
+          additions: delta.additions,
+          deletions: delta.deletions,
+          diffTruncated: false,
+        }
+      : selectedFile;
+  useLayoutEffect(() => {
+    void selectedPath;
+    void identity;
+    setSince(false);
+  }, [selectedPath, identity]);
+  useLayoutEffect(() => {
+    if (!available && selectedFile?.diffLoaded !== false) setSince(false);
+  }, [available, selectedFile?.diffLoaded]);
+  useLayoutEffect(() => {
+    void baseline; // An explicit tree capture can finish after the detail.
+    if (identity && selectedPath && current && revision)
+      store?.observe(identity, selectedPath, current, revision);
+  }, [store, identity, selectedPath, current, revision, baseline]);
+  const again = new Set(needsReview);
+  const previous: string[] = [];
+  for (const path of store?.paths(identity) ?? []) {
+    if (
+      revision &&
+      store?.lookup(identity, path).entry?.changedRevision === revision
+    )
+      again.add(path);
+    if (
+      snapshot?.listComplete &&
+      snapshot.nextOffset === undefined &&
+      !snapshot.truncated &&
+      !snapshot.files.some(
+        (file) => file.path === path || file.previousPath === path,
+      )
+    )
+      previous.push(path);
+  }
+  const detailError =
+    fileError?.source === source &&
+    fileError?.path === selectedPath &&
+    fileError?.revision === revision &&
+    fileSummary?.diffLoaded === false
+      ? fileError.message
+      : null;
+  const fullPatch =
+    selectedFile?.diff &&
+    !detailError &&
+    !selectedFile.binary &&
+    !selectedFile.diffTruncated &&
+    !selectedFile.statsUnavailable;
+  const reason =
+    !identity || source === "staged" || source === "session"
+      ? "unsupported_source"
+      : detailError || (!current && selectedFile?.diffLoaded !== false)
+        ? "incomplete"
+        : (checkpoint?.reason ?? "incomplete");
+  const message =
+    delta?.kind === "unavailable"
+      ? t("gitReviewCheckpointLimit")
+      : t(`gitReviewCheckpoint${reasonLabels[reason]}`);
   const markViewed = (path: string, checked: boolean) => {
     if (!revision || !snapshot?.files.some((file) => file.path === path))
       return;
+    if (checked && viewed.size >= VIEWED_FILE_LIMIT) return;
+    if (store && identity && source !== "session" && source !== "staged") {
+      const loaded =
+        selectedFile?.path === path
+          ? selectedFile
+          : snapshot.files.find((file) => file.path === path);
+      const read = review.readCheckpointFile;
+      store.mark(
+        identity,
+        path,
+        checked,
+        loaded?.reviewText,
+        !updated && read && loaded?.diffLoaded === false
+          ? (signal) => read(path, signal, revision)
+          : undefined,
+      );
+    }
     const edit = evidence?.get(path)?.lastEditEntryId;
     if (checked)
       setNeedsReview((previous) => {
@@ -423,13 +565,6 @@ export function ReviewPanel({
       preview.current.scrollTop = restoreScroll.current.preview;
     restoreScroll.current = null;
   }, [active, snapshot, selectedPath, selectedFile?.diffLoaded]);
-  const detailError =
-    fileError?.source === source &&
-    fileError?.path === selectedPath &&
-    fileError?.revision === revision &&
-    fileSummary?.diffLoaded === false
-      ? fileError.message
-      : null;
   useEffect(() => {
     void fileRetry;
     const path = fileSummary?.path;
@@ -926,6 +1061,50 @@ export function ReviewPanel({
             </header>
             <div>
               {facts}
+              {store && selectedFile && (
+                <div className="review-scope">
+                  <fieldset aria-label={t("gitReviewDiffScope")}>
+                    <button
+                      type="button"
+                      aria-pressed={!incremental}
+                      onClick={() => setSince(false)}
+                    >
+                      {t("gitReviewFullDiff")}
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={!!incremental}
+                      aria-describedby={statusId}
+                      disabled={!available}
+                      onClick={() => setSince(true)}
+                    >
+                      {t("gitReviewSinceLast")}
+                    </button>
+                  </fieldset>
+                  <span role="status" id={statusId}>
+                    {again.has(selectedPath) && (
+                      <strong>{t("reviewAgain")} · </strong>
+                    )}
+                    {available
+                      ? t(
+                          incremental
+                            ? "gitReviewTextOnly"
+                            : "gitReviewCheckpointSaved",
+                        )
+                      : selectedFile.diffLoaded === false && !detailError
+                        ? t("gitReviewLoading")
+                        : t(
+                            fullPatch
+                              ? "gitReviewCheckpointFallback"
+                              : "gitReviewCheckpointUnavailable",
+                            { reason: message },
+                          )}
+                    {reason === "missing" &&
+                      !available &&
+                      " · " + t("gitReviewMemoryOnly")}
+                  </span>
+                </div>
+              )}
               <div className="review-file-toolbar">
                 <div className="review-file-context">
                   {selectedFile && (
@@ -933,28 +1112,30 @@ export function ReviewPanel({
                   )}
                 </div>
                 <HStack gap={2} align="center" className="session-review-stats">
-                  {selectedFile &&
-                    !selectedFile.binary &&
-                    !selectedFile.statsUnavailable &&
-                    selectedFile.additions > 0 && (
+                  {!(incremental && delta.kind === "identical") &&
+                    displayFile &&
+                    !displayFile.binary &&
+                    !displayFile.statsUnavailable &&
+                    displayFile.additions > 0 && (
                       <Text
                         type="supporting"
                         hasTabularNumbers
                         className="review-additions"
                       >
-                        +{selectedFile.additions}
+                        +{displayFile.additions}
                       </Text>
                     )}
-                  {selectedFile &&
-                    !selectedFile.binary &&
-                    !selectedFile.statsUnavailable &&
-                    selectedFile.deletions > 0 && (
+                  {!(incremental && delta.kind === "identical") &&
+                    displayFile &&
+                    !displayFile.binary &&
+                    !displayFile.statsUnavailable &&
+                    displayFile.deletions > 0 && (
                       <Text
                         type="supporting"
                         hasTabularNumbers
                         className="review-deletions"
                       >
-                        -{selectedFile.deletions}
+                        -{displayFile.deletions}
                       </Text>
                     )}
                   {onOpenFileInDock && !review.historical && (
@@ -995,7 +1176,9 @@ export function ReviewPanel({
                   {t(
                     review.loading
                       ? "gitReviewLoading"
-                      : "gitReviewFileMissing",
+                      : previous.includes(selectedPath)
+                        ? "gitReviewCheckpointPath"
+                        : "gitReviewFileMissing",
                   )}
                 </p>
               ) : detailError ? (
@@ -1025,9 +1208,12 @@ export function ReviewPanel({
                   )}
                   isCompact
                 />
-              ) : selectedFile.diff ? (
+              ) : incremental && delta.kind === "identical" ? (
+                <p role="status">{t("gitReviewSinceUnchanged")}</p>
+              ) : displayFile?.diff ? (
                 <DiffCodePreview
-                  file={selectedFile}
+                  file={displayFile}
+                  incremental={!!incremental}
                   source={
                     snapshot
                       ? {
@@ -1037,7 +1223,7 @@ export function ReviewPanel({
                         }
                       : undefined
                   }
-                  onReferenceLine={onReferenceLine}
+                  onReferenceLine={incremental ? undefined : onReferenceLine}
                 />
               ) : (
                 <EmptyState
@@ -1235,6 +1421,16 @@ export function ReviewPanel({
                   )}
                 </p>
               )}
+              {previous.length > 0 && (
+                <section className="review-previous">
+                  <strong>{t("gitReviewPreviouslyReviewed")}</strong>
+                  {previous.map((path) => (
+                    <div key={path}>
+                      {path} · {t("gitReviewCheckpointPath")}
+                    </div>
+                  ))}
+                </section>
+              )}
               {snapshot && snapshot.files.length === 0 && (
                 <EmptyState
                   icon={<GitBranch aria-hidden="true" />}
@@ -1260,7 +1456,19 @@ export function ReviewPanel({
                     }
                     onSelect={openFile}
                     evidence={evidence}
-                    needsReview={needsReview}
+                    needsReview={again}
+                    checkpointStatus={
+                      store &&
+                      identity &&
+                      identity === latestSnapshot?.comparisonIdentity
+                        ? (path) => {
+                            const reason = store.lookup(identity, path).reason;
+                            return reason && reason !== "missing"
+                              ? t(`gitReviewCheckpoint${reasonLabels[reason]}`)
+                              : undefined;
+                          }
+                        : undefined
+                    }
                     expanded={expanded}
                     onEvidence={(path) =>
                       setExpanded((current) =>

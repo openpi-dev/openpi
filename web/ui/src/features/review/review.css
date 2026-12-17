@@ -1208,3 +1208,42 @@
 .review-verification-tag[data-status=fresh] { color: var(--success-text); }
 .review-verification-tag[data-status=failed] { color: var(--deletion-text); }
 .review-verification-tag[data-status=unverified] { color: var(--muted); }
+
+.review-scope,
+.review-previous {
+  padding: 6px 12px;
+  overflow-wrap: anywhere;
+  color: var(--subtle);
+  font-size: 12px;
+}
+
+.review-scope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.review-scope fieldset {
+  padding: 0;
+  min-width: 0;
+  display: flex;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 6px;
+}
+
+.review-scope button {
+  padding: 5px 8px;
+  color: var(--text);
+  border-radius: 5px;
+}
+
+.review-scope button[aria-pressed="true"] {
+  background: var(--dsw-alias-markdown-code-block-banner);
+  font-weight: 600;
+}
+
+.review-scope button:disabled {
+  color: var(--subtle);
+  cursor: not-allowed;
+}

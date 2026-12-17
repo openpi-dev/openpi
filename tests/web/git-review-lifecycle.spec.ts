@@ -535,3 +535,34 @@ it("does not combine verification across page leaves and withdraws it after refr
   expect(current()?.verification).toBeUndefined();
   expect(current()?.files).toHaveLength(2);
 });
+
+it("purges retained review bytes on workspace, Session id and Session path changes", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(WebClient.prototype, "gitReview").mockResolvedValue({
+    ...oldResult,
+    snapshot: { ...oldResult.snapshot, comparisonIdentity: "same" },
+  });
+  const original = session("a");
+  const { result, rerender } = renderHook(
+    ({ selected }) => useGitReview(selected, 1),
+    { initialProps: { selected: original } },
+  );
+  const store = result.current.checkpoints;
+  for (const selected of [
+    { ...original, cwd: "/other" },
+    { ...original, cwd: "/other", id: "b" },
+    { ...original, cwd: "/other", id: "b", path: "/copy" },
+  ]) {
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    store.mark("same", "x", true, {
+      available: true,
+      text: "x",
+      bytes: 1,
+      contentIdentity: "hash",
+      gitBase: "base",
+    });
+    expect(store.paths("same")).toEqual(["x"]);
+    rerender({ selected });
+    expect(store.paths("same")).toEqual([]);
+  }
+});

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { incrementalDiff } from "../../web/ui/src/features/review/incremental-diff.ts";
 import {
   act,
   cleanup,
@@ -1395,3 +1396,43 @@ it("exposes five accessible statuses and safely expands receipts without opening
   ).toBe(false);
   expect(quote).not.toHaveBeenCalled();
 });
+
+it.each([
+  ["x", "x\n", true, false],
+  ["x\n", "x", false, true],
+  ["a\nx", "b\nx", true, true],
+] as const)(
+  "attributes missing newline metadata for %j to %j",
+  (before, after, left, right) => {
+    const delta = incrementalDiff(before, after);
+    if (delta.kind !== "diff") throw new Error(delta.kind);
+    const view = render(
+      createElement(
+        I18nextProvider,
+        { i18n },
+        createElement(DiffCodePreview, {
+          incremental: true,
+          file: {
+            path: "x",
+            status: "modified",
+            diffTruncated: false,
+            ...delta,
+          },
+        }),
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("diffSplit") }));
+    const pair = view.container.querySelector(
+      '[data-kind="removed"]',
+    )?.parentElement;
+    expect(pair?.querySelector('[data-kind="added"]')).toBeTruthy();
+    const marker = screen
+      .getAllByText(/No newline at end of file/u)[0]!
+      .closest(".review-diff-pair")!;
+    expect(
+      Array.from(marker.children, (cell) =>
+        cell.textContent?.includes("No newline"),
+      ),
+    ).toEqual([left, right]);
+  },
+);

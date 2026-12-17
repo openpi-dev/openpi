@@ -155,7 +155,13 @@ test("explicit review bases recover missing/deleted refs and lazy detail drift u
       review.locator('[data-review-file="release-only.txt"]'),
     ).toHaveCount(0);
     await expect(featureViewed).not.toBeChecked();
+    const captured = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).searchParams.get("file") === "feature.txt",
+    );
     await featureViewed.check();
+    await captured;
+    await expect(review.getByText("正在保存审阅基准…")).toHaveCount(0);
     const detailGate = new Promise<void>((resolve) => {
       releaseDetail = resolve;
     });
@@ -204,6 +210,17 @@ test("explicit review bases recover missing/deleted refs and lazy detail drift u
     await expect(review.locator(".review-verification")).toContainText(
       "验后又改",
     );
+    await review.getByRole("button", { name: "自上次审阅以来" }).click();
+    await expect(review.getByRole("figure")).toContainText("old feature");
+    await expect(review.getByRole("figure")).toContainText("NEW AFTER SUMMARY");
+    await expect(review.locator(".review-verification")).toContainText(
+      "验后又改",
+    );
+    await expect(
+      review.getByRole("button", { name: "选择新版本第 1 行" }),
+    ).toHaveCount(0);
+    await review.getByRole("button", { name: "完整差异", exact: true }).click();
+    await expect(review.getByRole("figure")).not.toContainText("old feature");
     await review.getByRole("button", { name: "选择新版本第 1 行" }).click();
     await review.getByRole("button", { name: "引用此行" }).click();
     await expect(

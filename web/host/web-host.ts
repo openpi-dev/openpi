@@ -82,6 +82,7 @@ import type { LiveToolEvidence } from "../protocol/evidence.ts";
 import { ArtifactError, ArtifactReader } from "./artifacts.ts";
 import { WEB_PROMPT_FILE_MAX_BYTES } from "../protocol/prompt-files.ts";
 import {
+  boundReviewText,
   GitReviewBaselineStore,
   type GitReviewService,
 } from "./git-review.ts";
@@ -2642,6 +2643,7 @@ export class WebHost {
         ...(filePath === null ? {} : { filePath }),
         ...(baseRef === null ? {} : { baseRef }),
       });
+      if (result.ok) boundReviewText(result);
       if (result.ok && result.snapshot.verification && jsonByteLength(result) > WEB_MAX_SNAPSHOT_BYTES)
         delete result.snapshot.verification;
       return this.json(response, 200, result);

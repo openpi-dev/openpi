@@ -211,8 +211,17 @@ test("Git review HTTP access authenticates and binds the exact Session", async (
     assert.equal(detailResponse.status, 200);
     const detail = (await detailResponse.json()) as WebGitReviewResult;
     assert.equal(detail.ok, true);
-    if (detail.ok)
+    assert.ok(
+      listing.snapshot.files.every(
+        (file) => !file.diff && !("reviewText" in file),
+      ),
+    );
+    if (detail.ok) {
       assert.equal(detail.summaryRevision, listing.snapshot.revision);
+      const content = detail.snapshot.files[0]?.reviewText;
+      assert.ok(content?.available);
+      assert.equal(content.text, "newer session change\n");
+    }
     await writeFile(join(cwd, "review.txt"), "changed after listing\n");
     const stale = (await (
       await fetch(`${host.origin}/api/git-review?${detailQuery}`, { headers })

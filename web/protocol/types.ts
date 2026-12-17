@@ -565,7 +565,18 @@ export type WebGitReviewFileStatus =
   | "untracked"
   | "unknown";
 
+export const REVIEW_TEXT_BYTES = 256 * 1024;
+export const REVIEW_TEXT_LINES = 5000;
+
+export type WebReviewText =
+  | { available: true; text: string; contentIdentity: string; bytes: number; gitBase: string }
+  | { available: false; reason:
+      | "binary" | "too_large" | "deleted" | "renamed" | "unsupported_source"
+      | "unsafe_path" | "concurrent_change" | "incomplete" | "response_limit" };
+
 export interface WebGitReviewFile {
+  /** Only on revision-fenced lazy details. */
+  reviewText?: WebReviewText;
   statsUnavailable?: "before_unavailable" | "content_limit" | "concurrent_change";
   binary?: boolean;
   path: string;
@@ -587,6 +598,7 @@ export interface WebGitReviewBranches {
 }
 
 export interface WebGitReviewSnapshot {
+  comparisonIdentity?: string;
   verification?: import("./review-verification.ts").WebReviewVerification;
   /** Text-line totals across the entire enumerated comparison, not this page. */
   totals?: { additions: number; deletions: number; complete: boolean };
