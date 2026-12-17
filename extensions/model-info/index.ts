@@ -762,10 +762,8 @@ export default function modelInfo(pi: ExtensionAPI) {
           event.systemPromptOptions.promptGuidelines.push(headlessGuideline);
         }
       }
-      // Wave AI-1 / AI-2: Adaptive Soft-Split Codemode presentation (`codemode: "on"`)
-      // and zero-new-tool independent executable acceptance check guidance (parent only,
-      // 100% KV-cache frozen on Turn 1). Uses Pi's native `toolSnippets` so `<tools>`
-      // stays dynamically synchronized with loadout changes and curated snippets.
+      // Only legacy Pi needs soft-split. Acceptance guidance is independent
+      // of how Pi presents Code Mode.
       if (Array.isArray(selectedToolsForSkills)) {
         const isChildSession = isBoundChildSessionManager(ctx?.sessionManager);
         const allTools =
@@ -773,6 +771,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         if (
           event.systemPromptOptions.sections &&
           event.systemPromptOptions.sections.tools === undefined &&
+          event.systemPromptOptions.sections.codemode === undefined &&
           event.systemPromptOptions.sections.codemode_tools === undefined &&
           event.systemPromptOptions.toolSnippets &&
           typeof event.systemPromptOptions.toolSnippets === "object"

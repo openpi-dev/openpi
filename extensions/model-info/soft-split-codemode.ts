@@ -1,5 +1,6 @@
 export interface SoftSplitToolInfo {
   readonly name: string;
+  readonly description?: string;
   readonly exposure?: unknown;
   readonly sourceInfo?: {
     readonly path?: string;
@@ -67,7 +68,7 @@ export interface SoftSplitCodemodePlan {
  * Wave AI-1: Adaptive Soft-Split Codemode presentation for `codemode: "on"`.
  * Leaves `sections.tools` owned by Pi (dynamic with loadout changes and using
  * Pi's curated `toolSnippets`) by removing only eligible built-in workspace
- * tools (`read`/`bash`/`grep`/`find`/`ls`) from `toolSnippets` and documenting
+ * tools (`read`/`grep`/`find`/`ls`) from `toolSnippets` and documenting
  * them in a compact `<codemode_tools>` cheatsheet that encourages batched
  * `Promise.allSettled` scripts. Incompatible extension overrides (`model-only`
  * or non-builtin replacements) and every other tool stay untouched in `<tools>`.
@@ -93,6 +94,9 @@ export function buildSoftSplitCodemodePlan(options: {
   }
   const codemodeInfo = byName.get("codemode");
   if (codemodeInfo && !isBuiltinToolInfo(codemodeInfo)) return null;
+  // Pi omits <codemode> for an all-direct loadout in "on" mode. Its
+  // built-in tool still advertises the native api(...) discovery function.
+  if (/\bapi\s*\(/.test(codemodeInfo?.description ?? "")) return null;
 
   const selectedSet = new Set(options.selectedTools);
   const eligibleWorkspaceTools = SOFT_SPLIT_WORKSPACE_TOOL_ORDER.filter(
