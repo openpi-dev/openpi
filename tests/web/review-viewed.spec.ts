@@ -233,3 +233,39 @@ it("remembers at most 200 marks and can unmark at the limit to view another load
   expect(reading.review?.viewed?.paths).not.toContain(files[0]!.path);
   expect(reading.review?.viewed?.paths).toContain(files[200]!.path);
 });
+
+it("only previously viewed files with a confirmed later edit need review", async () => {
+  const reading: WorkbarReadingState = {};
+  const version = (v: string) => ({
+    ...snapshot,
+    revision: v,
+    verification: {
+      leafEntryId: v,
+      runs: [],
+      files: snapshot.files.map(({ path }, i) => ({
+        path,
+        status: "stale" as const,
+        reason: "edited" as const,
+        lastEditEntryId: i ? "unchanged" : v,
+      })),
+    },
+  });
+  const view = render(node(reading, version("old")));
+  fireEvent.click(checkbox("first.txt"));
+  fireEvent.click(checkbox("second.txt"));
+  view.unmount();
+  const restored = render(node(reading, version("old")));
+  expect(checkbox("first.txt").checked).toBe(true);
+  restored.rerender(node(reading, version("latest")));
+  fireEvent.click(screen.getByRole("button", { name: "Show latest diff" }));
+  expect(checkbox("first.txt").checked).toBe(false);
+  expect(checkbox("second.txt").checked).toBe(false);
+  const tag = await screen.findByRole("button", {
+    name: /first.txt .*Review again/u,
+  });
+  expect(
+    screen.queryByRole("button", { name: /second.txt .*Review again/u }),
+  ).toBeNull();
+  fireEvent.click(tag);
+  expect(screen.getByText(/Then edited/u)).toBeTruthy();
+});

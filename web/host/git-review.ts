@@ -1,3 +1,5 @@
+import { projectReviewEvidence, type ReviewIndex } from "./review-verification.ts";
+import { observeReviewFile } from "../runtime/verification-receipts.ts";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, type Dirent } from "node:fs";
@@ -8,6 +10,7 @@ import {
   mkdir,
   open,
   readdir,
+  realpath,
   readFile,
   rename,
   rm,
@@ -71,6 +74,7 @@ export interface GitReviewService {
 }
 
 export interface GitReviewReadOptions {
+  evidence?: { index: ReviewIndex; current: () => boolean | Promise<boolean> };
   offset?: number;
   expectedRevision?: string;
   source?: WebGitReviewSource;
@@ -708,6 +712,25 @@ export async function readGitReview(
       if (options.expectedRevision && options.expectedRevision !== revision) return { ok: false, reason: "revision_changed" };
       const next = offset + snapshot.files.length;
       if (next < allFiles.length && next > offset) snapshot.nextOffset = next;
+    }
+    if (options?.summary && options.evidence) {
+      try {
+        const { index, current } = options.evidence;
+        const identities = new Map<string, string>();
+        // Index blobs and workspace bytes have different identities. Bind only
+        // paths observed by file tools under this exact repository root.
+        if (source !== "staged" && (await realpath(cwd)) === (await realpath(root))) {
+          const stamps = new Map(fileIdentities.map(([path, ...stamp]) => [path, stamp.join()]));
+          const files = snapshot.files.filter(f => index.writes.has(f.path) && !f.binary && !f.previousPath);
+          for (let i = 0; i < files.length; i += 8) {
+            await Promise.all(files.slice(i, i + 8).map(async ({ path }) => {
+              const identity = await observeReviewFile(root, path);
+              if (identity && identity.stamp.join() === stamps.get(path)) identities.set(path, identity.hash);
+            }));
+          }
+        }
+        if (await current()) snapshot.verification = projectReviewEvidence(index, snapshot.files, identities);
+      } catch { /* Git revision, pagination and diff stay independent. */ }
     }
     return {
       ok: true,

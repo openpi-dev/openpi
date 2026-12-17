@@ -2603,25 +2603,25 @@ export class WebHost {
           error: "an exact Session id and path are required",
         });
       }
-      const session = await this.adapter.getSession(sessionPath);
+      const session = await this.adapter.getReviewContext(sessionId, sessionPath, filePath === null);
       if (!session || session.id !== sessionId) {
         return this.json(response, 404, {
           code: "SESSION_NOT_FOUND",
           error: "the Session is not available in the current workspace",
         });
       }
-      return this.json(
-        response,
-        200,
-        await this.gitReviews.read(session.path, session.cwd, {
-          source: source as import("../protocol/types.ts").WebGitReviewSource,
-          summary: filePath === null,
-          ...(offset === null ? {} : { offset: Number(offset) }),
-          ...(expectedRevision === null ? {} : { expectedRevision }),
-          ...(filePath === null ? {} : { filePath }),
-          ...(baseRef === null ? {} : { baseRef }),
-        }),
-      );
+      const result = await this.gitReviews.read(session.path, session.cwd, {
+        evidence: session.evidence,
+        source: source as import("../protocol/types.ts").WebGitReviewSource,
+        summary: filePath === null,
+        ...(offset === null ? {} : { offset: Number(offset) }),
+        ...(expectedRevision === null ? {} : { expectedRevision }),
+        ...(filePath === null ? {} : { filePath }),
+        ...(baseRef === null ? {} : { baseRef }),
+      });
+      if (result.ok && result.snapshot.verification && jsonByteLength(result) > WEB_MAX_SNAPSHOT_BYTES)
+        delete result.snapshot.verification;
+      return this.json(response, 200, result);
     }
     if (url.pathname === "/api/sessions") {
       const projection = await this.adapter.listSessionProjection(undefined, loadSetupConfig().ui.webChatsSort);

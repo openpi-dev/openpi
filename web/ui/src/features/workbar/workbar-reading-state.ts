@@ -51,7 +51,7 @@ export interface WorkbarReadingState {
     visibleFiles: number;
     listScroll: number;
     previewScroll: number;
-    viewed?: { revision: string; paths: string[] };
+    viewed?: { revision: string; paths: string[]; edits?: [string, string][] };
   };
   browser?: {
     tabs: {

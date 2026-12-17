@@ -1,3 +1,9 @@
+import { verificationObserver } from "../../web/runtime/verification-receipts.ts";
+import {
+  collectReviewEvidence,
+  projectReviewEvidence,
+} from "../../web/host/review-verification.ts";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -23,6 +29,7 @@ import {
 } from "@earendil-works/pi-ai";
 import {
   createAgentSessionFromServices,
+  createBashToolDefinition,
   DefaultResourceLoader,
   type ExtensionAPI,
   ModelRuntime,
@@ -31,6 +38,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   readTurnChangesDetail,
+  readTurnMutations,
   WEB_TURN_CHANGES_ENTRY,
 } from "../../web/protocol/turn-changes.ts";
 import { createTurnChangeRecorder } from "../../web/runtime/turn-changes.ts";
@@ -463,115 +471,228 @@ describe("turn changes", {
       "cancelled-after-write.txt",
     );
     assert.match(changes(manager)[0]?.files[0]?.diff ?? "", /^\+written$/mu);
+    const last = manager.getBranch().at(-1);
+    assert.ok(last?.type === "custom");
+    assert.deepEqual(
+      readTurnMutations(last.data, manager.getSessionId())?.facts.map(
+        ({ at, ...fact }) => fact,
+      ),
+      [
+        {
+          toolCallId: "write",
+          path: "cancelled-after-write.txt",
+          seq: 1,
+          afterHash: createHash("sha256").update("written\n").digest("hex"),
+        },
+      ],
+    );
   });
 
-  test("native Pi admission, file tools and settled lifecycle persist one aggregate for a real Session", async () => {
-    const cwd = await sessionDirectory();
-    const agentDir = await sessionDirectory();
-    const manager = SessionManager.create(cwd, agentDir);
-    const recorder = createTurnChangeRecorder(manager, cwd);
-    const settingsManager = SettingsManager.inMemory(undefined, {
-      projectTrusted: false,
-    });
-    const loader = new DefaultResourceLoader({
-      cwd,
-      agentDir,
-      settingsManager,
-      noExtensions: true,
-      noSkills: true,
-      noThemes: true,
-      noPromptTemplates: true,
-      noContextFiles: true,
-      extensionFactories: [recorder.extension],
-    });
-    await loader.reload();
-    const faux = fauxProvider({
-      api: "turn-evidence-fixture",
-      provider: "turn-evidence-fixture",
-      models: [{ id: "fixture", name: "Fixture", reasoning: false }],
-    });
-    faux.setResponses([
-      fauxAssistantMessage(
-        fauxToolCall(
-          "write",
-          { path: "hi.txt", content: "hi\n" },
-          { id: "write-hi" },
-        ),
-        { stopReason: "toolUse" },
-      ),
-      fauxAssistantMessage(
-        fauxToolCall(
-          "edit",
-          { path: "hi.txt", edits: [{ oldText: "hi", newText: "hello" }] },
-          { id: "edit-hi" },
-        ),
-        { stopReason: "toolUse" },
-      ),
-      fauxAssistantMessage("Created hi.txt"),
-    ]);
-    const modelRuntime = await ModelRuntime.create({
-      authPath: join(agentDir, "auth.json"),
-      modelsPath: join(agentDir, "models.json"),
-    });
-    modelRuntime.registerNativeProvider(faux.provider);
-    await modelRuntime.setRuntimeApiKey("turn-evidence-fixture", "fixture-key");
-    const { session } = await createAgentSessionFromServices({
-      services: {
-        cwd,
-        agentDir,
-        settingsManager,
-        modelRuntime,
-        resourceLoader: loader,
-        diagnostics: [],
-      },
-      sessionManager: manager,
-      model: faux.getModel(),
-      tools: ["write", "edit"],
-      customTools: [recorder.writeTool, recorder.editTool],
-    });
-    try {
-      await session.prompt("Create a file and change its greeting");
-      const result = changes(manager);
-      assert.equal(result.length, 1);
-      assert.equal(result[0]?.version, 2);
-      assert.equal(result[0]?.fileCount, 1);
-      assert.equal(result[0]?.additions, 1);
-      assert.equal(result[0]?.deletions, 0);
-      assert.match(result[0]?.files[0]?.diff ?? "", /\+hello/u);
-      assert.equal(await readFile(join(cwd, "hi.txt"), "utf8"), "hello\n");
-      const writeResult = manager
-        .getBranch()
-        .find(
-          (entry) =>
-            entry.type === "message" &&
-            entry.message.role === "toolResult" &&
-            entry.message.toolCallId === "write-hi",
+  for (const mode of ["pass", "fail", "prefix", "override"] as const)
+    test(
+      "native Pi Session persists file evidence with Bash mode " + mode,
+      async () => {
+        const cwd = await sessionDirectory();
+        const agentDir = await sessionDirectory();
+        const manager = SessionManager.create(cwd, agentDir);
+        const recorder = createTurnChangeRecorder(manager, cwd);
+        if (mode === "prefix") {
+          await mkdir(join(cwd, "other"));
+          await writeFile(
+            join(cwd, "other", "a.test.ts"),
+            'import {test} from "bun:test"; test("other",()=>{});',
+          );
+        }
+        const settingsManager = SettingsManager.inMemory(
+          mode === "prefix" ? { shellCommandPrefix: "cd other" } : undefined,
+          {
+            projectTrusted: false,
+          },
         );
-      assert.ok(
-        writeResult?.type === "message" &&
-          writeResult.message.role === "toolResult",
-      );
-      assert.equal(writeResult.message.isError, false);
-      const details = writeResult.message.details as {
-        change?: string;
-        diff?: string;
-      };
-      assert.equal(details.change, "created");
-      assert.match(details.diff ?? "", /^\+hi$/mu);
-      assert.doesNotMatch(details.diff ?? "", /hello/u);
-      const file = manager.getSessionFile();
-      assert.ok(file);
-      const reopened = SessionManager.open(file, agentDir);
-      const restored = reopened
-        .getBranch()
-        .find((entry) => entry.id === writeResult.id);
-      assert.ok(
-        restored?.type === "message" && restored.message.role === "toolResult",
-      );
-      assert.deepEqual(restored.message.details, details);
-      assert.equal(restored.message.isError, false);
-    } finally {
-      session.dispose();
-    }
-  });
+        const loader = new DefaultResourceLoader({
+          cwd,
+          agentDir,
+          settingsManager,
+          noExtensions: true,
+          noSkills: true,
+          noThemes: true,
+          noPromptTemplates: true,
+          noContextFiles: true,
+          extensionFactories: [
+            recorder.extension,
+            (pi: ExtensionAPI) => {
+              if (mode === "override")
+                pi.registerTool({
+                  ...createBashToolDefinition(cwd),
+                  async execute() {
+                    return {
+                      content: [
+                        {
+                          type: "text",
+                          text: "a.test.ts:\n(pass) works\n1 pass\n0 fail\nRan 1 test across 1 file.",
+                        },
+                      ],
+                      structuredContent: { exit_code: 0 },
+                      details: undefined,
+                    };
+                  },
+                });
+            },
+            verificationObserver(
+              manager,
+              cwd,
+              recorder.currentTurn,
+              settingsManager,
+            ),
+          ],
+        });
+        await loader.reload();
+        const faux = fauxProvider({
+          api: "turn-evidence-fixture",
+          provider: "turn-evidence-fixture",
+          models: [{ id: "fixture", name: "Fixture", reasoning: false }],
+        });
+        faux.setResponses([
+          fauxAssistantMessage(
+            fauxToolCall(
+              "write",
+              { path: "hi.txt", content: "hi\n" },
+              { id: "write-hi" },
+            ),
+            { stopReason: "toolUse" },
+          ),
+          fauxAssistantMessage(
+            fauxToolCall(
+              "edit",
+              { path: "hi.txt", edits: [{ oldText: "hi", newText: "hello" }] },
+              { id: "edit-hi" },
+            ),
+            { stopReason: "toolUse" },
+          ),
+          fauxAssistantMessage("Created hi.txt"),
+          fauxAssistantMessage(
+            fauxToolCall(
+              "write",
+              {
+                path: "a.test.ts",
+                content:
+                  mode === "fail" || mode === "prefix"
+                    ? 'import {test} from "bun:test"; test("bad",()=>{throw Error("negative")});'
+                    : 'import {test} from "bun:test"; test("works",()=>{});',
+              },
+              { id: "test-write" },
+            ),
+            { stopReason: "toolUse" },
+          ),
+          fauxAssistantMessage(
+            fauxToolCall(
+              "bash",
+              { command: "bun test a.test.ts" },
+              { id: "run-test" },
+            ),
+            { stopReason: "toolUse" },
+          ),
+          fauxAssistantMessage("Tested."),
+        ]);
+        const modelRuntime = await ModelRuntime.create({
+          authPath: join(agentDir, "auth.json"),
+          modelsPath: join(agentDir, "models.json"),
+        });
+        modelRuntime.registerNativeProvider(faux.provider);
+        await modelRuntime.setRuntimeApiKey(
+          "turn-evidence-fixture",
+          "fixture-key",
+        );
+        const { session } = await createAgentSessionFromServices({
+          services: {
+            cwd,
+            agentDir,
+            settingsManager,
+            modelRuntime,
+            resourceLoader: loader,
+            diagnostics: [],
+          },
+          sessionManager: manager,
+          model: faux.getModel(),
+          tools: ["write", "edit", "bash"],
+          customTools: [recorder.writeTool, recorder.editTool],
+        });
+        try {
+          await session.prompt("Create a file and change its greeting");
+          const result = changes(manager);
+          assert.equal(result.length, 1);
+          assert.equal(result[0]?.version, 2);
+          assert.equal(result[0]?.fileCount, 1);
+          assert.equal(result[0]?.additions, 1);
+          assert.equal(result[0]?.deletions, 0);
+          assert.match(result[0]?.files[0]?.diff ?? "", /\+hello/u);
+          assert.equal(await readFile(join(cwd, "hi.txt"), "utf8"), "hello\n");
+          const writeResult = manager
+            .getBranch()
+            .find(
+              (entry) =>
+                entry.type === "message" &&
+                entry.message.role === "toolResult" &&
+                entry.message.toolCallId === "write-hi",
+            );
+          assert.ok(
+            writeResult?.type === "message" &&
+              writeResult.message.role === "toolResult",
+          );
+          assert.equal(writeResult.message.isError, false);
+          const details = writeResult.message.details as {
+            change?: string;
+            diff?: string;
+          };
+          assert.equal(details.change, "created");
+          assert.match(details.diff ?? "", /^\+hi$/mu);
+          assert.doesNotMatch(details.diff ?? "", /hello/u);
+          await session.prompt("Write and run a test");
+          const file = manager.getSessionFile();
+          assert.ok(file);
+          const reopened = SessionManager.open(file, agentDir);
+          const index = collectReviewEvidence(reopened.getBranch(), {
+            cwd: manager.getCwd(),
+            sessionId: manager.getSessionId(),
+          });
+          const hash = createHash("sha256")
+            .update(await readFile(join(cwd, "a.test.ts")))
+            .digest("hex");
+          const projected = projectReviewEvidence(
+            index,
+            [{ path: "a.test.ts", status: "added" }],
+            new Map([["a.test.ts", hash]]),
+          );
+          assert.equal(
+            projected.runs[0]?.exitCode,
+            mode === "fail" ? 1 : 0,
+            JSON.stringify(projected),
+          );
+          if (mode === "prefix" || mode === "override") {
+            assert.equal(projected.runs[0]?.scope, "unscoped");
+            assert.equal(projected.runs[0]?.incomplete, true);
+          }
+          assert.equal(
+            projected.files[0]?.status,
+            mode === "pass"
+              ? "fresh"
+              : mode === "fail"
+                ? "failed"
+                : "inconclusive",
+            JSON.stringify(projected),
+          );
+          const restored = reopened
+            .getBranch()
+            .find((entry) => entry.id === writeResult.id);
+          assert.ok(
+            restored?.type === "message" &&
+              restored.message.role === "toolResult",
+          );
+          assert.deepEqual(restored.message.details, details);
+          assert.equal(restored.message.isError, false);
+        } finally {
+          session.dispose();
+        }
+      },
+    );
 });

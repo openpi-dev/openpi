@@ -1,3 +1,8 @@
+import {
+  reviewStatuses,
+  type WebReviewRun,
+  type WebFileVerification,
+} from "../../../../protocol/review-verification.ts";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
@@ -29,6 +34,36 @@ import { useWorkbarReadingState } from "../workbar/workbar-reading-state.ts";
 import { DiffCodePreview, type DiffLineReference } from "./DiffCodePreview.tsx";
 import { ReviewBasePicker } from "./ReviewBasePicker.tsx";
 import { ReviewFileTree } from "./ReviewFileTree.tsx";
+
+function RunDetails({ run }: { run: WebReviewRun }) {
+  const { t } = useTranslation();
+  return (
+    <div className="review-run">
+      <span>
+        {run.completedAt &&
+          new Date(run.completedAt).toLocaleTimeString() + " · "}
+        {t(`reviewScope_${run.scope}`)} · {run.kind} · {run.outcome}
+        {run.truncated
+          ? " · " + t("reviewTruncated")
+          : run.incomplete && " · " + t("reviewReason_execution")}
+      </span>
+      <code>{run.command}</code>
+      {run.commandModified && <small>{t("reviewModified")}</small>}
+      <span>
+        exit {run.exitCode ?? t("reviewUnknown")} ·{" "}
+        {run.termination ?? t("reviewUnknown")}
+        {run.counts && " · " + t("reviewCounts", { ...run.counts })}
+      </span>
+      {run.failure && (
+        <span>
+          {run.failure.kind}{" "}
+          {run.failure.fingerprint && "fingerprint " + run.failure.fingerprint}{" "}
+          {run.failure.summary}
+        </span>
+      )}
+    </div>
+  );
+}
 
 const FILE_PAGE_SIZE = 20;
 const VIEWED_FILE_LIMIT = 200;
@@ -150,15 +185,21 @@ export function ReviewPanel({
   // Operator reading memory only: opening a diff is not a viewed decision.
   // Workbar owns the exact Session; this one bounded record adds scope and
   // displayed-summary identity so new evidence cannot inherit old marks.
+  const [expanded, setExpanded] = useState<string>();
+  const [needsReview, setNeedsReview] = useState(new Set<string>());
   const [viewedState, setViewedState] = useState<{
     scope: string;
     revision: string;
     paths: ReadonlySet<string>;
+    edits: ReadonlyMap<string, string>;
   } | null>(() =>
     savedReading?.viewed
       ? {
           scope,
           revision: savedReading.viewed.revision,
+          edits: new Map(
+            savedReading.viewed.edits?.slice(0, VIEWED_FILE_LIMIT),
+          ),
           paths: new Set(savedReading.viewed.paths.slice(0, VIEWED_FILE_LIMIT)),
         }
       : null,
@@ -186,6 +227,9 @@ export function ReviewPanel({
           viewedState?.scope === scope
             ? {
                 revision: viewedState.revision,
+                ...(viewedState.edits.size
+                  ? { edits: [...viewedState.edits] }
+                  : {}),
                 paths: [...viewedState.paths].slice(0, VIEWED_FILE_LIMIT),
               }
             : undefined,
@@ -245,6 +289,8 @@ export function ReviewPanel({
     requestedList.current = false;
     setSelectedPath(initialFilePath ?? null);
     if (scopeChanged) {
+      setNeedsReview(new Set());
+      setExpanded(undefined);
       // Scope changes invalidate the pinned comparison and prior marks.
       listScrollTop.current = null;
       setQuery("");
@@ -271,7 +317,11 @@ export function ReviewPanel({
       snapshot.revision !== latestSnapshot.revision,
   );
   useEffect(() => {
-    if (selectedPath && !pinnedSnapshot && latestSnapshot)
+    if (
+      selectedPath &&
+      latestSnapshot &&
+      (!pinnedSnapshot || pinnedSnapshot.revision === latestSnapshot.revision)
+    )
       setPinnedSnapshot(latestSnapshot);
   }, [selectedPath, pinnedSnapshot, latestSnapshot]);
   const source = review.source ?? snapshot?.comparison ?? "unstaged";
@@ -289,6 +339,34 @@ export function ReviewPanel({
       ? loadedFile.file
       : fileSummary;
   const revision = snapshot?.revision;
+  const verification = snapshot?.verification;
+  const evidence = useMemo(() => {
+    if (!verification) return;
+    const map = new Map<string, WebFileVerification>(
+      verification.files.map((file) => [file.path, file]),
+    );
+    return map;
+  }, [verification]);
+  const item = expanded ? evidence?.get(expanded) : undefined;
+  const run = verification?.runs.find((r) => r.id === item?.runId);
+  const facts = item && (
+    <section className="review-facts">
+      <strong>
+        {item.path} · {t(`reviewStatus_${item.status}`)}
+      </strong>
+      {run && <RunDetails run={run} />}
+      {item.reason && (
+        <span>
+          {item.status === "stale" && "→ "}
+          {item.status === "stale" &&
+            item.editedAt &&
+            new Date(item.editedAt).toLocaleTimeString() + " · "}
+          {t(`reviewReason_${item.reason}`)}
+          {item.status === "stale" && " · " + item.path}
+        </span>
+      )}
+    </section>
+  );
   const viewed =
     viewedState?.scope === scope && viewedState.revision === revision
       ? viewedState.paths
@@ -298,23 +376,42 @@ export function ReviewPanel({
       revision &&
       viewedState &&
       (viewedState.scope !== scope || viewedState.revision !== revision)
-    )
+    ) {
+      const changed = new Set<string>();
+      if (viewedState.scope === scope)
+        for (const path of viewedState.paths) {
+          const before = viewedState.edits.get(path);
+          const after = evidence?.get(path)?.lastEditEntryId;
+          if (before && after && before !== after) changed.add(path);
+        }
+      setNeedsReview(changed);
       setViewedState(null);
-  }, [revision, scope, viewedState]);
+    }
+  }, [revision, scope, viewedState, evidence]);
   const markViewed = (path: string, checked: boolean) => {
     if (!revision || !snapshot?.files.some((file) => file.path === path))
       return;
+    const edit = evidence?.get(path)?.lastEditEntryId;
+    if (checked)
+      setNeedsReview((previous) => {
+        const next = new Set(previous);
+        next.delete(path);
+        return next;
+      });
     setViewedState((current) => {
-      const paths = new Set(
+      const previous =
         current?.scope === scope && current.revision === revision
-          ? current.paths
-          : [],
-      );
+          ? current
+          : undefined;
+      const paths = new Set(previous?.paths);
+      const edits = new Map(previous?.edits);
       if (checked) {
         if (paths.size >= VIEWED_FILE_LIMIT) return current;
         paths.add(path);
       } else paths.delete(path);
-      return { scope, revision, paths };
+      if (checked && edit) edits.set(path, edit);
+      else edits.delete(path);
+      return { scope, revision, paths, edits };
     });
   };
   useLayoutEffect(() => {
@@ -460,6 +557,7 @@ export function ReviewPanel({
   });
 
   const openFile = (path: string) => {
+    if (expanded !== path) setExpanded(undefined);
     listScrollTop.current = listBody.current?.scrollTop ?? null;
     if (path !== selectedPath) {
       restoreScroll.current = {
@@ -731,6 +829,41 @@ export function ReviewPanel({
           }
         />
       )}
+      {verification && evidence && (
+        <div className="review-verification">
+          {updated && <strong>{t("reviewOld")}</strong>}
+          {partialSearch && (
+            <span>{t("reviewLoaded", { count: snapshot?.files.length })}</span>
+          )}
+          {reviewStatuses.map((status) => {
+            const count = Array.from(evidence.values()).filter(
+              (f) => f.status === status,
+            ).length;
+            return (
+              count > 0 && (
+                <span key={status}>
+                  {t(`reviewStatus_${status}`)} {count}
+                </span>
+              )
+            );
+          })}
+          {snapshot && evidence.size < snapshot.files.length && (
+            <span>{t("reviewUnavailable")}</span>
+          )}
+          {verification.partial && <span>{t("reviewPartial")}</span>}
+          {verification.runs.some((r) => r.scope !== "file") && (
+            <details>
+              <summary>{t("reviewChecks")}</summary>
+              {verification.runs
+                .filter((r) => r.scope !== "file")
+                .map((r) => (
+                  <RunDetails key={r.id} run={r} />
+                ))}
+            </details>
+          )}
+        </div>
+      )}
+      {!selectedPath && facts}
       <div className="review-workspace">
         {selectedPath && (
           <div className="review-file-screen">
@@ -791,56 +924,59 @@ export function ReviewPanel({
                 </div>
               )}
             </header>
-            <div className="review-file-toolbar">
-              <div className="review-file-context">
-                {selectedFile && (
-                  <span>{t(`gitFileStatus_${selectedFile.status}`)}</span>
-                )}
+            <div>
+              {facts}
+              <div className="review-file-toolbar">
+                <div className="review-file-context">
+                  {selectedFile && (
+                    <span>{t(`gitFileStatus_${selectedFile.status}`)}</span>
+                  )}
+                </div>
+                <HStack gap={2} align="center" className="session-review-stats">
+                  {selectedFile &&
+                    !selectedFile.binary &&
+                    !selectedFile.statsUnavailable &&
+                    selectedFile.additions > 0 && (
+                      <Text
+                        type="supporting"
+                        hasTabularNumbers
+                        className="review-additions"
+                      >
+                        +{selectedFile.additions}
+                      </Text>
+                    )}
+                  {selectedFile &&
+                    !selectedFile.binary &&
+                    !selectedFile.statsUnavailable &&
+                    selectedFile.deletions > 0 && (
+                      <Text
+                        type="supporting"
+                        hasTabularNumbers
+                        className="review-deletions"
+                      >
+                        -{selectedFile.deletions}
+                      </Text>
+                    )}
+                  {onOpenFileInDock && !review.historical && (
+                    <Tooltip
+                      content={isZh ? "在工作台打开文件" : "Open file in dock"}
+                      placement="below"
+                    >
+                      <button
+                        type="button"
+                        className="review-open-file-button"
+                        aria-label={
+                          isZh ? "在工作台打开文件" : "Open file in dock"
+                        }
+                        onClick={() => onOpenFileInDock(selectedPath)}
+                      >
+                        <ExternalLink aria-hidden="true" />
+                        <span>{isZh ? "打开文件" : "Open file"}</span>
+                      </button>
+                    </Tooltip>
+                  )}
+                </HStack>
               </div>
-              <HStack gap={2} align="center" className="session-review-stats">
-                {selectedFile &&
-                  !selectedFile.binary &&
-                  !selectedFile.statsUnavailable &&
-                  selectedFile.additions > 0 && (
-                    <Text
-                      type="supporting"
-                      hasTabularNumbers
-                      className="review-additions"
-                    >
-                      +{selectedFile.additions}
-                    </Text>
-                  )}
-                {selectedFile &&
-                  !selectedFile.binary &&
-                  !selectedFile.statsUnavailable &&
-                  selectedFile.deletions > 0 && (
-                    <Text
-                      type="supporting"
-                      hasTabularNumbers
-                      className="review-deletions"
-                    >
-                      -{selectedFile.deletions}
-                    </Text>
-                  )}
-                {onOpenFileInDock && !review.historical && (
-                  <Tooltip
-                    content={isZh ? "在工作台打开文件" : "Open file in dock"}
-                    placement="below"
-                  >
-                    <button
-                      type="button"
-                      className="review-open-file-button"
-                      aria-label={
-                        isZh ? "在工作台打开文件" : "Open file in dock"
-                      }
-                      onClick={() => onOpenFileInDock(selectedPath)}
-                    >
-                      <ExternalLink aria-hidden="true" />
-                      <span>{isZh ? "打开文件" : "Open file"}</span>
-                    </button>
-                  </Tooltip>
-                )}
-              </HStack>
             </div>
             <section
               ref={preview}
@@ -980,13 +1116,15 @@ export function ReviewPanel({
                         },
                       )}
                     </Text>
-                    {snapshot.nextOffset !== undefined && !partialList && (
-                      <Text type="supporting" color="secondary">
-                        {t("gitReviewLoadedCount", {
-                          count: snapshot.files.length,
-                        })}
-                      </Text>
-                    )}
+                    {!verification &&
+                      snapshot.nextOffset !== undefined &&
+                      !partialList && (
+                        <Text type="supporting" color="secondary">
+                          {t("gitReviewLoadedCount", {
+                            count: snapshot.files.length,
+                          })}
+                        </Text>
+                      )}
                     {!partialList &&
                       !snapshot.truncated &&
                       snapshot.nextOffset === undefined &&
@@ -1121,6 +1259,14 @@ export function ReviewPanel({
                       })
                     }
                     onSelect={openFile}
+                    evidence={evidence}
+                    needsReview={needsReview}
+                    expanded={expanded}
+                    onEvidence={(path) =>
+                      setExpanded((current) =>
+                        current === path ? undefined : path,
+                      )
+                    }
                     viewed={viewed}
                     onViewedChange={markViewed}
                     viewedLimitReached={viewed.size >= VIEWED_FILE_LIMIT}

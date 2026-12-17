@@ -586,6 +586,7 @@ export interface WebGitReviewBranches {
 }
 
 export interface WebGitReviewSnapshot {
+  verification?: import("./review-verification.ts").WebReviewVerification;
   /** Text-line totals across the entire enumerated comparison, not this page. */
   totals?: { additions: number; deletions: number; complete: boolean };
   evidenceSource?: "file-tools";

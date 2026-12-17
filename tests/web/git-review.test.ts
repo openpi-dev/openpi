@@ -1,3 +1,6 @@
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { collectReviewEvidence } from "../../web/host/review-verification.ts";
+import { recordReviewFixture } from "./review-evidence-fixture.ts";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -135,6 +138,34 @@ describe("git review", {
     ]);
     assert.ok(result.snapshot.additions >= 4);
     assert.equal(result.snapshot.truncated, false);
+    await writeFile(join(root, "staged.txt"), "worktree");
+    const manager = SessionManager.inMemory(root);
+    recordReviewFixture(manager, "staged.txt", "worktree");
+    const index = collectReviewEvidence(manager.getBranch(), {
+      cwd: manager.getCwd(),
+      sessionId: manager.getSessionId(),
+    });
+    for (const source of ["staged", "unstaged"] as const) {
+      const summary = await readGitReview(root, {
+        source,
+        summary: true,
+        evidence: { index, current: () => true },
+      });
+      assert.ok(summary.ok);
+      assert.equal(
+        summary.snapshot.verification?.files.find(
+          (f) => f.path === "staged.txt",
+        )?.status,
+        source === "staged" ? "inconclusive" : "fresh",
+      );
+    }
+    const raced = await readGitReview(root, {
+      source: "unstaged",
+      summary: true,
+      evidence: { index, current: () => false },
+    });
+    assert.ok(raced.ok);
+    assert.equal(raced.snapshot.verification, undefined);
   });
 
   test("branch review requires a concrete base and selects qualified local/remote refs", async () => {

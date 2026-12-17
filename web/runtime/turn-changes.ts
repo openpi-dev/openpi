@@ -20,6 +20,7 @@ import {
 import { countGitDiffLines } from "../host/git-review.ts";
 import { jsonByteLength, type WebGitReviewFile } from "../protocol/types.ts";
 import {
+  type FileMutationFact,
   WEB_MAX_TURN_CHANGE_FILES,
   WEB_MAX_TURN_CHANGE_RECORD_BYTES,
   WEB_TURN_CHANGES_ENTRY,
@@ -47,6 +48,8 @@ interface PendingTurn {
   files: Map<string, EditEvidence>;
   bytes: number;
   incomplete: boolean;
+  seq: number;
+  mutations: FileMutationFact[];
 }
 
 async function fingerprint(path: string) {
@@ -113,6 +116,7 @@ function savedChanges(turn: PendingTurn, id: string): WebTurnChangesDetail {
   }
   const record: WebTurnChangesDetail = {
     version: 2,
+    ...(turn.mutations.length ? { mutations: turn.mutations } : {}),
     source: "file-tools",
     sessionId: turn.sessionId,
     promptEntryId: id,
@@ -128,6 +132,10 @@ function savedChanges(turn: PendingTurn, id: string): WebTurnChangesDetail {
   // Preview limits do not erase confirmed file identities or known line counts.
   // Track serialized bytes incrementally so large multi-file turns avoid O(N^2) JSON.stringify.
   let estimatedBytes = jsonByteLength(record);
+  if (estimatedBytes > WEB_MAX_TURN_CHANGE_RECORD_BYTES && record.mutations) {
+    delete record.mutations;
+    estimatedBytes = jsonByteLength(record);
+  }
   if (estimatedBytes > WEB_MAX_TURN_CHANGE_RECORD_BYTES) {
     for (let i = files.length - 1; i >= 0; i--) {
       const file = files[i]!;
@@ -169,9 +177,9 @@ export function createTurnChangeRecorder(manager: SessionManager, cwd: string) {
     const turn = pending;
     pending = undefined;
     if (!turn) return;
-    const id = promptEntryId(manager, turn);
-    if (!id) return;
     try {
+      const id = promptEntryId(manager, turn);
+      if (!id) return;
       manager.appendCustomEntry(WEB_TURN_CHANGES_ENTRY, savedChanges(turn, id));
     } catch {
       /* Optional UI evidence must never change the native turn outcome. */
@@ -190,9 +198,14 @@ export function createTurnChangeRecorder(manager: SessionManager, cwd: string) {
           files: new Map(),
           bytes: 0,
           incomplete: false,
+          seq: 0,
+          mutations: [],
         };
       });
       pi.on("agent_settled", settle);
+      pi.on("session_tree", () => {
+        pending = undefined;
+      });
       pi.on("session_shutdown", () => {
         pending = undefined;
       });
@@ -201,6 +214,7 @@ export function createTurnChangeRecorder(manager: SessionManager, cwd: string) {
 
   function operations(
     turn: PendingTurn | undefined,
+    toolCallId: string,
     onWrite?: (evidence: EditEvidence) => void,
   ) {
     let readObservation: Observation | undefined;
@@ -272,6 +286,8 @@ export function createTurnChangeRecorder(manager: SessionManager, cwd: string) {
         if (pending !== turn || manager.getSessionId() !== turn.sessionId)
           return;
         try {
+          const seq = ++turn.seq;
+          const at = Date.now();
           const after = observe(content, turn);
           after.stamp = await fingerprint(path).catch(() => undefined);
           const root = await realpath(cwd).catch(() => cwd);
@@ -296,6 +312,19 @@ export function createTurnChangeRecorder(manager: SessionManager, cwd: string) {
             after,
             uncertain: latest?.uncertain ?? uncertain,
           });
+          if (turn.mutations.length < WEB_MAX_TURN_CHANGE_FILES) {
+            turn.mutations.push({
+              toolCallId,
+              path: displayPath,
+              seq,
+              at,
+              afterHash: after.hash,
+              ...(uncertain || !after.stamp || after.text === undefined
+                ? { uncertain: true as const }
+                : {}),
+            });
+            turn.mutations.sort((a, b) => a.seq - b.seq);
+          } else turn.incomplete = true;
           onWrite?.({ path: displayPath, before, after, uncertain });
         } catch {
           turn.incomplete = true;
@@ -308,7 +337,7 @@ export function createTurnChangeRecorder(manager: SessionManager, cwd: string) {
     ...nativeEdit,
     execute: (...args: Parameters<typeof nativeEdit.execute>) =>
       createEditToolDefinition(cwd, {
-        operations: operations(pending),
+        operations: operations(pending, args[0]),
       }).execute(...args),
   });
   const nativeWrite = createEvidenceWriteTool(cwd);
@@ -317,7 +346,7 @@ export function createTurnChangeRecorder(manager: SessionManager, cwd: string) {
     execute: async (...args: Parameters<typeof nativeWrite.execute>) => {
       let write: EditEvidence | undefined;
       const result = await createEvidenceWriteTool(cwd, {
-        operations: operations(pending, (evidence) => {
+        operations: operations(pending, args[0], (evidence) => {
           write = evidence;
         }),
       }).execute(...args);
@@ -356,5 +385,17 @@ export function createTurnChangeRecorder(manager: SessionManager, cwd: string) {
       }
     },
   };
-  return { extension, editTool, writeTool };
+  function currentTurn() {
+    const turn = pending;
+    if (!turn) return;
+    const prompt = promptEntryId(manager, turn);
+    if (prompt)
+      return {
+        prompt,
+        sessionId: turn.sessionId,
+        mutations: turn.mutations,
+        next: () => ++turn.seq,
+      };
+  }
+  return { extension, editTool, writeTool, currentTurn };
 }

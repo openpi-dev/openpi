@@ -488,3 +488,50 @@ it("drops a queued page refresh while the panel is hidden during a running turn"
   await act(() => vi.advanceTimersByTimeAsync(200));
   expect(read).toHaveBeenCalledTimes(3);
 });
+
+it("does not combine verification across page leaves and withdraws it after refresh failure", async () => {
+  vi.useFakeTimers();
+  const page = (leaf: string, nextOffset?: number, path = leaf) => ({
+    ...oldResult,
+    snapshot: {
+      ...oldResult.snapshot,
+      nextOffset,
+      files: [{ ...oldResult.snapshot.files[0]!, path }],
+      verification: {
+        leafEntryId: leaf,
+        runs: [],
+        files: [{ path, status: "fresh" as const }],
+      },
+    },
+  });
+  vi.spyOn(WebClient.prototype, "gitReview")
+    .mockResolvedValueOnce(page("a", 1))
+    .mockResolvedValueOnce(page("b"))
+    .mockResolvedValueOnce(page("b", 1, "first"))
+    .mockResolvedValueOnce(page("b", undefined, "second"))
+    .mockResolvedValueOnce(page("c", 1, "first"))
+    .mockResolvedValueOnce(page("c", undefined, "second"))
+    .mockRejectedValueOnce(new Error("lost"));
+  const { result } = renderHook(() => useGitReview(session("a"), 1));
+  await act(() => vi.advanceTimersByTimeAsync(200));
+  await act(() => result.current.loadMore());
+  const current = () =>
+    result.current.result?.ok ? result.current.result.snapshot : undefined;
+  expect(current()?.verification).toBeUndefined();
+  await act(() => vi.advanceTimersByTimeAsync(200));
+  for (const leaf of ["b", "c"]) {
+    if (leaf === "c") await act(() => result.current.refresh());
+    expect(current()?.files.map((f) => f.path)).toEqual(["first"]);
+    expect(current()?.nextOffset).toBe(1);
+    await act(() => result.current.loadMore());
+    expect(current()?.verification?.leafEntryId).toBe(leaf);
+    expect(current()?.verification?.files.map((f) => f.path)).toEqual([
+      "first",
+      "second",
+    ]);
+    expect(current()?.nextOffset).toBeUndefined();
+  }
+  await act(() => result.current.refresh());
+  expect(current()?.verification).toBeUndefined();
+  expect(current()?.files).toHaveLength(2);
+});

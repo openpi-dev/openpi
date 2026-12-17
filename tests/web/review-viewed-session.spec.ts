@@ -173,7 +173,11 @@ async function nextRequest(
   return match()!;
 }
 
-async function respond(request: ReviewRequest, revision = revisionA) {
+async function respond(
+  request: ReviewRequest,
+  revision = revisionA,
+  status?: "fresh" | "failed",
+) {
   await act(async () =>
     request.resolve({
       ok: true,
@@ -194,6 +198,13 @@ async function respond(request: ReviewRequest, revision = revisionA) {
             : null,
         comparison: request.options?.source ?? "unstaged",
         revision,
+        verification: status
+          ? {
+              leafEntryId: status,
+              runs: [],
+              files: [{ path: filePath, status }],
+            }
+          : undefined,
         additions: 1,
         deletions: 1,
         truncated: false,
@@ -224,7 +235,7 @@ it("isolates viewed marks for the same Session id across exact paths and restore
   render(createElement(Providers, null, createElement(App)));
   await openReview();
   const initial = await nextRequest(pathA, "unstaged");
-  await respond(initial);
+  await respond(initial, revisionA, "failed");
   expect(viewed().checked).toBe(false);
 
   // Reading a diff does not make an operator decision on the file.
@@ -237,6 +248,18 @@ it("isolates viewed marks for the same Session id across exact paths and restore
   fireEvent.click(viewed());
   expect(viewed().checked).toBe(true);
 
+  expect(panel().getByRole("button", { name: /× Failed/u })).toBeTruthy();
+  const beforePass = requests.length;
+  fireEvent.click(
+    panel().getByRole("button", { name: i18n.t("gitReviewRefresh") }),
+  );
+  await respond(
+    await nextRequest(pathA, "unstaged", beforePass),
+    revisionA,
+    "fresh",
+  );
+  expect(panel().getByRole("button", { name: /✓ Verified/u })).toBeTruthy();
+  expect(viewed().checked).toBe(true);
   const beforeB = requests.length;
   await select(pathB);
   await openReview();

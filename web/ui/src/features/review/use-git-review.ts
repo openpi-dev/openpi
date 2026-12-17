@@ -14,6 +14,15 @@ import type {
 } from "../../../../protocol/types.ts";
 import { WebClient } from "../../protocol/client.ts";
 
+function withoutEvidence(previous: WebGitReviewResult | null) {
+  return previous?.ok && previous.snapshot.verification
+    ? {
+        ...previous,
+        snapshot: { ...previous.snapshot, verification: undefined },
+      }
+    : previous;
+}
+
 export function useGitReview(
   session: WebSessionProjection | undefined,
   refreshKey: number | undefined,
@@ -146,22 +155,58 @@ export function useGitReview(
           );
         setResult((previous) => {
           if (!next.ok && previous?.ok)
-            return next.branches
-              ? { ...previous, branches: next.branches }
-              : previous;
+            return withoutEvidence(
+              next.branches
+                ? { ...previous, branches: next.branches }
+                : previous,
+            );
           if (
             next.ok &&
             previous?.ok &&
             next.snapshot.revision === previous.snapshot.revision
-          )
-            return JSON.stringify(next.branches) ===
-              JSON.stringify(previous.branches)
+          ) {
+            const before = previous.snapshot.verification;
+            let verification = next.snapshot.verification;
+            // A different leaf invalidates subsequent pages. Adopt the new
+            // first page together with its cursor so they can be loaded again.
+            if (
+              verification &&
+              (!before ||
+                before.leafEntryId !== verification.leafEntryId ||
+                JSON.stringify(before.runs) !==
+                  JSON.stringify(verification.runs))
+            )
+              return next;
+            if (
+              verification &&
+              before &&
+              previous.snapshot.files.length > next.snapshot.files.length
+            ) {
+              const first = new Set(next.snapshot.files.map((f) => f.path));
+              verification = {
+                ...verification,
+                partial: verification.partial || before.partial,
+                files: [
+                  ...verification.files,
+                  ...before.files.filter((f) => !first.has(f.path)),
+                ],
+              };
+            }
+            const snapshot =
+              JSON.stringify(verification) === JSON.stringify(before)
+                ? previous.snapshot
+                : { ...previous.snapshot, verification };
+            return snapshot === previous.snapshot &&
+              JSON.stringify(next.branches) ===
+                JSON.stringify(previous.branches)
               ? previous
-              : { ...previous, branches: next.branches };
+              : { ...previous, snapshot, branches: next.branches };
+          }
           return next;
         });
       }
     } catch (nextError) {
+      if (!controller.signal.aborted) setResult(withoutEvidence);
       if (!controller.signal.aborted)
         setError(
           nextError instanceof Error
@@ -208,16 +253,34 @@ export function useGitReview(
               : "gitReviewFailed",
           ),
         );
+      const before = snapshot.verification;
+      const page = next.snapshot.verification;
+      if (
+        page?.leafEntryId !== before?.leafEntryId ||
+        JSON.stringify(page?.runs) !== JSON.stringify(before?.runs)
+      ) {
+        setResult(withoutEvidence);
+        queued.current = true;
+        return;
+      }
+      const verification = page &&
+        before && {
+          ...page,
+          partial: page.partial || before.partial,
+          files: [...before.files, ...page.files],
+        };
       setResult({
         ...next,
         snapshot: {
           ...next.snapshot,
+          verification,
           files: [...snapshot.files, ...next.snapshot.files],
           additions: snapshot.additions + next.snapshot.additions,
           deletions: snapshot.deletions + next.snapshot.deletions,
         },
       });
     } catch (error) {
+      if (!controller.signal.aborted) setResult(withoutEvidence);
       if (!controller.signal.aborted)
         setError(error instanceof Error ? error.message : t("gitReviewFailed"));
     } finally {
@@ -248,8 +311,10 @@ export function useGitReview(
         if (
           (response.ok || response.reason === "revision_changed") &&
           !signal.aborted
-        )
+        ) {
+          setResult(withoutEvidence);
           void refresh();
+        }
         throw new Error(
           t(
             !response.ok && response.reason !== "revision_changed"

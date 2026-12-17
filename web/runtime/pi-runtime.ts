@@ -1,3 +1,4 @@
+import { verificationObserver } from "./verification-receipts.ts";
 import { createContextObservation } from "./context-observation.ts";
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, unlinkSync } from "node:fs";
@@ -2617,6 +2618,7 @@ export class PiWebRuntime implements WebRuntimeController {
             commandDiscovery.extension,
             contextObservation.extension,
             turnChanges.extension,
+            verificationObserver(options.sessionManager, options.cwd, turnChanges.currentTurn, settingsManager),
           ],
         },
       });
