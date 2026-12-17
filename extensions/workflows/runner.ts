@@ -25,6 +25,7 @@ import {
 import { createAgentToolRenderLedger } from "../shared/agent-tool-renderer.ts";
 import {
   bindChildSessionExtensions,
+  protectChildCalls,
   childToolPolicy,
   type ChildToolSources,
   createChildResources,
@@ -35,6 +36,10 @@ import {
   createStructuredOutputTool,
   STRUCTURED_OUTPUT_SYSTEM_INSTRUCTION,
 } from "../shared/structured-output.ts";
+import {
+  observeDelegatedUsage,
+  type DelegatedUsageWriter,
+} from "../shared/delegated-usage.ts";
 import { createToolCallTimeoutGuard } from "../shared/tool-call-timeout.ts";
 import {
   ExecutionTimingLedger,
@@ -86,7 +91,7 @@ export interface AgentOutcome {
   timing?: ReturnType<ExecutionTimingLedger["snapshot"]>;
   /** Set when child shutdown did not provide trustworthy terminal evidence. */
   retainAdmissionLease?: true;
-  /** Resolves true when a pending factory no longer owns a live child. */
+  /** Resolves true when a late factory or timed-out tool has fully settled. */
   lateSessionQuiescence?: Promise<boolean>;
   /** Explains why the child may still access its working directory. */
   quiescenceError?: string;
@@ -105,6 +110,7 @@ export type WorkflowAgentSessionFactory = (
 ) => Promise<{ session: AgentSession }>;
 
 export interface RunAgentOptions {
+  writeUsage?: DelegatedUsageWriter;
   prompt: string;
   schema?: unknown;
   model?: WorkflowModel;
@@ -161,6 +167,7 @@ export function workflowChildTools(
 }
 
 interface WorkflowToolSession {
+  readonly sessionManager?: object;
   getAllTools(): Array<{
     name: string;
     sourceInfo?: { path: string; source: string; origin: string };
@@ -182,17 +189,17 @@ export function guardWorkflowChildTools(
   const timeout = createToolCallTimeoutGuard(timeoutMs, (id, outcome) =>
     timing?.toolBoundary(id, outcome),
   );
-  const apply = () => {
+  const refresh = protectChildCalls(session, (registry) => {
     // Keep the replay boundary outermost: if the timeout rejects before a
     // cooperative tool finishes aborting, path revalidation still completes
     // before the child can use or journal the timeout result.
-    timeout.apply(session);
-    boundary?.apply(session);
-  };
-  apply();
-  return session.subscribe((event) => {
-    if (event.type === "agent_start") apply();
+    timeout.apply(registry);
+    boundary?.apply(registry);
   });
+  const dispose = session.subscribe((event) => {
+    if (event.type === "agent_start") refresh();
+  });
+  return { guard: timeout, dispose };
 }
 
 type AssistantMessage = ProgressAssistantMessage;
@@ -282,7 +289,8 @@ export async function runAgent(
   let creationPending = false;
   let lateSessionQuiescence: Promise<boolean> | undefined;
   let bindingPending = false;
-  let unsubscribeToolGuards: (() => void) | undefined;
+  let accounting: ReturnType<typeof observeDelegatedUsage>;
+  let toolGuards: ReturnType<typeof guardWorkflowChildTools> | undefined;
   let aborted = false;
   let abortOperation: Promise<unknown> | undefined;
   let rejectForAbort: ((error: Error) => void) | undefined;
@@ -369,6 +377,7 @@ export async function runAgent(
     ({ session } = await Promise.race([sessionCreation, abortRace]));
     creationPending = false;
     if (aborted) throw abortError();
+    accounting = observeDelegatedUsage(session, options.writeUsage);
     bindingPending = true;
     await Promise.race([
       bindChildSessionExtensions(session, childTools, {
@@ -380,7 +389,7 @@ export async function runAgent(
       abortRace,
     ]);
     if (aborted) throw abortError();
-    unsubscribeToolGuards = guardWorkflowChildTools(
+    toolGuards = guardWorkflowChildTools(
       session,
       options.toolCallTimeoutMs,
       options.replayFilesystemBoundary,
@@ -388,7 +397,7 @@ export async function runAgent(
     );
   } catch (error) {
     settled = true;
-    unsubscribeToolGuards?.();
+    toolGuards?.dispose();
     options.signal?.removeEventListener("abort", onAbort);
     timing.eventsEnded();
     const cleanup = session
@@ -398,6 +407,7 @@ export async function runAgent(
           timeoutMs: options.shutdownTimeoutMs,
         })
       : undefined;
+    accounting?.close();
     const cleanupError = cleanup?.errors.join("; ");
     const quiescenceError =
       cleanupError ||
@@ -638,6 +648,7 @@ export async function runAgent(
   let output = "";
   let transcript: TranscriptEntry[] = [];
   let cleanupErrors: string[] = [];
+  let toolQuiescence: Promise<boolean> | undefined;
   let promptPending = false;
   try {
     // Restored operator history belongs to Pi's context, not this activation.
@@ -670,6 +681,7 @@ export async function runAgent(
       promptPending = true;
       await Promise.race([
         prompt.finally(() => {
+          accounting?.flush();
           promptPending = false;
         }),
         abortRace,
@@ -683,7 +695,7 @@ export async function runAgent(
     settled = true;
     timing.eventsEnded();
     unsubscribe();
-    unsubscribeToolGuards?.();
+    toolGuards?.dispose();
     try {
       const finalProjection = reconcileProjection();
       output = truncateUtf8(finalProjection.preview, AGENT_OUTPUT_MAX_BYTES);
@@ -705,12 +717,36 @@ export async function runAgent(
         promptErrorMessage += `; failed to render last progress: ${errorText(fallbackError)}`;
       }
     }
-    const cleanup = await shutdownAndDisposeChildSession(childSession, {
-      abort: aborted || promptErrorMessage !== undefined,
-      abortOperation,
-      timeoutMs: options.shutdownTimeoutMs,
-    });
-    cleanupErrors = cleanup.errors;
+    const cleanup = async () => {
+      const result = await shutdownAndDisposeChildSession(childSession, {
+        abort: aborted || promptErrorMessage !== undefined,
+        abortOperation,
+        timeoutMs: options.shutdownTimeoutMs,
+      });
+      accounting?.close();
+      return result;
+    };
+    // A timeout only ends Pi's wait. Keep the session and its resources
+    // owned until the actual execution and subsequent shutdown both finish.
+    const guard = toolGuards.guard;
+    if (guard.hasUnsettledExecution) {
+      cleanupErrors.push("Child tool execution did not settle");
+      toolQuiescence = (async () => {
+        await guard.unsettledExecutions();
+        const result = await cleanup();
+        await guard.unsettledExecutions();
+        return result.ok;
+      })().catch(() => false);
+    } else {
+      cleanupErrors = (await cleanup()).errors;
+      if (guard.hasUnsettledExecution) {
+        if (!cleanupErrors.length)
+          toolQuiescence = guard.unsettledExecutions()?.then(() => true);
+        cleanupErrors.push(
+          "Child tool execution did not settle during shutdown",
+        );
+      }
+    }
   }
 
   if (promptPending) cleanupErrors.push("Child prompt did not settle");
@@ -719,7 +755,11 @@ export async function runAgent(
       ? `Cleanup failed: ${cleanupErrors.join("; ")}`
       : undefined;
   const uncertainty = cleanupError
-    ? { retainAdmissionLease: true as const, quiescenceError: cleanupError }
+    ? {
+        retainAdmissionLease: true as const,
+        quiescenceError: cleanupError,
+        lateSessionQuiescence: promptPending ? undefined : toolQuiescence,
+      }
     : {};
 
   if (aborted || assistantSettlement?.stopReason === "aborted") {

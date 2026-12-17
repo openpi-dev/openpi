@@ -8,7 +8,16 @@ import { PLAN_MODE_CHANNEL } from "../../../extensions/shared/plan-mode-state.ts
 import { OPENPI_SETUP_EPISODE_CHANNEL } from "../../../extensions/shared/setup-episode-state.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createSyntheticSourceInfo } from "@earendil-works/pi-coding-agent";
+import { Effect } from "effect";
+import {
+  observeDelegatedUsage,
+  type DelegatedCharge,
+} from "../../../extensions/shared/delegated-usage.ts";
+import {
+  type AgentSession,
+  SessionManager,
+  createSyntheticSourceInfo,
+} from "@earendil-works/pi-coding-agent";
 import {
   runWebCapabilityAction,
   webCapabilitySnapshot,
@@ -411,4 +420,85 @@ test("tree navigation revokes both a running writer and a queued restart", async
   });
   await assert.rejects(pending, /revoked/);
   assert.equal(admission.snapshot().held, 0);
+});
+
+test("shutdown drains an active child's billed abort to the outgoing parent and invalidates its writer", async (t) => {
+  const f = fixture();
+  const stub = makeStubBackend({
+    backend: "pi",
+    defaultModelLabel: "fixture",
+    contextWindow: 32000,
+    toolName: "read",
+    cadenceMs: 0,
+  });
+  Object.assign(f.pi, {
+    appendUsage(c: DelegatedCharge) {
+      f.sessionManager.appendUsage(
+        c.kind,
+        c.provider,
+        c.model,
+        c.usage,
+        c.note,
+      );
+    },
+  });
+  const usage = {
+    input: 5,
+    output: 1,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 6,
+    cost: { input: 0.1, output: 0.1, cacheRead: 0, cacheWrite: 0, total: 0.2 },
+  };
+  const charge = { provider: "test", model: "child", usage };
+  let writer: SpawnTask["parent"]["writeUsage"];
+  __setSubagentTestBackends([
+    {
+      ...stub,
+      spawn(task) {
+        writer = task.parent.writeUsage;
+        const child = SessionManager.inMemory();
+        const observer = observeDelegatedUsage(
+          {
+            sessionManager: child,
+            subscribe: () => () => {},
+          } as unknown as AgentSession,
+          writer,
+        )!;
+        return Effect.gen(function* () {
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              child.appendMessage({
+                ...charge,
+                role: "assistant",
+                api: "openai-responses",
+                content: [],
+                stopReason: "aborted",
+                timestamp: 1,
+              });
+              observer.close();
+            }),
+          );
+          return yield* stub.spawn(task);
+        });
+      },
+    },
+  ]);
+  t.after(() => {
+    __setSubagentTestBackends(undefined);
+  });
+  subagents(f.pi);
+  await f.emit("session_start");
+  await f.capture();
+  await f.commands.get("explore")!.handler("2 HANG: why", f.ctx);
+  assert.ok(writer, f.notices.join("\n"));
+  await f.emit("session_shutdown");
+  assert.deepEqual(
+    f.sessionManager
+      .getEntries()
+      .filter((e) => e.type === "usage")
+      .map((e) => e.usage.cost.total),
+    [0.2, 0.2],
+  );
+  assert.equal(writer(charge, "late"), "rejected");
 });

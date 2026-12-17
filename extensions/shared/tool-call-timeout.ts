@@ -128,15 +128,24 @@ export function createToolCallTimeoutGuard(
     observational(name: string, params: unknown): boolean;
   },
 ) {
-  const wrapped = new WeakSet<ToolDefinition>();
+  const wrapped = new WeakMap<ToolDefinition, ToolDefinition["execute"]>();
   const pending = new Set<Promise<void>>();
 
   const wrap = (definition: ToolDefinition) => {
-    if (wrapped.has(definition)) return;
-    wrapped.add(definition);
+    if (wrapped.has(definition)) {
+      if (wrapped.get(definition) !== definition.execute)
+        throw new Error(`Protected tool was replaced: ${definition.name}`);
+      return;
+    }
 
     const execute = definition.execute;
-    definition.execute = async (toolCallId, params, signal, onUpdate, ctx) => {
+    const wrappedExecute: ToolDefinition["execute"] = async (
+      toolCallId,
+      params,
+      signal,
+      onUpdate,
+      ctx,
+    ) => {
       const authority = guard?.authority;
       const effectful = guard && !guard.observational(definition.name, params);
       if (effectful && authority) {
@@ -201,6 +210,10 @@ export function createToolCallTimeoutGuard(
         }
       }
     };
+    definition.execute = wrappedExecute;
+    if (definition.execute !== wrappedExecute)
+      throw new Error(`Failed to protect tool: ${definition.name}`);
+    wrapped.set(definition, wrappedExecute);
   };
 
   return {
@@ -213,7 +226,13 @@ export function createToolCallTimeoutGuard(
         while (pending.size) await Promise.all(pending);
       })();
     },
-    apply(session: ToolRegistry) {
+    apply(session: ToolRegistry, toolName?: string) {
+      if (toolName !== undefined) {
+        const definition = session.getToolDefinition(toolName);
+        if (!definition) throw new Error(`Child tool unavailable: ${toolName}`);
+        wrap(definition);
+        return;
+      }
       for (const { name } of session.getAllTools()) {
         const definition = session.getToolDefinition(name);
         if (definition) wrap(definition);

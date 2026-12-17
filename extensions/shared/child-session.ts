@@ -5,6 +5,9 @@ import {
   DefaultPackageManager,
   DefaultResourceLoader,
   getAgentDir,
+  type ExtensionAPI,
+  type AgentSession,
+  type ToolDefinition,
   type LoadExtensionsResult,
   type LoadSkillsResult,
   type PackageSource,
@@ -879,6 +882,15 @@ export interface ChildResourceOptions {
 
 export { isBoundChildSessionManager, releaseBoundChildSessionManager };
 
+// Replay must be able to distinguish our own inline factory from a namesake.
+const childGuardExtensions = new WeakSet<object>();
+
+export function childGuardSource(extension: object) {
+  return childGuardExtensions.has(extension)
+    ? fileURLToPath(import.meta.url)
+    : undefined;
+}
+
 /** Load normal global/package resources and trust-gated project resources. */
 export async function createChildResources(options: ChildResourceOptions) {
   const agentDir = options.agentDir ?? getAgentDir();
@@ -896,7 +908,10 @@ export async function createChildResources(options: ChildResourceOptions) {
     // this loader passes one (see pi-builtin-extensions.ts). Without it
     // tool_search and codemode are never registered in the child, which is a
     // capability loss no child-safe activation list can repair.
-    extensionFactories: createPiBuiltinExtensionFactories(),
+    extensionFactories: [
+      ...createPiBuiltinExtensionFactories(),
+      { name: "openpi-child-guard", factory: childToolGuard, hidden: true },
+    ],
     extensionsOverride(base) {
       const withoutGitInfo = excludeOpenPiGitInfoExtension(base);
       return {
@@ -912,6 +927,13 @@ export async function createChildResources(options: ChildResourceOptions) {
       : {}),
   });
   await loader.reload();
+  const guards = loader
+    .getExtensions()
+    .extensions.filter(
+      (extension) => extension.resolvedPath === "<inline:openpi-child-guard>",
+    );
+  if (guards.length !== 1) throw new Error("Child tool guard failed to load.");
+  childGuardExtensions.add(guards[0]);
   return { loader, settingsManager };
 }
 
@@ -948,6 +970,142 @@ export function resolveStandaloneChildProjectTrust(options: {
   return isProjectTrustedOnDisk(options.childCwd, options.agentDir);
 }
 
+type NamespaceHost = ExtensionAPI & {
+  getPendingNamespaces?(): { namespace: { name: string } }[];
+};
+
+interface ChildGuard {
+  host?: NamespaceHost;
+  authorize(name: string): boolean;
+  protect?: (name: string, args: object) => void;
+}
+
+const childGuards = new WeakMap<object, ChildGuard>();
+
+// Pi sends direct and nested (parentToolCallId) calls through this hook.
+// A snapshot of active tools alone cannot constrain deferred Code Mode calls.
+export function childToolGuard(host: NamespaceHost) {
+  host.on("session_start", (_, ctx) => {
+    const guard = childGuards.get(ctx.sessionManager);
+    if (guard) guard.host = host;
+  });
+  host.on("tool_call", ({ toolName, input }, ctx) => {
+    const guard = childGuards.get(ctx.sessionManager);
+    if (!guard?.protect || !guard.authorize(toolName)) {
+      return {
+        block: true,
+        reason: `Unauthorized child tool or source: ${toolName}`,
+      };
+    }
+    guard.protect(toolName, input);
+  });
+}
+
+type ChildRegistry = {
+  getAllTools(): Array<{
+    name: string;
+    sourceInfo?: { path: string; source: string; origin: string };
+  }>;
+  getToolDefinition(name: string): ToolDefinition | undefined;
+};
+
+export function protectChildCalls(
+  session: ChildRegistry & {
+    sessionManager?: object;
+    extensionRunner?: AgentSession["extensionRunner"];
+  },
+  protect: (registry: ChildRegistry) => void,
+) {
+  const guard =
+    session.sessionManager && childGuards.get(session.sessionManager);
+  const runner = session.extensionRunner;
+  const installed = new WeakMap<ToolDefinition, ToolDefinition["execute"]>();
+  const authorized = new WeakMap<object, ToolDefinition>();
+  const install = (
+    tool: ReturnType<ChildRegistry["getAllTools"]>[number],
+    definition: ToolDefinition,
+  ) => {
+    if (installed.has(definition)) {
+      if (installed.get(definition) !== definition.execute)
+        throw new Error("Child tool protection changed");
+      return;
+    }
+    protect({ getAllTools: () => [tool], getToolDefinition: () => definition });
+    if (guard && runner?.getAllRegisteredTools) {
+      const execute = definition.execute;
+      const name = tool.name;
+      // Pi captures the definition before tool_call, then passes the same
+      // validated args to execute. A new registry entry cannot authorize it.
+      const dispatch: ToolDefinition["execute"] = async (id, args, ...rest) => {
+        if (
+          !args ||
+          typeof args !== "object" ||
+          authorized.get(args) !== definition ||
+          session.getToolDefinition(name) !== definition ||
+          !guard.authorize(name)
+        )
+          throw new Error(`Unauthorized child tool or source: ${name}`);
+        authorized.delete(args);
+        return execute.call(definition, id, args, ...rest);
+      };
+      Object.defineProperty(definition, "execute", {
+        value: dispatch,
+        writable: false,
+        configurable: false,
+      });
+      if (definition.execute !== dispatch)
+        throw new Error("Child tool protection failed");
+    }
+    installed.set(definition, definition.execute);
+  };
+  // Intercept Pi's public registration enumeration before it constructs
+  // AgentTools. Both nested and direct calls close over these definitions.
+  if (guard && runner?.getAllRegisteredTools) {
+    const registered = runner.getAllRegisteredTools.bind(runner);
+    runner.getAllRegisteredTools = () => {
+      const tools = registered();
+      for (const { definition, sourceInfo } of tools)
+        install({ name: definition.name, sourceInfo }, definition);
+      return tools;
+    };
+    guard.protect = (name, args) => {
+      const definition = session.getToolDefinition(name);
+      if (
+        !definition ||
+        !installed.has(definition) ||
+        installed.get(definition) !== definition.execute
+      )
+        throw new Error(`Unverified child tool: ${name}`);
+      authorized.set(args, definition);
+    };
+  }
+  const refresh = () => {
+    for (const tool of session.getAllTools()) {
+      const definition = session.getToolDefinition(tool.name);
+      if (definition) install(tool, definition);
+    }
+  };
+  refresh();
+  return refresh;
+}
+
+function discoverPendingNamespaces(host?: NamespaceHost) {
+  try {
+    const pending = host?.getPendingNamespaces?.();
+    if (!pending || typeof pending[Symbol.iterator] !== "function") return;
+    const names: string[] = [];
+    for (const item of pending) {
+      const name = item?.namespace?.name;
+      if (typeof name !== "string" || !name.trim() || name.trim() !== name)
+        return;
+      names.push(name);
+    }
+    return names;
+  } catch {
+    return undefined;
+  }
+}
+
 interface ChildSessionStartup {
   readonly sessionId?: string;
   readonly sessionManager?: { getSessionId?: () => string };
@@ -955,6 +1113,7 @@ interface ChildSessionStartup {
   getActiveToolNames?(): string[];
   getCallableToolNames?(): string[];
   getAllTools?(): ChildToolInfo[];
+  getToolDefinition?(name: string): unknown;
   setActiveToolsByName?(toolNames: string[]): void;
 }
 
@@ -991,16 +1150,40 @@ export async function bindChildSessionExtensions(
   requestedTools?: readonly string[],
   options?: ChildToolPreflightOptions,
 ) {
+  const requested = effectiveChildToolAllowlist(requestedTools);
+  const allowed = requested && new Set(requested);
+  const toolSources = options?.toolSources;
+  const guard: ChildGuard = {
+    authorize(name) {
+      if (allowed && !allowed.has(name)) return false;
+      if (!allowed && !effectiveChildToolAllowlist([name])?.length)
+        return false;
+      if (!session.getToolDefinition?.(name)) return false;
+      const tools = session.getAllTools?.() ?? [];
+      const tool = tools.find((t) => t.name === name);
+      if (
+        !tool ||
+        (toolSources?.has(name) &&
+          !sameToolSource(name, toolSources.get(name), tool.sourceInfo))
+      )
+        return false;
+      const inspection =
+        name === "read" ||
+        CHILD_READ_DERIVED_TOOL_NAMES.some((n) => n === name);
+      return !inspection || isCanonicalInspection(name, tools);
+    },
+  };
   if (
     typeof session.sessionManager === "object" &&
     session.sessionManager !== null
   ) {
+    childGuards.set(session.sessionManager, guard);
     boundChildSessionManagers().add(session.sessionManager);
   }
   await session.bindExtensions({ mode: "print" });
-  const requested = effectiveChildToolAllowlist(requestedTools);
+  const pendingNamespaces = discoverPendingNamespaces(guard.host);
+  const readiness = { pendingNamespaces };
   const registered = session.getAllTools?.();
-  const toolSources = options?.toolSources;
   if (toolSources?.size && !registered) {
     throw new Error(
       "Child tool preflight failed: no bound tool provenance is available.",
@@ -1048,7 +1231,7 @@ export async function bindChildSessionExtensions(
     // activation is not evidence that the final bound Session exposes a tool.
     active = new Set(session.getActiveToolNames());
   }
-  if (!requested) return;
+  if (!requested) return readiness;
 
   if (!active && session.getActiveToolNames) {
     active = new Set(session.getActiveToolNames());
@@ -1059,9 +1242,15 @@ export async function bindChildSessionExtensions(
     );
   }
 
-  const missing = [...new Set(requested)].filter((name) => !active.has(name));
+  const missing = [...new Set(requested)].filter(
+    (name) =>
+      !active.has(name) &&
+      !pendingNamespaces?.some((namespace) =>
+        name.startsWith(namespace + "__"),
+      ),
+  );
   if (missing.length === 0) {
-    // Pi 1.10+ allows non-MCP allowlists to retain MCP tools with `codemode`/`deferred`
+    // Both Pi 1.2 and 1.10 allow non-MCP allowlists to retain MCP tools with `codemode`/`deferred`
     // exposure. For every explicit role allowlist (not inherited parent sessions),
     // verify the final callable surface stays inside the requested allowlist so no
     // unrequested MCP, deferred, or write tool can escape.
@@ -1080,11 +1269,11 @@ export async function bindChildSessionExtensions(
         );
       }
     }
-    return;
+    return readiness;
   }
 
-  // An explicit allowlist is a claim about what the child must have, so a name
-  // it names still fails before the first prompt.
+  // Pending namespaces remain unresolved. Other explicit misses fail before
+  // the first prompt.
   if (!options?.tolerateInheritedMisses) {
     throw new Error(
       `Child tool preflight failed: requested tool${missing.length === 1 ? "" : "s"} ${boundedToolNames(missing)} ${missing.length === 1 ? "is" : "are"} unavailable after child extensions initialized. Check the Agent Type tools list and child extension loading.`,
@@ -1105,8 +1294,9 @@ export async function bindChildSessionExtensions(
   console.warn(
     `[openpi] child tool surface narrowed: ${missing.length} of ${requested.length} requested tool(s) unavailable ` +
       `(${unregisteredCount} never registered, ${missing.length - unregisteredCount} registered but inactive; ` +
-      `${active.size} active of ${registeredCount} registered). Dropped: ${boundedToolNames(missing)}`,
+      `${active.size} active of ${registeredCount} registered). Unavailable at startup: ${boundedToolNames(missing)}`,
   );
+  return readiness;
 }
 
 interface ChildExtensionRunner {
@@ -1238,6 +1428,8 @@ export function shutdownAndDisposeChildSession(
     } finally {
       const disposedManager = (session as { sessionManager?: unknown })
         .sessionManager;
+      if (disposedManager && typeof disposedManager === "object")
+        childGuards.delete(disposedManager);
       releaseBoundChildSessionManager(disposedManager);
     }
 

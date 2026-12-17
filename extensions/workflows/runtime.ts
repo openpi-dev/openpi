@@ -57,6 +57,11 @@ import {
   sessionChildExecutionAdmission,
 } from "../shared/child-execution-admission.ts";
 import { completionOwnerFor } from "../shared/completion-inbox.ts";
+import {
+  delegatedUsageWriter,
+  drainBranchUsage,
+  closeBranchUsage,
+} from "../shared/delegated-usage.ts";
 import { contextPercent } from "../shared/context-utilization.ts";
 import {
   registerEditorLayer,
@@ -1294,7 +1299,8 @@ export default function workflows(
     void resultDelivery.parentSettled();
   });
 
-  pi.on("session_tree", () => {
+  pi.on("session_tree", (_, ctx) => {
+    drainBranchUsage(ctx.sessionManager);
     syncWorkflowToolFamily();
   });
 
@@ -1320,6 +1326,7 @@ export default function workflows(
       // persistence may have failed.
       await resultDelivery.parentSettled();
     } finally {
+      if (closing) closeBranchUsage(closing.scope, "workflow");
       if (deliveryContext === closing) deliveryContext = undefined;
       try {
         lastContext?.ui.setStatus("workflows", undefined);
@@ -1476,6 +1483,12 @@ export default function workflows(
         },
       };
 
+      const writeUsage = delegatedUsageWriter(
+        pi,
+        ctx.sessionManager,
+        () => nativeDeliveryContext()?.sessionManager,
+        "workflow",
+      );
       // Resume: replay cached results for calls whose content is unchanged.
       // A missing or unreadable source degrades to a normal full run — resume
       // is an optimization and must not become a new way to fail.
@@ -1518,6 +1531,7 @@ export default function workflows(
       );
       const handoffs = createWorkflowHandoffRegistry();
       const operators = new WorkflowOperatorRegistry();
+      const unsettledOperators = new WeakSet<SessionManager>();
 
       // Each concurrent child gets its own extension runtime. Children use the
       // parent's live trust decision; an isolated child gets its own cwd (its
@@ -2161,6 +2175,7 @@ export default function workflows(
           };
         }
 
+        let retainReplayLease = false;
         return controller
           .schedule(async (runSignal, retainAdmissionLease) => {
             const claimedAt = Date.now();
@@ -2252,9 +2267,14 @@ export default function workflows(
                 throw new Error("Workflow was settled before agent creation");
               }
               const runChild = async (sessionManager?: SessionManager) => {
+                if (sessionManager && unsettledOperators.has(sessionManager))
+                  throw new Error(
+                    "Previous workflow operator execution remains unsettled",
+                  );
                 quiescenceError = "child execution did not report settlement";
                 const { runAgent } = await import("./runner.ts");
                 const outcome = await runAgent({
+                  writeUsage,
                   prompt,
                   schema: effectiveSchema,
                   model,
@@ -2305,8 +2325,21 @@ export default function workflows(
                   },
                 });
                 quiescenceError = outcome.quiescenceError;
-                if (outcome.retainAdmissionLease)
+                if (outcome.retainAdmissionLease) {
                   retainAdmissionLease(outcome.lateSessionQuiescence);
+                  retainReplayLease = true;
+                  if (sessionManager) unsettledOperators.add(sessionManager);
+                  void outcome.lateSessionQuiescence?.then(
+                    (settled) => {
+                      if (settled) {
+                        if (sessionManager)
+                          unsettledOperators.delete(sessionManager);
+                        replayLease.end();
+                      }
+                    },
+                    () => {},
+                  );
+                }
                 return outcome;
               };
               const outcome = operatorKey
@@ -2373,7 +2406,10 @@ export default function workflows(
                   artifactError = persisted.error;
                 }
               }
-              const outcomeOk = judged.ok && artifactError === undefined;
+              const outcomeOk =
+                !outcome.retainAdmissionLease &&
+                judged.ok &&
+                artifactError === undefined;
               record.invocation = transitionInvocation(record.invocation!, {
                 status: "settled",
                 outcome: outcomeOk ? "success" : "error",
@@ -2526,7 +2562,9 @@ export default function workflows(
             }
           }, invocationSignal)
           .catch((error) => fail(errorText(error)))
-          .finally(() => replayLease.end());
+          .finally(() => {
+            if (!retainReplayLease) replayLease.end();
+          });
       };
 
       const runScript = async () => {

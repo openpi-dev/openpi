@@ -1623,9 +1623,10 @@ test("headless child resources exclude OpenPI git polling and orchestration skil
         .getExtensions()
         .extensions.filter(
           (extension) => !extension.resolvedPath.startsWith("builtin:"),
-        ),
-      [],
-      "an empty package extension filter must remain fully disabled (built-ins excepted)",
+        )
+        .map((extension) => [extension.resolvedPath, extension.tools.size]),
+      [["<inline:openpi-child-guard>", 0]],
+      "disabling package extensions must retain only the tool-free child guard alongside Pi built-ins",
     );
   });
 });

@@ -37,6 +37,7 @@ import { planBashDecision } from "../../../plan-mode/bash-policy.ts";
 import { createAgentToolRenderLedger } from "../../../shared/agent-tool-renderer.ts";
 import {
   bindChildSessionExtensions,
+  protectChildCalls,
   CHILD_SHUTDOWN_TIMEOUT_MS,
   childToolPolicy,
   createChildResources,
@@ -53,6 +54,7 @@ import {
   STRUCTURED_OUTPUT_SYSTEM_INSTRUCTION,
 } from "../../../shared/structured-output.ts";
 import { projectToolArguments } from "../../../shared/tool-arguments.ts";
+import { observeDelegatedUsage } from "../../../shared/delegated-usage.ts";
 import { createToolCallTimeoutGuard } from "../../../shared/tool-call-timeout.ts";
 import {
   sealGenerationHandoff,
@@ -259,8 +261,10 @@ const makePiSession = (
     // before the normal backend finalizer has been installed.
     let acquiringSession: AgentSession | undefined;
     let startupOwned = true;
+    let accounting: ReturnType<typeof observeDelegatedUsage>;
     const codex = fork && model?.api === "openai-codex-responses";
     const beforeDispose = () => {
+      accounting?.close();
       const manager = acquiringSession?.sessionManager;
       // AgentSession.dispose cleans up process-wide sockets keyed by the
       // manager's current ID. Only rotate the ephemeral borrower.
@@ -353,6 +357,11 @@ const makePiSession = (
           });
           acquiringSession = session;
           checkCancelled();
+          accounting = observeDelegatedUsage(
+            session,
+            task.parent.writeUsage,
+            childId,
+          );
           // Never start extension binding for a factory that completed after
           // cancellation. Already-running hooks retain bounded cleanup ownership.
           await bindChildSessionExtensions(
@@ -518,7 +527,9 @@ const makePiSession = (
       undefined,
       authority ? { authority, observational } : undefined,
     );
-    toolTimeout.apply(session);
+    const refreshTools = protectChildCalls(session, (registry) =>
+      toolTimeout.apply(registry),
+    );
     const toolRenderer = createAgentToolRenderLedger(session);
 
     const activeModel = (): Model<any> | undefined => {
@@ -853,7 +864,7 @@ const makePiSession = (
       switch (event.type) {
         case "agent_start":
           // Extensions may register tools between runs; guard new ones too.
-          toolTimeout.apply(session);
+          refreshTools();
           activePrompt.lifecycleStarted = true;
           // Retries may emit agent_start again inside this same prompt lease.
           break;
@@ -1266,6 +1277,7 @@ const makePiSession = (
           }
         })
         .finally(() => {
+          accounting?.flush();
           activePrompt.promptSettled = true;
           maybeSettle(activePrompt);
           if (state.activePrompt === activePrompt) {

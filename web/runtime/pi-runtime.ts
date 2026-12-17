@@ -3,6 +3,7 @@ import { createContextObservation } from "./context-observation.ts";
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, unlinkSync } from "node:fs";
 import { readConfiguredPackages } from "./configured-packages.ts";
+import { createSessionTotals } from "../../extensions/model-info/session-metrics.ts";
 import { getSessionChildExecutionAdmission } from "../../extensions/shared/child-execution-admission.ts";
 import { mkdir, readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -1184,24 +1185,24 @@ export class PiWebRuntime implements WebRuntimeController {
   }
 
   getSessionUsage() {
-    const stats = this.runtime.session.getSessionStats();
-    const observedContext = contextObservations.get(this.runtime.services)?.read(this.runtime.session);
+    const session = this.runtime.session;
+    // Pi's native accumulator dereferences cost.total even on malformed history.
+    const totals = createSessionTotals()(session.sessionManager)!;
+    const context = session.getContextUsage();
+    const observedContext = contextObservations.get(this.runtime.services)?.read(session);
     return {
       ...(observedContext ? { observedContext } : {}),
-      input: stats.tokens.input,
-      output: stats.tokens.output,
-      cacheRead: stats.tokens.cacheRead,
-      cacheWrite: stats.tokens.cacheWrite,
-      total: stats.tokens.total,
-      ...(stats.contextUsage
-        ? {
-            context: {
-              tokens: stats.contextUsage.tokens,
-              contextWindow: stats.contextUsage.contextWindow,
-              percent: stats.contextUsage.percent,
-            },
-          }
-        : {}),
+      cost: totals.cost,
+      input: totals.input,
+      output: totals.output,
+      cacheRead: totals.cacheRead,
+      cacheWrite: totals.cacheWrite,
+      total: totals.totalTokens,
+      ...(context ? { context: {
+        tokens: context.tokens,
+        contextWindow: context.contextWindow,
+        percent: context.percent,
+      } } : {}),
     };
   }
 

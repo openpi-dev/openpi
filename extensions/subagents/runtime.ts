@@ -72,6 +72,11 @@ import {
 } from "../shared/child-session.ts";
 import { completionOwnerFor } from "../shared/completion-inbox.ts";
 import {
+  delegatedUsageWriter,
+  drainBranchUsage,
+  closeBranchUsage,
+} from "../shared/delegated-usage.ts";
+import {
   formatContextUtilization,
   formatSubagentSpend,
 } from "../shared/context-utilization.ts";
@@ -692,6 +697,7 @@ export default function (
     btwCounter: 0,
   };
   let sessionContext: ExtensionContext | undefined;
+  let accountingParent: ExtensionContext["sessionManager"] | undefined;
   let ui: ExtensionUIContext | undefined;
   let unsubStatus: (() => void) | undefined;
   /**
@@ -951,6 +957,14 @@ export default function (
     return managerPromise;
   };
 
+  const childUsage = (ctx: ExtensionContext) =>
+    delegatedUsageWriter(
+      pi,
+      ctx.sessionManager,
+      () => accountingParent,
+      "subagent",
+    );
+
   const prepareBtw = (
     ctx: ExtensionContext,
     contextualPrompt?: string,
@@ -1032,6 +1046,7 @@ export default function (
           : {}),
         parent: {
           parentCwd: ctx.cwd,
+          writeUsage: childUsage(ctx),
           sessionId,
           originEntryId,
           projectTrusted: ctx.isProjectTrusted(),
@@ -1337,6 +1352,7 @@ export default function (
     refreshAgentTypes(ctx.cwd, ctx.isProjectTrusted());
     registerStableToolFamily();
     sessionContext = ctx;
+    accountingParent = ctx.sessionManager;
     const scope = ctx.sessionManager;
     unregisterWebCapabilityActions?.();
     unregisterWebCapabilityActions = registerWebCapabilityActions(scope, {
@@ -1436,6 +1452,7 @@ export default function (
     fallback.advance();
     localBoundaries?.clear();
     sessionContext = ctx;
+    drainBranchUsage(ctx.sessionManager);
     restoredIdCounters = restoreSubagentIdCounters(
       ctx.sessionManager.getBranch(),
     );
@@ -1524,7 +1541,13 @@ export default function (
     managerPromise = undefined;
     // Disposing the runtime runs the manager finalizer, which tears down all
     // subagent scopes (and, later, their real child processes).
-    await closing?.dispose();
+    const outgoing = accountingParent;
+    try {
+      await closing?.dispose();
+    } finally {
+      if (outgoing) closeBranchUsage(outgoing, "subagent");
+      if (accountingParent === outgoing) accountingParent = undefined;
+    }
     if (closingCwd && closingSessionId) {
       await cleanupSessionSnapshotRefs(closingCwd, closingSessionId).catch(
         () => undefined,
@@ -1842,6 +1865,7 @@ export default function (
           parentTrusted: ctx.isProjectTrusted(),
         });
 
+        const writeUsage = childUsage(ctx);
         const requested = agentTypeToolAllowlist(agentType, planning);
         const available = pi.getAllTools();
         const { tools: childTools, toolSources } = inheritedChildToolAllowlist(
@@ -1988,6 +2012,7 @@ export default function (
             ...(worktree ? { worktree: { ...worktree, repoCwd: cwd } } : {}),
             parent: {
               parentCwd: ctx.cwd,
+              writeUsage,
               sessionId: ctx.sessionManager?.getSessionId?.(),
               originEntryId: activeOriginEntryId(ctx),
               projectTrusted,

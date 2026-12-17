@@ -541,7 +541,10 @@ export default function modelInfo(pi: ExtensionAPI) {
   }
 
   const stopRefreshListener = pi.events.on(REFRESH_CHANNEL, () => {
-    if (currentContext) refresh(currentContext);
+    if (currentContext) {
+      syncSessionMetrics(currentContext);
+      refresh(currentContext);
+    }
   });
 
   pi.on("session_start", (_event, ctx) => {

@@ -759,9 +759,16 @@ test("streaming send steers while idle send starts a distinct run", async () => 
 });
 
 test("cancelled active run restarts only after the old prompt is quiescent", async () => {
+  const transcript = SessionManager.inMemory();
+  const charges: number[] = [];
+  const spawnTask = task("cancelled turn");
   const fixtures = harnessFactory();
   const backend = makePiBackend({
-    sessionFactory: fixtures.factory,
+    sessionFactory: async (options) => {
+      const result = await fixtures.factory(options);
+      Object.assign(result.session, { sessionManager: transcript });
+      return result;
+    },
     shutdownTimeoutMs: 50,
   });
   const runtime = createManagerRuntime(backend);
@@ -771,7 +778,16 @@ test("cancelled active run restarts only after the old prompt is quiescent", asy
     manager.view.setOnSettled(() => settlements++);
 
     const spawned = await runtime.runPromise(
-      manager.spawn("pi", task("cancelled turn")),
+      manager.spawn("pi", {
+        ...spawnTask,
+        parent: {
+          ...spawnTask.parent,
+          writeUsage: ({ usage }) => {
+            charges.push(usage.input);
+            return "recorded";
+          },
+        },
+      }),
     );
     const harness = fixtures.harnesses[0];
     assert.ok(harness);
@@ -780,12 +796,18 @@ test("cancelled active run restarts only after the old prompt is quiescent", asy
 
     const cancellation = runtime.runPromise(manager.cancel([spawned.id]));
     await waitFor(() => harness.calls.aborts === 1, "active run abort");
+    const partial = harness.emitAssistant("", { stopReason: "aborted" });
+    transcript.appendMessage({
+      ...partial,
+      usage: { ...partial.usage, input: 13, totalTokens: 13 },
+    });
     harness.emit({ type: "agent_settled", ...{ aborted: false } });
     harness.resolvePrompt();
     const report = await cancellation;
     assert.equal(report[0]?.cancelled, true);
     assert.equal(settlements, 1);
 
+    assert.deepEqual(charges, [13]);
     await runtime.runPromise(manager.send(spawned.id, "restarted turn"));
     assert.deepEqual(harness.calls.prompts, [
       "cancelled turn",
@@ -801,7 +823,11 @@ test("cancelled active run restarts only after the old prompt is quiescent", asy
 
     harness.setStreaming(true);
     harness.emit({ type: "agent_start" });
-    harness.emitAssistant("fresh restarted result");
+    const answer = harness.emitAssistant("fresh restarted result");
+    transcript.appendMessage({
+      ...answer,
+      usage: { ...answer.usage, input: 7, totalTokens: 7 },
+    });
     harness.setStreaming(false);
     harness.emit({ type: "agent_settled", ...{ aborted: false } });
     harness.resolvePrompt();
@@ -811,6 +837,7 @@ test("cancelled active run restarts only after the old prompt is quiescent", asy
       manager.view.get(spawned.id)?.finalText,
       "fresh restarted result",
     );
+    assert.deepEqual(charges, [13, 7]);
     assert.equal(settlements, 2);
   } finally {
     await runtime.dispose();

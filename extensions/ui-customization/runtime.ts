@@ -18,6 +18,7 @@ import {
   MODEL_INFO_CHANNEL,
   REFRESH_CHANNEL,
 } from "../shared/dashboard-state.ts";
+import { createSessionTotals } from "../model-info/session-metrics.ts";
 import { loadSetupConfig } from "../shared/setup-config.ts";
 import { formatDirectory, renderFooter } from "./footer.ts";
 
@@ -142,6 +143,9 @@ export function createUiCustomizationRuntime(pi: ExtensionAPI) {
     }
 
     if (config.customFooter) {
+      const totals = config.footerLines.some((line) => line.includes("cost"))
+        ? createSessionTotals()
+        : undefined;
       ctx.ui.setFooter((tui, theme, footerData: ReadonlyFooterDataProvider) => {
         requestRender = () => tui.requestRender();
 
@@ -155,7 +159,11 @@ export function createUiCustomizationRuntime(pi: ExtensionAPI) {
 
             return renderFooter({
               cwd: ctx.cwd,
-              modelInfo,
+              // Idle cache warming can append spend without a model turn.
+              modelInfo: {
+                ...modelInfo,
+                cost: totals?.(ctx.sessionManager)?.cost ?? modelInfo.cost,
+              },
               gitInfo,
               style: config.footerStyle,
               lines: config.footerLines,

@@ -444,6 +444,7 @@ export interface WebContextObservation {
 }
 
 export interface WebSessionUsage {
+  cost?: number;
   observedContext?: WebContextObservation;
   input: number;
   output: number;

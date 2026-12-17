@@ -11,6 +11,10 @@ import type {
   WebSessionUsage,
 } from "../../../../protocol/types.ts";
 
+function validCounter(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
 export function SessionUsageBar({
   usage,
   workspace,
@@ -26,7 +30,17 @@ export function SessionUsageBar({
 }) {
   const { t, i18n } = useTranslation();
   const [open, setOpen] = useState(false);
-  if (!usage) return null;
+  if (
+    !usage ||
+    ![
+      usage.input,
+      usage.output,
+      usage.cacheRead,
+      usage.cacheWrite,
+      usage.total,
+    ].every(validCounter)
+  )
+    return null;
   const context = usage.context;
   const format = (value: number) =>
     new Intl.NumberFormat(i18n.resolvedLanguage).format(value);
@@ -165,6 +179,12 @@ export function SessionUsageBar({
             <dt>{t("usageTotalLabel")}</dt>
             <dd>{format(usage.total)}</dd>
           </div>
+          {validCounter(usage.cost) && (
+            <div>
+              <dt>{t("usageCostLabel")}</dt>
+              <dd>${usage.cost.toFixed(2)}</dd>
+            </div>
+          )}
         </dl>
         <p className="usage-help">{t("usageTotalsHelp")}</p>
       </section>

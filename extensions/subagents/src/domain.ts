@@ -9,6 +9,7 @@
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { Data } from "effect";
 import type { ChildToolSources } from "../../shared/child-session.ts";
+import type { DelegatedUsageWriter } from "../../shared/delegated-usage.ts";
 import type { ExecutionAuthority } from "../../shared/execution-authority.ts";
 import type { ToolArgumentPreview } from "../../shared/tool-arguments.ts";
 import type { WorkspaceHandoffSummary } from "../../shared/workspace-handoff.ts";
@@ -40,6 +41,7 @@ export type SubagentOutcome = "completed" | "failed" | "interrupted";
 
 /** Parent-session context resolved by the tool layer and passed opaquely. */
 export interface ParentContext {
+  readonly writeUsage?: DelegatedUsageWriter;
   readonly parentCwd: string;
   readonly sessionId?: string;
   readonly originEntryId?: string | null;

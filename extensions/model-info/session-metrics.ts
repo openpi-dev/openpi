@@ -1,8 +1,10 @@
-import type { Usage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { entryUsage } from "../shared/delegated-usage.ts";
 
 type SessionMetricsManager = {
   getSessionId(): string;
+  getEntries?(): SessionEntry[];
+  getEntryCount?(): number;
   getLeafId(): string | null;
   getEntry(id: string): SessionEntry | undefined;
 };
@@ -14,6 +16,7 @@ interface ChildCumulativeCounter {
 
 type PrefixMetrics = Readonly<{
   cost: number;
+  nativeChildren: ReadonlySet<string>;
   cacheRead: number;
   promptTokens: number;
   childCumulativeSpends: ReadonlyMap<string, ChildCumulativeCounter>;
@@ -21,6 +24,7 @@ type PrefixMetrics = Readonly<{
 
 const EMPTY_PREFIX: PrefixMetrics = Object.freeze({
   cost: 0,
+  nativeChildren: new Set<string>(),
   cacheRead: 0,
   promptTokens: 0,
   childCumulativeSpends: new Map<string, ChildCumulativeCounter>(),
@@ -123,33 +127,39 @@ function extractSubagentSpendItems(entry: SessionEntry): SubagentSpendItem[] {
   return [];
 }
 
-function getUsage(entry: SessionEntry): Usage | undefined {
-  if (entry.type === "message") {
-    return entry.message.role === "assistant" ||
-      entry.message.role === "toolResult"
-      ? entry.message.usage
-      : undefined;
-  }
-  return entry.type === "compaction" || entry.type === "branch_summary"
-    ? entry.usage
-    : undefined;
-}
-
 function addUsage(prefix: PrefixMetrics, entry: SessionEntry): PrefixMetrics {
-  const usage = getUsage(entry);
+  const usage = entryUsage(entry);
   const childSpends = extractSubagentSpendItems(entry);
   if (!usage && childSpends.length === 0) return prefix;
 
-  let cost = prefix.cost + (usage ? usage.cost.total : 0);
-  let cacheRead = prefix.cacheRead + (usage ? usage.cacheRead : 0);
-  let promptTokens =
-    prefix.promptTokens +
-    (usage ? usage.input + usage.cacheRead + usage.cacheWrite : 0);
+  const cost = prefix.cost + (usage?.cost.total ?? 0);
+  if (entry.type === "usage") {
+    const id =
+      entry.kind === "subagent" && typeof entry.note === "string"
+        ? /^openpi:subagent:(.+):entry:[^:]+$/.exec(entry.note)?.[1]
+        : undefined;
+    if (!id || prefix.nativeChildren.has(id)) return { ...prefix, cost };
+    const nativeChildren = new Set(prefix.nativeChildren);
+    let { cacheRead, promptTokens } = prefix;
+    for (const key of [id, `direct:${id}`]) {
+      nativeChildren.add(key);
+      const prior = prefix.childCumulativeSpends.get(key);
+      cacheRead -= prior?.cacheRead ?? 0;
+      promptTokens -= prior?.promptTokens ?? 0;
+    }
+    return { ...prefix, cost, nativeChildren, cacheRead, promptTokens };
+  }
+
+  const read = usage?.cacheRead ?? 0;
+  const prompt = usage ? usage.input + read + usage.cacheWrite : 0;
+  let cacheRead = prefix.cacheRead + read;
+  let promptTokens = prefix.promptTokens + prompt;
   let childCumulativeSpends = prefix.childCumulativeSpends;
 
   if (childSpends.length > 0) {
     let nextMap: Map<string, ChildCumulativeCounter> | undefined;
     for (const item of childSpends) {
+      if (prefix.nativeChildren.has(item.childKey)) continue;
       const activeMap = nextMap ?? childCumulativeSpends;
       const prev = activeMap.get(item.childKey) ?? {
         cacheRead: 0,
@@ -176,28 +186,62 @@ function addUsage(prefix: PrefixMetrics, entry: SessionEntry): PrefixMetrics {
 
   return Object.freeze({
     cost,
+    nativeChildren: prefix.nativeChildren,
     cacheRead,
     promptTokens,
     childCumulativeSpends,
   });
 }
 
-function toMetrics(prefix: PrefixMetrics) {
-  return {
-    cost: prefix.cost,
-    cachePercent:
-      prefix.promptTokens > 0
-        ? (prefix.cacheRead / prefix.promptTokens) * 100
-        : null,
+// Monetary spend is session-wide. Cache attribution follows branch ancestry.
+export function createSessionTotals() {
+  let sessionId: string | undefined;
+  let count = 0;
+  let cost = 0;
+  let input = 0,
+    output = 0,
+    cacheRead = 0,
+    cacheWrite = 0;
+  return (manager: SessionMetricsManager) => {
+    if (!manager?.getEntries) return;
+    const id = manager.getSessionId();
+    const size = manager.getEntryCount?.();
+    if (id !== sessionId || (size !== undefined && size < count)) {
+      sessionId = id;
+      count = cost = input = output = cacheRead = cacheWrite = 0;
+    }
+    if (size !== count) {
+      const entries = manager.getEntries();
+      for (; count < entries.length; count++) {
+        const entry = entries[count];
+        const usage = entryUsage(entry);
+        if (!usage) continue;
+        cost += usage.cost.total;
+        input += usage.input;
+        output += usage.output;
+        cacheRead += usage.cacheRead;
+        cacheWrite += usage.cacheWrite;
+      }
+    }
+    return {
+      cost,
+      input,
+      output,
+      cacheRead,
+      cacheWrite,
+      totalTokens: input + output + cacheRead + cacheWrite,
+    };
   };
 }
 
 export function createSessionMetricsTracker() {
   let sessionId: string | undefined;
+  let totals = createSessionTotals();
   let prefixes = new Map<string, PrefixMetrics>();
 
   const reset = () => {
     sessionId = undefined;
+    totals = createSessionTotals();
     prefixes = new Map();
   };
 
@@ -206,6 +250,14 @@ export function createSessionMetricsTracker() {
     if (sessionId !== nextSessionId) reset();
     sessionId = nextSessionId;
 
+    const cumulative = totals(manager);
+    const toMetrics = (prefix: PrefixMetrics) => {
+      const { cacheRead: read, promptTokens: prompt } = prefix;
+      return {
+        cost: cumulative?.cost ?? prefix.cost,
+        cachePercent: prompt > 0 ? (read / prompt) * 100 : null,
+      };
+    };
     const leafId = manager.getLeafId();
     if (!leafId) return toMetrics(EMPTY_PREFIX);
 
