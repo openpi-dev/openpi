@@ -86,6 +86,44 @@ function successfulCalls(details: unknown) {
   return index;
 }
 
+// Pi appends returns like text(), then joins console lines in a final block.
+// Share one budget across the script. Overflow aborts before any installation.
+function exactHashes(items: string[], last: string) {
+  const hashes = new Set([digest(last)]);
+  let visited = 0;
+  function visit(node: unknown, depth: number) {
+    requireEvidence(depth <= 16 && ++visited <= 4096);
+    if (typeof node === "string") {
+      // UTF-8 hashing would turn isolated surrogates into replacement characters.
+      if (!/[\uD800-\uDFFF]/u.test(node)) hashes.add(digest(node));
+    } else if (node && typeof node === "object") {
+      for (const value of Object.values(node)) visit(value, depth + 1);
+    }
+  }
+  function collect(item: string) {
+    if (!/^\s*[{"[]/.test(item)) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(item);
+    } catch {
+      return;
+    }
+    visit(parsed, 0);
+  }
+  for (const item of items) collect(item);
+  const consoleStart = /^<console_output>\n/m.exec(last);
+  const end = "\n</console_output>";
+  if (consoleStart && last.endsWith(end)) {
+    const lines = last.slice(
+      consoleStart.index + consoleStart[0].length,
+      -end.length,
+    );
+    for (const line of lines.split("\n")) collect(line);
+    collect(last.slice(0, consoleStart.index));
+  } else collect(last);
+  return hashes;
+}
+
 function forwarded(event: ToolResultEvent, candidates: Candidate[]) {
   const { content, details } = event;
   const [header, output] = content;
@@ -123,14 +161,15 @@ function forwarded(event: ToolResultEvent, candidates: Candidate[]) {
     return [];
   const items = markers.length
     ? markers.map((m, i) =>
-        digest(text.slice(m.index + m[0].length, markers[i + 1]?.index)),
+        text.slice(m.index + m[0].length, markers[i + 1]?.index),
       )
-    : [digest(text)];
-  const last = items.pop();
+    : [text];
+  const last = items.pop()!;
+  const exact = exactHashes(items, last);
   // Numbered delimiters are ordinary script text. Even repeated visible
   // items cannot disambiguate different paths or versions. Pi adds a newline
   // between items, so group by the joined representation conservatively.
-  const visible = new Set(items);
+  const visible = new Set(items.map(digest));
   const groups = new Map<string, Candidate | null>();
   for (const candidate of candidates) {
     const { joinedHash, value } = candidate;
@@ -152,7 +191,7 @@ function forwarded(event: ToolResultEvent, candidates: Candidate[]) {
   return [...groups.values()].filter(
     (c): c is Candidate =>
       !!c &&
-      (visible.has(c.joinedHash) || last === c.hash) &&
+      (visible.has(c.joinedHash) || exact.has(c.hash)) &&
       successful.get(c.callId) ===
         ("query" in c.value ? c.value.query.kind : "read"),
   );

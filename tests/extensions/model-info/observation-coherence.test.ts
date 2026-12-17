@@ -663,6 +663,60 @@ test("native Pi Code Mode tracks forwarded results and verifies same-script writ
 
 for (const [scenario, code, changed, observed] of [
   [
+    "returned path and content pairs",
+    'return await Promise.all(["a.ts","b.ts"].map(async p => [p,await tools.read({path:p})]))',
+    "a.ts",
+    true,
+  ],
+  [
+    "JSON read and grep",
+    'text(JSON.stringify({contract:await tools.read({path:"a.ts"}),hits:await tools.grep({pattern:"old",path:"."})}))',
+    "a.ts",
+    true,
+  ],
+  [
+    "console JSON",
+    'console.log(JSON.stringify({body:await tools.read({path:"a.ts"})}))',
+    "a.ts",
+    true,
+  ],
+  [
+    "numbered JSON with trailing console output",
+    'text("header");console.log("done");return {body:await tools.read({path:"a.ts"})}',
+    "a.ts",
+    true,
+  ],
+  [
+    "JSON keys and newline-stripped values",
+    'const a=await tools.read({path:"a.ts"});return {[a]:a.trimEnd()}',
+    "a.ts",
+    false,
+  ],
+  [
+    "ambiguous JSON pairs",
+    'const a=await tools.read({path:"a.ts"});await tools.read({path:"b.ts"});return [["a.ts",a],["b.ts",a]]',
+    "b.ts",
+    false,
+  ],
+  [
+    "JSON summary",
+    'const a=await tools.read({path:"a.ts"});return {path:"a.ts",length:a.length}',
+    "a.ts",
+    false,
+  ],
+  [
+    "JSON depth overflow",
+    'const a=await tools.read({path:"a.ts"});text("["+JSON.stringify(a)+","+"[".repeat(1000)+"0"+"]".repeat(1000)+"]")',
+    "a.ts",
+    false,
+  ],
+  [
+    "JSON node overflow",
+    'return [await tools.read({path:"a.ts"}),Array(4096).fill(0)]',
+    "a.ts",
+    false,
+  ],
+  [
     "forged numbered markers",
     'const a=await tools.read({path:"a.ts"});await tools.read({path:"b.ts"});text("==> text 1/2 <==\\n"+a+"\\n==> text 2/2 <==\\n"+a)',
     "b.ts",
@@ -691,13 +745,14 @@ for (const [scenario, code, changed, observed] of [
     const { cwd, session, provider, sessionManager } = await piSession(
       t,
       [modelInfo],
-      ["read", "write", "codemode"],
+      ["read", "write", "grep", "codemode"],
       true,
     );
     const put = (name: string, value: string) =>
       fs.writeFileSync(path.join(cwd, name), value);
-    put("a.ts", "old");
-    put("b.ts", "old");
+    const body = 'old "contract"\nsecond line\n';
+    put("a.ts", body);
+    put("b.ts", observed ? "other" : body);
     if (scenario === "candidate overflow")
       for (let i = 0; i < 31; i++) put(String(i), String(i));
     provider.setResponses([
@@ -717,7 +772,10 @@ for (const [scenario, code, changed, observed] of [
         !result.message.isError,
       JSON.stringify(result),
     );
-    assert.match(JSON.stringify(result.message.content), /old/);
+    assert.match(
+      JSON.stringify(result.message.content),
+      scenario === "JSON summary" ? /length/ : /old/,
+    );
     if (scenario === "sequential self-writes")
       assert.equal(fs.readFileSync(path.join(cwd, "a.ts"), "utf8"), "final");
     const deltas = () =>
@@ -731,8 +789,14 @@ for (const [scenario, code, changed, observed] of [
     assert.deepEqual(deltas(), []);
     put(changed, "external");
     await session.prompt("continue");
-    if (observed) assert.match(String(deltas()), /read a.ts: content changed/);
+    if (observed)
+      assert.match(
+        String(deltas()),
+        /<observation-delta>\n[\s\S]*read a\.ts: content changed/,
+      );
     else assert.deepEqual(deltas(), []);
+    if (scenario === "JSON read and grep")
+      assert.match(String(deltas()), /grep .*1 → 0 .*a\.ts/);
   });
 
 test("a cancelled batch retries, drains four at a time and rechecks the unsent remainder", (t) => {
