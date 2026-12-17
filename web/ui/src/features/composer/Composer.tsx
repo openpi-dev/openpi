@@ -108,6 +108,7 @@ import {
 } from "./SlashCommandMenu.tsx";
 
 interface ComposerProps {
+  executionControl?: React.ReactNode;
   addSourcesRequest?: {
     sessionId: string;
     path: string;
@@ -3206,7 +3207,10 @@ export function Composer(props: ComposerProps) {
                 actions={props.actions}
               />
             </div>
-            {(canCompose || workspaceTrigger || canStop) && (
+            {(canCompose ||
+              workspaceTrigger ||
+              canStop ||
+              props.executionControl) && (
               <div
                 className="composer-send-group"
                 data-has-draft={
@@ -3281,6 +3285,7 @@ export function Composer(props: ComposerProps) {
                     hasChevron
                   />
                 )}
+                {props.executionControl}
                 {canStop && (
                   <Tooltip content={t("stopTurn")} placement="above">
                     <button

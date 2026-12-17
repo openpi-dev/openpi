@@ -883,6 +883,17 @@ export class WebClient {
     );
   }
 
+  controlExecutionAuthority(
+    request: import("../../../protocol/types.ts").WebExecutionAuthorityRequest,
+  ) {
+    return this.request<{
+      executionAuthority: import("../../../protocol/types.ts").WebExecutionAuthorityState;
+    }>("/api/execution-authority", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  }
+
   setPlanMode(
     sessionId: string,
     sessionPath: string,

@@ -7077,3 +7077,218 @@ describe("streaming update cost", () => {
     }
   });
 });
+
+function authorityFixture() {
+  const client = new FakeClient();
+  const initial = snapshot();
+  const identity = {
+    sessionId: initial.currentSessionId!,
+    sessionPath: initial.selectedSession!.path,
+  };
+  const authority: NonNullable<WebSnapshot["runtime"]["executionAuthority"]> = {
+    ...identity,
+    authorityId: "owner",
+    generation: 1,
+    revision: 1,
+    planning: false,
+    paused: false,
+    mode: "open",
+    quiescence: "quiescent",
+    counts: {
+      running: 0,
+      completed: 0,
+      blocked: 0,
+      failed: 0,
+      cancelled: 0,
+      unknown: 0,
+    },
+    children: { writers: 0, unknown: 0, readOnly: 0, queued: 0 },
+  };
+  initial.runtime.executionAuthority = authority;
+  return { client, initial, authority, identity };
+}
+
+for (const race of [
+  "reset",
+  "handoff",
+  "handoff invalidation",
+  "superseded recovery",
+  "failed recovery",
+]) {
+  it(`preserves newer authority evidence during ${race}`, async () => {
+    const { client, initial, authority, identity } = authorityFixture();
+    initial.cursor = 1;
+    const first = deferred<WebSnapshot>();
+    const second = deferred<WebSnapshot>();
+    client.snapshots.push(
+      Promise.resolve(initial),
+      first.promise,
+      second.promise,
+    );
+    const stream = eventStreamHarness();
+    const store = createWebStore(client, {
+      consumeEvents: stream.consumeEvents,
+    });
+    const actions = store.getState().actions;
+    await actions.refreshSnapshot();
+    actions.start();
+    try {
+      await vi.waitFor(() =>
+        expect(stream.consumeEvents).toHaveBeenCalledOnce(),
+      );
+      const paused = {
+        ...authority,
+        paused: true,
+        generation: 2,
+        revision: 2,
+        mode: "read-only" as const,
+      };
+      let request: Promise<unknown> | undefined;
+      let other: Promise<unknown> | undefined;
+      const handoff = race === "handoff" || race === "handoff invalidation";
+      const invalidated = race === "reset" || race === "handoff invalidation";
+      if (handoff) {
+        stream.emit(
+          runtimeEvent(2, "session_switched", {
+            sessionId: "B",
+            sessionPath: "/tmp/B.jsonl",
+          }),
+        );
+        stream.emit(runtimeEvent(3, "session_switched", identity));
+        expect(store.getState().snapshot?.currentSessionId).toBeUndefined();
+      } else if (race === "reset") {
+        request = actions.refreshSnapshot({ resetCursor: true });
+      } else {
+        vi.spyOn(client, "controlExecutionAuthority").mockRejectedValueOnce(
+          new Error("lost"),
+        );
+        request = actions.changeWrites(authority);
+        await vi.waitFor(() => expect(client.snapshots).toHaveLength(1));
+        if (race === "superseded recovery") other = actions.refreshSnapshot();
+      }
+      const sequence = handoff ? 4 : 2;
+      stream.emit(
+        runtimeEvent(sequence, "execution_authority_changed", {
+          ...identity,
+          executionAuthority: invalidated ? null : paused,
+        }),
+      );
+      if (race === "failed recovery") first.reject(new Error("offline"));
+      else first.resolve(structuredClone(initial));
+      await request;
+      second.resolve({ ...initial, cursor: sequence - 1 });
+      await other;
+      await vi.waitFor(() =>
+        expect(store.getState().snapshot?.currentSessionId).toBe(
+          identity.sessionId,
+        ),
+      );
+      expect(store.getState().cursor).toBe(sequence);
+      expect(store.getState().snapshot?.runtime.executionAuthority).toEqual(
+        invalidated ? undefined : paused,
+      );
+      expect(store.getState().authorityUnavailable).toBe(invalidated);
+    } finally {
+      actions.stop();
+    }
+  });
+}
+
+it("orders write receipts independently of POST, SSE and snapshot completion", async () => {
+  const { client, initial, authority, identity } = authorityFixture();
+  client.snapshots.push(Promise.resolve(initial));
+  const stream = eventStreamHarness();
+  const store = createWebStore(client, { consumeEvents: stream.consumeEvents });
+  const actions = store.getState().actions;
+  const read = () => store.getState().snapshot?.runtime.executionAuthority;
+  await actions.refreshSnapshot();
+  actions.start();
+  try {
+    await vi.waitFor(() => expect(stream.consumeEvents).toHaveBeenCalledOnce());
+    const response = deferred<{ executionAuthority: typeof authority }>();
+    const submit = vi
+      .spyOn(client, "controlExecutionAuthority")
+      .mockReturnValueOnce(response.promise);
+    const pause = actions.changeWrites(authority);
+    await actions.changeWrites(authority);
+    expect(submit).toHaveBeenCalledExactlyOnceWith({
+      ...identity,
+      authorityId: "owner",
+      expectedGeneration: 1,
+      action: "pauseWrites",
+    });
+    expect(read()?.paused).toBe(false);
+    const paused = {
+      ...authority,
+      paused: true,
+      generation: 2,
+      revision: 2,
+      mode: "read-only" as const,
+      quiescence: "revoked" as const,
+    };
+    const newer = {
+      ...paused,
+      revision: 3,
+      counts: { ...paused.counts, blocked: 1 },
+    };
+    const emit = (
+      sequence: number,
+      executionAuthority: typeof authority | null,
+    ) =>
+      stream.emit(
+        runtimeEvent(sequence, "execution_authority_changed", {
+          ...identity,
+          executionAuthority,
+        }),
+      );
+    emit(5, newer);
+    emit(6, paused);
+    response.resolve({ executionAuthority: paused });
+    await pause;
+    client.snapshots.push(
+      Promise.resolve({
+        ...initial,
+        runtime: { ...initial.runtime, executionAuthority: paused },
+      }),
+    );
+    await actions.refreshSnapshot();
+    expect(read()).toEqual(newer);
+    submit.mockRejectedValueOnce(new WebApiError("changed", 409));
+    client.snapshots.push(
+      Promise.resolve({
+        ...initial,
+        cursor: 7,
+        runtime: { ...initial.runtime, executionAuthority: newer },
+      }),
+    );
+    await actions.changeWrites(read()!);
+    expect(store.getState().notice).toBe(i18n.t("writesConflict"));
+    expect(submit).toHaveBeenCalledTimes(2);
+    submit.mockRejectedValueOnce(new Error("response lost"));
+    client.snapshots.push(
+      Promise.resolve({
+        ...initial,
+        cursor: 8,
+        runtime: { ...initial.runtime, executionAuthority: newer },
+      }),
+    );
+    await actions.changeWrites(read()!);
+    expect(store.getState().notice).toBe(i18n.t("writesUnconfirmed"));
+    expect(submit).toHaveBeenCalledTimes(3);
+    const late = deferred<{ executionAuthority: typeof authority }>();
+    submit.mockReturnValueOnce(late.promise);
+    const inFlight = actions.changeWrites(read()!);
+    emit(9, null);
+    expect(read()).toBeUndefined();
+    expect(store.getState().authorityUnavailable).toBe(true);
+    await actions.changeWrites(newer);
+    expect(submit).toHaveBeenCalledTimes(4);
+    const replacement = { ...authority, authorityId: "replacement" };
+    emit(10, replacement);
+    late.resolve({ executionAuthority: { ...authority, revision: 100 } });
+    await inFlight;
+    expect(read()).toEqual(replacement);
+  } finally {
+    actions.stop();
+  }
+});

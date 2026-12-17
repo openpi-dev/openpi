@@ -5,6 +5,7 @@
  * `__setWorkflowTestAgentSessionFactory` injection seam.
  */
 
+import { Type } from "typebox";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -35,6 +36,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   createAgentSession,
+  createEventBus,
   createSyntheticSourceInfo,
   DefaultResourceLoader,
   keyHint,
@@ -47,6 +49,11 @@ import {
   createChildResources,
   shutdownAndDisposeChildSession,
 } from "../../../extensions/shared/child-session.ts";
+import {
+  createExecutionAuthority,
+  AUTHORITY_CHANNEL,
+} from "../../../extensions/shared/execution-authority.ts";
+import { registerExecutionControl } from "../../../extensions/shared/execution-control.ts";
 import { getSessionChildExecutionAdmission } from "../../../extensions/shared/child-execution-admission.ts";
 import { SPINNER_INTERVAL_MS } from "../../../extensions/shared/spinner.ts";
 import {
@@ -139,7 +146,7 @@ let modelIdle = true;
 let sendFailures = 0;
 
 function fixtureToolSource(name: string) {
-  return ["read", "bash"].includes(name)
+  return ["read", "bash", "write"].includes(name)
     ? createSyntheticSourceInfo(`builtin:${name}`, { source: "builtin" })
     : createSyntheticSourceInfo(`<sdk:${name}>`, { source: "sdk" });
 }
@@ -2560,6 +2567,7 @@ test("Workflow agent inherits real parent package provenance and excludes interc
 
 async function printDeliveryFixture(
   manager = SessionManager.inMemory(repoDir),
+  events?: ExtensionAPI["events"],
 ) {
   const localTools = new Map<string, CapturedTool>();
   const localHandlers = new Map<
@@ -2589,6 +2597,7 @@ async function printDeliveryFixture(
   } as ExtensionContext;
   workflows({
     ...pi,
+    events,
     registerTool(tool: CapturedTool) {
       localTools.set(tool.name, tool);
     },
@@ -2634,6 +2643,150 @@ async function printDeliveryFixture(
     closedReads: () => closedReads,
   };
 }
+
+test("running workflow child cannot write after pause or resume", async () => {
+  const events = createEventBus();
+  const authority = createExecutionAuthority();
+  events.on(AUTHORITY_CHANNEL, (receive) => {
+    if (typeof receive === "function") receive(authority);
+  });
+  authority.bindCall("launch");
+  const previous = activeTools;
+  activeTools = ["write", "read"];
+  const fixture = await printDeliveryFixture(undefined, events);
+  const unregister = registerExecutionControl(
+    fixture.ctx.sessionManager,
+    authority,
+  );
+  const gate = Promise.withResolvers<void>();
+  let calls = 0;
+  let dispatch: (() => Promise<unknown>) | undefined;
+  __setWorkflowTestAgentSessionFactory(async () => {
+    const session = fakeAgentSession("done", gate.promise, () => {
+      dispatch = () =>
+        write.execute(
+          "write-" + calls,
+          {},
+          new AbortController().signal,
+          undefined,
+          toolExecutionContext(fixture.ctx),
+        );
+    });
+    const write: ToolDefinition = {
+      name: "write",
+      label: "Write",
+      description: "Write",
+      parameters: Type.Object({}),
+      async execute() {
+        calls++;
+        return { content: [], details: {} };
+      },
+    };
+    const tools = session.getAllTools();
+    session.getAllTools = () => [
+      ...tools,
+      { ...tools[0]!, name: "write", sourceInfo: fixtureToolSource("write") },
+    ];
+    session.getActiveToolNames = () => session.getAllTools().map((t) => t.name);
+    session.getToolDefinition = (name) =>
+      name === "write" ? write : undefined;
+    return { session };
+  });
+  const execution = Promise.resolve(
+    fixture.tools
+      .get("workflow")!
+      .execute(
+        "launch",
+        { script: 'return await agent("running writer");', wait: true },
+        undefined,
+        undefined,
+        fixture.ctx,
+      ),
+  );
+  try {
+    await waitFor(() => !!dispatch, "writer entered prompt");
+    assert.equal(authority.snapshot().children.writers, 1);
+    await dispatch!();
+    assert.equal(authority.snapshot().counts.completed, 1);
+    authority.endCall("launch", "completed");
+    authority.pauseWrites();
+    assert.equal(authority.snapshot().quiescence, "draining");
+    await assert.rejects(dispatch!(), /revoked/);
+    authority.resumeWrites();
+    await assert.rejects(dispatch!(), /revoked/);
+    assert.equal(calls, 1);
+    assert.deepEqual(authority.snapshot().counts, {
+      completed: 1,
+      running: 0,
+      unknown: 0,
+      failed: 0,
+      cancelled: 0,
+      blocked: 2,
+    });
+    gate.resolve();
+    await execution;
+    assert.equal(authority.snapshot().quiescence, "quiescent");
+  } finally {
+    gate.resolve();
+    await execution;
+    unregister();
+    activeTools = previous;
+    __setWorkflowTestAgentSessionFactory(undefined);
+    await fixture.emit("session_shutdown");
+  }
+});
+
+test("queued workflow writers cannot reacquire authority on resume", async () => {
+  const events = createEventBus();
+  const authority = createExecutionAuthority();
+  events.on(AUTHORITY_CHANNEL, (receive) => {
+    if (typeof receive === "function") receive(authority);
+  });
+  authority.bindCall("launch");
+  const previous = activeTools;
+  activeTools = ["bash", "read"];
+  const fixture = await printDeliveryFixture(undefined, events);
+  const pool = getSessionChildExecutionAdmission(fixture.ctx.sessionManager)!;
+  pool.configure({ maxActive: 1 });
+  const held = await pool.acquire("direct");
+  let starts = 0;
+  __setWorkflowTestAgentSessionFactory(async () => {
+    starts++;
+    return { session: fakeAgentSession("unexpected") };
+  });
+  try {
+    const queued = Promise.withResolvers<void>();
+    const stop = pool.subscribe(() => {
+      if (pool.snapshot().queued) queued.resolve();
+    });
+    const execution = Promise.resolve(
+      fixture.tools
+        .get("workflow")!
+        .execute(
+          "launch",
+          { script: 'return await agent("queued writer");', wait: true },
+          undefined,
+          undefined,
+          fixture.ctx,
+        ),
+    );
+    await queued.promise;
+    stop();
+    authority.endCall("launch", "completed");
+    authority.pauseWrites();
+    authority.resumeWrites();
+    held.release();
+    await execution;
+    assert.equal(starts, 0);
+    assert.equal(authority.snapshot().counts.blocked, 1);
+    assert.equal(pool.snapshot().held, 0);
+  } finally {
+    held.release();
+    activeTools = previous;
+    __setWorkflowTestAgentSessionFactory(undefined);
+    await fixture.emit("session_shutdown");
+  }
+});
 
 for (const busy of [false, true]) {
   test(`native print interrupted inline completion delivers once after parent busy=${busy}`, async () => {

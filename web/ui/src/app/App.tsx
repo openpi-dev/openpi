@@ -39,6 +39,7 @@ import {
   type ArtifactProviderHandle,
 } from "../features/artifacts/Artifacts.tsx";
 import { ArtifactContext } from "../features/artifacts/context.ts";
+import { ExecutionAuthorityControl } from "../features/composer/ExecutionAuthorityControl.tsx";
 import { Composer } from "../features/composer/Composer.tsx";
 import {
   InspectionPanel,
@@ -924,6 +925,43 @@ export function App() {
     if (!workbarVisible) openWorkbar("files");
     workbarRequests.open(request, selected);
   };
+  const authority = state.snapshot?.runtime.executionAuthority;
+  const children = authority?.children;
+  const activeChildren = children
+    ? children.writers + children.readOnly + children.unknown + children.queued
+    : state.snapshot?.runtime.capabilities.subagents?.childExecutionAdmission
+        ?.held;
+  const executionControl =
+    controlled &&
+    selected &&
+    !state.workspaceDraft &&
+    !state.sessionSwitching &&
+    (selectedRunning ||
+      Boolean(activeChildren) ||
+      state.authorityUnavailable ||
+      authority?.paused ||
+      authority?.quiescence === "draining" ||
+      authority?.quiescence === "unknown") ? (
+      <ExecutionAuthorityControl
+        key={authority?.authorityId}
+        session={selected}
+        authority={authority}
+        turn={
+          authority?.paused
+            ? state.authorityTurn
+            : (state.activeTurn ?? state.snapshot?.runtime.activeTurn)
+        }
+        pending={Boolean(state.authorityPending)}
+        connected={state.connection === "connected"}
+        onRefresh={() => void actions.refreshSnapshot()}
+        onChange={actions.changeWrites}
+        onReview={(promptEntryId) => {
+          if (providerSettingsVisible) closeProviderSettings();
+          if (promptEntryId) openInWorkbar({ kind: "review", promptEntryId });
+          else openWorkbar("review");
+        }}
+      />
+    ) : null;
   const openInWorkbarRef = useRef(openInWorkbar);
   openInWorkbarRef.current = openInWorkbar;
   // Stable identities keep memoized transcript Markdown from re-rendering on
@@ -1703,17 +1741,22 @@ export function App() {
                       selected &&
                       controlled &&
                       !state.sessionSwitching &&
-                      (state.activeTurn || state.liveRunning) && (
+                      (executionControl ||
+                        state.activeTurn ||
+                        state.liveRunning) && (
                         // Shown only while a pending question owns the composer slot,
                         // so Stop stays reachable when the composer card is hidden.
                         <div className="question-composer-stop">
-                          <button
-                            type="button"
-                            disabled={state.turnCancellationPending}
-                            onClick={() => void actions.cancelActiveTurn()}
-                          >
-                            {t("stopTurn")}
-                          </button>
+                          {executionControl}
+                          {(state.activeTurn || state.liveRunning) && (
+                            <button
+                              type="button"
+                              disabled={state.turnCancellationPending}
+                              onClick={() => void actions.cancelActiveTurn()}
+                            >
+                              {t("stopTurn")}
+                            </button>
+                          )}
                         </div>
                       )}
                     {state.snapshot && (
@@ -1744,6 +1787,7 @@ export function App() {
                     )}
                     {state.snapshot && (
                       <Composer
+                        executionControl={executionControl}
                         addSourcesRequest={addSourcesRequest}
                         planSelectionPending={state.planSelectionPending}
                         workspaceDraft={state.workspaceDraft}
@@ -2131,6 +2175,8 @@ export function App() {
                   revision={state.snapshot.cursor}
                   connected={state.connection === "connected"}
                 />
+                {providerSettings.sessionPath === selected?.path &&
+                  executionControl}
                 {(state.activeTurn || state.liveRunning) && (
                   <button
                     type="button"

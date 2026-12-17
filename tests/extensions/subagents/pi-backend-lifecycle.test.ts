@@ -20,6 +20,7 @@ import {
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { Effect, Layer, ManagedRuntime, Stream } from "effect";
+import { ChildExecutionAdmission } from "../../../extensions/shared/child-execution-admission.ts";
 import { createExecutionAuthority } from "../../../extensions/shared/execution-authority.ts";
 import type {
   SubagentBackend,
@@ -138,13 +139,16 @@ function harnessFactory(
   return { factory, creations, harnesses };
 }
 
-function createManagerRuntime(backend: SubagentBackend) {
+function createManagerRuntime(
+  backend: SubagentBackend,
+  admission?: ChildExecutionAdmission,
+) {
   const registry = Layer.succeed(
     BackendRegistry,
     new Map<BackendName, SubagentBackend>([["pi", backend]]),
   );
   return ManagedRuntime.make(
-    makeSubagentManagerLayer().pipe(Layer.provide(registry)),
+    makeSubagentManagerLayer({ admission }).pipe(Layer.provide(registry)),
   );
 }
 
@@ -2220,15 +2224,25 @@ test("revoked writers retain ownership until the real tool finishes while explor
       return result;
     },
   });
-  const runtime = createManagerRuntime(backend);
+  const admission = new ChildExecutionAdmission();
+  const runtime = createManagerRuntime(backend, admission);
   try {
     const manager = await runtime.runPromise(SubagentManager);
     const writer = await runtime.runPromise(
-      manager.spawn("pi", task("implement", { tools: ["write"], authority })),
+      manager.spawn(
+        "pi",
+        task("implement", {
+          agentTypeName: "explorer",
+          tools: ["write"],
+          authority,
+        }),
+      ),
     );
     const explorer = await runtime.runPromise(
       manager.spawn("pi", task("explore", { tools: ["read"], authority })),
     );
+    assert.equal(admission.snapshot().writers, 1);
+    assert.equal(admission.snapshot().readOnly, 1);
     const [worker, observer] = fixtures.harnesses;
     worker!.emit({ type: "agent_start" });
     observer!.emit({ type: "agent_start" });
@@ -2251,6 +2265,7 @@ test("revoked writers retain ownership until the real tool finishes while explor
     assert.equal(manager.view.isBusy?.(explorer.id), false);
     assert.equal(manager.view.get(explorer.id)?.outcome, "completed");
     assert.equal(manager.view.isBusy?.(writer.id), true);
+    assert.equal(admission.snapshot().unknown, 1);
     assert.equal(session.buildQuiescenceReceipt().state, "unknown");
     await assert.rejects(
       runtime.runPromise(manager.send(writer.id, "again")),
@@ -2261,6 +2276,7 @@ test("revoked writers retain ownership until the real tool finishes while explor
       () => manager.view.isBusy?.(writer.id) === false,
       "underlying execution release",
     );
+    assert.equal(admission.snapshot().held, 0);
     assert.equal(session.buildQuiescenceReceipt().state, "quiescent");
     assert.equal(session.buildQuiescenceReceipt().completed, 1);
   } finally {

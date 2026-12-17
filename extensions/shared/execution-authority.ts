@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { ToolLoadout } from "@earendil-works/pi-coding-agent";
 
 type Mode = "open" | "read-only";
@@ -10,9 +11,13 @@ type EffectKind =
 type Terminal = "completed" | "failed" | "cancelled";
 type EffectState = "running" | "unknown" | Terminal;
 
-export function createExecutionAuthority() {
-  let generation = 1;
-  let paused = false;
+export function createExecutionAuthority(legacy?: {
+  generation: number;
+  paused: boolean;
+  unknown: number;
+}) {
+  let generation = legacy?.generation ?? 1;
+  let paused = legacy?.paused ?? false;
   let planning = false;
   let controller = new AbortController();
   const mode = (): Mode => (paused || planning ? "read-only" : "open");
@@ -22,7 +27,7 @@ export function createExecutionAuthority() {
     completed: 0,
     cancelled: 0,
     failed: 0,
-    unknown: 0,
+    unknown: legacy?.unknown ?? 0,
   };
   const active = new Map<symbol, EffectState>();
 
@@ -30,12 +35,15 @@ export function createExecutionAuthority() {
     const previous = controller;
     generation++;
     controller = new AbortController();
+    revoked = mode() === "read-only" && !outstanding();
     previous.abort(new Error("Execution authority revoked"));
+    publish();
   }
   function registerEffect(kind: EffectKind) {
     const id = Symbol(kind);
     active.set(id, "running");
     counts.running++;
+    publish();
     return id;
   }
   function settleEffect(id: symbol, outcome: Terminal) {
@@ -44,24 +52,53 @@ export function createExecutionAuthority() {
     counts[state]--;
     counts[outcome]++;
     active.delete(id);
+    publish();
   }
   function markUnknown(id: symbol) {
     if (active.get(id) !== "running") return;
     active.set(id, "unknown");
     counts.running--;
     counts.unknown++;
+    publish();
+  }
+  const authorityId = randomUUID();
+  let revision = 1;
+  let revoked = false;
+  let children = { writers: 0, readOnly: 0, unknown: 0, queued: 0 };
+  const outstanding = () =>
+    counts.running || counts.unknown || children.writers || children.unknown;
+  function quiescence() {
+    if (counts.unknown || children.unknown) return "unknown" as const;
+    if (counts.running || children.writers) return "draining" as const;
+    return revoked ? ("revoked" as const) : ("quiescent" as const);
+  }
+  function snapshot() {
+    return Object.freeze({
+      authorityId,
+      revision,
+      generation,
+      paused,
+      planning,
+      mode: mode(),
+      quiescence: quiescence(),
+      counts: Object.freeze({ ...counts }),
+      children: Object.freeze({ ...children }),
+    });
+  }
+  const listeners = new Set<(state: ReturnType<typeof snapshot>) => void>();
+  function publish() {
+    revision++;
+    if (outstanding()) revoked = false;
+    for (const listener of [...listeners]) {
+      try {
+        listener(snapshot());
+      } catch {
+        /* observers never own authority */
+      }
+    }
   }
   function buildQuiescenceReceipt() {
-    const state = counts.unknown
-      ? "unknown"
-      : counts.running
-        ? "draining"
-        : mode() === "read-only" &&
-            !counts.completed &&
-            !counts.failed &&
-            !counts.cancelled
-          ? "revoked"
-          : "quiescent";
+    const state = quiescence();
     const lines = [
       `Writes ${mode()} · generation ${generation} · ${state}`,
       Object.entries(counts)
@@ -73,6 +110,7 @@ export function createExecutionAuthority() {
   }
   function deny() {
     counts.blocked++;
+    publish();
     return {
       block: true as const,
       reason: `Execution authority revoked or missing. Writes denied (generation ${generation}, ${mode()}).`,
@@ -101,6 +139,22 @@ export function createExecutionAuthority() {
   const calls = new Map<string, ReturnType<typeof captureAuthority>>();
   let turn: ReturnType<typeof captureAuthority> | undefined;
   return {
+    snapshot,
+    subscribe(listener: (state: ReturnType<typeof snapshot>) => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    updateChildren(next: typeof children) {
+      if (
+        children.writers === next.writers &&
+        children.readOnly === next.readOnly &&
+        children.unknown === next.unknown &&
+        children.queued === next.queued
+      )
+        return;
+      children = { ...next };
+      publish();
+    },
     captureAuthority,
     registerEffect,
     settleEffect,

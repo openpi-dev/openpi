@@ -733,6 +733,47 @@ test("serves workspaces through a runtime isolated from terminal sessions", asyn
       "Content-Type": "application/json",
     };
 
+    const intervention = {
+      sessionId: sessionManager.getSessionId(),
+      sessionPath: mutationSessionPath(sessionManager),
+      authorityId: "owner",
+      action: "pauseWrites",
+    };
+    const postWrites = (patch: object, headers = authorized) =>
+      fetch(`${launched.origin}/api/execution-authority`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ ...intervention, ...patch }),
+      });
+    assert.equal((await postWrites({})).status, 501);
+    for (const patch of [
+      { extra: 1 },
+      { action: "stop" },
+      { expectedGeneration: 1.2 },
+      { expectedGeneration: -1 },
+      { authorityId: "" },
+    ]) {
+      const response = await postWrites(patch);
+      assert.equal(response.status, 400);
+      assert.equal(
+        (await response.json()).code,
+        "INVALID_EXECUTION_AUTHORITY_REQUEST",
+      );
+    }
+    runtime.controlExecutionAuthority = () => {
+      throw new Error("private detail");
+    };
+    const missing = await postWrites({ action: "resumeWrites" });
+    assert.equal(missing.status, 409);
+    assert.equal(
+      (await missing.json()).code,
+      "EXECUTION_AUTHORITY_PRECONDITION_REQUIRED",
+    );
+    assert.equal((await postWrites({ sessionPath: "/copy" })).status, 409);
+    const failure = await postWrites({});
+    assert.equal(failure.status, 500);
+    assert.doesNotMatch(await failure.text(), /private detail/);
+    delete runtime.controlExecutionAuthority;
     const planRequest = {
       sessionId: sessionManager.getSessionId(),
       sessionPath: mutationSessionPath(sessionManager),

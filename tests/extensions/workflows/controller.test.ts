@@ -60,9 +60,12 @@ test("retains the shared Session slot when child cleanup is uncertain", async ()
   const admission = sessionChildExecutionAdmission(owner, { maxActive: 1 });
   const controller = new RunController(undefined, 1, 8, admission);
 
-  await controller.schedule(async (_signal, retainAdmissionLease) => {
+  await controller.schedule(async (_signal, retainAdmissionLease, classify) => {
+    classify("writer");
+    assert.equal(admission.snapshot().writers, 1);
     retainAdmissionLease();
   });
+  assert.equal(admission.snapshot().unknown, 1);
   assert.equal(admission.snapshot().held, 1);
 
   const queued = controller.schedule(async () => "must remain queued");

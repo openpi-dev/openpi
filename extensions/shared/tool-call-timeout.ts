@@ -1,6 +1,42 @@
-import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type {
+  AgentSession,
+  SourceInfo,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 
+import { planBashDecision } from "../plan-mode/bash-policy.ts";
+import { isCanonicalInspection, isNativeToolSource } from "./child-session.ts";
 import type { ExecutionAuthority } from "./execution-authority.ts";
+
+export function childObservationPolicy(
+  session: {
+    getAllTools(): Array<{ name: string; sourceInfo?: SourceInfo }>;
+    getToolDefinition(name: string): ToolDefinition | undefined;
+    settingsManager?: Pick<
+      AgentSession["settingsManager"],
+      "getShellCommandPrefix"
+    >;
+  },
+  structured?: ToolDefinition,
+) {
+  return (name: string, params: unknown) => {
+    const tools = session.getAllTools();
+    return (
+      isCanonicalInspection(name, tools) ||
+      (name === structured?.name &&
+        session.getToolDefinition(name) === structured) ||
+      (name === "bash" &&
+        tools.some(
+          (tool) =>
+            tool.name === name &&
+            !!tool.sourceInfo &&
+            isNativeToolSource(name, tool.sourceInfo),
+        ) &&
+        !session.settingsManager?.getShellCommandPrefix() &&
+        planBashDecision((params as { command?: unknown })?.command).allowed)
+    );
+  };
+}
 
 export const CHILD_TOOL_CALL_TIMEOUT_MS = 3 * 60 * 1_000;
 export const MAX_CHILD_EXPLICIT_TIMEOUT_MS = 30 * 60 * 1_000;

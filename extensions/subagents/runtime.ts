@@ -1978,9 +1978,13 @@ export default function (
           ...(worktreeProvenanceNote ? [worktreeProvenanceNote] : []),
         ];
 
+        let uncertainStartup = false;
         const spawn = manager.spawn(
           harness,
           {
+            retainStartup() {
+              uncertainStartup = true;
+            },
             authority: token,
             canWakeParent: () => epoch === abortEpoch && !token.signal.aborted,
             fork,
@@ -2029,7 +2033,13 @@ export default function (
         let snap;
         try {
           snap = await runToolAsync(await getRuntime(), spawn, {
-            signal,
+            // Isolated startup owns a checkout even before binding completes.
+            // Ordinary children retain the manager's explicit revocation check.
+            signal: worktree
+              ? signal
+                ? AbortSignal.any([signal, token.signal])
+                : token.signal
+              : signal,
             interruptMessage: "Subagent spawn aborted.",
           });
         } catch (error) {
@@ -2038,6 +2048,7 @@ export default function (
               error instanceof Error ? error.message : String(error);
             const { SubagentToolInterruptedError } = await loadRuntimeModule();
             if (
+              uncertainStartup ||
               signal?.aborted ||
               error instanceof SubagentToolInterruptedError
             ) {

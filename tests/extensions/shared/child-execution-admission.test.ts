@@ -143,6 +143,9 @@ test("FAIL: a bounded queue rejects before consuming a slot", async () => {
     limit: 1,
     held: 1,
     queued: 1,
+    writers: 0,
+    readOnly: 0,
+    unknown: 1,
     heldByOrigin: { workflow: 1, direct: 0, btw: 0 },
     queuedByOrigin: { workflow: 0, direct: 1, btw: 0 },
     blockedReason:
@@ -311,4 +314,33 @@ test("FAIL: Pi-loaded extensions share one admission per Session and a fresh one
     Reflect.deleteProperty(globalThis, sink);
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("classification is observable and belongs to the exact held attempt", async () => {
+  const pool = new ChildExecutionAdmission({ maxActive: 2 });
+  const changes: number[][] = [];
+  pool.subscribe(() => {
+    const { writers, readOnly, unknown, queued } = pool.snapshot();
+    changes.push([writers, readOnly, unknown, queued]);
+  });
+  const a = await pool.acquire("direct");
+  a.classify("writer");
+  const b = await pool.acquire("workflow");
+  b.classify("read-only");
+  const restart = pool.acquire("direct");
+  assert.deepEqual(changes.at(-1), [1, 1, 0, 1]);
+  a.classify("unknown");
+  assert.deepEqual(changes.at(-1), [0, 1, 1, 1]);
+  a.release();
+  const c = await restart;
+  assert.deepEqual(changes.at(-1), [0, 1, 1, 0]);
+  c.classify("writer");
+  a.classify("read-only");
+  assert.deepEqual(changes.at(-1), [1, 1, 0, 0]);
+  pool.shutdown();
+  c.classify("read-only");
+  assert.deepEqual(changes.at(-1), [0, 0, 2, 0]);
+  b.release();
+  c.release();
+  assert.deepEqual(changes.at(-1), [0, 0, 0, 0]);
 });

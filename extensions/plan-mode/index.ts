@@ -63,6 +63,7 @@ import {
 } from "../shared/tool-surface.ts";
 import { notifyWebCommand } from "../shared/web-command-feedback.ts";
 import { planBashDecision } from "./bash-policy.ts";
+import { registerExecutionControl } from "../shared/execution-control.ts";
 import {
   PlanControlError,
   projectPlanControl,
@@ -297,13 +298,18 @@ export default function planMode(pi: ExtensionAPI) {
   pi.on("tool_execution_end", (event) => {
     authority.endCall(event.toolCallId, event.isError ? "failed" : "completed");
   });
+  const changeWrites = (ctx: ExtensionContext, pause: boolean) => {
+    const receipt = pause ? authority.pauseWrites() : authority.resumeWrites();
+    setStatus(ctx);
+    if (ctx.hasUI)
+      ctx.ui.setStatus("pause-writes", pause ? "writes paused" : undefined);
+    return receipt;
+  };
   pi.registerCommand("pause-writes", {
     description: "Revoke controlled writes and report outstanding effects",
     async handler(_args, ctx) {
       recoverReload(ctx);
-      const receipt = authority.pauseWrites();
-      syncPlanTool();
-      if (ctx.hasUI) ctx.ui.setStatus("pause-writes", "writes paused");
+      const receipt = changeWrites(ctx, true);
       ctx.ui.notify(receipt.lines.join("\n"), "info");
     },
   });
@@ -311,9 +317,7 @@ export default function planMode(pi: ExtensionAPI) {
     description: "Grant fresh write authority subject to Plan mode",
     async handler(_args, ctx) {
       recoverReload(ctx);
-      const receipt = authority.resumeWrites();
-      setStatus(ctx);
-      if (ctx.hasUI) ctx.ui.setStatus("pause-writes", undefined);
+      const receipt = changeWrites(ctx, false);
       ctx.ui.notify(receipt.lines[0]!, "info");
     },
   });
@@ -804,7 +808,7 @@ export default function planMode(pi: ExtensionAPI) {
 
   const bindControl = (ctx: ExtensionContext) => {
     unregisterControl?.();
-    unregisterControl = registerPlanControl(ctx.sessionManager, (request) => {
+    const unbind = registerPlanControl(ctx.sessionManager, (request) => {
       if (request.action === "cancel") {
         if (
           pendingImplementationApproval?.revision === request.expectedRevision
@@ -886,6 +890,26 @@ export default function planMode(pi: ExtensionAPI) {
         commitPlanState({ version: 1, status: target }, ctx);
       return projectPlanControl(ctx.sessionManager.getBranch());
     });
+    let unregisterExecution;
+    try {
+      unregisterExecution = registerExecutionControl(ctx.sessionManager, {
+        snapshot: authority.snapshot,
+        subscribe: authority.subscribe,
+        updateChildren: authority.updateChildren,
+        pauseWrites: () => changeWrites(ctx, true),
+        resumeWrites: () => changeWrites(ctx, false),
+      });
+    } catch (error) {
+      unbind();
+      throw error;
+    }
+    unregisterControl = () => {
+      try {
+        unregisterExecution();
+      } finally {
+        unbind();
+      }
+    };
   };
 
   const cleanBranchScanMemo = new WeakMap<
@@ -1030,6 +1054,8 @@ export default function planMode(pi: ExtensionAPI) {
   });
 
   const startSession = (reload: boolean, ctx: ExtensionContext) => {
+    unregisterControl?.();
+    unregisterControl = undefined;
     const id = ctx.sessionManager.getSessionId?.();
     const saved = reloads.get(ctx.sessionManager);
     reloads.delete(ctx.sessionManager);
@@ -1039,6 +1065,23 @@ export default function planMode(pi: ExtensionAPI) {
         suspendedCodeMode = saved.suspended;
       }
       authority.reload();
+      if (
+        typeof authority.snapshot !== "function" ||
+        typeof authority.subscribe !== "function" ||
+        typeof authority.updateChildren !== "function"
+      ) {
+        // Pre-Web owners have no notification channel for late effects.
+        // Revoke old grants and carry their uncertainty under a new identity.
+        const receipt = authority.buildQuiescenceReceipt();
+        const unknown = receipt.running + receipt.unknown;
+        const paused = authority.paused || unknown > 0;
+        authority.pauseWrites();
+        authority = createExecutionAuthority({
+          generation: authority.generation,
+          paused,
+          unknown,
+        });
+      }
     } else {
       authority.pauseWrites();
       authority = createExecutionAuthority();
@@ -1076,6 +1119,8 @@ export default function planMode(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", (event, ctx) => {
+    unregisterControl?.();
+    unregisterControl = undefined;
     if (event?.reason === "reload") {
       authority.advance();
       reloads.set(ctx.sessionManager, {
@@ -1084,8 +1129,6 @@ export default function planMode(pi: ExtensionAPI) {
         suspended: suspendedCodeMode,
       });
     } else authority.pauseWrites();
-    unregisterControl?.();
-    unregisterControl = undefined;
     pendingImplementationApproval = undefined;
     planning = false;
     readyPlan = undefined;

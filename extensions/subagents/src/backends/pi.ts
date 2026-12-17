@@ -33,7 +33,6 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { Cause, Scope } from "effect";
 import { Effect, Queue, Stream } from "effect";
-import { planBashDecision } from "../../../plan-mode/bash-policy.ts";
 import { createAgentToolRenderLedger } from "../../../shared/agent-tool-renderer.ts";
 import {
   bindChildSessionExtensions,
@@ -42,8 +41,6 @@ import {
   childToolPolicy,
   createChildResources,
   shutdownAndDisposeChildSession,
-  isCanonicalInspection,
-  isNativeToolSource,
   verifyInspectionSources,
 } from "../../../shared/child-session.ts";
 import {
@@ -55,7 +52,10 @@ import {
 } from "../../../shared/structured-output.ts";
 import { projectToolArguments } from "../../../shared/tool-arguments.ts";
 import { observeDelegatedUsage } from "../../../shared/delegated-usage.ts";
-import { createToolCallTimeoutGuard } from "../../../shared/tool-call-timeout.ts";
+import {
+  childObservationPolicy,
+  createToolCallTimeoutGuard,
+} from "../../../shared/tool-call-timeout.ts";
 import {
   sealGenerationHandoff,
   type WorkspaceHandoffSummary,
@@ -261,6 +261,8 @@ const makePiSession = (
     // before the normal backend finalizer has been installed.
     let acquiringSession: AgentSession | undefined;
     let startupOwned = true;
+    let bindingPending = false;
+    const bindingDone = Promise.withResolvers<void>();
     let accounting: ReturnType<typeof observeDelegatedUsage>;
     const codex = fork && model?.api === "openai-codex-responses";
     const beforeDispose = () => {
@@ -284,12 +286,24 @@ const makePiSession = (
         : Promise.resolve();
     yield* Effect.addFinalizer(() =>
       Effect.promise(async () => {
-        if (startupOwned) await cleanupStartup();
+        if (!startupOwned) return;
+        // Interrupting the fiber does not stop the factory or a binding hook.
+        // Even a successful early dispose cannot prove those promises settled.
+        const cleanup = await cleanupStartup();
+        if (bindingPending || (cleanup && !cleanup.ok)) {
+          task.retainStartup?.(
+            bindingDone.promise.then(async () => {
+              const result = await cleanupStartup();
+              return !result || result.ok;
+            }),
+          );
+        }
       }),
     );
 
     const session = yield* Effect.tryPromise({
       try: async (signal) => {
+        bindingPending = true;
         const checkCancelled = () => {
           if (signal.aborted)
             throw signal.reason ?? new Error("Subagent startup cancelled");
@@ -442,6 +456,8 @@ const makePiSession = (
           await cleanupStartup();
           throw error;
         } finally {
+          bindingPending = false;
+          bindingDone.resolve();
           signal.removeEventListener("abort", onCancelled);
         }
       },
@@ -494,21 +510,7 @@ const makePiSession = (
     };
 
     const authority = task.authority;
-    const observational = (name: string, params: unknown) =>
-      isCanonicalInspection(name, session.getAllTools()) ||
-      (name === structuredOutputTool?.name &&
-        session.getToolDefinition(name) === structuredOutputTool) ||
-      (name === "bash" &&
-        session
-          .getAllTools()
-          .some(
-            (tool) =>
-              tool.name === name &&
-              !!tool.sourceInfo &&
-              isNativeToolSource(name, tool.sourceInfo),
-          ) &&
-        !session.settingsManager?.getShellCommandPrefix() &&
-        planBashDecision((params as { command?: unknown })?.command).allowed);
+    const observational = childObservationPolicy(session, structuredOutputTool);
     if (authority && session.agent) {
       const before = session.agent.beforeToolCall;
       session.agent.beforeToolCall = async (context, signal) => {
@@ -1300,12 +1302,19 @@ const makePiSession = (
     ).pipe(Effect.ignore);
 
     emit({ _tag: "MetaChanged", meta: currentMeta() });
+    // Keep the admission guard conservative for pending namespaces. A
+    // requested writer missing from the bound surface is not a proven reader.
+    const effective =
+      session.getCallableToolNames?.() ??
+      task.tools ??
+      session.getActiveToolNames();
+    const writer = effective.some((name) => !observational(name, {}));
     const writable =
-      authority &&
-      (task.tools ?? session.getActiveToolNames()).some(
-        (name) => !observational(name, {}),
-      );
-    if (writable && !authority.isEffectAuthorized())
+      writer || task.tools?.some((name) => !observational(name, {}));
+    task.reportCapability?.(
+      writer ? "writer" : writable ? "unknown" : "read-only",
+    );
+    if (writable && authority && !authority.isEffectAuthorized())
       return yield* new SpawnError({ message: authority.deny().reason });
     startRun(initialPrompt, task.canWakeParent);
 
@@ -1341,7 +1350,7 @@ const makePiSession = (
             return Effect.tryPromise({
               try: async () => {
                 authorize?.();
-                if (writable) authority.authorize();
+                if (writable) authority?.authorize();
                 await session.steer(text);
               },
               catch: (error) => new SendError({ message: boundedError(error) }),
@@ -1450,7 +1459,7 @@ const makePiSession = (
                 if (toolTimeout.hasUnsettledExecution)
                   throw new Error("Previous tool execution remains unsettled.");
                 authorize?.();
-                if (writable) authority.authorize();
+                if (writable) authority?.authorize();
                 startRun(effectiveText, canWakeParent);
               } finally {
                 signal.removeEventListener("abort", cancelPendingRestart);

@@ -8,6 +8,7 @@
 
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { Data } from "effect";
+import type { ChildWriteCapability } from "../../shared/child-execution-admission.ts";
 import type { ChildToolSources } from "../../shared/child-session.ts";
 import type { DelegatedUsageWriter } from "../../shared/delegated-usage.ts";
 import type { ExecutionAuthority } from "../../shared/execution-authority.ts";
@@ -62,6 +63,8 @@ export interface ExplorationGroup {
 }
 
 export interface SpawnTask {
+  readonly retainStartup?: (quiescence: Promise<boolean>) => void;
+  readonly reportCapability?: (value: ChildWriteCapability) => void;
   readonly authority?: ExecutionAuthority;
   readonly canWakeParent?: () => boolean;
   readonly explorationGroup?: ExplorationGroup;

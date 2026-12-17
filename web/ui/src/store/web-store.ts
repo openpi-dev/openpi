@@ -5,6 +5,7 @@ import {
   WEB_PROMPT_MAX_TEXT_LENGTH,
   type WebCommandSummary,
   type WebEvent,
+  type WebExecutionAuthorityState,
   type WebHistoryAnchor,
   type WebLiveMessage,
   type WebModelSummary,
@@ -327,6 +328,9 @@ export interface WebStoreState {
   promptAdmissionRecovery: PromptAdmissionRecovery | null;
   promptAdmissionResolution: PromptAdmissionResolution | null;
   restoredPromptDraft: PromptAdmissionResolution | null;
+  authorityPending?: WebExecutionAuthorityState;
+  authorityUnavailable?: boolean;
+  authorityTurn?: WebSnapshot["runtime"]["activeTurn"];
   sessionSwitching: boolean;
   scrollToBottom: number;
   // Optimistic display only; the confirmed value lives in snapshot.thinking.
@@ -376,12 +380,14 @@ export interface WebStoreActions {
     sessionPath: string,
     pairs: { key: string; entryId: string }[],
   ) => void;
+  changeWrites: (target: WebExecutionAuthorityState) => Promise<void>;
   selectPlanMode: (enabled: boolean) => Promise<void>;
   preparePlanImplementation: () => Promise<PreparedPlanImplementation | null>;
   start: () => void;
   stop: () => void;
   refreshSnapshot: (options?: {
     resetCursor?: boolean;
+    replaceStream?: boolean;
     epoch?: number;
     canonicalRetry?: boolean;
   }) => Promise<boolean>;
@@ -533,6 +539,15 @@ export function createWebStore(
     }
   >();
   let snapshotGeneration = 0;
+  const authorityKey = (id: string, path: string) => JSON.stringify([id, path]);
+  const authorityEvents = new Map<
+    string,
+    {
+      sequence: number;
+      state?: WebExecutionAuthorityState;
+    }
+  >();
+  let authorityEvidence = 0;
   let liveTurnSequence = 0;
   let liveRetrySequence = 0;
   let snapshotFailureNotice: string | null = null;
@@ -606,6 +621,9 @@ export function createWebStore(
     pendingTimingKeys = [];
     liveRetrySequence = 0;
     return {
+      authorityPending: undefined,
+      authorityUnavailable: false,
+      authorityTurn: undefined,
       planSelectionPending: false,
       activeTurn: null,
       turnCancellationPending: false,
@@ -846,6 +864,37 @@ export function createWebStore(
       scheduleSnapshotRefresh,
     });
 
+    function acceptAuthority(
+      snapshot: WebSnapshot,
+      next: WebExecutionAuthorityState | undefined,
+    ) {
+      const previous = snapshot.runtime.executionAuthority;
+      if (
+        next &&
+        (!isControlledSession(snapshot, {
+          id: next.sessionId,
+          path: next.sessionPath,
+        }) ||
+          (previous?.authorityId === next.authorityId &&
+            previous.revision >= next.revision))
+      )
+        return;
+      authorityEvidence++;
+      set({
+        snapshot: {
+          ...snapshot,
+          runtime: { ...snapshot.runtime, executionAuthority: next },
+        },
+        authorityUnavailable: !next,
+        ...(!next?.paused || previous?.generation !== next.generation
+          ? { authorityTurn: undefined }
+          : {}),
+        ...(previous?.authorityId !== next?.authorityId
+          ? { authorityPending: undefined }
+          : {}),
+      });
+    }
+
     const applyRuntimeEvent = (event: WebEvent) => {
       let current = get();
       const detail = event.detail ?? {};
@@ -901,6 +950,43 @@ export function createWebStore(
           : {}),
       });
 
+      if (event.type === "execution_authority_changed") {
+        const snapshot = current.snapshot;
+        if (
+          typeof eventSessionId === "string" &&
+          typeof detail.sessionPath === "string"
+        ) {
+          const state =
+            (detail.executionAuthority as WebExecutionAuthorityState | null) ??
+            undefined;
+          if (
+            state &&
+            (state.sessionId !== eventSessionId ||
+              state.sessionPath !== detail.sessionPath)
+          )
+            return;
+          const key = authorityKey(eventSessionId, detail.sessionPath);
+          const previous = authorityEvents.get(key)?.state;
+          if (
+            previous &&
+            state &&
+            previous.authorityId === state.authorityId &&
+            previous.revision > state.revision
+          )
+            return;
+          // The stream cursor advances even while takeover clears controller identity.
+          authorityEvents.set(key, { sequence: event.sequence, state });
+          if (
+            snapshot &&
+            isControlledSession(snapshot, {
+              id: eventSessionId,
+              path: detail.sessionPath,
+            })
+          )
+            acceptAuthority(snapshot, state);
+        }
+        return;
+      }
       const recovery = current.promptAdmissionRecovery;
       const recoveryCommandId = recovery?.commandId;
       const selected = current.snapshot?.selectedSession;
@@ -1394,7 +1480,10 @@ export function createWebStore(
           set({ connection: "reconnecting" });
           const recovered =
             !recoveryAttempted &&
-            (await get().actions.refreshSnapshot({ resetCursor: true }));
+            (await get().actions.refreshSnapshot({
+              resetCursor: true,
+              replaceStream: true,
+            }));
           if (signal.aborted) return;
           refreshOnConnect = !recovered;
           if (!recovered) set(resetLivePatch());
@@ -1564,6 +1653,60 @@ export function createWebStore(
               retainedWorkspace ??
               null);
           const shouldReset = options.resetCursor;
+          const prior = get().snapshot;
+          const priorAuthority = prior?.runtime.executionAuthority;
+          const incoming = snapshot.runtime.executionAuthority;
+          if (options.replaceStream) authorityEvents.clear();
+          const controller =
+            snapshot.currentSessionId && snapshot.currentSessionPath
+              ? {
+                  id: snapshot.currentSessionId,
+                  path: snapshot.currentSessionPath,
+                }
+              : currentSession;
+          const key =
+            controller && authorityKey(controller.id, controller.path);
+          const evidence = key ? authorityEvents.get(key) : undefined;
+          const pending =
+            evidence && evidence.sequence > snapshot.cursor
+              ? evidence
+              : undefined;
+          let confirmed = incoming;
+          if (
+            pending &&
+            (!pending.state ||
+              !incoming ||
+              pending.state.authorityId !== incoming.authorityId ||
+              pending.state.revision > incoming.revision)
+          )
+            confirmed = pending.state;
+          if (
+            !options.replaceStream &&
+            priorAuthority &&
+            confirmed &&
+            priorAuthority.authorityId === confirmed.authorityId &&
+            priorAuthority.revision > confirmed.revision &&
+            controller &&
+            isControlledSession(prior, controller)
+          )
+            confirmed = priorAuthority;
+          if (confirmed !== incoming)
+            snapshot.runtime = {
+              ...snapshot.runtime,
+              executionAuthority: confirmed,
+            };
+          // Retain the controller's ordering floor even after a confirming snapshot.
+          // Other handoff entries expire once the snapshot covers their sequence.
+          for (const [identity, event] of authorityEvents) {
+            if (event.sequence <= snapshot.cursor && identity !== key)
+              authorityEvents.delete(identity);
+          }
+          if (key && evidence && !pending)
+            authorityEvents.set(key, {
+              sequence: snapshot.cursor,
+              state: confirmed,
+            });
+          if (confirmed && !pending) authorityEvidence++;
           if (
             get().snapshot?.selectedSession?.path !==
             snapshot.selectedSession?.path
@@ -1673,9 +1816,29 @@ export function createWebStore(
                 ? "connected"
                 : get().connection,
             cursor:
-              shouldReset || get().cursor === null
+              (shouldReset &&
+                (options.replaceStream || !streamAttempt) &&
+                !pending) ||
+              get().cursor === null
                 ? snapshot.cursor
                 : Math.max(get().cursor ?? 0, snapshot.cursor),
+            authorityUnavailable:
+              !snapshot.runtime.executionAuthority &&
+              Boolean(
+                pending ||
+                  (!controllerChanged &&
+                    (priorAuthority || get().authorityUnavailable)),
+              ),
+            ...(priorAuthority?.authorityId !==
+            snapshot.runtime.executionAuthority?.authorityId
+              ? { authorityPending: undefined }
+              : {}),
+            ...(priorAuthority?.authorityId !==
+              snapshot.runtime.executionAuthority?.authorityId ||
+            priorAuthority?.generation !==
+              snapshot.runtime.executionAuthority?.generation
+              ? { authorityTurn: undefined }
+              : {}),
             ...retainTurnCancellation(activeTurn),
             activeTurn,
             livePhase: preserveLiveTurn
@@ -2816,6 +2979,87 @@ export function createWebStore(
         set(resetModelSearch());
       },
       selectThinking: thinking.select,
+      async changeWrites(target) {
+        const state = get();
+        const { sessionId, sessionPath, authorityId, generation, paused } =
+          target;
+        if (
+          state.connection !== "connected" ||
+          state.sessionSwitching ||
+          state.workspaceDraft ||
+          state.authorityPending ||
+          !isControlledSession(state.snapshot) ||
+          state.snapshot?.selectedSession?.path !== sessionPath ||
+          state.snapshot.selectedSession.id !== sessionId ||
+          state.snapshot.runtime.executionAuthority !== target
+        )
+          return;
+        const epoch = sessionEpoch;
+        const current = () =>
+          epoch === sessionEpoch && get().authorityPending === target;
+        const evidenceAtSubmit = authorityEvidence;
+        set({ authorityPending: target });
+        try {
+          const { executionAuthority: next } =
+            await client.controlExecutionAuthority({
+              sessionId,
+              sessionPath,
+              authorityId,
+              expectedGeneration: generation,
+              action: paused ? "resumeWrites" : "pauseWrites",
+            });
+          if (!current()) return;
+          if (
+            !next ||
+            next.sessionId !== sessionId ||
+            next.sessionPath !== sessionPath ||
+            next.authorityId !== authorityId
+          )
+            throw new Error();
+          acceptAuthority(get().snapshot!, next);
+          const confirmed = get().snapshot?.runtime.executionAuthority;
+          if (
+            confirmed?.generation === next.generation &&
+            confirmed.authorityId === authorityId
+          ) {
+            if (confirmed.paused)
+              set({
+                authorityTurn:
+                  state.activeTurn ?? state.snapshot.runtime.activeTurn,
+              });
+            else if (confirmed.planning) set({ notice: i18n.t("writesPlan") });
+          }
+        } catch (error) {
+          if (!current()) return;
+          const recovery = snapshotGeneration + 1;
+          const refreshed = await actions.refreshSnapshot({ epoch });
+          // Superseded requests return false too. Only a current transport
+          // failure without intervening confirmation can invalidate the target.
+          if (
+            !refreshed &&
+            recovery === snapshotGeneration &&
+            current() &&
+            authorityEvidence === evidenceAtSubmit
+          )
+            acceptAuthority(get().snapshot!, undefined);
+          if (
+            epoch === sessionEpoch &&
+            isControlledSession(get().snapshot, {
+              id: sessionId,
+              path: sessionPath,
+            })
+          )
+            set({
+              notice: i18n.t(
+                error instanceof WebApiError && error.status === 409
+                  ? "writesConflict"
+                  : "writesUnconfirmed",
+              ),
+            });
+        } finally {
+          if (current()) set({ authorityPending: undefined });
+        }
+      },
       async selectPlanMode(enabled) {
         const state = get();
         const snapshot = state.snapshot;

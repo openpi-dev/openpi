@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, unlinkSync } from "node:fs";
 import { readConfiguredPackages } from "./configured-packages.ts";
 import { createSessionTotals } from "../../extensions/model-info/session-metrics.ts";
+import { controlExecution, readExecutionControl, subscribeExecutionControl } from "../../extensions/shared/execution-control.ts";
+import { isExecutionAuthorityRequest, type WebExecutionAuthorityRequest, type WebExecutionAuthorityEvent } from "../protocol/types.ts";
 import { getSessionChildExecutionAdmission } from "../../extensions/shared/child-execution-admission.ts";
 import { mkdir, readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -1214,6 +1216,43 @@ export class PiWebRuntime implements WebRuntimeController {
     return this.serializeControllerMutation(() =>
       this.applyModelSelection(provider, modelId, options),
     );
+  }
+
+  private executionIdentity(manager: AgentSession["sessionManager"]) {
+    const sessionId = manager.getSessionId();
+    return { sessionId, sessionPath: manager.getSessionFile() ?? `current:${sessionId}` };
+  }
+
+  getExecutionAuthority() {
+    if (this.disposed || !this.workspaceSelected) return;
+    const manager = this.runtime.session.sessionManager;
+    const state = readExecutionControl(manager);
+    if (state) return { ...this.executionIdentity(manager), ...state };
+  }
+
+  // Deliberately synchronous. Stop can occupy the mutation queue until Pi settles.
+  controlExecutionAuthority(request: WebExecutionAuthorityRequest) {
+    this.assertActive();
+    this.assertWorkspaceSelected();
+    if (!isExecutionAuthorityRequest(request))
+      throw new WebRuntimeRequestError("Invalid execution authority request", "INVALID_EXECUTION_AUTHORITY_REQUEST", 400);
+    this.assertNoSessionMutation();
+    const manager = this.runtime.session.sessionManager;
+    const identity = this.executionIdentity(manager);
+    if (request.sessionPath !== identity.sessionPath || !matchesSessionIdentity(manager, {
+      expectedSessionId: request.sessionId, expectedSessionPath: request.sessionPath,
+    })) throw new WebRuntimeRequestError("The active Session changed", "SESSION_CONFLICT", 409);
+    try {
+      return { ...identity, ...controlExecution(manager, request) };
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error) {
+        const { code } = error;
+        if (code === "EXECUTION_AUTHORITY_UNAVAILABLE" || code === "EXECUTION_AUTHORITY_CONFLICT" ||
+            code === "SESSION_CONFLICT" || code === "EXECUTION_AUTHORITY_PRECONDITION_REQUIRED")
+          throw new WebRuntimeRequestError("Write authority could not be confirmed", code, code === "EXECUTION_AUTHORITY_UNAVAILABLE" ? 501 : 409);
+      }
+      throw error;
+    }
   }
 
   setPlanMode(
@@ -2745,7 +2784,14 @@ export class PiWebRuntime implements WebRuntimeController {
       this.projectEvent(session, event),
     );
     const previous = this.unsubscribeSession;
-    this.unsubscribeSession = unsubscribe;
+    const detach = subscribeExecutionControl(session.sessionManager, () => {
+      if (this.disposed || this.runtime !== runtime || runtime.session !== session) return;
+      const detail: WebExecutionAuthorityEvent["detail"] = {
+        ...this.executionIdentity(session.sessionManager), executionAuthority: this.getExecutionAuthority() ?? null,
+      };
+      this.emit("execution_authority_changed", detail);
+    });
+    this.unsubscribeSession = () => { detach(); unsubscribe(); };
     previous?.();
   }
 
@@ -3029,7 +3075,13 @@ export class PiWebRuntime implements WebRuntimeController {
   }
 
   private emit(type: string, detail?: Record<string, unknown>) {
-    for (const listener of this.listeners) listener({ type, detail });
+    for (const listener of [...this.listeners]) {
+      try {
+        listener({ type, detail });
+      } catch {
+        // A failed observer cannot interrupt delivery to other subscribers.
+      }
+    }
   }
 
   private observeRunStart(session: AgentSession, trace?: PromptTrace, publish = true) {

@@ -20,6 +20,7 @@ import {
   type ExtensionContext,
   SessionManager,
   SettingsManager,
+  type SourceInfo,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { createAgentToolRenderLedger } from "../shared/agent-tool-renderer.ts";
@@ -40,7 +41,11 @@ import {
   observeDelegatedUsage,
   type DelegatedUsageWriter,
 } from "../shared/delegated-usage.ts";
-import { createToolCallTimeoutGuard } from "../shared/tool-call-timeout.ts";
+import type { ExecutionAuthority } from "../shared/execution-authority.ts";
+import {
+  childObservationPolicy,
+  createToolCallTimeoutGuard,
+} from "../shared/tool-call-timeout.ts";
 import {
   ExecutionTimingLedger,
   type ExecutionTimingSummary,
@@ -110,6 +115,7 @@ export type WorkflowAgentSessionFactory = (
 ) => Promise<{ session: AgentSession }>;
 
 export interface RunAgentOptions {
+  authority?: ExecutionAuthority;
   writeUsage?: DelegatedUsageWriter;
   prompt: string;
   schema?: unknown;
@@ -167,10 +173,14 @@ export function workflowChildTools(
 }
 
 interface WorkflowToolSession {
+  settingsManager?: Pick<
+    AgentSession["settingsManager"],
+    "getShellCommandPrefix"
+  >;
   readonly sessionManager?: object;
   getAllTools(): Array<{
     name: string;
-    sourceInfo?: { path: string; source: string; origin: string };
+    sourceInfo?: SourceInfo;
   }>;
   getToolDefinition(name: string): ToolDefinition | undefined;
   subscribe(listener: AgentSessionEventListener): () => void;
@@ -182,12 +192,17 @@ export function guardWorkflowChildTools(
   timeoutMs?: number,
   replayFilesystemBoundary?: ReplayFilesystemBoundaryOptions,
   timing?: ExecutionTimingLedger,
+  authority?: ExecutionAuthority,
+  structured?: ToolDefinition,
 ) {
   const boundary = replayFilesystemBoundary
     ? createReplayFilesystemBoundary(replayFilesystemBoundary)
     : undefined;
-  const timeout = createToolCallTimeoutGuard(timeoutMs, (id, outcome) =>
-    timing?.toolBoundary(id, outcome),
+  const observational = childObservationPolicy(session, structured);
+  const timeout = createToolCallTimeoutGuard(
+    timeoutMs,
+    (id, outcome) => timing?.toolBoundary(id, outcome),
+    authority ? { authority, observational } : undefined,
   );
   const refresh = protectChildCalls(session, (registry) => {
     // Keep the replay boundary outermost: if the timeout rejects before a
@@ -394,6 +409,8 @@ export async function runAgent(
       options.toolCallTimeoutMs,
       options.replayFilesystemBoundary,
       timing,
+      options.authority,
+      customTools?.[0],
     );
   } catch (error) {
     settled = true;

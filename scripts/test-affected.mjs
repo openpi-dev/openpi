@@ -289,7 +289,7 @@ export function selectAffectedTests({ root = process.cwd(), changedFiles }) {
     .filter((file) => file.endsWith(".test.ts"))
     .map((file) => toPosix(relative(root, file)));
   const allVitestTests = discovered
-    .filter((file) => file.endsWith(".spec.ts"))
+    .filter((file) => /\.spec\.tsx?$/.test(file))
     .map((file) => toPosix(relative(root, file)));
 
   if (normalizedChanged.length === 0) {

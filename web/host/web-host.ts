@@ -48,6 +48,7 @@ import {
   WebReadOnlySessionError,
 } from "../adapter/pi-adapter.ts";
 import {
+  isExecutionAuthorityRequest,
   fitLiveMessage,
   jsonByteLength,
   boundThinkingProjection,
@@ -1035,6 +1036,7 @@ export class WebHost {
     if (pathname === "/api/questions/answer") return true;
     if (pathname.startsWith("/api/browser/")) return true;
     if (pathname === "/api/session/fork") return true;
+    if (pathname === "/api/execution-authority") return true;
     if (pathname.startsWith("/api/plan")) return true;
     if (pathname === "/api/compact" || pathname === "/api/prompt-queue") return true;
     return pathname.startsWith("/api/workspaces") ||
@@ -2251,6 +2253,27 @@ export class WebHost {
       } catch (error) {
         const failure = this.runtimeRequestFailure(error, "PLAN_SELECTION_FAILED", "Plan implementation could not be prepared");
         return this.json(response, failure.status, { code: failure.code, error: failure.error });
+      }
+    }
+    if (url.pathname === "/api/execution-authority" && request.method === "POST") {
+      const body = await this.readJson(request, 8192);
+      if (!isExecutionAuthorityRequest(body))
+        return this.json(response, 400, { code: "INVALID_EXECUTION_AUTHORITY_REQUEST", error: "Invalid execution authority request" });
+      if (this.stopping || !this.runtime.controlExecutionAuthority)
+        return this.json(response, 501, { code: "EXECUTION_AUTHORITY_UNAVAILABLE", error: "Write authority is unavailable" });
+      const { sessionId, sessionPath, action, expectedGeneration } = body;
+      if (action === "resumeWrites" && expectedGeneration === undefined)
+        return this.json(response, 409, { code: "EXECUTION_AUTHORITY_PRECONDITION_REQUIRED", error: "Resume requires the current generation" });
+      try {
+        if (!this.adapter.isCurrentSession({ id: sessionId, path: sessionPath }))
+          throw new WebRuntimeRequestError("The active Session changed", "SESSION_CONFLICT", 409);
+        const executionAuthority = this.runtime.controlExecutionAuthority(body);
+        return this.json(response, 200, { executionAuthority });
+      } catch (error) {
+        const known = error instanceof WebRuntimeRequestError;
+        return this.json(response, known ? error.statusCode : 500, {
+          code: known ? error.code : "EXECUTION_AUTHORITY_FAILED", error: "Write authority could not be confirmed",
+        });
       }
     }
     if (url.pathname === "/api/plan" && request.method === "POST") {

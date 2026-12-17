@@ -6,6 +6,7 @@ import type {
   projectPlanControl,
 } from "../../extensions/plan-mode/control.ts";
 import type {
+  WebExecutionAuthorityRequest, WebExecutionAuthorityState,
   WebModelSearchResult,
   WebCommandDiscoveryResult,
   WebModelSummary,
@@ -106,6 +107,10 @@ export interface WebRuntimeEvent {
 }
 
 export type WebRuntimeRequestErrorCode =
+  | "EXECUTION_AUTHORITY_PRECONDITION_REQUIRED"
+  | "EXECUTION_AUTHORITY_CONFLICT"
+  | "EXECUTION_AUTHORITY_UNAVAILABLE"
+  | "INVALID_EXECUTION_AUTHORITY_REQUEST"
   | "PLAN_BUSY"
   | "PLAN_CONFLICT"
   | "PLAN_CONTROL_UNAVAILABLE"
@@ -345,6 +350,8 @@ export interface WebRuntimeController {
   getProjectTrustStatus?(): WebProjectTrustStatus;
   isIdle(): boolean;
   getActiveTurn(): WebActiveTurn | undefined;
+  getExecutionAuthority?(): WebExecutionAuthorityState | undefined;
+  controlExecutionAuthority?(request: WebExecutionAuthorityRequest): WebExecutionAuthorityState;
   getSessionExecution?(sessionId: string, sessionPath: string): WebSessionExecution;
   /** Internal read seam; never activates a Session or grants input authority. */
   getSessionManagerForRead?(sessionId: string, sessionPath: string): SessionManager | undefined;

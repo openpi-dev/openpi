@@ -6,6 +6,7 @@ import { test } from "node:test";
 import {
   type AgentSession,
   createAgentSession,
+  createSyntheticSourceInfo,
   ModelRuntime,
   type ExtensionAPI,
   type AgentSessionEvent,
@@ -1214,11 +1215,9 @@ test("workflow child guards enforce the replay filesystem boundary", async () =>
       getAllTools: () => [
         {
           name: "read",
-          sourceInfo: {
-            path: "<builtin:read>",
+          sourceInfo: createSyntheticSourceInfo("<builtin:read>", {
             source: "builtin",
-            origin: "top-level",
-          },
+          }),
         },
       ],
       getToolDefinition: () => read,

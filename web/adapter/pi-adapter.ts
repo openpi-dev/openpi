@@ -1684,6 +1684,7 @@ export class PiWebAdapter {
       ...(selectedExecution ? { selectedExecution } : {}),
       ...(usage ? { usage } : {}),
       runtime: {
+        executionAuthority: this.runtime.getExecutionAuthority?.(),
         status: this.runtime.isIdle()
           ? ("idle" as const)
           : ("running" as const),

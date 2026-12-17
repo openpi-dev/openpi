@@ -19,6 +19,9 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { expect, test } from "@playwright/test";
 import { Type } from "typebox";
+import subagents from "../../extensions/subagents/index.ts";
+import planMode from "../../extensions/plan-mode/index.ts";
+import { sessionChildExecutionAdmission } from "../../extensions/shared/child-execution-admission.ts";
 import { WebHost } from "../../web/host/web-host.ts";
 import { PiWebRuntime } from "../../web/runtime/pi-runtime.ts";
 
@@ -37,7 +40,7 @@ function gate() {
   };
 }
 
-async function observerFixture() {
+async function observerFixture(live = false) {
   const directory = await mkdtemp(join(tmpdir(), "openpi-observer-browser-"));
   const workspace = join(directory, "workspace");
   await mkdir(workspace);
@@ -71,6 +74,7 @@ async function observerFixture() {
       name === "A"
         ? [
             holding(0, "A entered the first tool"),
+            ...(live ? [fauxAssistantMessage("Revoked turn finished")] : []),
             holding(1, "A entered the second tool"),
             fauxAssistantMessage("A finished"),
             fauxAssistantMessage("A first follow-up finished"),
@@ -97,6 +101,7 @@ async function observerFixture() {
       agentDir,
       settingsManager,
       noExtensions: true,
+      extensionFactories: live && name === "A" ? [planMode, subagents] : [],
       noSkills: true,
       noThemes: true,
       noPromptTemplates: true,
@@ -116,7 +121,10 @@ async function observerFixture() {
         services,
         sessionManager: options.sessionManager,
         model: faux.getModel(),
-        tools: ["read", "hold_fixture"],
+        tools:
+          live && name === "A"
+            ? ["agent", "read", "hold_fixture"]
+            : ["read", "hold_fixture"],
         customTools: [
           {
             name: "hold_fixture",
@@ -548,6 +556,90 @@ test("an observer keeps its editable draft, pending messages and native progress
     });
   } finally {
     await context.close();
+    await fixture.close();
+  }
+});
+
+test("live write authority converges across tabs, reload and background-only settlement", async ({
+  context,
+  page,
+}) => {
+  const fixture = await observerFixture(true);
+  const other = await context.newPage();
+  const send = async (text: string) => {
+    await page.getByRole("textbox", { name: "描述任务" }).fill(text);
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+  };
+  const pause = page.getByRole("button", { name: "暂停写入", exact: true });
+  const resume = other.getByRole("button", { name: "恢复写入", exact: true });
+  try {
+    await page.goto(fixture.host.origin);
+    expect(fixture.web.getExecutionAuthority()).toBeDefined();
+    await send("Start a controlled write");
+    await fixture.gates[0]!.entered;
+    await other.goto(fixture.host.origin);
+    await expect(
+      other.getByRole("button", { name: "暂停写入", exact: true }),
+    ).toBeEnabled();
+    const initial = fixture.web.getExecutionAuthority()!;
+    expect(initial.counts.running).toBe(1);
+    await pause.click();
+    await expect(resume).toBeEnabled();
+    expect(fixture.aborts.A).toBe(0);
+    await other.reload();
+    await expect(resume).toBeEnabled();
+    await expect.poll(() => fixture.web.isIdle()).toBe(true);
+    // Hold a real tab's Resume until another operator has resumed and paused again.
+    const held = gate();
+    await other.route(
+      "**/api/execution-authority",
+      async (route) => {
+        held.enter();
+        await held.released;
+        await route.continue();
+      },
+      { times: 1 },
+    );
+    const stale = other.waitForResponse((response) =>
+      response.url().endsWith("/api/execution-authority"),
+    );
+    await resume.click();
+    await held.entered;
+    await page.getByRole("button", { name: "恢复写入", exact: true }).click();
+    await expect(page.locator(".composer .execution-control")).toHaveCount(0);
+    await send("Fresh turn");
+    await fixture.gates[1]!.entered;
+    const lease = await sessionChildExecutionAdmission(
+      fixture.a.session.sessionManager,
+      {},
+    ).acquire("direct");
+    lease.classify("writer");
+    fixture.gates[1]!.release();
+    await expect.poll(() => fixture.web.isIdle()).toBe(true);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(pause).toBeInViewport();
+    await pause.click();
+    await expect(
+      page.getByRole("button", { name: "恢复写入", exact: true }),
+    ).toBeEnabled();
+    held.release();
+    expect((await stale).status()).toBe(409);
+    await expect(resume).toBeEnabled();
+    await page.getByRole("button", { name: "写入权限详情" }).click();
+    const receipt = page.locator(".execution-receipt:visible");
+    await expect(receipt).toBeInViewport();
+    await expect(
+      receipt.getByRole("button", { name: "查看工作区更改" }),
+    ).toBeInViewport();
+    await expect(receipt).toContainText("正在等待受跟踪的执行结束");
+    lease.release();
+    await expect(receipt).toContainText("受跟踪的写入已结束");
+    await page.keyboard.press("Escape");
+    await expect(receipt).toHaveCount(0);
+    await resume.click();
+    await expect(page.locator(".composer .execution-control")).toHaveCount(0);
+  } finally {
+    await other.close();
     await fixture.close();
   }
 });

@@ -29,6 +29,7 @@ import type {
   ChildExecutionAdmission,
   ChildExecutionAdmissionSnapshot,
   ChildExecutionLease,
+  ChildWriteCapability,
 } from "../../shared/child-execution-admission.ts";
 import type { SubagentBackend, SubagentSession } from "./backend.ts";
 import { BackendRegistry } from "./backend.ts";
@@ -143,6 +144,7 @@ interface Entry {
    * so concurrent restarts cannot race past the cap. */
   restarting?: boolean;
   restartWake?: () => boolean;
+  capability?: ChildWriteCapability;
   admissionLease?: ChildExecutionLease;
   admissionAbort?: AbortController;
   /** A timed-out stop has no trustworthy terminal evidence: retain its lease. */
@@ -456,6 +458,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
       s.completionGeneration = s.runGeneration;
       const pending = entry.session.unsettledExecutions?.();
       s.executionUncertain = !releaseAdmission || !!pending;
+      if (s.executionUncertain) entry.admissionLease?.classify("unknown");
       if (pending && releaseAdmission && !keepLease) {
         releaseAdmission = false;
         void pending.then(
@@ -730,6 +733,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
     ) =>
       Effect.gen(function* () {
         const origin: SubagentOrigin = task.origin ?? "model";
+        let capability: ChildWriteCapability = "unknown";
         let admissionLease: ChildExecutionLease | undefined;
         let admissionAbandoned = false;
         let poolReservationHeld = false;
@@ -796,7 +800,26 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
             Effect.suspend(() => {
               try {
                 authorize?.();
-                return backend.spawn(task);
+                return backend.spawn({
+                  ...task,
+                  retainStartup(quiescence) {
+                    task.retainStartup?.(quiescence);
+                    const lease = admissionLease;
+                    if (!lease || leaseTransferred) return;
+                    leaseTransferred = true;
+                    lease.classify("unknown");
+                    void quiescence.then(
+                      (safe) => {
+                        if (safe) lease.release();
+                      },
+                      () => {},
+                    );
+                  },
+                  reportCapability(value) {
+                    capability = value;
+                    admissionLease?.classify(value);
+                  },
+                });
               } catch (error) {
                 return new SpawnError({
                   message:
@@ -859,6 +882,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
             scope,
             liveToolMap: new Map(),
             retainedRenderTools: new Set(),
+            capability,
             ...(admissionLease ? { admissionLease } : {}),
           };
           entries.set(id, entry);
@@ -1171,6 +1195,7 @@ const makeManager = (config: SubagentManagerConfig = {}) =>
                         );
                       }
                       restartLease = lease;
+                      lease.classify(entry.capability ?? "unknown");
                       entry.admissionLease = lease;
                     })
                     .finally(() =>

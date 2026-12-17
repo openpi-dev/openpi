@@ -332,3 +332,27 @@ test("abandoned trial evidence stays cumulative after call cleanup", () => {
   assert.equal(session.pendingEffectCount, 0);
   assert.equal(receipt.failed, 0);
 });
+
+test("empty revocation ignores history and lost effects never imply settlement", () => {
+  const authority = createExecutionAuthority();
+  const revisions: number[] = [];
+  authority.subscribe(() => {
+    throw new Error("broken observer");
+  });
+  authority.subscribe((state) => revisions.push(state.revision));
+  const effect = authority.registerEffect("apply");
+  authority.settleEffect(effect, "completed");
+  const before = authority.snapshot();
+  authority.settleEffect(effect, "cancelled");
+  assert.equal(authority.pauseWrites().state, "revoked");
+  assert.equal(authority.snapshot().quiescence, "revoked");
+  assert.equal(before.paused, false);
+  authority.resumeWrites();
+  authority.trackCall("lost", "parent_tool");
+  authority.unknownCall("lost");
+  authority.endCall("lost", "completed");
+  assert.equal(authority.pendingEffectCount, 0);
+  assert.equal(authority.pauseWrites().state, "unknown");
+  assert.equal(authority.resumeWrites().unknown, 1);
+  assert.deepEqual(revisions, [2, 3, 4, 5, 6, 7, 8, 9]);
+});

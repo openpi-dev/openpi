@@ -639,6 +639,64 @@ export function boundThinkingProjection(
   };
 }
 
+export type WebExecutionAuthorityAction =
+  | "pauseWrites"
+  | "resumeWrites";
+
+export interface WebExecutionAuthorityRequest {
+  sessionId: string;
+  sessionPath: string;
+  authorityId: string;
+  action: WebExecutionAuthorityAction;
+  expectedGeneration?: number;
+}
+
+export function isExecutionAuthorityRequest(value: unknown): value is WebExecutionAuthorityRequest {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const { sessionId, sessionPath, authorityId, action, expectedGeneration } = value as Partial<WebExecutionAuthorityRequest>;
+  const bounded = (field: unknown, limit: number) =>
+    typeof field === "string" && field.length <= limit && !!field.trim() && !/[\u0000-\u001f\u007f]/u.test(field);
+  return bounded(sessionId, 128) && bounded(sessionPath, 4096) && bounded(authorityId, 128) &&
+    (action === "pauseWrites" || action === "resumeWrites") &&
+    (expectedGeneration === undefined || (Number.isSafeInteger(expectedGeneration) && expectedGeneration >= 1)) &&
+    Object.keys(value).every(key => ["sessionId", "sessionPath", "authorityId", "action", "expectedGeneration"].includes(key));
+}
+
+export interface WebExecutionAuthorityState {
+  sessionId: string;
+  sessionPath: string;
+  authorityId: string;
+
+  generation: number;
+  revision: number;
+  paused: boolean;
+  planning: boolean;
+  mode: "open" | "read-only";
+
+  quiescence: "revoked" | "draining" | "quiescent" | "unknown";
+
+  counts: {
+    blocked: number;
+    running: number;
+    completed: number;
+    cancelled: number;
+    failed: number;
+    unknown: number;
+  };
+
+  children: {
+    writers: number;
+    readOnly: number;
+    unknown: number;
+    queued: number;
+  };
+}
+
+export interface WebExecutionAuthorityEvent {
+  type: "execution_authority_changed";
+  detail: { sessionId: string; sessionPath: string; executionAuthority: WebExecutionAuthorityState | null };
+}
+
 export interface WebSnapshot {
   protocolVersion: typeof WEB_PROTOCOL_VERSION;
   generatedAt: string;
@@ -679,6 +737,7 @@ export interface WebSnapshot {
   /** Optional diagnostic; absent when the runtime cannot report it. */
   thinking?: WebThinkingState;
   runtime: {
+    executionAuthority?: WebExecutionAuthorityState;
     setup?: import("./setup-outcome.ts").WebSetupOutcome;
     plan?: "inactive" | "planning" | "ready" | "invalid";
     planRevision?: string | null;

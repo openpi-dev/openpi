@@ -144,6 +144,7 @@ export class RunController {
     task: (
       signal: AbortSignal,
       retainAdmissionLease: (lateSessionQuiescence?: Promise<boolean>) => void,
+      classify: ChildExecutionLease["classify"],
     ) => Promise<T>,
     invocationSignal?: AbortSignal,
   ): Promise<T> {
@@ -183,18 +184,23 @@ export class RunController {
           taskAbort.signal,
         );
         if (taskAbort.signal.aborted) throw abortError(taskAbort.signal);
-        const result = await task(taskAbort.signal, (lateSessionQuiescence) => {
-          releaseAdmissionLease = false;
-          const lease = admissionLease;
-          if (lease && lateSessionQuiescence) {
-            void lateSessionQuiescence.then(
-              (quiescent) => {
-                if (quiescent) lease.release();
-              },
-              () => {},
-            );
-          }
-        });
+        const result = await task(
+          taskAbort.signal,
+          (lateSessionQuiescence) => {
+            releaseAdmissionLease = false;
+            admissionLease?.classify("unknown");
+            const lease = admissionLease;
+            if (lease && lateSessionQuiescence) {
+              void lateSessionQuiescence.then(
+                (quiescent) => {
+                  if (quiescent) lease.release();
+                },
+                () => {},
+              );
+            }
+          },
+          (value) => admissionLease?.classify(value),
+        );
         if (invocationSignal?.aborted) throw abortError(invocationSignal);
         return result;
       } finally {
