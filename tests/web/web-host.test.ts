@@ -356,6 +356,7 @@ test("appearance writes preserve package config, reject extra authority, and nev
     const after = JSON.parse(await readFile(path, "utf8"));
     assert.deepEqual(after, {
       ...before,
+      configVersion: 2,
       ui: {
         ...before.ui,
         webTheme: "dark",

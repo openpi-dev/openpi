@@ -112,16 +112,52 @@ async function runSetupConfigChildScenario({
   });
 }
 
-test("Code Mode defaults on for old documents and preserves an explicit opt-out", () => {
+test("Code Mode migrates legacy v1/unversioned defaults to on while preserving v2 explicit opt-out", async () => {
   assert.equal(DEFAULT_SETUP_CONFIG.codeMode.enabled, true);
   assert.equal(parseSetupConfig({ configVersion: 1 }).codeMode.enabled, true);
+  assert.equal(
+    parseSetupConfig({ configVersion: 1, codeMode: { enabled: false } })
+      .codeMode.enabled,
+    true,
+  );
   assert.match(
     formatSetupConfig(DEFAULT_SETUP_CONFIG),
     /Code Mode default: on/,
   );
-  const config = parseSetupConfig({ codeMode: { enabled: false } });
-  assert.equal(config.codeMode.enabled, false);
-  assert.match(formatSetupConfig(config), /Code Mode default: off/);
+  const v2Off = parseSetupConfig({
+    configVersion: 2,
+    codeMode: { enabled: false },
+  });
+  assert.equal(v2Off.codeMode.enabled, false);
+  assert.match(formatSetupConfig(v2Off), /Code Mode default: off/);
+
+  for (const raw of [
+    JSON.stringify({ codeMode: { enabled: false } }),
+    JSON.stringify({ configVersion: 1, codeMode: { enabled: false } }),
+  ]) {
+    writeFileSync(SETUP_CONFIG_PATH, raw);
+    const inspected = inspectSetupConfig();
+    assert.equal(inspected.writable, true);
+    assert.equal(inspected.config.codeMode.enabled, true);
+    assert.equal(readFileSync(SETUP_CONFIG_PATH, "utf8"), raw);
+  }
+
+  writeFileSync(
+    SETUP_CONFIG_PATH,
+    JSON.stringify({ configVersion: 1, codeMode: { enabled: "invalid" } }),
+  );
+  assert.equal(inspectSetupConfig().writable, false);
+
+  rmSync(SETUP_CONFIG_PATH, { force: true });
+  await updateSetupConfig((config) => ({
+    ...config,
+    codeMode: { enabled: false },
+  }));
+  const saved = JSON.parse(readFileSync(SETUP_CONFIG_PATH, "utf8"));
+  assert.equal(saved.configVersion, 2);
+  assert.equal(saved.codeMode.enabled, false);
+  assert.equal(inspectSetupConfig().config.codeMode.enabled, false);
+  rmSync(SETUP_CONFIG_PATH, { force: true });
 });
 
 test("response preferences preserve native defaults and bounded Web thinking filters are canonical", async () => {
@@ -1270,7 +1306,7 @@ test("explicit saves version legacy documents and preserve nested unknown fields
     ui: { ...config.ui, showHeader: true },
   }));
   const saved = JSON.parse(readFileSync(SETUP_CONFIG_PATH, "utf8"));
-  assert.equal(saved.configVersion, 1);
+  assert.equal(saved.configVersion, 2);
   assert.deepEqual(saved.future, { token: "PRIVATE_VALUE" });
   assert.deepEqual(saved.ui.future, [1, 2]);
   assert.deepEqual(saved.subagents.roleModels.futureRole, { model: "secret" });
@@ -1477,7 +1513,7 @@ test("Web appearance fields accept canonical bounds and remain known on explicit
         ui: { ...config.ui, showHeader: true },
       }));
       const saved = JSON.parse(readFileSync(SETUP_CONFIG_PATH, "utf8"));
-      assert.equal(saved.configVersion, 1);
+      assert.equal(saved.configVersion, 2);
       for (const [key, value] of Object.entries(ui))
         assert.equal(saved.ui[key], value);
     }
