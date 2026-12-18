@@ -886,6 +886,10 @@ export async function sealGenerationHandoff(options: {
   }
 
   const commitRes = await git([
+    "-c",
+    "user.name=OpenPI",
+    "-c",
+    "user.email=openpi@local",
     "commit-tree",
     childTreeSha,
     "-p",

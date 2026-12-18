@@ -863,6 +863,10 @@ export async function checkoutDetachedTrialWorktree(options: {
 > {
   const committed = await runGit(
     [
+      "-c",
+      "user.name=OpenPI",
+      "-c",
+      "user.email=openpi@local",
       "commit-tree",
       options.treeSha,
       "-p",
@@ -1008,6 +1012,10 @@ export async function createSnapshotWorktree(options: {
         }
         const committed = await runGit(
           [
+            "-c",
+            "user.name=OpenPI",
+            "-c",
+            "user.email=openpi@local",
             "commit-tree",
             treeSha,
             "-p",

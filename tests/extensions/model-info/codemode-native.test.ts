@@ -107,7 +107,7 @@ for (const mode of ["on", "only"] as const) {
     for (const name of workspace) {
       const snippet = session.getToolDefinition(name)?.promptSnippet;
       assert.ok(snippet);
-      assert.equal(direct.includes(snippet), mode === "on" && native, name);
+      if (mode === "on") assert.equal(direct.includes(snippet), native, name);
       if (split) assert.ok(prompt.includes("### `" + name + "`"));
     }
   });

@@ -115,7 +115,9 @@ function observer(root: Root): Observe {
       if (before.size > BigInt(MAX_TEXT_BYTES)) return "content_limit";
       const handle = await open(
         file,
-        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        constants.O_RDONLY |
+          (constants.O_NOFOLLOW ?? 0) |
+          (constants.O_NONBLOCK ?? 0),
       );
       try {
         guard(authorized);

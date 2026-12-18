@@ -3,7 +3,7 @@ import { mkdir, rmdir } from "node:fs/promises";
 
 export function pinRoot(cwd: string) {
   try {
-    const root = realpathSync(cwd);
+    const root = realpathSync.native(cwd);
     const stat = statSync(root, { bigint: true });
     if (stat.isDirectory()) return { root, key: inode(stat) };
   } catch {

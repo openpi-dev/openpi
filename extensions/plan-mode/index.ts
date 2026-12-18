@@ -62,7 +62,7 @@ import {
   patchOwnedTools,
 } from "../shared/tool-surface.ts";
 import { notifyWebCommand } from "../shared/web-command-feedback.ts";
-import { planBashDecision } from "./bash-policy.ts";
+import { PLAN_SAFE_TOOLS, planBashDecision } from "./bash-policy.ts";
 import { registerExecutionControl } from "../shared/execution-control.ts";
 import {
   PlanControlError,
@@ -157,34 +157,7 @@ export function buildPlanImplementationPrompt(plan: string) {
   ].join("\n");
 }
 
-/**
- * Fail-closed allow-list for planning. Unknown and newly installed tools are
- * blocked until they are deliberately classified here as observational.
- * `bash` is absent from this set on purpose but is NOT blocked outright:
- * whether an arbitrary command is read-only cannot be decided by tool name, so
- * it is decided one level down, per command, by `planBashDecision`.
- */
-export const PLAN_SAFE_TOOLS = new Set([
-  // Local repository investigation.
-  "read",
-  "grep",
-  "find",
-  "ls",
-  "git_show",
-  "git_diff",
-  "git_log",
-  // Web research without write actions.
-  "web_search",
-  "source_check",
-  "fetch_content",
-  "get_search_content",
-  // Read-only inspection of work already in flight.
-  "workflow_status",
-  // An explicit user clarification.
-  "ask_user",
-  // The model's explicit, terminating transition from planning to ready.
-  "plan_ready",
-]);
+export { PLAN_SAFE_TOOLS };
 
 const EXAMPLE_GUIDANCE =
   "Include exact inputs and expected outputs confirmed via ask_user in the acceptance criteria so /plan fresh retains them. These examples do not authorize implementation.";

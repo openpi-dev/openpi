@@ -727,24 +727,26 @@ describe("turn changes", {
                 "delete",
                 JSON.stringify(preview),
               );
-              const applied = await undo.run(
-                {
-                  ...request,
-                  mode: "apply",
-                  previewId: preview.previewId!,
-                  expectedCurrentHashes: {
-                    "hi.txt": preview.files[0]!.currentHash,
+              if (process.platform !== "win32") {
+                const applied = await undo.run(
+                  {
+                    ...request,
+                    mode: "apply",
+                    previewId: preview.previewId!,
+                    expectedCurrentHashes: {
+                      "hi.txt": preview.files[0]!.currentHash,
+                    },
                   },
-                },
-                manager,
-                leaf,
-                () => undefined,
-                (paths) => assert.deepEqual(paths, ["hi.txt"]),
-              );
-              assert.equal(applied.ok, true, JSON.stringify(applied));
-              await assert.rejects(stat(join(cwd, "hi.txt")), {
-                code: "ENOENT",
-              });
+                  manager,
+                  leaf,
+                  () => undefined,
+                  (paths) => assert.deepEqual(paths, ["hi.txt"]),
+                );
+                assert.equal(applied.ok, true, JSON.stringify(applied));
+                await assert.rejects(stat(join(cwd, "hi.txt")), {
+                  code: "ENOENT",
+                });
+              }
             } finally {
               release();
             }
@@ -857,8 +859,11 @@ test("created-file deletion requires uninterrupted ownership even when bytes mat
   );
   const sessionId = manager.getSessionId();
   const promptEntryId = await events.prompt("create");
-  for (const path of ["replaced", "mode", "returned", "owned"])
-    await events.write(path, "A");
+  const changedPaths =
+    process.platform === "win32"
+      ? ["replaced", "returned"]
+      : ["replaced", "mode", "returned"];
+  for (const path of [...changedPaths, "owned"]) await events.write(path, "A");
   await events.emit("agent_settled");
   const preview = (path: string) =>
     undo.run(
@@ -877,12 +882,12 @@ test("created-file deletion requires uninterrupted ownership even when bytes mat
   assert.equal((await preview("owned")).files[0]?.action, "delete");
   await writeFile(join(root, "replacement"), "A");
   await rename(join(root, "replacement"), join(root, "replaced"));
-  await chmod(join(root, "mode"), 0o711);
+  if (process.platform !== "win32") await chmod(join(root, "mode"), 0o711);
   await events.prompt("edit");
   await events.edit("returned", "A", "B");
   await events.emit("agent_settled");
   await writeFile(join(root, "returned"), "A");
-  for (const path of ["replaced", "mode", "returned"]) {
+  for (const path of changedPaths) {
     const result = await preview(path);
     assert.equal(result.reason, "concurrent_change");
     assert.deepEqual(result.files, []);

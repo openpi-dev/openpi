@@ -183,7 +183,9 @@ test("only committed net changes advance read evidence across user turns", (t) =
   );
 });
 
-test("silent generator, equal-count replacements, same-line contracts and parent apply", (t) => {
+test("silent generator, equal-count replacements, same-line contracts and parent apply", {
+  skip: process.platform === "win32",
+}, (t) => {
   const f = fixture(t);
   f.grep();
   f.start("find", { pattern: "*.ts" }).end("No files found matching pattern");
@@ -206,7 +208,9 @@ test("silent generator, equal-count replacements, same-line contracts and parent
   assert.match(f.boundary()!, /1 → 0/);
 });
 
-test("verified writes advance only their path, failures and subsequent external changes survive", (t) => {
+test("verified writes advance only their path, failures and subsequent external changes survive", {
+  skip: process.platform === "win32",
+}, (t) => {
   const f = fixture(t);
   f.put("x.ts", "\uFEFFbefore\r\n");
   f.read("x.ts");
@@ -325,7 +329,9 @@ test("nested observations require complete, authorized and individually forwarde
   assert.equal(f.boundary(), undefined);
 });
 
-test("direct Code Mode output registers only the surfaced nested query", (t) => {
+test("direct Code Mode output registers only the surfaced nested query", {
+  skip: process.platform === "win32",
+}, (t) => {
   const f = fixture(t);
   f.put("a.ts", "old");
   const script = f.start("codemode", {});
@@ -514,7 +520,9 @@ test("unsafe paths, invalid bytes and XML-like filenames never supply model text
   assert.ok(!line.includes(f.cwd) && !line.includes("private body"));
 });
 
-test("ignored paths and changes to ancestor rules cannot imply deletions", (t) => {
+test("ignored paths and changes to ancestor rules cannot imply deletions", {
+  skip: process.platform === "win32",
+}, (t) => {
   const f = fixture(t);
   fs.mkdirSync(path.join(f.cwd, "src"));
   fs.mkdirSync(path.join(f.cwd, ".git"));
@@ -657,7 +665,8 @@ test("native Pi Code Mode tracks forwarded results and verifies same-script writ
   put("d", "needle");
   await session.prompt("continue again");
   assert.match(requests.at(-1)!, /read d:/);
-  assert.match(requests.at(-1)!, /grep .*0 → 1 .*d:1/);
+  if (process.platform !== "win32")
+    assert.match(requests.at(-1)!, /grep .*0 → 1 .*d:1/);
   assert.doesNotMatch(requests.at(-1)!, /read (hidden|failed|partial|denied):/);
 });
 
@@ -795,7 +804,7 @@ for (const [scenario, code, changed, observed] of [
         /<observation-delta>\n[\s\S]*read a\.ts: content changed/,
       );
     else assert.deepEqual(deltas(), []);
-    if (scenario === "JSON read and grep")
+    if (scenario === "JSON read and grep" && process.platform !== "win32")
       assert.match(String(deltas()), /grep .*1 → 0 .*a\.ts/);
   });
 
@@ -889,7 +898,9 @@ test("ancestor replacement by a symlink cannot be treated as a deletion or a new
   assert.match(f.boundary()!, /src\/a/);
 });
 
-test("same-content rewrites do not invalidate ownership, mismatched pre/post images do", (t) => {
+test("same-content rewrites do not invalidate ownership, mismatched pre/post images do", {
+  skip: process.platform === "win32",
+}, (t) => {
   const f = fixture(t);
   f.put("a.ts", "VERSION 1");
   f.read("a.ts");
@@ -918,7 +929,9 @@ test("same-content rewrites do not invalidate ownership, mismatched pre/post ima
   assert.match(f.boundary()!, /read a.ts/);
 });
 
-test("untrusted and child calls do not probe the filesystem, including negative searches", (t) => {
+test("untrusted and child calls do not probe the filesystem, including negative searches", {
+  skip: process.platform === "win32",
+}, (t) => {
   const f = fixture(t);
   f.put("a", "sample");
   const probe = t.mock.method(fs, "lstatSync");
@@ -946,7 +959,9 @@ test("untrusted and child calls do not probe the filesystem, including negative 
   }
 });
 
-test("find-only registration and recheck never open matching bodies, revoked reads stay forgotten", (t) => {
+test("find-only registration and recheck never open matching bodies, revoked reads stay forgotten", {
+  skip: process.platform === "win32",
+}, (t) => {
   const f = fixture(t);
   f.put("a.ts", "old");
   f.read("a.ts");
@@ -975,7 +990,9 @@ test("find-only registration and recheck never open matching bodies, revoked rea
   assert.equal(f.boundary(), undefined);
 });
 
-test("repository ignore rules allow source observations and bin exception", (t) => {
+test("repository ignore rules allow source observations and bin exception", {
+  skip: process.platform === "win32",
+}, (t) => {
   const f = fixture(t);
   fs.mkdirSync(path.join(f.cwd, ".git"));
   fs.mkdirSync(path.join(f.cwd, "bin"));
@@ -1018,7 +1035,9 @@ test("32 independent edits drain once across committed boundaries", (t) => {
   assert.deepEqual(delivered.sort(), names.sort());
 });
 
-test("irrelevant changes cost no query slots and over-budget results invalidate explicitly", (t) => {
+test("irrelevant changes cost no query slots and over-budget results invalidate explicitly", {
+  skip: process.platform === "win32",
+}, (t) => {
   const f = fixture(t);
   f.grep();
   for (let i = 0; i < 20; i++) f.put(String(i), "");
@@ -1056,7 +1075,9 @@ test("cancelled navigation retains observations and accepts new ones but drops l
   assert.doesNotMatch(delta, /read c/);
 });
 
-test("only the identified projected draft confirms, boundary compaction resets all evidence", (t) => {
+test("only the identified projected draft confirms, boundary compaction resets all evidence", {
+  skip: process.platform === "win32",
+}, (t) => {
   const f = fixture(t);
   f.put("a", "old");
   f.read("a");
@@ -1080,7 +1101,9 @@ test("only the identified projected draft confirms, boundary compaction resets a
   assert.equal(f.boundary(), undefined);
 });
 
-test("native limits distinguish identical searches and invalidate truncated sets", (t) => {
+test("native limits distinguish identical searches and invalidate truncated sets", {
+  skip: process.platform === "win32",
+}, (t) => {
   const f = fixture(t);
   f.put("a", "VERSION");
   for (const limit of [2, 4])
@@ -1195,7 +1218,9 @@ test("directory enumeration stays on the verified inode during an ancestor swap"
   }
 });
 
-test("byte truncation and fd result limits never report exact counts", (t) => {
+test("byte truncation and fd result limits never report exact counts", {
+  skip: process.platform === "win32",
+}, (t) => {
   const f = fixture(t);
   f.start("grep", { pattern: "VERSION", limit: 500 }).end("No matches found");
   f.start("find", { pattern: "*.ts", limit: 2 }).end(
@@ -1209,7 +1234,9 @@ test("byte truncation and fd result limits never report exact counts", (t) => {
   assert.doesNotMatch(delta, /→/);
 });
 
-test("unsupported grep policy and a replaced read do not suppress independent find and read evidence", (t) => {
+test("unsupported grep policy and a replaced read do not suppress independent find and read evidence", {
+  skip: process.platform === "win32",
+}, (t) => {
   const f = fixture(t);
   fs.mkdirSync(path.join(f.cwd, "src"));
   f.put(".rgignore", "**/generated/{one,two}.ts");

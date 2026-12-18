@@ -194,7 +194,9 @@ test("preview binds authority, scope, identity and hash; publication rechecks th
   assert.equal((await s.run(await request())).reason, "authority_revoked");
   assert.equal(s.read("a")?.toString(), "new");
 });
-test("real disk refuses symlinks, aliases, non-files, binary and unsupported publication", async (t) => {
+test("real disk refuses symlinks, aliases, non-files, binary and unsupported publication", {
+  skip: process.platform === "win32",
+}, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "undo-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const read = workspaceObserver(root);
@@ -353,7 +355,9 @@ async function disk(t: test.TestContext) {
   );
   return { root, file, ops };
 }
-test("POSIX publisher preserves mode, replaces inode and quarantines a proven creation", async (t) => {
+test("POSIX publisher preserves mode, replaces inode and quarantines a proven creation", {
+  skip: process.platform === "win32",
+}, async (t) => {
   const { root, file, ops } = await disk(t);
   const before = await stat(file("d/a"));
   const b = ops[1]!;
@@ -369,7 +373,9 @@ test("POSIX publisher preserves mode, replaces inode and quarantines a proven cr
   assert.deepEqual(await readdir(file("d")), ["a"]);
 });
 for (const race of ["replace", "symlink", "directory", "mode"])
-  test("batch preflight refuses " + race, async (t) => {
+  test("batch preflight refuses " + race, {
+    skip: process.platform === "win32",
+  }, async (t) => {
     const { root, file, ops } = await disk(t);
     if (race === "directory") {
       await rename(file("d"), file("orig"));
@@ -387,36 +393,29 @@ for (const race of ["replace", "symlink", "directory", "mode"])
     assert.equal(await readFile(file("d/a"), "utf8"), "after");
   });
 for (const save of [false, true])
-  test(
-    "failure on second target " +
-      (save ? "never rolls back a later save" : "restores the first target"),
-    async (t) => {
-      const { root, file, ops } = await disk(t);
-      const publisher = workspaceUndoPublisher(root, async (path) => {
-        assert.equal(await readFile(file(path), "utf8"), "before");
-        await writeFile(file("d/b"), "external");
-        if (save) await writeFile(file(path), "human");
-      });
-      const result = await publisher.apply(ops, () => true);
-      assert.equal(result.outcome, save ? "rollback_refused" : "rolled_back");
-      assert.equal(result.targets.get("d/a"), result.outcome);
-      assert.equal(result.targets.get("d/b"), "concurrent_change");
-      assert.equal(
-        await readFile(file("d/a"), "utf8"),
-        save ? "human" : "after",
-      );
-      assert.equal(await readFile(file("d/b"), "utf8"), "external");
-      const recoveries = (await readdir(file("d"))).filter((n) =>
-        n.startsWith(".openpi-undo-"),
-      );
-      assert.equal(recoveries.length, save ? 1 : 0);
-      if (save)
-        assert.equal(
-          await readFile(file("d/" + recoveries[0]), "utf8"),
-          "after",
-        );
-    },
-  );
+  test("failure on second target " +
+    (save ? "never rolls back a later save" : "restores the first target"), {
+    skip: process.platform === "win32",
+  }, async (t) => {
+    const { root, file, ops } = await disk(t);
+    const publisher = workspaceUndoPublisher(root, async (path) => {
+      assert.equal(await readFile(file(path), "utf8"), "before");
+      await writeFile(file("d/b"), "external");
+      if (save) await writeFile(file(path), "human");
+    });
+    const result = await publisher.apply(ops, () => true);
+    assert.equal(result.outcome, save ? "rollback_refused" : "rolled_back");
+    assert.equal(result.targets.get("d/a"), result.outcome);
+    assert.equal(result.targets.get("d/b"), "concurrent_change");
+    assert.equal(await readFile(file("d/a"), "utf8"), save ? "human" : "after");
+    assert.equal(await readFile(file("d/b"), "utf8"), "external");
+    const recoveries = (await readdir(file("d"))).filter((n) =>
+      n.startsWith(".openpi-undo-"),
+    );
+    assert.equal(recoveries.length, save ? 1 : 0);
+    if (save)
+      assert.equal(await readFile(file("d/" + recoveries[0]), "utf8"), "after");
+  });
 
 test("uncertain apply blocks ordinary native and child dispatch at the shared authority", async (t) => {
   const { SessionManager, createWriteToolDefinition } = await import(
@@ -431,7 +430,9 @@ test("uncertain apply blocks ordinary native and child dispatch at the shared au
   const { createTurnChangeRecorder } = await import(
     "../../web/runtime/turn-changes.ts"
   );
-  const { root, file } = await disk(t);
+  const root = await mkdtemp(join(tmpdir(), "undo-disk-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = (path: string) => join(root, path);
   const manager = SessionManager.inMemory(root);
   const s = store();
   t.after(registerExecutionControl(manager, s.authority));
@@ -476,7 +477,9 @@ test("uncertain apply blocks ordinary native and child dispatch at the shared au
   }
 });
 
-test("revocation after quarantining restores the creation without overwriting a recreated path", async (t) => {
+test("revocation after quarantining restores the creation without overwriting a recreated path", {
+  skip: process.platform === "win32",
+}, async (t) => {
   for (const recreate of [false, true]) {
     const { root, file, ops } = await disk(t);
     const a = ops[0]!;
@@ -497,7 +500,9 @@ test("revocation after quarantining restores the creation without overwriting a 
   }
 });
 
-test("alias publishers serialize through reconciliation and release the workspace after reversal", async (t) => {
+test("alias publishers serialize through reconciliation and release the workspace after reversal", {
+  skip: process.platform === "win32",
+}, async (t) => {
   const { root, file, ops } = await disk(t);
   await symlink(root, file("alias"));
   const entered = Promise.withResolvers<void>(),

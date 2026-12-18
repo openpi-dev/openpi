@@ -110,17 +110,38 @@ function consistentReport(
   )
     return false;
   if (command.startsWith("bun test ")) {
-    const heading = only(/^.+:$/u);
+    const plainHeading = only(/^.+:$/u);
+    const groupHeading = only(/^::group::.+:$/u);
+    const heading = groupHeading ?? plainHeading;
     const total = only(/^Ran\s/u);
-    const cases = lines.filter((line) => /^\((?:pass|fail)\) /u.test(line));
+    const isGroup = Boolean(groupHeading);
+    const asciiCases = lines.filter((line) => /^\((?:pass|fail)\) /u.test(line));
+    const unicodeCases = isGroup
+      ? lines.filter((line) => /^[✓✗] /u.test(line))
+      : [];
+    if (asciiCases.length > 0 && unicodeCases.length > 0) return false;
+    const useUnicode = unicodeCases.length > 0;
+    const cases = useUnicode ? unicodeCases : asciiCases;
     const totals = lines.filter((line) =>
       /^\d+\s+(?:pass|fail|skip|todo)$/u.test(line),
     );
     if (!heading || !total || totals.length !== 2 || cases.length !== executed)
       return false;
+    const expectedHeadings = isGroup
+      ? ["::group::" + path + ":", "::group::./" + path + ":"]
+      : [path + ":", "./" + path + ":"];
+    const passPrefix = useUnicode ? "✓ " : "(pass) ";
+    const endGroupIndex = isGroup ? lines.indexOf("::endgroup::") : -1;
+    if (
+      isGroup &&
+      (lines.filter((line) => line === "::endgroup::").length !== 1 ||
+        endGroupIndex <= lines.lastIndexOf(cases.at(-1)!) ||
+        endGroupIndex >= lines.indexOf(totals[0]))
+    )
+      return false;
     return (
-      (heading === path + ":" || heading === "./" + path + ":") &&
-      cases.filter((line) => line.startsWith("(pass) ")).length === passed &&
+      expectedHeadings.includes(heading) &&
+      cases.filter((line) => line.startsWith(passPrefix)).length === passed &&
       totals[0] === passed + " pass" &&
       totals[1] === failed + " fail" &&
       lines.indexOf(heading) < lines.indexOf(cases[0]!) &&
@@ -130,8 +151,13 @@ function consistentReport(
         /^Ran (\d+) tests? across 1 file\.(?: \[[^\]]+\])?$/u.exec(total)?.[1],
       ) === executed &&
       !lines.some((line) =>
-        /^(?:Test Files|Tests |collected |PASS |✓ )/u.test(line),
-      )
+        (useUnicode
+          ? /^(?:Test Files|Tests |collected |PASS |\((?:pass|fail)\) )/u
+          : /^(?:Test Files|Tests |collected |PASS |✓ )/u
+        ).test(line),
+      ) &&
+      (!useUnicode ||
+        !lines.some((line) => /^✓ .+\(\d+ tests?\)/u.test(line)))
     );
   }
   if (isError) return false;
@@ -230,6 +256,8 @@ export function analyzeReviewResult(
       (line) =>
         line === path + ":" ||
         line === "./" + path + ":" ||
+        line === "::group::" + path + ":" ||
+        line === "::group::./" + path + ":" ||
         line.startsWith("✓ " + path + " (") ||
         line.startsWith("PASS " + path + " ") ||
         line.startsWith(path + " ") ||

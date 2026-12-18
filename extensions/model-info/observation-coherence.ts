@@ -126,50 +126,67 @@ function exactHashes(items: string[], last: string) {
 
 function forwarded(event: ToolResultEvent, candidates: Candidate[]) {
   const { content, details } = event;
-  const [header, output] = content;
+  const [header, ...rest] = content;
   if (
     event.isError !== false ||
-    content.length !== 2 ||
+    content.length < 2 ||
     header.type !== "text" ||
     !/^Script completed\nWall time \d+\.\d+ seconds\nOutput:\n$/.test(
       header.text,
     ) ||
-    output.type !== "text" ||
+    rest.some((block) => block.type !== "text") ||
     !details ||
     typeof details !== "object" ||
     Object.keys(details).length !== 1 ||
     !("calls" in details)
   )
     return [];
-  const text = output.text;
+  const blocks = rest.map(
+    (block) => (block as { type: "text"; text: string }).text,
+  );
+  const totalLength = blocks.reduce((sum, block) => sum + block.length, 0);
   if (
-    !text ||
-    text.length > 128 * 1024 ||
-    text.startsWith("Warning: truncated output")
+    totalLength === 0 ||
+    totalLength > 128 * 1024 ||
+    blocks.some((block) => block.startsWith("Warning: truncated output"))
   )
     return [];
   const successful = successfulCalls(details);
-  const markers = [...text.matchAll(/^==> text (\d+)\/(\d+) <==\n/gm)];
-  if (
-    markers.length &&
-    (markers.length < 2 ||
-      markers[0].index !== 0 ||
-      markers.some(
-        (m, i) => m[1] !== String(i + 1) || m[2] !== String(markers.length),
-      ))
-  )
-    return [];
-  const items = markers.length
-    ? markers.map((m, i) =>
-        text.slice(m.index + m[0].length, markers[i + 1]?.index),
-      )
-    : [text];
-  const last = items.pop()!;
-  const exact = exactHashes(items, last);
-  // Numbered delimiters are ordinary script text. Even repeated visible
-  // items cannot disambiguate different paths or versions. Pi adds a newline
-  // between items, so group by the joined representation conservatively.
-  const visible = new Set(items.map(digest));
+  let items: string[];
+  let last: string;
+  let visible: Set<string>;
+  let exact: Set<string>;
+  if (blocks.length === 1) {
+    const text = blocks[0]!;
+    const markers = [...text.matchAll(/^==> text (\d+)\/(\d+) <==\n/gm)];
+    if (
+      markers.length &&
+      (markers.length < 2 ||
+        markers[0].index !== 0 ||
+        markers.some(
+          (m, i) => m[1] !== String(i + 1) || m[2] !== String(markers.length),
+        ))
+    )
+      return [];
+    items = markers.length
+      ? markers.map((m, i) =>
+          text.slice(m.index + m[0].length, markers[i + 1]?.index),
+        )
+      : [text];
+    last = items.pop()!;
+    exact = exactHashes(items, last);
+    // Numbered delimiters are ordinary script text. Even repeated visible
+    // items cannot disambiguate different paths or versions. Pi adds a newline
+    // between items, so group by the joined representation conservatively.
+    visible = new Set(items.map(digest));
+  } else {
+    // Pi 0.99.x returns separate content blocks instead of numbered text markers.
+    items = blocks.slice(0, -1);
+    last = blocks.at(-1)!;
+    exact = exactHashes(items, last);
+    for (const item of items) exact.add(digest(item));
+    visible = new Set<string>();
+  }
   const groups = new Map<string, Candidate | null>();
   for (const candidate of candidates) {
     const { joinedHash, value } = candidate;

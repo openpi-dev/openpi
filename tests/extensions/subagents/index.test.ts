@@ -1079,8 +1079,15 @@ test("wave R: id-less agent trial measures a baseline on the unpatched live pare
     const preserved = (
       timedOut.details as { cleanupWarning: string }
     ).cleanupWarning.split("preserved at ")[1]!;
-    assert.ok(git("worktree", "list", "--porcelain").includes(preserved));
-    assert.equal(await realpath(preserved), preserved);
+    assert.ok(
+      git("worktree", "list", "--porcelain")
+        .replaceAll("\\", "/")
+        .includes(preserved.replaceAll("\\", "/")),
+    );
+    assert.equal(
+      (await realpath(preserved)).replaceAll("\\", "/"),
+      preserved.replaceAll("\\", "/"),
+    );
 
     activeTools = [];
     await assert.rejects(

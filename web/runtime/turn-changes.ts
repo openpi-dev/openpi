@@ -4,8 +4,10 @@ import {
   workspaceState,
   withWorkspaceWrite,
 } from "./turn-undo-fs.ts";
-import { planBashDecision } from "../../extensions/plan-mode/bash-policy.ts";
-import { PLAN_SAFE_TOOLS } from "../../extensions/plan-mode/index.ts";
+import {
+  PLAN_SAFE_TOOLS,
+  planBashDecision,
+} from "../../extensions/plan-mode/bash-policy.ts";
 import { captureUndoAuthority } from "../../extensions/shared/execution-control.ts";
 import { UndoJournal } from "./turn-undo-journal.ts";
 import { undoPath } from "../protocol/turn-undo.ts";
@@ -21,7 +23,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import {
   createEditToolDefinition,
   defineTool,
@@ -404,7 +406,9 @@ export function createTurnChangeRecorder(
             uncertain = "concurrent_change";
           const root = await realpath(cwd).catch(() => cwd);
           if (!current()) return;
-          const displayPath = relative(root, canonical) || basename(canonical);
+          const displayPath =
+            relative(root, canonical).split(sep).join("/") ||
+            basename(canonical);
           if (displayPath.length > 2_000) {
             turn.incomplete = true;
             return;
@@ -422,9 +426,14 @@ export function createTurnChangeRecorder(
                 latest.after.stamp !== before.stamp))
           )
             uncertain = "concurrent_change";
+          const resolvedInput = resolve(cwd, path);
+          const inputRoot =
+            resolvedInput === root || resolvedInput.startsWith(root + sep)
+              ? root
+              : cwd;
           const unsafe =
             !undoPath(displayPath) ||
-            resolve(root, relative(cwd, path)) !== canonical;
+            resolve(root, relative(inputRoot, resolvedInput)) !== canonical;
           try {
             journal.record(
               {
