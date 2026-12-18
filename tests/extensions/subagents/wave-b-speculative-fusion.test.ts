@@ -1700,6 +1700,7 @@ test("trial evidence binds credit to complete executor output and unchanged HEAD
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "trial-hints-"));
   t.after(() => fs.rm(cwd, { recursive: true, force: true }));
   git(cwd, ["init", "-q"]);
+  git(cwd, ["config", "core.autocrlf", "false"]);
   const injection =
     process.platform === "win32"
       ? " file"
