@@ -243,7 +243,7 @@ return agent("Synthesize the findings", {
 
 ### Web 工作台
 
-- 在浏览器中管理工作区与会话，检查已保存的 Prompt、工具证据与持久化轨迹；
+- 在浏览器中管理工作区与会话，支持已保存 Prompt、工具证据、持久化轨迹检查、实时暂停/恢复写入权限、证据绑定与 `Since Last Review` 增量 Git Diff、冲突安全的选择性轮次撤销（Selective Undo）以及 `/explore` 并行方案对比卡片；
 - 独立进程、独立会话，不接管终端里正在进行的对话；
 - 在 Pi 中输入 `/web`，或安装同版本 CLI 后运行：
 
@@ -264,7 +264,9 @@ openpi web /path/to/repo      # 指定初始工作区
 
 ### Plan Mode 与人工输入
 
-`/plan [目标]` 以只读方式调研，加入只读 Git 与 `ask_user`；只有显式 Plan Ready 后才准备实施 Prompt。`ask_user` 收集经复核的决策；parent-only 的 `human_handoff` 等待只有用户能完成的外部操作。细节：[USAGE.md](USAGE.md#plan-mode-与人工输入)
+`/plan [目标]` 以只读方式调研，加入只读 Git 与 `ask_user`；只有显式 Plan Ready 后才准备实施 Prompt。`ask_user` 收集经复核的决策（支持内联候选预览）；parent-only 的 `human_handoff` 等待只有用户能完成的外部操作。细节：[USAGE.md](USAGE.md#plan-mode-与人工输入)
+
+使用 `/pause-writes` 可在当前 Session 即时撤销受控写入权限并保持只读检查；回执会统计未结操作并标记未知终止状态（已派发的写入、脱离进程与外部副作用可能继续存在）。`/resume-writes` 会授予新的写入代际（仍受 Plan Mode 约束），先前已被撤销的子代理与脚本保持撤销状态。`/explore` 与 `/btw --inherit` 支持继承父会话前缀上下文以复用 KV 缓存。规划阶段可通过 `agent({ op: "cancel", ids: ["sa-1"] })` 停止指定子代理。
 
 ### 终端体验
 
@@ -324,7 +326,7 @@ openpi web /path/to/repo      # 指定初始工作区
 
 | 配置 | 默认值 |
 | --- | --- |
-| Code Mode（`code_mode_enabled`） | 关闭；通过 `/openpi-setup` 开启 |
+| Code Mode（`code_mode_enabled`） | 开启；可通过 `/openpi-setup` 关闭 |
 | 联网搜索（`web_search_enabled`） | 关闭；只使用供应商原生搜索 |
 | 搜索模型支持（`web_search_model_support`） | 按 provider/model/API/base URL 自动判断 |
 | 响应详细程度 / 推理摘要（`response_verbosity` / `response_reasoning_summary`） | `default` / `default`，保留 Pi 原生请求 |
