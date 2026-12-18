@@ -1,3 +1,4 @@
+import { positive, validHash, validId, validPath } from "./review-verification.ts";
 import type { WebGitReviewFile, WebGitReviewFileStatus } from "./types.ts";
 
 export const WEB_TURN_CHANGES_ENTRY = "openpi-web-turn-changes";
@@ -24,6 +25,8 @@ export interface WebTurnChanges {
 
 export interface WebTurnChangesDetail extends Omit<WebTurnChanges, "files"> {
   files: WebGitReviewFile[];
+  /** Internal only. readTurnChangesDetail deliberately strips these for Web clients. */
+  mutations?: FileMutationFact[];
 }
 
 export type WebTurnChangesResult =
@@ -107,8 +110,9 @@ export function readTurnChangesDetail(value: unknown): WebTurnChangesDetail | un
 }
 
 export function summarizeTurnChanges(detail: WebTurnChangesDetail): WebTurnChanges {
+  const { mutations: _internal, ...summary } = detail;
   return {
-    ...detail,
+    ...summary,
     files: detail.files.map(({ path, previousPath, status, additions, deletions, binary, statsUnavailable }) => ({
       path,
       ...(previousPath ? { previousPath } : {}),
@@ -119,4 +123,44 @@ export function summarizeTurnChanges(detail: WebTurnChangesDetail): WebTurnChang
       ...(statsUnavailable ? { statsUnavailable } : {}),
     })),
   };
+}
+
+export interface FileMutationFact {
+  toolCallId: string;
+  path: string;
+  seq: number;
+  afterHash: string;
+  at?: number;
+  uncertain?: true;
+}
+export function readTurnMutations(data: unknown, sessionId: string) {
+  const turn = data as WebTurnChangesDetail;
+  if (
+    !turn ||
+    turn.version !== 2 ||
+    turn.source !== "file-tools" ||
+    turn.sessionId !== sessionId ||
+    (turn.state !== "complete" && turn.state !== "partial") ||
+    !Array.isArray(turn.files) ||
+    turn.files.length !== turn.fileCount ||
+    !validId(turn.promptEntryId) ||
+    !count(turn.fileCount) ||
+    turn.fileCount > WEB_MAX_TURN_CHANGE_FILES ||
+    !Array.isArray(turn.mutations) ||
+    turn.mutations.length > WEB_MAX_TURN_CHANGE_FILES ||
+    !turn.mutations.every(
+      (fact, i, all) =>
+        fact &&
+        validId(fact.toolCallId) &&
+        validPath(fact.path) &&
+        positive(fact.seq) &&
+        (fact.at === undefined ||
+          (positive(fact.at) && fact.at < 8640000000000000)) &&
+        (!i || all[i - 1]!.seq < fact.seq) &&
+        validHash(fact.afterHash) &&
+        (fact.uncertain === undefined || fact.uncertain === true),
+    )
+  )
+    return;
+  return { prompt: turn.promptEntryId, facts: turn.mutations };
 }

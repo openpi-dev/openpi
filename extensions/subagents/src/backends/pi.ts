@@ -4,7 +4,7 @@
  * Each subagent is an in-process `AgentSession` (a port of v1
  * subagents/manager.ts, reusing the shared child-session helpers in
  * extensions/shared/child-session.ts):
- * - real session files visible in /resume, child resources loaded per-cwd
+ * - file-backed fresh sessions and ephemeral forks, resources loaded per-cwd
  *   with trust gating, and the child tool denylist;
  * - `session.subscribe()` events translated to normalized SubagentEvents;
  * - send() steers a streaming run or starts a fresh prompt() when idle;
@@ -12,7 +12,7 @@
  *   the child session_shutdown hook and disposes the session.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   type AssistantMessage,
   clampThinkingLevel,
@@ -25,7 +25,9 @@ import type {
   AgentSessionEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
+  CURRENT_SESSION_VERSION,
   createAgentSession,
+  estimateTokens,
   getAgentDir,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
@@ -34,10 +36,12 @@ import { Effect, Queue, Stream } from "effect";
 import { createAgentToolRenderLedger } from "../../../shared/agent-tool-renderer.ts";
 import {
   bindChildSessionExtensions,
+  protectChildCalls,
   CHILD_SHUTDOWN_TIMEOUT_MS,
   childToolPolicy,
   createChildResources,
   shutdownAndDisposeChildSession,
+  verifyInspectionSources,
 } from "../../../shared/child-session.ts";
 import {
   childToolsWithStructuredOutput,
@@ -47,7 +51,11 @@ import {
   STRUCTURED_OUTPUT_SYSTEM_INSTRUCTION,
 } from "../../../shared/structured-output.ts";
 import { projectToolArguments } from "../../../shared/tool-arguments.ts";
-import { createToolCallTimeoutGuard } from "../../../shared/tool-call-timeout.ts";
+import { observeDelegatedUsage } from "../../../shared/delegated-usage.ts";
+import {
+  childObservationPolicy,
+  createToolCallTimeoutGuard,
+} from "../../../shared/tool-call-timeout.ts";
 import {
   sealGenerationHandoff,
   type WorkspaceHandoffSummary,
@@ -57,7 +65,6 @@ import {
   reclaimWorktree,
 } from "../../../shared/worktree.ts";
 import { resolveAgentModel } from "../agent-types.ts";
-import { MAX_RUNNING } from "../domain-helpers.ts";
 import type {
   SubagentBackend,
   SubagentCleanupReceipt,
@@ -72,6 +79,8 @@ import type {
   TranscriptPart,
 } from "../domain.ts";
 import { SendError, SpawnError } from "../domain.ts";
+import { MAX_RUNNING } from "../domain-helpers.ts";
+import { bindMemoryEvidence } from "../evidence.ts";
 import { persistStructuredResultArtifact } from "../result-artifact.ts";
 import { toolPreview } from "./tool-preview.ts";
 
@@ -197,6 +206,29 @@ const makePiSession = (
         resolveAgentModel(registry, task.model, task.parent.inheritedModel),
       catch: (error) => new SpawnError({ message: boundedError(error) }),
     });
+    const fork = task.fork;
+    if (
+      fork &&
+      (!task.parent.projectTrusted ||
+        fork.sessionId !== task.parent.sessionId ||
+        model?.provider !== fork.provider ||
+        model.id !== fork.model)
+    ) {
+      return yield* new SpawnError({
+        message:
+          'Inherited session identity, trust or model changed. Use context: "fresh".',
+      });
+    }
+    // Codex shares only the transport cache key. Evidence, handoffs and
+    // sibling sessions always have independent identities.
+    const childId = fork ? randomUUID() : undefined;
+    const provenance = fork
+      ? {
+          contextMode: "inherit" as const,
+          inheritedContextTokens: fork.tokens,
+          forkEntryId: fork.anchor,
+        }
+      : {};
     if (task.explicitReasoningEffort && task.reasoningEffort && model) {
       const supported = getSupportedThinkingLevels(model);
       if (!supported.includes(task.reasoningEffort)) {
@@ -209,6 +241,9 @@ const makePiSession = (
     const thinkingLevel = (task.reasoningEffort ??
       task.parent.inheritedThinkingLevel) as ThinkingLevel | undefined;
 
+    const initialPrompt = fork
+      ? `You are a forked child session. Use only your narrowed tools for the task below. Do not repeat earlier parent delegation instructions.\n${task.prompt}`
+      : task.prompt;
     let capturedStructured: EncodedStructuredResult | undefined;
     const structuredOutputTool =
       task.outputSchema === undefined
@@ -226,21 +261,49 @@ const makePiSession = (
     // before the normal backend finalizer has been installed.
     let acquiringSession: AgentSession | undefined;
     let startupOwned = true;
+    let bindingPending = false;
+    const bindingDone = Promise.withResolvers<void>();
+    let accounting: ReturnType<typeof observeDelegatedUsage>;
+    const codex = fork && model?.api === "openai-codex-responses";
+    const beforeDispose = () => {
+      accounting?.close();
+      const manager = acquiringSession?.sessionManager;
+      // AgentSession.dispose cleans up process-wide sockets keyed by the
+      // manager's current ID. Only rotate the ephemeral borrower.
+      if (codex && manager?.getSessionId() === fork.sessionId) {
+        if (manager.isPersisted())
+          throw new Error("Cannot rotate a persisted Codex session");
+        manager.newSession();
+      }
+    };
     const cleanupStartup = () =>
       acquiringSession
         ? shutdownAndDisposeChildSession(acquiringSession, {
+            beforeDispose,
             abort: true,
             timeoutMs: options.shutdownTimeoutMs,
           })
         : Promise.resolve();
     yield* Effect.addFinalizer(() =>
       Effect.promise(async () => {
-        if (startupOwned) await cleanupStartup();
+        if (!startupOwned) return;
+        // Interrupting the fiber does not stop the factory or a binding hook.
+        // Even a successful early dispose cannot prove those promises settled.
+        const cleanup = await cleanupStartup();
+        if (bindingPending || (cleanup && !cleanup.ok)) {
+          task.retainStartup?.(
+            bindingDone.promise.then(async () => {
+              const result = await cleanupStartup();
+              return !result || result.ok;
+            }),
+          );
+        }
       }),
     );
 
     const session = yield* Effect.tryPromise({
       try: async (signal) => {
+        bindingPending = true;
         const checkCancelled = () => {
           if (signal.aborted)
             throw signal.reason ?? new Error("Subagent startup cancelled");
@@ -269,11 +332,29 @@ const makePiSession = (
             ...(appendSystemPrompt.length > 0 ? { appendSystemPrompt } : {}),
           });
           checkCancelled();
+          if (codex) {
+            // Pi reads warming from global settings. This child storage is in-memory.
+            settingsManager.setCacheWarmingMode("off");
+            settingsManager.applyOverrides({ transport: "sse" });
+          }
+          const sessionManager =
+            fork && childId
+              ? SessionManager.inMemory(task.cwd, undefined, [
+                  {
+                    type: "session",
+                    version: CURRENT_SESSION_VERSION,
+                    id: codex ? fork.sessionId : childId,
+                    cwd: task.cwd,
+                    timestamp: new Date().toISOString(),
+                  },
+                  ...fork.entries,
+                ])
+              : SessionManager.create(task.cwd);
           const { session } = await (
             options.sessionFactory ?? createAgentSession
           )({
             cwd: task.cwd,
-            sessionManager: SessionManager.create(task.cwd),
+            sessionManager,
             settingsManager,
             resourceLoader: loader,
             model,
@@ -290,6 +371,11 @@ const makePiSession = (
           });
           acquiringSession = session;
           checkCancelled();
+          accounting = observeDelegatedUsage(
+            session,
+            task.parent.writeUsage,
+            childId,
+          );
           // Never start extension binding for a factory that completed after
           // cancellation. Already-running hooks retain bounded cleanup ownership.
           await bindChildSessionExtensions(
@@ -306,12 +392,72 @@ const makePiSession = (
               toolSources: task.toolSources,
             },
           );
+          if (
+            fork &&
+            task.origin === "btw" &&
+            session
+              .getCallableToolNames()
+              .some((name) => !task.tools?.includes(name))
+          ) {
+            throw new Error("Inherited aside exposed an unauthorized tool.");
+          }
+          if (fork && task.origin === "btw")
+            verifyInspectionSources(
+              session.getCallableToolNames(),
+              session.getAllTools(),
+            );
+          if (fork && model) {
+            const reserve = Math.max(
+              Math.min(4096, Math.ceil(model.contextWindow / 4)),
+              settingsManager.getCompactionEnabled()
+                ? settingsManager.getCompactionReserveTokens(model)
+                : 0,
+            );
+            const prefix = Math.max(
+              fork.tokens,
+              fork.entries.reduce(
+                (sum, e) => sum + estimateTokens(e.message),
+                0,
+              ),
+            );
+            const toolSchemas = session
+              .getAllTools()
+              .filter((t) => session.getActiveToolNames().includes(t.name))
+              .map(({ name, description, parameters }) => ({
+                name,
+                description,
+                parameters,
+              }));
+            const extra = estimateTokens({
+              role: "user",
+              timestamp: 0,
+              content: [
+                initialPrompt,
+                session.systemPrompt,
+                ...appendSystemPrompt,
+                JSON.stringify(toolSchemas),
+                JSON.stringify(task.outputSchema),
+              ].join("\n"),
+            });
+            if (
+              !Number.isFinite(model.contextWindow) ||
+              !(
+                model.contextWindow > 0 &&
+                model.contextWindow >= prefix + extra + reserve
+              )
+            )
+              throw new Error(
+                'Insufficient context window for inherited request and compaction reserve. Use context: "fresh".',
+              );
+          }
           checkCancelled();
           return session;
         } catch (error) {
           await cleanupStartup();
           throw error;
         } finally {
+          bindingPending = false;
+          bindingDone.resolve();
           signal.removeEventListener("abort", onCancelled);
         }
       },
@@ -363,8 +509,29 @@ const makePiSession = (
       Queue.offerUnsafe(events, event);
     };
 
-    const toolTimeout = createToolCallTimeoutGuard();
-    toolTimeout.apply(session);
+    const authority = task.authority;
+    const observational = childObservationPolicy(session, structuredOutputTool);
+    if (authority && session.agent) {
+      const before = session.agent.beforeToolCall;
+      session.agent.beforeToolCall = async (context, signal) => {
+        const decision = await before?.(context, signal);
+        if (
+          decision?.block ||
+          observational(context.toolCall.name, context.args)
+        )
+          return decision;
+        return authority.isEffectAuthorized() ? decision : authority.deny();
+      };
+    }
+    // Recheck at execute too: Pi can prepare parallel calls before dispatch.
+    const toolTimeout = createToolCallTimeoutGuard(
+      undefined,
+      undefined,
+      authority ? { authority, observational } : undefined,
+    );
+    const refreshTools = protectChildCalls(session, (registry) =>
+      toolTimeout.apply(registry),
+    );
     const toolRenderer = createAgentToolRenderLedger(session);
 
     const activeModel = (): Model<any> | undefined => {
@@ -404,36 +571,74 @@ const makePiSession = (
           : thinkingLevel);
       return {
         backend: "pi",
+        ...provenance,
         ...(task.model ? { requestedModel: task.model } : {}),
         modelLabel: observedLabel,
         ...(effectiveThinking ? { thinkingLevel: effectiveThinking } : {}),
         contextWindow: m?.contextWindow,
-        sessionId: session.sessionManager.getSessionId?.(),
+        sessionId: childId ?? session.sessionManager.getSessionId?.(),
         sessionFilePath: session.sessionFile,
       };
     };
 
-    const emitUsage = () => {
-      const usage = session.getContextUsage();
-      let spend: SubagentSpend | undefined;
+    function readSpend() {
       try {
         const stats = session.getSessionStats?.();
-        if (stats) {
-          spend = {
-            input: stats.tokens.input,
-            output: stats.tokens.output,
-            cacheRead: stats.tokens.cacheRead,
-            cacheWrite: stats.tokens.cacheWrite,
-          };
-        }
+        if (!stats) return;
+        const { input, output, cacheRead, cacheWrite } = stats.tokens;
+        const spend = { input, output, cacheRead, cacheWrite };
+        if (
+          Object.values(spend).every((n) => Number.isSafeInteger(n) && n >= 0)
+        )
+          return spend;
       } catch {
-        // Session stats are observational; never fail a run over them.
+        return undefined;
+      }
+    }
+    // Snapshot once per session, never per generation. Unknown baselines
+    // cannot safely be treated as zero.
+    const baseline = fork ? readSpend() : undefined;
+    let lastValid = baseline;
+    let regressed = false;
+    const emitUsage = (quiescent = true, cancelling = false) => {
+      const usage = session.getContextUsage();
+      const current = quiescent ? readSpend() : undefined;
+      if (
+        current &&
+        lastValid &&
+        (current.input < lastValid.input ||
+          current.output < lastValid.output ||
+          current.cacheRead < lastValid.cacheRead ||
+          current.cacheWrite < lastValid.cacheWrite)
+      )
+        regressed = true;
+      if (current && !regressed) lastValid = current;
+      let spend: SubagentSpend | undefined | null = current;
+      if (fork) {
+        spend =
+          baseline && current
+            ? {
+                input: current.input - baseline.input,
+                output: current.output - baseline.output,
+                cacheRead: current.cacheRead - baseline.cacheRead,
+                cacheWrite: current.cacheWrite - baseline.cacheWrite,
+              }
+            : null;
+        if (
+          spend &&
+          Object.values(spend).some((n) => !Number.isSafeInteger(n) || n < 0)
+        )
+          spend = null;
       }
       emit({
         _tag: "UsageChanged",
         tokens: usage?.tokens ?? undefined,
         contextWindow: activeModel()?.contextWindow ?? usage?.contextWindow,
-        ...(spend ? { spend } : {}),
+        ...(regressed || !quiescent || (cancelling && !current)
+          ? { spend: null }
+          : spend !== undefined
+            ? { spend }
+            : {}),
       });
     };
 
@@ -455,11 +660,12 @@ const makePiSession = (
             entry.message.role === "assistant" &&
             entry.message === prompt.lastAssistant,
         );
-      return {
+      const evidence = {
+        ...provenance,
         generation: prompt.generation,
-        sessionId: manager.getSessionId?.() ?? "",
+        sessionId: childId ?? manager.getSessionId?.() ?? "",
         sessionPath: session.sessionFile,
-        sessionPersistence: "unknown" as const,
+        sessionPersistence: fork ? ("memory" as const) : ("unknown" as const),
         startEntryId: prompt.startEntryId,
         endEntryId: manager.getLeafId?.() ?? null,
         finalEntryId: final?.id,
@@ -469,6 +675,8 @@ const makePiSession = (
         structured,
         ...(prompt.handoff ? { handoff: prompt.handoff } : {}),
       };
+      if (fork) bindMemoryEvidence(evidence, manager);
+      return evidence;
     };
 
     const clearBudgetTimer = (prompt: ActivePrompt | undefined) => {
@@ -505,7 +713,8 @@ const makePiSession = (
       // Final cumulative spend before the settled snapshot is read.
       emitUsage();
       const keepLease = Boolean(
-        state.pendingRestart &&
+        !toolTimeout.hasUnsettledExecution &&
+          state.pendingRestart &&
           !state.pendingRestart.cancelled &&
           !state.closed,
       );
@@ -657,7 +866,7 @@ const makePiSession = (
       switch (event.type) {
         case "agent_start":
           // Extensions may register tools between runs; guard new ones too.
-          toolTimeout.apply(session);
+          refreshTools();
           activePrompt.lifecycleStarted = true;
           // Retries may emit agent_start again inside this same prompt lease.
           break;
@@ -876,11 +1085,14 @@ const makePiSession = (
           // Continue with abort/dispose.
         }
         const shutdown = await shutdownAndDisposeChildSession(session, {
+          beforeDispose,
           abort: true,
           timeoutMs: options.shutdownTimeoutMs ?? CHILD_SHUTDOWN_TIMEOUT_MS,
         });
         const promptQuiescent =
-          state.activePrompt === undefined || state.activePrompt.promptSettled;
+          !toolTimeout.hasUnsettledExecution &&
+          (state.activePrompt === undefined ||
+            state.activePrompt.promptSettled);
         const cleanupMessages = [...shutdown.errors];
         let cleanupUncertain =
           shutdown.errors.length > 0 || shutdown.timedOut || !promptQuiescent;
@@ -888,7 +1100,7 @@ const makePiSession = (
           cleanupMessages.push("cleanup deadline exceeded");
         if (!promptQuiescent) {
           cleanupMessages.push(
-            "active prompt did not quiesce before session shutdown",
+            "active prompt did not quiesce before session shutdown (including underlying tools)",
           );
         }
 
@@ -938,7 +1150,7 @@ const makePiSession = (
     startupOwned = false;
 
     /** Start a fresh run (v1 manager.run): fire-and-forget, errors -> events. */
-    const startRun = (text: string) => {
+    const startRun = (text: string, canWakeParent?: () => boolean) => {
       if (state.activePrompt) {
         throw new Error(
           "Cannot start a Pi prompt while another prompt is active.",
@@ -972,6 +1184,7 @@ const makePiSession = (
       state.settled = false;
       emit({
         _tag: "RunStarted",
+        canWakeParent,
         generation: activePrompt.generation,
         startEntryId: activePrompt.startEntryId,
       });
@@ -990,6 +1203,7 @@ const makePiSession = (
       let prompt: Promise<void>;
       try {
         prompt = session.prompt(text, {
+          expandPromptTemplates: false,
           preflightResult: (accepted) => {
             if (
               accepted &&
@@ -1029,6 +1243,7 @@ const makePiSession = (
             !state.closed &&
             !activePrompt.cancelled &&
             !activePrompt.lifecycleAborted &&
+            !toolTimeout.hasUnsettledExecution &&
             task.worktree
           ) {
             const wt = task.worktree;
@@ -1036,7 +1251,8 @@ const makePiSession = (
               wt.baseSha
                 ? sealGenerationHandoff({
                     worktree: wt,
-                    childSessionId: session.sessionManager.getSessionId?.(),
+                    childSessionId:
+                      childId ?? session.sessionManager.getSessionId?.(),
                     generation: activePrompt.generation,
                     artifactRootDir: getAgentDir(),
                     sessionScope: task.parent.sessionId,
@@ -1063,6 +1279,7 @@ const makePiSession = (
           }
         })
         .finally(() => {
+          accounting?.flush();
           activePrompt.promptSettled = true;
           maybeSettle(activePrompt);
           if (state.activePrompt === activePrompt) {
@@ -1085,14 +1302,29 @@ const makePiSession = (
     ).pipe(Effect.ignore);
 
     emit({ _tag: "MetaChanged", meta: currentMeta() });
-    startRun(task.prompt);
+    // Keep the admission guard conservative for pending namespaces. A
+    // requested writer missing from the bound surface is not a proven reader.
+    const effective =
+      session.getCallableToolNames?.() ??
+      task.tools ??
+      session.getActiveToolNames();
+    const writer = effective.some((name) => !observational(name, {}));
+    const writable =
+      writer || task.tools?.some((name) => !observational(name, {}));
+    task.reportCapability?.(
+      writer ? "writer" : writable ? "unknown" : "read-only",
+    );
+    if (writable && authority && !authority.isEffectAuthorized())
+      return yield* new SpawnError({ message: authority.deny().reason });
+    startRun(initialPrompt, task.canWakeParent);
 
     return {
       toolRenderer,
+      unsettledExecutions: toolTimeout.unsettledExecutions,
       cleanupReceipt: () => cleanupReceipt,
       meta: Effect.sync(currentMeta),
       events: Stream.fromQueue(events),
-      send: (text) =>
+      send: (text, authorize, canWakeParent) =>
         Effect.suspend((): Effect.Effect<void, SendError> => {
           if (state.closed) {
             return new SendError({ message: "Subagent session is closed." });
@@ -1116,7 +1348,11 @@ const makePiSession = (
             // render it, message_end(user) lands it in the transcript. A
             // rejected steer is a real send failure, not a diagnostic.
             return Effect.tryPromise({
-              try: () => session.steer(text),
+              try: async () => {
+                authorize?.();
+                if (writable) authority?.authorize();
+                await session.steer(text);
+              },
               catch: (error) => new SendError({ message: boundedError(error) }),
             }).pipe(Effect.asVoid);
           }
@@ -1130,6 +1366,10 @@ const makePiSession = (
                 "Subagent prompt is still starting; wait for it to run or settle before sending.",
             });
           }
+          if (toolTimeout.hasUnsettledExecution)
+            return new SendError({
+              message: "Previous tool execution remains unsettled.",
+            });
           const prepareRestartText = async (
             rawText: string,
           ): Promise<string> => {
@@ -1216,7 +1456,11 @@ const makePiSession = (
                   return;
                 }
                 state.pendingRestart = undefined;
-                startRun(effectiveText);
+                if (toolTimeout.hasUnsettledExecution)
+                  throw new Error("Previous tool execution remains unsettled.");
+                authorize?.();
+                if (writable) authority?.authorize();
+                startRun(effectiveText, canWakeParent);
               } finally {
                 signal.removeEventListener("abort", cancelPendingRestart);
                 if (state.pendingRestart === restart) {
@@ -1244,11 +1488,16 @@ const makePiSession = (
         } catch {
           // Abort regardless.
         }
-        await session.abort().catch(() => undefined);
+        const aborted = await session.abort().then(
+          () => true,
+          () => false,
+        );
         // isStreaming is false during Pi preflight, so it cannot prove the
         // invocation is quiescent. Wait for the exact prompt Promise instead;
         // the manager bounds this effect at 5s and force-disposes on timeout.
         await activePrompt?.promise;
+        if (!state.closed && (!state.settled || pendingRestart))
+          emitUsage(aborted && !session.isStreaming, true);
         if (
           !state.closed &&
           pendingRestart &&

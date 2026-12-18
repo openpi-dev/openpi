@@ -22,6 +22,7 @@
   "include": [
     "extensions/**/*.ts",
     "tests/**/*.ts",
+    "tests/**/*.tsx",
     "benchmarks/**/*.ts",
     "scripts/**/*.ts"
   ]

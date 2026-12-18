@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import {
+  SessionManager,
+  type SessionEntry,
+} from "@earendil-works/pi-coding-agent";
 import type { Usage } from "@earendil-works/pi-ai";
-import { createSessionMetricsTracker } from "../../../extensions/model-info/session-metrics.ts";
+import {
+  createSessionMetricsTracker,
+  createSessionTotals,
+} from "../../../extensions/model-info/session-metrics.ts";
 
 const timestamp = "2026-08-27T00:00:00.000Z";
 
@@ -454,4 +460,104 @@ test("multi-generation child cumulative spend adds only incremental deltas and b
   };
   const metrics = createSessionMetricsTracker().sync(manager);
   assert.equal(metrics.cachePercent, (1600 / 2000) * 100);
+});
+
+test("native session spend includes idle warming and sibling branches while cache stays branch-local", () => {
+  const manager = SessionManager.inMemory();
+  const main = manager.appendMessage({
+    role: "assistant",
+    content: [],
+    provider: "fixture",
+    model: "main",
+    api: "openai-responses",
+    timestamp: 0,
+    stopReason: "stop",
+    usage: usage({ input: 30, cacheRead: 10 }),
+  });
+  const tracker = createSessionMetricsTracker();
+  const totals = createSessionTotals();
+  const paid = usage({
+    cacheRead: 100,
+    output: 1,
+    cost: { ...usage().cost, total: 0.2 },
+  });
+  manager.appendUsage("cache_warm", "fixture", "main", paid);
+  assert.deepEqual(tracker.sync(manager), { cost: 0.2, cachePercent: 25 });
+  assert.equal(totals(manager)?.totalTokens, 141);
+  manager.branch(main);
+  manager.appendUsage("workflow", "fixture", "worker", paid);
+  assert.deepEqual(tracker.sync(manager), { cost: 0.4, cachePercent: 25 });
+  assert.equal(totals(manager)?.totalTokens, 242);
+  manager.branch(main);
+  assert.deepEqual(tracker.sync(manager), { cost: 0.4, cachePercent: 25 });
+});
+
+test("native subagent spend supersedes legacy cumulative results even when delivered out of order", () => {
+  const manager = SessionManager.inMemory();
+  const tracker = createSessionMetricsTracker();
+  const details = {
+    id: "child",
+    spend: { input: 10, cacheRead: 90, output: 1 },
+  };
+  manager.appendCustomEntry("subagent-result", { details });
+  assert.deepEqual(tracker.sync(manager), { cost: 0, cachePercent: 90 });
+  manager.appendUsage(
+    "subagent",
+    "fixture",
+    "child",
+    usage({ ...details.spend, cost: { ...usage().cost, total: 0.75 } }),
+    "openpi:subagent:child:entry:1",
+  );
+  manager.appendCustomEntry("subagent-result", { details });
+  assert.deepEqual(tracker.sync(manager), { cost: 0.75, cachePercent: null });
+  assert.equal(createSessionTotals()(manager)?.totalTokens, 101);
+});
+
+test("sibling native charges and unrelated children leave legacy branch cache intact", () => {
+  const manager = SessionManager.inMemory();
+  const tracker = createSessionMetricsTracker();
+  const root = manager.appendCustomEntry("root", {});
+  const a = manager.appendCustomEntry("subagent-result", {
+    details: { id: "legacy", spend: { input: 10, cacheRead: 90 } },
+  });
+  assert.equal(tracker.sync(manager).cachePercent, 90);
+  manager.branch(root);
+  manager.appendUsage(
+    "subagent",
+    "p",
+    "m",
+    usage(),
+    "openpi:subagent:legacy:entry:x",
+  );
+  tracker.sync(manager);
+  manager.branch(a);
+  assert.equal(tracker.sync(manager).cachePercent, 90);
+  manager.appendUsage(
+    "subagent",
+    "p",
+    "m",
+    usage(),
+    "openpi:subagent:other:entry:y",
+  );
+  assert.equal(tracker.sync(manager).cachePercent, 90);
+});
+
+test("invalid native counters and costs never poison incremental metrics", () => {
+  const manager = SessionManager.inMemory();
+  const tracker = createSessionMetricsTracker();
+  const totals = createSessionTotals();
+  const good = usage({ input: 5, cost: { ...usage().cost, total: 1 } });
+  manager.appendUsage("workflow", "p", "m", good);
+  for (const record of [
+    { input: 1 },
+    { ...good, input: -1 },
+    { ...good, cacheRead: NaN },
+    { ...good, totalTokens: Infinity },
+    { ...good, cost: { ...good.cost, total: Infinity } },
+    { ...good, cost: { ...good.cost, output: -1 } },
+  ]) {
+    manager.appendUsage("workflow", "p", "m", record as Usage);
+    assert.deepEqual(tracker.sync(manager), { cost: 1, cachePercent: null });
+    assert.equal(totals(manager)?.totalTokens, 5);
+  }
 });

@@ -1,3 +1,6 @@
+import { projectReviewEvidence, type ReviewIndex } from "./review-verification.ts";
+import { observeReviewFile } from "../runtime/verification-receipts.ts";
+import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, type Dirent } from "node:fs";
@@ -8,6 +11,7 @@ import {
   mkdir,
   open,
   readdir,
+  realpath,
   readFile,
   rename,
   rm,
@@ -20,12 +24,17 @@ import {
   join,
   relative,
   resolve,
+  sep,
 } from "node:path";
 import { promisify } from "node:util";
+import { disableGitFilters } from "../../extensions/shared/git-filters.ts";
 import {
   WEB_MAX_GIT_REVIEW_DIFF_BYTES,
   WEB_MAX_GIT_REVIEW_FILES,
   WEB_MAX_SNAPSHOT_BYTES,
+  REVIEW_TEXT_BYTES,
+  REVIEW_TEXT_LINES,
+  type WebReviewText,
   type WebGitReviewFile,
   type WebGitReviewBranches,
   type WebGitReviewFileStatus,
@@ -70,6 +79,7 @@ export interface GitReviewService {
 }
 
 export interface GitReviewReadOptions {
+  evidence?: { index: ReviewIndex; current: () => boolean | Promise<boolean> };
   offset?: number;
   expectedRevision?: string;
   source?: WebGitReviewSource;
@@ -84,26 +94,45 @@ interface GitReviewBaselineLimits {
   maxTotalBytes?: number;
 }
 
-async function git(cwd: string, args: string[], environment?: GitEnvironment) {
+async function gitBytes(cwd: string, args: string[], environment?: GitEnvironment) {
+  const env = {
+    ...process.env,
+    ...environment,
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "diff.external",
+    GIT_CONFIG_VALUE_0: "",
+    GIT_CONFIG_KEY_1: "diff.trustExitCode",
+    GIT_CONFIG_VALUE_1: "false",
+  };
+  const filters = args[0] === "diff" || args[0] === "add"
+    ? await disableGitFilters(cwd, { timeout: GIT_TIMEOUT_MS, env })
+    : [];
   const { stdout } = await execFileAsync(
     "git",
-    ["-C", cwd, ...args],
+    [
+      "-C", cwd, "--no-pager", "--no-optional-locks",
+      "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+      ...filters,
+      ...args,
+    ],
     {
-      encoding: "utf8",
+      encoding: "buffer",
       timeout: GIT_TIMEOUT_MS,
       maxBuffer: GIT_MAX_BUFFER_BYTES,
-      env: {
-        ...process.env,
-        ...environment,
-        GIT_CONFIG_COUNT: "2",
-        GIT_CONFIG_KEY_0: "diff.external",
-        GIT_CONFIG_VALUE_0: "",
-        GIT_CONFIG_KEY_1: "diff.trustExitCode",
-        GIT_CONFIG_VALUE_1: "false",
-      },
+      env,
     },
   );
   return stdout;
+}
+
+// NUL-delimited names must round-trip before they can become filesystem paths.
+function decodeGitRecords(bytes: Uint8Array) {
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+}
+
+async function git(cwd: string, args: string[], environment?: GitEnvironment) {
+  const bytes = await gitBytes(cwd, args, environment);
+  return args.includes("-z") ? decodeGitRecords(bytes) : bytes.toString("utf8");
 }
 
 function cleanLine(value: string) {
@@ -137,7 +166,7 @@ async function dirtyWorkingTreeBytes(root: string, limit: number) {
   const tracked = await git(
     root,
     hasHead
-      ? ["diff", "--name-only", "-z", "HEAD", "--"]
+      ? ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "HEAD", "--"]
       : ["ls-files", "-z", "--cached"],
   );
   const untracked = await git(root, [
@@ -236,10 +265,15 @@ function parseRawStatus(output: string) {
   const fields = output.split("\0");
   if (fields.at(-1) === "") fields.pop();
   const files: Array<
-    Pick<WebGitReviewFile, "path" | "previousPath" | "status">
+    Pick<WebGitReviewFile, "path" | "previousPath" | "status"> & { preimage?: string }
   > = [];
   for (let index = 0; index < fields.length; ) {
-    const code = fields[index++]?.split(" ").at(-1)?.charAt(0) ?? "";
+    const [mode, nextMode, oid, , rawCode] = fields[index++]!.split(" ");
+    const code = rawCode?.charAt(0) ?? "";
+    const preimage = /^100(?:644|755)$/u.test(nextMode ?? "") &&
+      ((code === "M" && /^:100(?:644|755)$/u.test(mode!) && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(oid!) && !/^0+$/u.test(oid!)) ||
+       (code === "A" && mode === ":000000" && /^0+$/u.test(oid!)))
+      ? mode + ":" + oid : undefined;
     if (code === "R" || code === "C") {
       const previousPath = fields[index++];
       const path = fields[index++];
@@ -249,7 +283,7 @@ function parseRawStatus(output: string) {
     }
     const path = fields[index++];
     if (!path) break;
-    files.push({ path, status: fileStatus(code) });
+    files.push({ path, status: fileStatus(code), preimage });
   }
   return files;
 }
@@ -306,11 +340,21 @@ function dedupe(files: WebGitReviewFile[]) {
   return [...byPath.values()];
 }
 
+// Request-local observations never enter the summary wire format.
+interface DetailObservation {
+  path: string;
+  matches: number;
+  preimage?: string;
+  stamp?: string;
+  content?: Awaited<ReturnType<typeof readRegular>>;
+}
+
 async function trackedChanges(
   root: string,
   comparisons: string[][],
   environment?: GitEnvironment,
   options: GitReviewReadOptions = {},
+  observation?: DetailObservation,
 ) {
   const files: WebGitReviewFile[] = [];
   let diffBytes = 0;
@@ -338,16 +382,16 @@ async function trackedChanges(
         paths = [...new Set(selected.flatMap(file => file.previousPath ? [file.previousPath, file.path] : [file.path]))];
         if (paths.length === 0) continue;
       }
-      const output = await git(root, [
+      const output = await gitBytes(root, [
         "diff", ...flags, "--raw", "--patch", ...comparison, "--",
         ...paths.map(path => `:(literal)${path}`),
       ], environment);
       // Git separates NUL-delimited raw records from the patch with an extra
       // NUL. Both projections now describe the same native diff invocation.
       const separator = output.indexOf("\0\0");
-      if (output && separator < 0) throw new Error("Missing Git raw/patch boundary");
-      status = separator < 0 ? "" : output.slice(0, separator + 1);
-      diff = separator < 0 ? "" : output.slice(separator + 2);
+      if (output.length && separator < 0) throw new Error("Missing Git raw/patch boundary");
+      status = separator < 0 ? "" : decodeGitRecords(output.subarray(0, separator + 1));
+      diff = separator < 0 ? "" : output.toString("utf8", separator + 2);
     }
     identity.update(JSON.stringify(comparison)).update("\0").update(status).update("\0");
     const entries = parseRawStatus(status);
@@ -365,7 +409,11 @@ async function trackedChanges(
         stats.set(path, { additions: Number(record.slice(0, first)) || 0, deletions: Number(record.slice(first + 1, second)) || 0, binary: record.slice(0, first) === "-" });
       }
     }
-    for (const [index, entry] of entries.entries()) {
+    for (const [index, { preimage, ...entry }] of entries.entries()) {
+      if (observation && observation.path === entry.path) {
+        observation.matches++;
+        observation.preimage = preimage;
+      }
       if (options.filePath && entry.path !== options.filePath) continue;
       const body = chunks[index] ?? "";
       if (files.length >= reviewFileLimit(options)) {
@@ -397,7 +445,7 @@ function untrackedDiff(path: string, bytes: Buffer) {
       "\n",
     );
   const text = bytes.toString("utf8").replace(/\r\n/gu, "\n");
-  if (text.includes("\uFFFD"))
+  if (!isUtf8(bytes))
     return [...header, `Binary files /dev/null and b/${path} differ`, ""].join(
       "\n",
     );
@@ -416,27 +464,50 @@ function untrackedDiff(path: string, bytes: Buffer) {
   ].join("\n");
 }
 
+// Skip malformed records individually so other files remain reviewable.
+// A partial listing must never be treated as evidence that a file disappeared.
+export function untrackedPaths(output: Buffer, filePath?: string) {
+  const paths: string[] = [];
+  let incomplete = false;
+  for (let start = 0; start < output.length;) {
+    const end = output.indexOf(0, start);
+    if (end < 0) return { paths, incomplete: true };
+    const bytes = output.subarray(start, end);
+    start = end + 1;
+    if (!isUtf8(bytes)) {
+      incomplete = true;
+      continue;
+    }
+    const path = bytes.toString("utf8");
+    if (path && (!filePath || path === filePath)) paths.push(path);
+  }
+  return { paths, incomplete };
+}
+
 async function untrackedChanges(
   root: string,
   room: number,
   diffByteRoom: number,
   environment?: GitEnvironment,
   options: GitReviewReadOptions = {},
+  observation?: DetailObservation,
 ) {
-  const paths = (await git(root, [
+  const { paths, incomplete } = untrackedPaths(await gitBytes(root, [
     "ls-files",
     "-z",
     "--others",
     "--exclude-standard",
-  ], environment))
-    .split("\0")
-    .filter((path) => Boolean(path) && (!options.filePath || path === options.filePath));
+  ], environment), options.filePath);
   const files: WebGitReviewFile[] = [];
   let diffBytes = 0;
-  let truncated = paths.length > room;
+  let truncated = incomplete || paths.length > room;
   let summaryBytes = 0;
   let summaryReads = 0;
   for (const path of paths.slice(0, Math.max(0, room))) {
+    if (observation && observation.path === path) {
+      observation.matches++;
+      observation.preimage = "untracked";
+    }
     const target = resolve(root, path);
     const child = relative(root, target);
     if (!child || child.startsWith("..") || isAbsolute(child)) {
@@ -464,7 +535,7 @@ async function untrackedChanges(
               if (bytesRead === before.size && before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs) {
                 const bytes = buffer.subarray(0, bytesRead);
                 const text = bytes.toString("utf8");
-                file.binary = bytes.includes(0) || text.includes("\uFFFD");
+                file.binary = bytes.includes(0) || !isUtf8(bytes);
                 file.additions = file.binary || !text ? 0 : text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
                 delete file.statsUnavailable;
               }
@@ -476,19 +547,9 @@ async function untrackedChanges(
       files.push(file);
       continue;
     }
-    let bytes: Buffer | null = null;
-    try {
-      const metadata = await lstat(target);
-      if (!metadata.isFile()) {
-        truncated = true;
-        continue;
-      }
-      if (metadata.size <= WEB_MAX_GIT_REVIEW_DIFF_BYTES)
-        bytes = await readFile(target);
-    } catch {
-      truncated = true;
-      continue;
-    }
+    const content = await readRegular(root, path, WEB_MAX_GIT_REVIEW_DIFF_BYTES);
+    if (observation && observation.path === path) observation.content = content;
+    const bytes = content.bytes ?? null;
     const fullDiff = bytes ? untrackedDiff(path, bytes) : "";
     const fullDiffBytes = jsonByteLength(fullDiff);
     const includeDiff =
@@ -498,13 +559,81 @@ async function untrackedChanges(
       status: "untracked",
       diff: includeDiff ? fullDiff : "",
       diffTruncated: !includeDiff,
-      ...(bytes ? { binary: bytes.includes(0) } : {}),
+      ...(bytes ? { binary: bytes.includes(0) || !isUtf8(bytes) } : {}),
       ...countGitDiffLines(fullDiff),
     });
     if (includeDiff) diffBytes += fullDiffBytes;
     else truncated = true;
   }
   return { files, diffBytes, truncated };
+}
+
+function stamp(info: import("node:fs").BigIntStats) {
+  return [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].join();
+}
+
+async function readRegular(root: string, path: string, limit: number) {
+  const unsafe = { reason: "unsafe_path" as const, bytes: undefined };
+  const changed = { reason: "concurrent_change" as const, bytes: undefined };
+  try {
+    const canonical = await realpath(root);
+    const target = resolve(canonical, path);
+    if (relative(canonical, target).split(sep).join("/") !== path ||
+        path.split("/").includes("..") || await realpath(target) !== target) return unsafe;
+    const before = await lstat(target, { bigint: true });
+    if (!before.isFile()) return unsafe;
+    if (before.size > BigInt(limit)) return { reason: "too_large" as const, bytes: undefined };
+    const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const identity = stamp(before);
+      if (stamp(await handle.stat({ bigint: true })) !== identity) return changed;
+      const buffer = Buffer.alloc(Number(before.size) + 1);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      if (bytesRead !== buffer.length - 1 || stamp(await handle.stat({ bigint: true })) !== identity ||
+          stamp(await lstat(target, { bigint: true })) !== identity || await realpath(target) !== target) return changed;
+      return { bytes: buffer.subarray(0, bytesRead), identity };
+    } finally { await handle.close(); }
+  } catch { return changed; }
+}
+
+async function reviewText(
+  cwd: string, snapshot: WebGitReviewSnapshot, file: WebGitReviewFile,
+  prior: DetailObservation, observed: DetailObservation,
+): Promise<WebReviewText> {
+  const unavailable = (reason: Extract<WebReviewText, { available: false }>["reason"]) => ({ available: false as const, reason });
+  if (snapshot.comparison === "staged" || snapshot.comparison === "session") return unavailable("unsupported_source");
+  if (file.status === "deleted") return unavailable("deleted");
+  if (file.previousPath || file.status === "copied" || file.status === "renamed") return unavailable("renamed");
+  if (file.binary) return unavailable("binary");
+  if (prior.matches !== 1 || observed.matches !== 1 || prior.preimage !== observed.preimage)
+    return unavailable("incomplete");
+  const root = await realpath(snapshot.repositoryRoot);
+  const child = relative(await realpath(cwd), resolve(root, file.path));
+  if (!observed.preimage || !child || child.startsWith("..") || isAbsolute(child)) return unavailable("unsafe_path");
+  const content = observed.content ?? await readRegular(root, file.path, REVIEW_TEXT_BYTES);
+  if (!content.bytes) return unavailable(content.reason);
+  if (content.identity !== prior.stamp) return unavailable("concurrent_change");
+  const bytes = content.bytes;
+  if (bytes.length > REVIEW_TEXT_BYTES) return unavailable("too_large");
+  if (file.diffTruncated || !file.diff) return unavailable("incomplete");
+  if (bytes.includes(0)) return unavailable("binary");
+  let text: string;
+  try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
+  catch { return unavailable("binary"); }
+  if (text.split("\n").length - Number(text.endsWith("\n")) > REVIEW_TEXT_LINES) return unavailable("too_large");
+  return {
+    available: true, text, bytes: bytes.length,
+    contentIdentity: createHash("sha256").update(bytes).digest("hex"),
+    gitBase: JSON.stringify([snapshot.comparisonIdentity, observed.preimage]),
+  };
+}
+
+export function boundReviewText(result: Extract<WebGitReviewResult, { ok: true }>) {
+  for (const file of result.snapshot.files) {
+    if (!file.reviewText || jsonByteLength(result) <= WEB_MAX_SNAPSHOT_BYTES) continue;
+    file.reviewText = { available: false, reason: "response_limit" };
+    if (jsonByteLength(result) > WEB_MAX_SNAPSHOT_BYTES) delete file.reviewText;
+  }
 }
 
 function boundSnapshot(snapshot: WebGitReviewSnapshot, branches?: WebGitReviewBranches) {
@@ -542,16 +671,19 @@ function boundSnapshot(snapshot: WebGitReviewSnapshot, branches?: WebGitReviewBr
   return snapshot;
 }
 
-export async function readGitReview(
-  cwd: string,
-  options?: {
-    baseline?: {
-      index: string;
-      objects: string;
-      repositoryObjects: string;
-    };
-  } & GitReviewReadOptions,
-): Promise<WebGitReviewResult> {
+type ReviewOptions = {
+  baseline?: {
+    index: string;
+    objects: string;
+    repositoryObjects: string;
+  };
+} & GitReviewReadOptions;
+
+export function readGitReview(cwd: string, options?: ReviewOptions) {
+  return readComparison(cwd, options);
+}
+
+async function readComparison(cwd: string, options?: ReviewOptions, observation?: DetailObservation): Promise<WebGitReviewResult> {
   let branches: WebGitReviewBranches | undefined;
   try {
     if (options?.baseRef !== undefined && (options.baseline || (options.source ?? "branch") !== "branch")) return { ok: false, reason: "git_failed" };
@@ -560,15 +692,26 @@ export async function readGitReview(
       // external writers: compare bounded native observations before/after,
       // rather than claiming an atomic snapshot or caching a second diff store.
       const summaryOptions = { ...options, filePath: undefined, expectedRevision: undefined, summary: true, offset: 0 };
-      const before = await readGitReview(cwd, summaryOptions);
+      const prior: DetailObservation = { path: options.filePath, matches: 0 };
+      const observed: DetailObservation = { path: options.filePath, matches: 0 };
+      const before = await readComparison(cwd, summaryOptions, prior);
       if (!before.ok) return before;
       if (before.snapshot.revision !== options.expectedRevision) return { ok: false, reason: "revision_changed", ...(before.branches ? { branches: before.branches } : {}) };
-      const detail = await readGitReview(cwd, { ...options, expectedRevision: undefined });
+      const detail = await readComparison(cwd, { ...options, expectedRevision: undefined }, observed);
       if (!detail.ok) return detail;
-      const after = await readGitReview(cwd, summaryOptions);
+      const file = detail.snapshot.files.find(f => f.path === options.filePath);
+      if (file && !options.summary) {
+        if (before.snapshot.comparisonIdentity !== detail.snapshot.comparisonIdentity)
+          return { ok: false, reason: "revision_changed" };
+        file.reviewText = await reviewText(cwd, detail.snapshot, file, prior, observed);
+      }
+      const final: DetailObservation = { path: options.filePath, matches: 0 };
+      const after = await readComparison(cwd, summaryOptions, final);
       if (!after.ok) return after;
-      if (after.snapshot.revision !== options.expectedRevision) return { ok: false, reason: "revision_changed", ...(after.branches ? { branches: after.branches } : {}) };
-      return { ...detail, summaryRevision: options.expectedRevision };
+      if (after.snapshot.revision !== options.expectedRevision || prior.stamp !== final.stamp) return { ok: false, reason: "revision_changed", ...(after.branches ? { branches: after.branches } : {}) };
+      const result = { ...detail, summaryRevision: options.expectedRevision };
+      boundReviewText(result);
+      return result;
     }
     if (options?.offset !== undefined && (!options.summary || !Number.isSafeInteger(options.offset) || options.offset < 0 || options.offset >= GIT_REVIEW_MAX_SUMMARY_FILES || options.filePath)) return { ok: false, reason: "git_failed" };
     const root = cleanLine(
@@ -607,9 +750,12 @@ export async function readGitReview(
       branches = await reviewBranches(root, currentBranch, base ?? undefined);
       if (!base) return { ok: false, reason: "base_branch_unavailable", branches };
     }
+    const baseCommit = base
+      ? (await git(root, ["rev-parse", "--verify", `${base}^{commit}`])).trim()
+      : null;
     const mergeBase =
-      base && !options?.baseline
-        ? cleanLine(await git(root, ["merge-base", base, "HEAD"]))
+      baseCommit && head
+        ? cleanLine(await git(root, ["merge-base", baseCommit, head]))
         : null;
     const tracked = await trackedChanges(
       root,
@@ -624,6 +770,7 @@ export async function readGitReview(
           : [head ? ["--cached", head] : ["--cached", "--root"], []],
       environment,
       options,
+      observation,
     );
     const untracked = source === "staged" ? { files: [], diffBytes: 0, truncated: false } : await untrackedChanges(
       root,
@@ -631,13 +778,18 @@ export async function readGitReview(
       WEB_MAX_GIT_REVIEW_DIFF_BYTES - tracked.diffBytes,
       environment,
       options,
+      observation,
     );
     const allFiles = dedupe([...tracked.files, ...untracked.files]);
     const paged = options?.summary && options.offset !== undefined;
     if (paged) allFiles.sort((a, b) => a.path.localeCompare(b.path, "en", { numeric: true }));
     const incomplete = tracked.truncated || untracked.truncated;
     const offset = options?.offset ?? 0;
+    const comparisonIdentity = createHash("sha256").update(JSON.stringify([
+      await realpath(cwd), await realpath(root), source, currentBranch, head, base, baseCommit, mergeBase,
+    ])).digest("hex");
     const snapshot = boundSnapshot({
+      comparisonIdentity,
       repositoryRoot: root,
       currentBranch,
       baseBranch: base,
@@ -662,6 +814,7 @@ export async function readGitReview(
         fileIdentities.push(...await Promise.all(identityFiles.slice(index, index + 64).map(async file => {
           try {
             const info = await lstat(resolve(root, file.path), { bigint: true });
+            if (observation?.path === file.path) observation.stamp = stamp(info);
             return [file.path, String(info.size), String(info.mtimeNs), String(info.ctimeNs)];
           } catch { return [file.path, "missing"]; }
         })));
@@ -672,6 +825,7 @@ export async function readGitReview(
         JSON.stringify({
           root,
           source,
+          comparisonIdentity,
           trackedIdentity: tracked.identity,
           fileIdentities,
           currentBranch,
@@ -698,6 +852,25 @@ export async function readGitReview(
       if (options.expectedRevision && options.expectedRevision !== revision) return { ok: false, reason: "revision_changed" };
       const next = offset + snapshot.files.length;
       if (next < allFiles.length && next > offset) snapshot.nextOffset = next;
+    }
+    if (options?.summary && options.evidence) {
+      try {
+        const { index, current } = options.evidence;
+        const identities = new Map<string, string>();
+        // Index blobs and workspace bytes have different identities. Bind only
+        // paths observed by file tools under this exact repository root.
+        if (source !== "staged" && (await realpath(cwd)) === (await realpath(root))) {
+          const stamps = new Map(fileIdentities.map(([path, ...stamp]) => [path, stamp.join()]));
+          const files = snapshot.files.filter(f => index.writes.has(f.path) && !f.binary && !f.previousPath);
+          for (let i = 0; i < files.length; i += 8) {
+            await Promise.all(files.slice(i, i + 8).map(async ({ path }) => {
+              const identity = await observeReviewFile(root, path);
+              if (identity && identity.stamp.join() === stamps.get(path)) identities.set(path, identity.hash);
+            }));
+          }
+        }
+        if (await current()) snapshot.verification = projectReviewEvidence(index, snapshot.files, identities);
+      } catch { /* Git revision, pagination and diff stay independent. */ }
     }
     return {
       ok: true,
@@ -841,7 +1014,7 @@ export class GitReviewBaselineStore implements GitReviewService {
         const dirtyBytes = await dirtyWorkingTreeBytes(
           repositoryRoot,
           this.maxBaselineBytes,
-        );
+        ).catch(() => this.maxBaselineBytes);
         if (
           dirtyBytes >= this.maxBaselineBytes ||
           usage.bytes + dirtyBytes > this.maxTotalBytes

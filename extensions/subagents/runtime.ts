@@ -24,7 +24,7 @@
  * against one shared ManagedRuntime.
  */
 
-import { spawn as spawnChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
@@ -67,8 +67,15 @@ import {
 import {
   inheritedChildToolAllowlist,
   resolveStandaloneChildProjectTrust,
+  isCanonicalInspection,
+  verifyInspectionSources,
 } from "../shared/child-session.ts";
 import { completionOwnerFor } from "../shared/completion-inbox.ts";
+import {
+  delegatedUsageWriter,
+  drainBranchUsage,
+  closeBranchUsage,
+} from "../shared/delegated-usage.ts";
 import {
   formatContextUtilization,
   formatSubagentSpend,
@@ -81,6 +88,10 @@ import {
   registerEditorLayer,
   removeEditorLayer,
 } from "../shared/editor-layers.ts";
+import {
+  createExecutionAuthority,
+  createAuthorityResolver,
+} from "../shared/execution-authority.ts";
 import {
   buildModelPalette,
   formatModelPalette,
@@ -106,6 +117,7 @@ import {
   registerWebCapabilityActions,
 } from "../shared/web-observer-registry.ts";
 import type { Worktree } from "../shared/worktree.ts";
+import { createTrialDispatcher, runTrialShell } from "./src/trial-shell.ts";
 
 const SUBAGENTS_MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const subagentsModuleRequire =
@@ -153,6 +165,7 @@ const reclaimWorktree: typeof import("../shared/worktree.ts")["reclaimWorktree"]
 const runGitWithEnv: typeof import("../shared/worktree.ts")["runGitWithEnv"] = (
   ...args
 ) => getWorktree().runGitWithEnv(...args);
+
 import {
   normalizeSubagentTitle,
   SubagentStripWidget,
@@ -163,6 +176,7 @@ import {
   agentTypeToolAllowlist,
   formatAgentTypeNotices,
   loadAgentTypes,
+  READ_ONLY_AGENT_TOOLS,
   roleModelForAgentType,
   selectSubagentModel,
 } from "./src/agent-types.ts";
@@ -172,7 +186,12 @@ import {
   isModelVisible,
 } from "./src/by-the-way.ts";
 import { subagentCompletion } from "./src/completion.ts";
-import type { SubagentSnapshot, SubagentSpend } from "./src/domain.ts";
+import { registerContextInheritance } from "./src/context-inherit.ts";
+import type {
+  ExplorationGroup,
+  SubagentSnapshot,
+  SubagentSpend,
+} from "./src/domain.ts";
 import {
   BACKEND_NAMES,
   formatElapsed,
@@ -183,6 +202,7 @@ import {
   queryDirectEvidence,
   resolveVerifiedHandoffArtifact,
 } from "./src/evidence.ts";
+import { parseExplore, resolveExplore } from "./src/explore.ts";
 import {
   restoreSubagentIdCounters,
   SUBAGENT_ID_WATERMARK_ENTRY_TYPE,
@@ -190,22 +210,6 @@ import {
   subagentIdWatermark,
 } from "./src/id-sequence.ts";
 import type { SubagentManagerShape } from "./src/manager.ts";
-import {
-  computeBaselineReceipt,
-  evaluateTrialOutcome,
-  evictOldestTrialReceipts,
-  extractTrialMetricLines,
-  formatBaselinePair,
-  formatTrialComparison,
-  MAX_TRIAL_RECORDS,
-  resolveTrialApplyBlocker,
-  resolveVerifiedTrialForApply,
-  restoreTrialRecordsFromBranch,
-  TRIAL_EVIDENCE_ENTRY_TYPE,
-  summarizeTrialSideEffects,
-  type TrialVerificationRecord,
-  trialMeasurementKey,
-} from "./src/trial-evidence.ts";
 import {
   buildRoleDirectory,
   buildSubagentResultBatchMessage,
@@ -227,6 +231,24 @@ import {
 } from "./src/result-artifact.ts";
 import { createSubagentResultDelivery } from "./src/result-delivery.ts";
 import type { SubagentRuntime } from "./src/runtime.ts";
+import {
+  computeBaselineReceipt,
+  evaluateTrialOutcome,
+  evictOldestTrialReceipts,
+  extractTrialMetricLines,
+  formatTrialComparison,
+  formatTrialExecution,
+  normalizeTrialPaths,
+  resolveTrialApplyBlocker,
+  resolveVerifiedTrialForApply,
+  restoreTrialRecordsFromBranch,
+  retainTrialMeasurement,
+  summarizeTrialSideEffects,
+  TRIAL_EVIDENCE_ENTRY_TYPE,
+  type TrialVerificationRecord,
+  trialExecutionEvidence,
+  trialMeasurementKey,
+} from "./src/trial-evidence.ts";
 import {
   renderWaitResult,
   renderWaitResultPreview,
@@ -310,6 +332,24 @@ interface BtwResultData {
   readonly sessionFilePath?: string;
 }
 
+function provenance(snap: SubagentSnapshot) {
+  const { contextMode, inheritedContextTokens, forkEntryId } = snap.meta;
+  return contextMode
+    ? {
+        contextMode,
+        inheritedContextTokens,
+        forkEntryId,
+        ...(snap.status !== "running" ? { spend: snap.spend ?? null } : {}),
+      }
+    : {};
+}
+
+function forkLabel(snap: SubagentSnapshot) {
+  return snap.meta.contextMode
+    ? `Inherited ~${snap.meta.inheritedContextTokens} tokens at ${snap.meta.forkEntryId}${snap.status !== "running" && !snap.spend ? " (child spend unknown)" : ""}`
+    : "";
+}
+
 function describeSubagent(snap: SubagentSnapshot) {
   const modelDisplay = snap.meta.modelLabel
     ? snap.meta.thinkingLevel && snap.meta.thinkingLevel !== "off"
@@ -318,6 +358,7 @@ function describeSubagent(snap: SubagentSnapshot) {
     : "?";
   const details = [
     `${snap.backend}: ${modelDisplay}`,
+    forkLabel(snap),
     formatContextUtilization(snap.usage),
     formatSubagentSpend(snap.spend),
     formatElapsed(snap),
@@ -393,16 +434,18 @@ export function createSubagentResultDispatcher(
   ) => string | OutputProjection = projectSubagentOutput,
   getContextUsage: () => ParentContextUsage | undefined = () => undefined,
 ) {
-  return (snaps: readonly SubagentSnapshot[]) => {
+  return (snaps: readonly SubagentSnapshot[], triggerTurn = true) => {
     if (snaps.length === 0) return;
-    const handoffHeaders = snaps.map((snap) =>
-      snap.evidence?.handoff
-        ? `${formatWorkspaceHandoffHeader(
-            snap.id,
-            snap.completionGeneration ?? snap.runGeneration ?? 1,
-            snap.evidence.handoff,
-          )}\n\n`
-        : "",
+    const handoffHeaders = snaps.map(
+      (snap) =>
+        (forkLabel(snap) ? forkLabel(snap) + "\n" : "") +
+        (snap.evidence?.handoff
+          ? `${formatWorkspaceHandoffHeader(
+              snap.id,
+              snap.completionGeneration ?? snap.runGeneration ?? 1,
+              snap.evidence.handoff,
+            )}\n\n`
+          : ""),
     );
     const emptyMessages = snaps.map((snap, index) =>
       buildSubagentResultDisplayMessage({
@@ -473,6 +516,7 @@ export function createSubagentResultDispatcher(
     const details: SubagentResultDetails =
       snaps.length === 1
         ? {
+            ...provenance(snaps[0]!),
             completion: subagentCompletion(snaps[0]!),
             id: snaps[0]!.id,
             title: snaps[0]!.title,
@@ -498,6 +542,7 @@ export function createSubagentResultDispatcher(
         : {
             count: snaps.length,
             results: snaps.map((snap, index) => ({
+              ...provenance(snap),
               completion: subagentCompletion(snap),
               id: snap.id,
               title: snap.title,
@@ -533,7 +578,7 @@ export function createSubagentResultDispatcher(
         display: false,
         details: { ...details, displayContent },
       },
-      { deliverAs: "followUp", triggerTurn: true },
+      { deliverAs: "followUp", triggerTurn },
     );
   };
 }
@@ -619,10 +664,28 @@ interface SubagentExtensionOptions {
   readonly getResultDisplay?: () => DetailDisplay;
 }
 
+// Keep untrusted filenames on one line, including Unicode line separators.
+// Escaping the instruction delimiter also protects unanchored hint readers.
+function trialJson(value: unknown) {
+  return JSON.stringify(value)
+    .replace(
+      /[\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu,
+      (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"),
+    )
+    .replaceAll("Apply with CAS:", "Apply with CAS\\u003a");
+}
+
 export default function (
   pi: ExtensionAPI,
   options: SubagentExtensionOptions = {},
+  boundaries?: ReturnType<typeof registerContextInheritance>,
+  provider = createAuthorityResolver(pi.events),
+  trials = createTrialDispatcher(pi),
 ) {
+  const localBoundaries = boundaries
+    ? undefined
+    : registerContextInheritance(pi);
+  const { inherit, prepareAside } = boundaries ?? localBoundaries!;
   const getResultDisplay =
     options.getResultDisplay ??
     (() => loadSetupConfig().ui.subagentResultDisplay);
@@ -634,6 +697,7 @@ export default function (
     btwCounter: 0,
   };
   let sessionContext: ExtensionContext | undefined;
+  let accountingParent: ExtensionContext["sessionManager"] | undefined;
   let ui: ExtensionUIContext | undefined;
   let unsubStatus: (() => void) | undefined;
   /**
@@ -652,13 +716,17 @@ export default function (
   let requestWidgetRender: (() => void) | undefined;
   let navigationLayerRegistered = false;
   let dashboardOpen = false;
+  let fallback = createExecutionAuthority();
+  let abortEpoch = 0;
+  let parentActive = false;
   const dispatchResults = createSubagentResultDispatcher(
     pi,
     projectSubagentOutput,
     () => sessionContext?.getContextUsage(),
   );
   const resultDelivery = createSubagentResultDelivery<SubagentSnapshot>({
-    isIdle: () => sessionContext?.isIdle() === true,
+    isIdle: () => !parentActive && sessionContext?.isIdle() === true,
+    canWake: (snap) => snap.canWakeParent?.() ?? true,
     owner: () =>
       sessionContext
         ? completionOwnerFor(sessionContext.sessionManager)
@@ -667,7 +735,14 @@ export default function (
     // delivery coordinator batches results that settled while it was busy.
     deliver: dispatchResults,
   });
-  pi.on("agent_settled", () => resultDelivery.parentSettled());
+  pi.on("agent_start", () => {
+    parentActive = true;
+  });
+  pi.on("agent_settled", (event) => {
+    parentActive = false;
+    if (event?.aborted) abortEpoch++;
+    resultDelivery.parentSettled();
+  });
   const registerStableToolFamily = () =>
     patchOwnedTools(pi, "subagents", {
       enable: OPENPI_TOOL_SURFACE.subagents.resident,
@@ -882,44 +957,98 @@ export default function (
     return managerPromise;
   };
 
-  const spawnBtw = async (
-    prompt: string,
+  const childUsage = (ctx: ExtensionContext) =>
+    delegatedUsageWriter(
+      pi,
+      ctx.sessionManager,
+      () => accountingParent,
+      "subagent",
+    );
+
+  const prepareBtw = (
     ctx: ExtensionContext,
-    signal?: AbortSignal,
+    contextualPrompt?: string,
+    assertCurrent?: () => void,
   ) => {
+    const authority = (provider.resolve() ?? fallback).captureAuthority();
+    const aside =
+      contextualPrompt === undefined
+        ? undefined
+        : prepareAside(ctx, contextualPrompt);
+    const fork = aside?.fork;
     const branch = ctx.sessionManager?.getBranch?.() ?? [];
     if (restorePlanModeState(branch).planning) {
       throw new Error(
         "Legacy Plan Mode state is active; run `/plan off` before starting a side conversation.",
       );
     }
+    const active = pi.getActiveTools?.();
+    const available = pi.getAllTools?.();
+    if (fork && active && available)
+      verifyInspectionSources(
+        active.filter((name) => READ_ONLY_AGENT_TOOLS.includes(name)),
+        available,
+      );
     const inherited =
-      typeof pi.getActiveTools === "function" &&
-      typeof pi.getAllTools === "function"
-        ? inheritedChildToolAllowlist(pi.getActiveTools(), undefined, {
-            availableTools: pi.getAllTools(),
-            cwd: ctx.cwd,
-          })
+      active && available
+        ? inheritedChildToolAllowlist(
+            active,
+            fork
+              ? READ_ONLY_AGENT_TOOLS.filter((name) => active.includes(name))
+              : undefined,
+            {
+              availableTools: available,
+              cwd: ctx.cwd,
+            },
+          )
         : undefined;
-    const manager = await getManager();
-    const snap = await runToolAsync(
-      await getRuntime(),
-      manager.spawn("pi", {
-        origin: "btw",
-        prompt,
-        title: normalizeSubagentTitle(deriveBtwTitle(prompt), "by the way"),
+    if (fork && !inherited)
+      throw new Error("Cannot verify parent inspection tools for --inherit.");
+    const writable =
+      !inherited ||
+      inherited.tools.some(
+        (name) => !isCanonicalInspection(name, available ?? []),
+      );
+    if (writable) authority.authorize();
+    const originEntryId = activeOriginEntryId(ctx);
+    const sessionId = ctx.sessionManager?.getSessionId?.();
+    const sessionFile = ctx.sessionManager?.getSessionFile?.();
+    const authorize = () => {
+      assertCurrent?.();
+      if (writable) authority.authorize();
+      if (
+        sessionContext?.sessionManager !== ctx.sessionManager ||
+        sessionId !== ctx.sessionManager?.getSessionId?.() ||
+        sessionFile !== ctx.sessionManager?.getSessionFile?.() ||
+        (originEntryId && !activeBranchEntryIds(ctx)?.has(originEntryId))
+      )
+        throw new Error("The active Session or branch changed before launch.");
+      if (!aside) return;
+      aside.revalidate();
+      const names = pi.getActiveTools();
+      if (!inherited || inherited.tools.some((name) => !names.includes(name)))
+        throw new Error("Parent inspection tools changed before launch.");
+      verifyInspectionSources(inherited.tools, pi.getAllTools());
+    };
+    return {
+      authorize,
+      task: {
+        origin: "btw" as const,
+        authority,
+        fork,
         cwd: ctx.cwd,
         ...(inherited
           ? {
               tools: inherited.tools,
               toolSources: inherited.toolSources,
-              inheritedTools: true,
+              inheritedTools: !fork,
             }
           : {}),
         parent: {
           parentCwd: ctx.cwd,
-          sessionId: ctx.sessionManager?.getSessionId?.(),
-          originEntryId: activeOriginEntryId(ctx),
+          writeUsage: childUsage(ctx),
+          sessionId,
+          originEntryId,
           projectTrusted: ctx.isProjectTrusted(),
           inheritedModel: ctx.model
             ? { provider: ctx.model.provider, id: ctx.model.id }
@@ -927,7 +1056,35 @@ export default function (
           inheritedThinkingLevel: pi.getThinkingLevel(),
           modelRegistry: ctx.modelRegistry,
         },
-      }),
+      },
+    };
+  };
+
+  const spawnBtw = async (
+    prompt: string,
+    prepared: ReturnType<typeof prepareBtw>,
+    signal?: AbortSignal,
+    explorationGroup?: ExplorationGroup,
+  ) => {
+    const manager = await getManager();
+    const snap = await runToolAsync(
+      await getRuntime(),
+      manager.spawn(
+        "pi",
+        {
+          ...prepared.task,
+          fork: prepared.task.fork && structuredClone(prepared.task.fork),
+          prompt,
+          explorationGroup,
+          title: normalizeSubagentTitle(
+            explorationGroup
+              ? `Explore ${"ABC"[explorationGroup.index]} · ${explorationGroup.angle}`
+              : deriveBtwTitle(prompt),
+            "by the way",
+          ),
+        },
+        prepared.authorize,
+      ),
       {
         signal,
         interruptMessage: "Side conversation start aborted.",
@@ -935,6 +1092,58 @@ export default function (
     );
     persistId(snap.id);
     return { manager, snap };
+  };
+
+  const explore = async (
+    { topic, angles, count }: ReturnType<typeof resolveExplore>,
+    ctx: ExtensionContext,
+    signal?: AbortSignal,
+    assertCurrent?: () => void,
+  ) => {
+    const prompts = angles.map(
+      (angle) => `${topic}\n\nExploration angle: ${angle}`,
+    );
+    // Validate the largest request once, before handing independent copies to Pi.
+    const prepared = prepareBtw(
+      ctx,
+      prompts.reduce((a, b) => (a.length >= b.length ? a : b)),
+      assertCurrent,
+    );
+    const fork = prepared.task.fork!;
+    const groupId = randomUUID();
+    const results = await Promise.allSettled(
+      prompts.map((prompt, index) =>
+        spawnBtw(prompt, prepared, signal, {
+          groupId,
+          index,
+          count,
+          topic,
+          angle: angles[index],
+        }),
+      ),
+    );
+    const started: { index: number; id: string }[] = [];
+    const failed: { index: number; error: string }[] = [];
+    results.forEach((result, index) => {
+      if (result.status === "fulfilled")
+        started.push({ index, id: result.value.snap.id });
+      else
+        failed.push({
+          index,
+          error:
+            result.reason instanceof Error
+              ? result.reason.message
+              : String(result.reason),
+        });
+    });
+    return {
+      kind: "explore" as const,
+      id: groupId,
+      forkEntryId: fork.anchor,
+      inheritedContextTokens: fork.tokens,
+      started,
+      failed,
+    };
   };
 
   const stripEntry = () =>
@@ -1064,6 +1273,7 @@ export default function (
       status: snap.status,
       errorText: snap.errorText,
       prompt: snap.prompt,
+      ...provenance(snap),
       answer: truncatedOutput(snap),
       sessionFilePath: snap.meta.sessionFilePath,
     });
@@ -1125,6 +1335,14 @@ export default function (
   };
 
   pi.on("session_start", (_event, ctx) => {
+    provider.observe();
+    fallback.pauseWrites();
+    fallback = createExecutionAuthority();
+    fallback.setPlanning(planning);
+    resultDelivery.clear();
+    abortEpoch++;
+    parentActive = false;
+    localBoundaries?.reset();
     admission = sessionChildExecutionAdmission(ctx.sessionManager, {
       maxActive: loadSetupConfig().childExecutions.maxActive,
     });
@@ -1134,22 +1352,50 @@ export default function (
     refreshAgentTypes(ctx.cwd, ctx.isProjectTrusted());
     registerStableToolFamily();
     sessionContext = ctx;
+    accountingParent = ctx.sessionManager;
     const scope = ctx.sessionManager;
     unregisterWebCapabilityActions?.();
     unregisterWebCapabilityActions = registerWebCapabilityActions(scope, {
       kind: "subagents",
-      run: async (request, signal) => {
+      run: async (request, signal, assertCurrent) => {
         if (sessionContext?.sessionManager !== scope) {
           throw new Error(
             "The active Session changed. Reopen side conversation.",
           );
         }
         if (request.action === "spawn-btw") {
-          const { snap } = await spawnBtw(request.prompt, ctx, signal);
+          if (
+            typeof request.prompt !== "string" ||
+            !request.prompt.trim() ||
+            request.prompt.length > 12000
+          )
+            throw new Error("Invalid side conversation prompt");
+          if (
+            request.contextual !== undefined &&
+            typeof request.contextual !== "boolean"
+          )
+            throw new Error("Invalid contextual flag");
+          const { snap } = await spawnBtw(
+            request.prompt,
+            prepareBtw(
+              ctx,
+              request.contextual ? request.prompt : undefined,
+              assertCurrent,
+            ),
+            signal,
+          );
           return projectSubagentDetail(snap);
         }
 
+        if (request.action === "spawn-explore")
+          return explore(resolveExplore(request), ctx, signal, assertCurrent);
+        const sendToken =
+          request.action === "send-btw"
+            ? (provider.resolve() ?? fallback).captureAuthority()
+            : undefined;
         const manager = await getManager();
+        const activeRuntime = await getRuntime();
+        assertCurrent?.();
         const existing = manager.view.get(request.id);
         if (
           !existing ||
@@ -1160,8 +1406,13 @@ export default function (
         }
         if (request.action === "send-btw") {
           await runToolAsync(
-            await getRuntime(),
-            manager.send(request.id, request.text),
+            activeRuntime,
+            manager.send(request.id, request.text, () => {
+              assertCurrent?.();
+              if (!existing.meta.contextMode) sendToken!.authorize();
+              if (!isOnActiveBranch(existing, ctx))
+                throw new Error("Side conversation branch changed.");
+            }),
             {
               signal,
               interruptMessage: "Side conversation send aborted.",
@@ -1169,7 +1420,7 @@ export default function (
           );
           resultDelivery.consume([request.id]);
         } else {
-          await runToolAsync(await getRuntime(), manager.cancel([request.id]), {
+          await runToolAsync(activeRuntime, manager.cancel([request.id]), {
             signal,
             interruptMessage: "Side conversation cancellation aborted.",
           });
@@ -1198,7 +1449,10 @@ export default function (
   });
 
   pi.on("session_tree", (_event, ctx) => {
+    fallback.advance();
+    localBoundaries?.clear();
     sessionContext = ctx;
+    drainBranchUsage(ctx.sessionManager);
     restoredIdCounters = restoreSubagentIdCounters(
       ctx.sessionManager.getBranch(),
     );
@@ -1228,6 +1482,7 @@ export default function (
   // subagents stop being reported, running ones keep reporting.
   pi.on("input", (event) => {
     if (event.source === "extension") return;
+    resultDelivery.explicitInput();
     settledAcknowledgedAt = Date.now();
     managerPromise?.then(updateStatus).catch(() => undefined);
   });
@@ -1235,23 +1490,20 @@ export default function (
   const trialRecordByReceipt = new Map<string, TrialVerificationRecord>();
 
   const recordTrialVerification = (record: TrialVerificationRecord) => {
-    if (!record.receipt || !record.command) return;
-    const key = trialMeasurementKey(
-      record.receipt,
-      record.command,
-      record.subdir,
-    );
-    trialRecordByReceipt.delete(key);
-    trialRecordByReceipt.set(key, record);
-    evictOldestTrialReceipts(trialRecordByReceipt, MAX_TRIAL_RECORDS);
+    const retained = retainTrialMeasurement(trialRecordByReceipt, record);
+    evictOldestTrialReceipts(trialRecordByReceipt);
     try {
-      pi.appendEntry(TRIAL_EVIDENCE_ENTRY_TYPE, record);
+      pi.appendEntry(TRIAL_EVIDENCE_ENTRY_TYPE, retained);
     } catch {
       // Session persistence may be stubbed in isolated unit tests.
     }
+    return retained;
   };
 
   pi.on("session_shutdown", async () => {
+    fallback.pauseWrites();
+    abortEpoch++;
+    localBoundaries?.reset();
     trialRecordByReceipt.clear();
     if (navigationLayerRegistered) {
       removeEditorLayer(pi, "subagents");
@@ -1289,7 +1541,13 @@ export default function (
     managerPromise = undefined;
     // Disposing the runtime runs the manager finalizer, which tears down all
     // subagent scopes (and, later, their real child processes).
-    await closing?.dispose();
+    const outgoing = accountingParent;
+    try {
+      await closing?.dispose();
+    } finally {
+      if (outgoing) closeBranchUsage(outgoing, "subagent");
+      if (accountingParent === outgoing) accountingParent = undefined;
+    }
     if (closingCwd && closingSessionId) {
       await cleanupSessionSnapshotRefs(closingCwd, closingSessionId).catch(
         () => undefined,
@@ -1325,10 +1583,12 @@ export default function (
    */
   let planning = false;
   pi.events.on(PLAN_MODE_CHANNEL, (state: unknown) => {
+    provider.requireProvider();
     planning =
       typeof state === "object" &&
       state !== null &&
       (state as PlanModeState).planning === true;
+    fallback.setPlanning(planning);
   });
 
   /**
@@ -1361,10 +1621,32 @@ export default function (
     name: "agent",
     label: "Subagent",
     exposure: "model-only",
+    prepareLoadout: trials.prepareLoadout,
     ...initialAgentSurface,
     promptSnippet: SUBAGENT_SPAWN_PROMPT_SNIPPET,
     promptGuidelines: SUBAGENT_SPAWN_PROMPT_GUIDELINES,
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      const session = provider.resolve();
+      // Standalone subagents have no parent hook. With the hook installed,
+      // never replace missing attribution with the current generation.
+      const token = session
+        ? session.forCall(toolCallId)
+        : fallback.captureAuthority();
+      const epoch = abortEpoch;
+      if (
+        params.op === "apply" ||
+        params.op === "trial" ||
+        params.op === "send"
+      ) {
+        token.authorize();
+        if (params.op === "trial")
+          signal = signal
+            ? AbortSignal.any([signal, token.signal])
+            : token.signal;
+      }
+      if (params.context !== undefined && params.op !== "spawn") {
+        throw new Error('context is only supported with op: "spawn".');
+      }
       if (params.view !== undefined && params.op !== "check") {
         throw new Error(
           'view is only supported with op: "check" (e.g. agent({ op: "check", view: "models" }) or view: "roles").',
@@ -1415,6 +1697,7 @@ export default function (
           const verb = snap.status === "error" ? "failed" : "finished";
           let header = `## ${snap.id} "${snap.title}" ${verb}`;
           if (snap.errorText) header += `\nError: ${snap.errorText}`;
+          if (forkLabel(snap)) header += `\n${forkLabel(snap)}`;
           if (snap.evidence?.handoff) {
             header += `\n\n${formatWorkspaceHandoffHeader(
               snap.id,
@@ -1506,7 +1789,12 @@ export default function (
                 settledById.get(id)?.snapshot ?? manager.view.get(id);
               return {
                 id,
-                ...(snap ? { completion: subagentCompletion(snap) } : {}),
+                ...(snap
+                  ? {
+                      ...provenance(snap),
+                      completion: subagentCompletion(snap),
+                    }
+                  : {}),
                 title: snap?.title,
                 status: snap?.status,
                 ...(snap?.outcome ? { outcome: snap.outcome } : {}),
@@ -1577,14 +1865,23 @@ export default function (
           parentTrusted: ctx.isProjectTrusted(),
         });
 
+        const writeUsage = childUsage(ctx);
+        const requested = agentTypeToolAllowlist(agentType, planning);
+        const available = pi.getAllTools();
         const { tools: childTools, toolSources } = inheritedChildToolAllowlist(
           pi.getActiveTools(),
-          agentTypeToolAllowlist(agentType, planning),
+          requested,
           {
-            availableTools: pi.getAllTools(),
+            availableTools: available,
             cwd: ctx.cwd,
           },
         );
+        const writable =
+          params.isolation !== undefined ||
+          childTools.some((name) => !isCanonicalInspection(name, available)) ||
+          (!planning && !agentType?.tools);
+        const authorize = writable ? token.authorize : undefined;
+        authorize?.();
         const model = selectSubagentModel(
           params.model,
           agentType,
@@ -1594,6 +1891,12 @@ export default function (
           ),
         );
 
+        const fork =
+          params.context === "inherit"
+            ? inherit(ctx, params.prompt, toolCallId, model)
+            : undefined;
+        if (fork && !projectTrusted)
+          throw new Error('Untrusted child project. Use context: "fresh".');
         const manager = await getManager();
         if (
           params.isolation === "worktree" ||
@@ -1618,6 +1921,7 @@ export default function (
           params.isolation === "worktree" ||
           params.isolation === "snapshot"
         ) {
+          authorize?.();
           const created =
             params.isolation === "snapshot"
               ? await createSnapshotWorktree({
@@ -1674,50 +1978,68 @@ export default function (
           ...(worktreeProvenanceNote ? [worktreeProvenanceNote] : []),
         ];
 
-        const spawn = manager.spawn(harness, {
-          prompt: params.prompt,
-          title,
-          cwd: childCwd,
-          model,
-          reasoningEffort:
-            params.reasoning_effort ?? agentType?.reasoningEffort,
-          ...(params.reasoning_effort !== undefined
-            ? { explicitReasoningEffort: true }
-            : {}),
-          ...(appendedSystemPrompts.length > 0
-            ? { appendSystemPrompt: appendedSystemPrompts }
-            : {}),
-          tools: childTools,
-          toolSources,
-          inheritedTools: agentType?.tools === undefined,
-          ...(agentType ? { agentTypeName: agentType.name } : {}),
-          ...(agentType?.maxTurns !== undefined
-            ? { maxTurns: agentType.maxTurns }
-            : {}),
-          ...(agentType?.timeoutMs !== undefined
-            ? { timeoutMs: agentType.timeoutMs }
-            : {}),
-          ...(params.output_schema !== undefined
-            ? { outputSchema: params.output_schema }
-            : {}),
-          ...(worktree ? { worktree: { ...worktree, repoCwd: cwd } } : {}),
-          parent: {
-            parentCwd: ctx.cwd,
-            sessionId: ctx.sessionManager?.getSessionId?.(),
-            originEntryId: activeOriginEntryId(ctx),
-            projectTrusted,
-            inheritedModel: ctx.model
-              ? { provider: ctx.model.provider, id: ctx.model.id }
-              : undefined,
-            inheritedThinkingLevel: pi.getThinkingLevel(),
-            modelRegistry: ctx.modelRegistry,
+        let uncertainStartup = false;
+        const spawn = manager.spawn(
+          harness,
+          {
+            retainStartup() {
+              uncertainStartup = true;
+            },
+            authority: token,
+            canWakeParent: () => epoch === abortEpoch && !token.signal.aborted,
+            fork,
+            prompt: params.prompt,
+            title,
+            cwd: childCwd,
+            model,
+            reasoningEffort:
+              params.reasoning_effort ?? agentType?.reasoningEffort,
+            ...(params.reasoning_effort !== undefined
+              ? { explicitReasoningEffort: true }
+              : {}),
+            ...(appendedSystemPrompts.length > 0
+              ? { appendSystemPrompt: appendedSystemPrompts }
+              : {}),
+            tools: childTools,
+            toolSources,
+            inheritedTools: agentType?.tools === undefined,
+            ...(agentType ? { agentTypeName: agentType.name } : {}),
+            ...(agentType?.maxTurns !== undefined
+              ? { maxTurns: agentType.maxTurns }
+              : {}),
+            ...(agentType?.timeoutMs !== undefined
+              ? { timeoutMs: agentType.timeoutMs }
+              : {}),
+            ...(params.output_schema !== undefined
+              ? { outputSchema: params.output_schema }
+              : {}),
+            ...(worktree ? { worktree: { ...worktree, repoCwd: cwd } } : {}),
+            parent: {
+              parentCwd: ctx.cwd,
+              writeUsage,
+              sessionId: ctx.sessionManager?.getSessionId?.(),
+              originEntryId: activeOriginEntryId(ctx),
+              projectTrusted,
+              inheritedModel: ctx.model
+                ? { provider: ctx.model.provider, id: ctx.model.id }
+                : undefined,
+              inheritedThinkingLevel: pi.getThinkingLevel(),
+              modelRegistry: ctx.modelRegistry,
+            },
           },
-        });
+          authorize,
+        );
 
         let snap;
         try {
           snap = await runToolAsync(await getRuntime(), spawn, {
-            signal,
+            // Isolated startup owns a checkout even before binding completes.
+            // Ordinary children retain the manager's explicit revocation check.
+            signal: worktree
+              ? signal
+                ? AbortSignal.any([signal, token.signal])
+                : token.signal
+              : signal,
             interruptMessage: "Subagent spawn aborted.",
           });
         } catch (error) {
@@ -1726,6 +2048,7 @@ export default function (
               error instanceof Error ? error.message : String(error);
             const { SubagentToolInterruptedError } = await loadRuntimeModule();
             if (
+              uncertainStartup ||
               signal?.aborted ||
               error instanceof SubagentToolInterruptedError
             ) {
@@ -1859,6 +2182,7 @@ export default function (
           ],
           details: {
             op: "spawn" as const,
+            ...provenance(snap),
             id: snap.id,
             title: snap.title,
             cwd: childCwd,
@@ -1991,10 +2315,19 @@ export default function (
         if (!text) throw new Error("Provide a non-empty message.");
 
         const wasRunning = snap.status === "running";
-        await runToolAsync(await getRuntime(), manager.send(params.id, text), {
-          signal,
-          interruptMessage: "Subagent send aborted.",
-        });
+        await runToolAsync(
+          await getRuntime(),
+          manager.send(
+            params.id,
+            text,
+            token.authorize,
+            () => epoch === abortEpoch && !token.signal.aborted,
+          ),
+          {
+            signal,
+            interruptMessage: "Subagent send aborted.",
+          },
+        );
         resultDelivery.consume([params.id]);
 
         return {
@@ -2059,6 +2392,8 @@ export default function (
           readonly label: string;
           readonly command: string;
         }) => {
+          token.authorize();
+          signal?.throwIfAborted();
           const checkedOut = await checkoutDetachedTrialWorktree({
             repoRoot: opts.repoRoot,
             worktreesDir: opts.worktreesDir,
@@ -2072,10 +2407,12 @@ export default function (
             throw new Error(`Trial checkout failed (${checkedOut.reason}).`);
           }
 
-          let quiescent = false;
+          let quiescent = true;
           let exitCode: number | undefined;
           let cmdOutputText = "";
           let cmdIsError = false;
+          let termination: TrialVerificationRecord["termination"];
+          let upstreamTruncated = false;
           let durationMs = 0;
           let sideEffects: string[] = [];
           // Tracked candidate files the command itself rewrote: the run then verified a
@@ -2086,80 +2423,102 @@ export default function (
 
           try {
             const startedAt = performance.now();
-            if (typeof ctx.executeTool === "function") {
-              const quotedCwd = `'${checkedOut.execCwd.replace(/'/g, "'\\''")}'`;
-              const wrappedCommand = `(cd -- ${quotedCwd} && (\n${opts.command}\n)); exit $?`;
-              const outcome = await ctx.executeTool(
-                "bash",
-                { command: wrappedCommand, timeout: 120 },
-                { signal },
-              );
-              quiescent = true;
-              durationMs = Math.round(performance.now() - startedAt);
-              cmdIsError = outcome.isError;
-              const structuredExit = (
-                outcome.result.structuredContent as
-                  | { exit_code?: unknown }
-                  | undefined
-              )?.exit_code;
-              const detailsExit = (
-                outcome.result.details as { exitCode?: unknown } | undefined
-              )?.exitCode;
-              exitCode =
-                typeof structuredExit === "number" &&
-                Number.isFinite(structuredExit)
-                  ? structuredExit
-                  : typeof detailsExit === "number" &&
-                      Number.isFinite(detailsExit)
-                    ? detailsExit
-                    : undefined;
-              cmdOutputText = extractToolOutputText(outcome.result) ?? "";
-            } else {
-              // Fallback for direct unit-test execution contexts without `ctx.executeTool`.
-              const direct = await new Promise<{
-                code: number | null;
-                output: string;
-              }>((resolve, reject) => {
-                const child = spawnChildProcess("sh", ["-c", opts.command], {
-                  cwd: checkedOut.execCwd,
-                  stdio: ["ignore", "pipe", "pipe"],
-                });
-                const chunks: Buffer[] = [];
-                const onAbort = () => {
-                  child.kill("SIGKILL");
-                };
-                signal?.addEventListener("abort", onAbort, { once: true });
-                const timer = setTimeout(() => {
-                  child.kill("SIGKILL");
-                }, 120_000);
-                child.stdout.on("data", (d: Buffer) => chunks.push(d));
-                child.stderr.on("data", (d: Buffer) => chunks.push(d));
-                child.on("error", (err) => {
-                  clearTimeout(timer);
-                  signal?.removeEventListener("abort", onAbort);
-                  reject(err);
-                });
-                child.on("close", (code) => {
-                  clearTimeout(timer);
-                  signal?.removeEventListener("abort", onAbort);
-                  resolve({
-                    code,
-                    output: Buffer.concat(chunks).toString("utf8"),
-                  });
-                });
-              });
-              quiescent = true;
-              durationMs = Math.round(performance.now() - startedAt);
-              exitCode = direct.code ?? undefined;
-              cmdIsError = exitCode !== 0;
-              cmdOutputText = direct.output;
+            try {
+              token.authorize();
+              signal?.throwIfAborted();
+              quiescent = false;
+              if (typeof ctx.executeTool === "function") {
+                const quotedCwd = `'${checkedOut.execCwd.replace(/'/g, "'\\''")}'`;
+                const wrappedCommand = `cd -- ${quotedCwd} && (\n${opts.command}\n)`;
+                const { outcome, evidence } = await trials.run(
+                  ctx,
+                  checkedOut.execCwd,
+                  wrappedCommand,
+                  token.authorize,
+                  signal,
+                );
+                quiescent = evidence?.quiescent === true;
+                termination = evidence?.termination;
+                cmdIsError = outcome.isError;
+                const structured = outcome.result.structuredContent as
+                  | {
+                      exit_code?: unknown;
+                      truncated?: boolean;
+                      output?: unknown;
+                    }
+                  | undefined;
+                const details = outcome.result.details as
+                  | {
+                      exitCode?: unknown;
+                      truncation?: { truncated?: boolean };
+                    }
+                  | undefined;
+                const structuredExit = structured?.exit_code;
+                const detailsExit = details?.exitCode;
+                upstreamTruncated =
+                  structured?.truncated === true ||
+                  (typeof structured?.output !== "string" &&
+                    details?.truncation?.truncated === true);
+                exitCode =
+                  typeof structuredExit === "number" &&
+                  Number.isFinite(structuredExit)
+                    ? structuredExit
+                    : typeof detailsExit === "number" &&
+                        Number.isFinite(detailsExit)
+                      ? detailsExit
+                      : undefined;
+                cmdOutputText = extractToolOutputText(outcome.result) ?? "";
+                if (evidence && evidence.code !== exitCode) cmdIsError = true;
+                sideEffectsUnverified = !quiescent;
+              } else {
+                // Fallback for direct unit-test execution contexts without `ctx.executeTool`.
+                const direct = await runTrialShell(
+                  [pi.getSettings?.().shellCommandPrefix, opts.command]
+                    .filter(Boolean)
+                    .join("\n"),
+                  checkedOut.execCwd,
+                  signal,
+                  120_000,
+                  { shellPath: pi.getSettings?.().shellPath },
+                );
+                quiescent = direct.quiescent;
+                sideEffectsUnverified = !quiescent;
+                termination = direct.termination;
+                exitCode = direct.code ?? undefined;
+                if (direct.code === null) termination ??= "unknown";
+                cmdIsError = exitCode !== 0;
+                cmdOutputText = direct.output;
+              }
+            } catch (error) {
+              cmdIsError = true;
+              if (error instanceof Error && error.name === "AbortError")
+                termination = "cancelled";
+              if (error instanceof Error && error.name === "TimeoutError")
+                termination = "timeout";
+              cmdOutputText =
+                error instanceof Error ? error.message : String(error);
+              // A rejected executor gives no assurance that descendants stopped.
+              sideEffectsUnverified = true;
             }
-
+            durationMs = Math.round(performance.now() - startedAt);
+            if (signal?.aborted) termination ??= "cancelled";
             const sideStatus = await runGitWithEnv(
               ["status", "--porcelain=v1"],
               checkedOut.worktreePath,
               { timeoutMs: 2_000 },
             );
+            const identity = await runGitWithEnv(
+              ["--no-replace-objects", "rev-parse", "HEAD", "HEAD^{tree}"],
+              checkedOut.worktreePath,
+              { timeoutMs: 2_000 },
+            );
+            const [head, tree] = identity.stdout.trim().split(/\r?\n/u);
+            if (
+              identity.code !== 0 ||
+              head !== checkedOut.commitSha ||
+              tree !== opts.treeSha
+            )
+              sideEffectsUnverified = true;
             if (sideStatus.code !== 0) {
               sideEffectsUnverified = true;
             } else {
@@ -2176,10 +2535,26 @@ export default function (
                 cleanupWarning = `trial checkout preserved at ${checkedOut.worktreePath} (${cleaned.reason})`;
               }
             } else {
-              cleanupWarning = `trial process did not quiesce; checkout preserved at ${checkedOut.worktreePath}`;
+              session?.unknownCall(toolCallId);
+              cleanupWarning = `trial process termination unknown; checkout preserved at ${checkedOut.worktreePath}`;
             }
           }
+          const projection = projectTrialOutput(cmdOutputText);
+          cmdOutputText = normalizeTrialPaths(
+            cmdOutputText,
+            checkedOut.worktreePath,
+          );
+          const execution = trialExecutionEvidence({
+            cmdOutputText,
+            cmdIsError,
+            exitCode,
+            termination,
+            upstreamTruncated,
+            outputTruncated: projection.truncated,
+          });
           return {
+            execution,
+            projectedOutput: projection.text,
             exitCode,
             cmdIsError,
             cmdOutputText,
@@ -2253,9 +2628,12 @@ export default function (
               projectedTrialOut = bounded.content;
             }
           }
-          return projectedTrialOut
-            ? `\n\nCommand output:\n${projectedTrialOut}${trialTruncated ? "\n[... trial output bounded ...]" : ""}`
-            : "";
+          return {
+            truncated: trialTruncated,
+            text: projectedTrialOut
+              ? `\n\nCommand output:\n${projectedTrialOut}${trialTruncated ? "\n[... trial output bounded ...]" : ""}`
+              : "",
+          };
         };
 
         const formatTrialNotes = (
@@ -2269,12 +2647,17 @@ export default function (
             : "";
           const sideNote =
             run.sideEffects.length > 0
-              ? `\nSandbox side-effect files discarded on cleanup: ${run.sideEffects.join(", ")}`
+              ? `\nSandbox side-effect files: ${run.sideEffects.map(trialJson).join(", ")}`
+              : "";
+          const evidenceNote = run.sideEffectsUnverified
+            ? "\nTrial checkout identity or side effects unconfirmed. No Apply verification credit."
+            : run.execution.upstreamTruncated
+              ? "\nExecutor output incomplete. No Apply verification credit."
               : "";
           const warnNote = run.cleanupWarning
             ? `\nWarning: ${run.cleanupWarning}`
             : "";
-          return `${anomalyNote}${sideNote}${warnNote}`;
+          return `\n${formatTrialExecution(run.execution)}${anomalyNote}${evidenceNote}${sideNote}${warnNote}`;
         };
 
         const summarizeTrialVerification = (
@@ -2286,6 +2669,11 @@ export default function (
           run: Awaited<ReturnType<typeof runTrialCommand>>,
           metrics: readonly string[],
         ) => ({
+          ...run.execution,
+          ...(run.sideEffectsUnverified ||
+          verifiedEvidence?.executionInconclusive
+            ? { executionInconclusive: true }
+            : {}),
           status: verificationStatus,
           command,
           ...(run.exitCode !== undefined ? { exitCode: run.exitCode } : {}),
@@ -2316,6 +2704,7 @@ export default function (
               "paths/hunks/generation select a candidate; a baseline trial takes only command.",
             );
           }
+          token.authorize();
           const snap = await captureWorkspaceSnapshotTree({ cwd: ctx.cwd });
           if (!snap.ok) {
             throw new Error(
@@ -2346,6 +2735,7 @@ export default function (
             subagentId: "parent",
             generation: 0,
             command: trimmedCmd,
+            ...run.execution,
             status: verificationStatus,
             ...(run.exitCode !== undefined ? { exitCode: run.exitCode } : {}),
             durationMs: run.durationMs,
@@ -2355,6 +2745,14 @@ export default function (
             failingCases: verifiedEvidence?.failingCases.slice(0, 3) ?? [],
             touchedFileCount: 0,
             sideEffectCount: run.sideEffects.length,
+            trackedSideEffectCount: run.trackedSideEffectCount,
+            ...(run.sideEffectsUnverified
+              ? { sideEffectsUnverified: true }
+              : {}),
+            ...(run.sideEffectsUnverified ||
+            verifiedEvidence?.executionInconclusive
+              ? { executionInconclusive: true }
+              : {}),
             recordedAt: Date.now(),
             baseTreeSha: snap.treeSha,
             ...(snap.subdir ? { subdir: snap.subdir } : {}),
@@ -2366,7 +2764,7 @@ export default function (
             content: [
               {
                 type: "text",
-                text: `Baseline trial [${verificationStatus.toUpperCase()}] on unpatched parent snapshot ${snap.treeSha.slice(0, 12)} · exit=${run.exitCode ?? "unknown"} · ${run.durationMs}ms. Later candidate trials of the same command on this parent snapshot are paired with it.${formatTrialNotes(verifiedEvidence, run)}${metricSection}${projectTrialOutput(run.cmdOutputText)}`,
+                text: `Baseline trial [${verificationStatus.toUpperCase()}] on unpatched parent snapshot ${snap.treeSha.slice(0, 12)} · exit=${run.exitCode ?? "unknown"} · ${run.durationMs}ms. Later candidate trials of the same command on this parent snapshot are paired with it.${formatTrialNotes(verifiedEvidence, run)}${metricSection}${run.projectedOutput}`,
               },
             ],
             details: {
@@ -2433,12 +2831,20 @@ export default function (
           );
         }
 
+        const applyInstruction = `Apply with CAS: agent(${trialJson({
+          op: "apply",
+          id: params.id,
+          generation: resolved.generation,
+          paths: params.paths,
+          hunks: params.hunks,
+          expect: prep.receipt,
+        })})`;
         if (!trimmedCmd) {
           return {
             content: [
               {
                 type: "text",
-                text: `Counterfactual 3-way merge trial clean for ${params.id} (gen ${resolved.generation}): ${prep.touchedPaths.length} file(s) (${prep.touchedPaths.join(", ")}), ${prep.selectedHunks.length} hunk(s).\nReceipt: ${prep.receipt}\nApply with CAS: agent({ op: "apply", id: "${params.id}", generation: ${resolved.generation}, expect: "${prep.receipt}" })`,
+                text: `Counterfactual 3-way merge trial clean for ${params.id} (gen ${resolved.generation}): ${prep.touchedPaths.length} file(s) (${prep.touchedPaths.map(trialJson).join(", ")}), ${prep.selectedHunks.length} hunk(s).\nReceipt: ${prep.receipt}\n${applyInstruction}`,
               },
             ],
             details: {
@@ -2468,11 +2874,12 @@ export default function (
         const { verifiedEvidence, verificationStatus, pipelineVerified } =
           evaluateTrialOutcome(trimmedCmd, run);
         const metrics = extractTrialMetricLines(run.cmdOutputText);
-        const trialRecord: TrialVerificationRecord = {
+        const trialRecord = recordTrialVerification({
           receipt: prep.receipt,
           subagentId: params.id,
           generation: resolved.generation,
           command: trimmedCmd,
+          ...run.execution,
           status: verificationStatus,
           ...(pipelineVerified ? { pipelineVerified: true } : {}),
           ...(exitCode !== undefined ? { exitCode } : {}),
@@ -2483,16 +2890,25 @@ export default function (
           failingCases: verifiedEvidence?.failingCases.slice(0, 3) ?? [],
           touchedFileCount: prep.touchedPaths.length,
           sideEffectCount: sideEffects.length,
+          ...(run.sideEffectsUnverified ||
+          verifiedEvidence?.executionInconclusive
+            ? { executionInconclusive: true }
+            : {}),
           trackedSideEffectCount: run.trackedSideEffectCount,
           ...(run.sideEffectsUnverified
             ? { sideEffectsUnverified: true as const }
             : {}),
           recordedAt: Date.now(),
           baseTreeSha: prep.baseTreeSha,
+          artifactDigest: resolved.artifactDigest,
+          mergedTreeSha: prep.mergedTreeSha,
+          selectedHunks: prep.selectedHunks,
+          selectedPaths: prep.touchedPaths,
+          selectionComplete: prep.selectionComplete,
+          fullSelection: prep.fullSelection,
           ...(prep.subdir ? { subdir: prep.subdir } : {}),
           metrics,
-        };
-        recordTrialVerification(trialRecord);
+        });
         const baselineKey = computeBaselineReceipt(
           prep.baseTreeSha,
           prep.subdir,
@@ -2501,18 +2917,16 @@ export default function (
         const baseline = trialRecordByReceipt.get(
           trialMeasurementKey(baselineKey, trimmedCmd, prep.subdir),
         );
-        const baselineSection = baseline
-          ? formatBaselinePair(baseline, trialRecord)
-          : "";
         const compareSection = formatTrialComparison(
           trialRecordByReceipt.values(),
           trimmedCmd,
           prep.baseTreeSha,
           prep.subdir ?? "",
+          trialRecord,
         );
         const applyHint =
           verificationStatus === "passed"
-            ? `\nApply with CAS: agent({ op: "apply", id: "${params.id}", generation: ${resolved.generation}, expect: "${prep.receipt}" })`
+            ? `\n${applyInstruction}`
             : "\nParent workspace remains untouched (0 files modified).";
         const baselineHint =
           !baseline && verificationStatus !== "passed"
@@ -2523,7 +2937,7 @@ export default function (
           content: [
             {
               type: "text",
-              text: `Counterfactual trial [${verificationStatus.toUpperCase()}] for ${params.id} (gen ${resolved.generation}) · exit=${exitCode ?? "unknown"} · ${durationMs}ms · ${prep.touchedPaths.length} file(s) (${prep.touchedPaths.join(", ")}), ${prep.selectedHunks.length} hunk(s).\nReceipt: ${prep.receipt}${formatTrialNotes(verifiedEvidence, run)}${baselineSection}${compareSection}${applyHint}${baselineHint}${projectTrialOutput(run.cmdOutputText)}`,
+              text: `Counterfactual trial [${verificationStatus.toUpperCase()}] for ${params.id} (gen ${resolved.generation}) · exit=${exitCode ?? "unknown"} · ${durationMs}ms · ${prep.touchedPaths.length} file(s) (${prep.touchedPaths.map(trialJson).join(", ")}), ${prep.selectedHunks.length} hunk(s).\nReceipt: ${prep.receipt}${formatTrialNotes(verifiedEvidence, run)}${compareSection}${applyHint}${baselineHint}${run.projectedOutput}`,
             },
           ],
           details: {
@@ -2543,6 +2957,11 @@ export default function (
                 ? {
                     baseline: {
                       status: baseline.status,
+                      termination: baseline.termination,
+                      failureIdentity: baseline.failureIdentity,
+                      failingCases: baseline.failingCases,
+                      outputDigest: baseline.outputDigest,
+                      outputTruncated: baseline.outputTruncated,
                       ...(baseline.exitCode !== undefined
                         ? { exitCode: baseline.exitCode }
                         : {}),
@@ -2662,6 +3081,7 @@ export default function (
         }
 
         const applied = await applyWorkspaceHandoff({
+          authorize: token.authorize,
           patchText: resolved.artifact.patch,
           targetCwd,
           paths: params.paths,
@@ -2720,7 +3140,7 @@ export default function (
           content: [
             {
               type: "text",
-              text: `${verb} from ${params.id} (gen ${resolved.generation}) into ${targetLabel}: ${applied.touchedPaths.length} file(s) (${applied.touchedPaths.join(", ")}), ${applied.selectedHunks.length} hunk(s)${casNote}.`,
+              text: `${verb} from ${params.id} (gen ${resolved.generation}) into ${targetLabel}: ${applied.touchedPaths.length} file(s) (${applied.touchedPaths.map(trialJson).join(", ")}), ${applied.selectedHunks.length} hunk(s)${casNote}.`,
             },
           ],
           details: {
@@ -2922,6 +3342,7 @@ export default function (
           id: snap.id,
           status: snap.status,
           turns: snap.turns,
+          ...provenance(snap),
           completion,
         },
       };
@@ -3082,6 +3503,16 @@ export default function (
     }
 
     let prompt = rawArgs.trim();
+    const contextual = /^--inherit(?:\s|$)/.test(prompt);
+    if (!contextual && prompt.startsWith("--inherit")) {
+      ctx.ui.notify(
+        "Usage: /btw --inherit <question> (read-only) or /btw -- <literal question>",
+        "error",
+      );
+      return;
+    }
+    if (contextual) prompt = prompt.slice("--inherit".length).trimStart();
+    prompt = prompt.replace(/^--(?:\s+|$)/, "");
     if (!prompt) {
       const input = await ctx.ui.input("by the way", "Ask a one-off question…");
       prompt = input?.trim() ?? "";
@@ -3091,7 +3522,10 @@ export default function (
     let manager: SubagentManagerShape;
     let snap: SubagentSnapshot;
     try {
-      ({ manager, snap } = await spawnBtw(prompt, ctx));
+      ({ manager, snap } = await spawnBtw(
+        prompt,
+        prepareBtw(ctx, contextual ? prompt : undefined),
+      ));
     } catch (error) {
       ctx.ui.notify(
         error instanceof Error ? error.message : String(error),
@@ -3101,13 +3535,39 @@ export default function (
     }
     const { openSubagentTakeover } = await import("./src/ui/takeover.ts");
     await openSubagentTakeover(ctx, manager.view, snap.id, {
-      badge: "by the way",
+      badge: forkLabel(snap) || "by the way",
     });
   };
 
+  pi.registerCommand("explore", {
+    description:
+      "Explore a topic along two or three read-only paths using current context.",
+    handler: async (args, ctx) => {
+      try {
+        const result = await explore(parseExplore(args), ctx);
+        const { started, failed } = result;
+        ctx.ui.notify(
+          [
+            `Explore · started ${started.length}/${started.length + failed.length} · read-only · inherited ${result.inheritedContextTokens} tokens at ${result.forkEntryId}`,
+            ...started.map(({ index, id }) => `${"ABC"[index]}: ${id}`),
+            ...failed.map(
+              ({ index, error }) => `${"ABC"[index]} failed: ${error}`,
+            ),
+          ].join("\n"),
+          failed.length ? (started.length ? "warning" : "error") : "info",
+        );
+      } catch (error) {
+        ctx.ui.notify(
+          error instanceof Error ? error.message : String(error),
+          "error",
+        );
+      }
+    },
+  });
+
   pi.registerCommand("btw", {
     description:
-      "Ask a one-off side question while the main agent keeps working",
+      "Ask a side question. Use --inherit for read-only conversation context.",
     handler: runByTheWay,
   });
 

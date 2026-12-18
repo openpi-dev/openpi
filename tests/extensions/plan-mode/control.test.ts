@@ -1,3 +1,13 @@
+import {
+  controlExecution,
+  readExecutionControl,
+  registerExecutionControl,
+  subscribeExecutionControl,
+} from "../../../extensions/shared/execution-control.ts";
+import { sessionChildExecutionAdmission } from "../../../extensions/shared/child-execution-admission.ts";
+import { createExecutionAuthority } from "../../../extensions/shared/execution-authority.ts";
+
+import { prepareTestLoadout } from "../../support/extension-tool-context.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type {
@@ -28,9 +38,12 @@ function harness() {
     ui: { notify() {}, setStatus() {} },
   } as unknown as ExtensionContext;
   planMode({
-    registerTool() {},
+    registerTool: prepareTestLoadout,
     registerCommand() {},
     getActiveTools: () => [],
+    getAllTools: () => [
+      { name: "read", sourceInfo: { source: "builtin", path: "builtin:read" } },
+    ],
     setActiveTools() {},
     events: { emit() {} },
     on: (
@@ -323,4 +336,105 @@ test("cancelling a rejected prompt keeps Plan Ready and the write gate closed", 
     true,
   );
   h.emit("session_shutdown");
+});
+
+test("live control shares Plan restrictions and reload ownership", () => {
+  const h = harness();
+  const scope = h.ctx.sessionManager;
+  const { authorityId } = readExecutionControl(scope)!;
+  h.set(true);
+  h.setBusy(true);
+  const pause = () =>
+    controlExecution(scope, { authorityId, action: "pauseWrites" });
+  const paused = pause();
+  assert.equal(paused.planning, true);
+  assert.equal(
+    controlExecution(scope, {
+      authorityId,
+      action: "resumeWrites",
+      expectedGeneration: paused.generation,
+    }).mode,
+    "read-only",
+  );
+  pause();
+  h.setBusy(false);
+  h.set(false);
+  assert.equal(readExecutionControl(scope)?.mode, "read-only");
+  h.emit("session_shutdown", { reason: "reload" });
+  assert.equal(readExecutionControl(scope), undefined);
+  h.emit("session_start", { reason: "reload" });
+  assert.equal(readExecutionControl(scope)?.authorityId, authorityId);
+  assert.equal(readExecutionControl(scope)?.paused, true);
+  h.emit("session_shutdown");
+});
+
+test("reload upgrades pre-Web authority and rolls back a failed subscription", async () => {
+  const h = harness();
+  const scope = h.ctx.sessionManager;
+  const reloads = Reflect.get(
+    globalThis,
+    Symbol.for("openpi.execution.reload"),
+  );
+  h.emit("session_shutdown", { reason: "reload" });
+  const legacy = createExecutionAuthority();
+  const oldGrant = legacy.captureAuthority();
+  legacy.registerEffect("parent_tool");
+  legacy.pauseWrites();
+  for (const method of ["snapshot", "subscribe", "updateChildren"])
+    Reflect.deleteProperty(legacy, method);
+  reloads.get(scope).authority = legacy;
+  h.emit("session_start", { reason: "reload" });
+  const state = readExecutionControl(scope)!;
+  assert.equal(state.paused, true);
+  assert.equal(state.mode, "read-only");
+  assert.equal(state.quiescence, "unknown");
+  assert.equal(state.counts.unknown, 1);
+  assert.equal(oldGrant.isEffectAuthorized(), false);
+  h.emit("session_shutdown", { reason: "reload" });
+  const broken = createExecutionAuthority();
+  broken.subscribe = () => {
+    throw new Error("subscription failure");
+  };
+  reloads.get(scope).authority = broken;
+  assert.throws(
+    () => h.emit("session_start", { reason: "reload" }),
+    /subscription failure/,
+  );
+  const pool = sessionChildExecutionAdmission(scope, { maxActive: 1 });
+  const held = await pool.acquire("direct");
+  assert.equal(broken.snapshot().children.unknown, 0);
+  assert.equal(readExecutionControl(scope), undefined);
+  h.emit("session_start");
+  assert.equal(readExecutionControl(scope)?.children.unknown, 1);
+  h.set(true);
+  assert.equal(readExecutionControl(scope)?.planning, true);
+  held.release();
+  h.emit("session_shutdown");
+});
+
+test("execution control observes late owners and rejects duplicate and stale bindings", () => {
+  const scope = {};
+  const owner = createExecutionAuthority();
+  const observed: boolean[] = [];
+  const stop = subscribeExecutionControl(scope, () =>
+    observed.push(!!readExecutionControl(scope)),
+  );
+  const remove = registerExecutionControl(scope, owner);
+  assert.throws(() => registerExecutionControl(scope, owner), /already/);
+  remove();
+  assert.throws(
+    () =>
+      controlExecution(scope, { authorityId: "old", action: "pauseWrites" }),
+    { statusCode: 501 },
+  );
+  const end = registerExecutionControl(scope, owner);
+  remove();
+  assert.equal(
+    readExecutionControl(scope)?.authorityId,
+    owner.snapshot().authorityId,
+  );
+  end();
+  stop();
+  owner.pauseWrites();
+  assert.deepEqual(observed, [true, false, true, false]);
 });

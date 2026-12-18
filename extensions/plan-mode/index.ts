@@ -29,26 +29,41 @@
 import { isDeepStrictEqual } from "node:util";
 import {
   buildSessionProjection,
-  getMarkdownTheme,
-  keyHint,
   type ContextEvent,
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionContext,
+  getMarkdownTheme,
+  keyHint,
 } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
+  AUTHORITY_CHANNEL,
+  LOADOUT_CHANNEL,
+  createDispatchGuard,
+  type SessionAuthority,
+  createExecutionAuthority,
+} from "../shared/execution-authority.ts";
+import {
+  PLAN_MODE_CHILD_TOOLS,
+  CODE_MODE_OWNERSHIP_CHANNEL,
   PLAN_MODE_CHANNEL,
   type PlanModeState,
 } from "../shared/plan-mode-state.ts";
 import {
+  isCanonicalInspection,
+  isNativeToolSource,
+} from "../shared/child-session.ts";
+import { sanitizeTerminalText } from "../shared/terminal-text.ts";
+import {
   OPENPI_TOOL_SURFACE,
+  isOwnedToolAvailable,
   patchOwnedTools,
 } from "../shared/tool-surface.ts";
-import { sanitizeTerminalText } from "../shared/terminal-text.ts";
-import { planBashDecision } from "./bash-policy.ts";
 import { notifyWebCommand } from "../shared/web-command-feedback.ts";
+import { PLAN_SAFE_TOOLS, planBashDecision } from "./bash-policy.ts";
+import { registerExecutionControl } from "../shared/execution-control.ts";
 import {
   PlanControlError,
   projectPlanControl,
@@ -58,10 +73,10 @@ import {
 import {
   MAX_READY_PLAN_CHARS,
   MAX_READY_PLAN_UTF8_BYTES,
+  type PersistedPlanModeState,
   PLAN_MODE_STATE_ENTRY,
   readPlanModeStateEntry,
   restorePlanModeState,
-  type PersistedPlanModeState,
 } from "./persisted-state.ts";
 
 type ContextMessage = ContextEvent["messages"][number];
@@ -84,14 +99,16 @@ function countContextIdentities(identities: Iterable<string>) {
     counts.set(identity, (counts.get(identity) ?? 0) + 1);
   return counts;
 }
+
 export {
   MAX_READY_PLAN_CHARS,
   MAX_READY_PLAN_UTF8_BYTES,
-  PLAN_MODE_STATE_ENTRY,
-  restorePlanModeState,
   type PersistedPlanModeState,
+  PLAN_MODE_STATE_ENTRY,
   type RestoredPlanModeState,
+  restorePlanModeState,
 } from "./persisted-state.ts";
+
 const PLAN_PREVIEW_LINES = 10;
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -140,40 +157,17 @@ export function buildPlanImplementationPrompt(plan: string) {
   ].join("\n");
 }
 
-/**
- * Fail-closed allow-list for planning. Unknown and newly installed tools are
- * blocked until they are deliberately classified here as observational.
- * `bash` is absent from this set on purpose but is NOT blocked outright:
- * whether an arbitrary command is read-only cannot be decided by tool name, so
- * it is decided one level down, per command, by `planBashDecision`.
- */
-export const PLAN_SAFE_TOOLS = new Set([
-  // Local repository investigation.
-  "read",
-  "grep",
-  "find",
-  "ls",
-  "git_show",
-  "git_diff",
-  "git_log",
-  // Web research without write actions.
-  "web_search",
-  "source_check",
-  "fetch_content",
-  "get_search_content",
-  // Read-only inspection of work already in flight.
-  "workflow_status",
-  // An explicit user clarification.
-  "ask_user",
-  // The model's explicit, terminating transition from planning to ready.
-  "plan_ready",
-]);
+export { PLAN_SAFE_TOOLS };
+
+const EXAMPLE_GUIDANCE =
+  "Include exact inputs and expected outputs confirmed via ask_user in the acceptance criteria so /plan fresh retains them. These examples do not authorize implementation.";
 
 export const BLOCK_REASON =
-  'Plan mode is active: no changes yet. Keep investigating with read-only tools (read, Pi\'s grep/find/ls tools when they are available, read-only rg/fd/ls shell commands, git_log/git_diff/git_show, web search, read-only bash like git log/status, and agent({ op: "spawn" }) for parallel exploration — planning children get read-only tools). Raw git diff/show and diff-generating git log forms are blocked; use the structured Git tools instead. When the plan is decision-complete, call plan_ready alone with the complete Markdown plan; the user then chooses the next action with `/plan`, or cancels with `/plan off`.';
+  'Plan mode is active: no changes yet. Keep investigating with read-only tools (read, Pi\'s grep/find/ls tools when they are available, read-only rg/fd/ls shell commands, git_log/git_diff/git_show, web search, read-only bash like git log/status, and agent({ op: "spawn" }) for parallel exploration — planning children get read-only tools). Raw git diff/show and diff-generating git log forms are blocked; use the structured Git tools instead. When the plan is decision-complete, call plan_ready alone with the complete Markdown plan; the user then chooses the next action with `/plan`, or cancels with `/plan off`. ' +
+  EXAMPLE_GUIDANCE;
 
 const READY_PLAN_CONTEXT =
-  "The plan is ready. All tools remain blocked until the user explicitly chooses a Plan action or exits planning. Do not start implementation.";
+  "The plan is ready. Only scoped child cancellation remains available until the user explicitly chooses a Plan action or exits planning. Do not start implementation.";
 
 const INACTIVE_PLAN_CONTEXT =
   "Current Session state: Plan mode is inactive. Earlier Plan-mode restrictions in this conversation are historical and no longer apply. Exiting Plan mode does not authorize implementation of a previous plan; follow the user's current request and normal permissions.";
@@ -185,7 +179,8 @@ export function planToolCallDecision(
   // Creating a worktree changes Git metadata before the child even starts;
   // delegation is safe in plan mode only in the existing checkout.
   if (toolName === "agent") {
-    if (input?.op === "check" || input?.op === "wait") return;
+    if (input?.op === "check" || input?.op === "wait" || input?.op === "cancel")
+      return;
     // Only a fresh child receives the planning allowlist. Sending to a
     // pre-existing session could resume a write-capable child.
     if (input?.op !== "spawn")
@@ -210,8 +205,103 @@ export function planToolCallDecision(
   return { block: true as const, reason: BLOCK_REASON };
 }
 
+// Pi replaces extension modules on /reload but keeps the SessionManager.
+const reloadKey = Symbol.for("openpi.execution.reload");
+const host = globalThis as typeof globalThis & {
+  [reloadKey]?: WeakMap<
+    object,
+    { id?: string; authority: SessionAuthority; suspended: boolean }
+  >;
+};
+const reloads = (host[reloadKey] ??= new WeakMap());
+
 export default function planMode(pi: ExtensionAPI) {
   let planning = false;
+  let authority = createExecutionAuthority();
+  let sessionId: string | undefined;
+  const canonical = (name: string) => {
+    const tools = pi.getAllTools?.() ?? [];
+    if (PLAN_MODE_CHILD_TOOLS.includes(name))
+      return isCanonicalInspection(name, tools);
+    const source = tools.find((tool) => tool.name === name)?.sourceInfo;
+    if (name === "bash")
+      return (
+        !!source &&
+        isNativeToolSource(name, source) &&
+        !pi.getSettings?.().shellCommandPrefix
+      );
+    const owner =
+      name === "agent"
+        ? "subagents"
+        : name === "plan_ready"
+          ? "plan"
+          : name === "ask_user"
+            ? "interaction"
+            : name === "workflow_status"
+              ? "workflows"
+              : undefined;
+    return !!owner && !!source && isOwnedToolAvailable(pi, owner, name);
+  };
+  const nativeCodeMode = (name: string) => {
+    if (name !== "codemode") return false;
+    const source = pi
+      .getAllTools?.()
+      .find((tool) => tool.name === name)?.sourceInfo;
+    return source?.source === "builtin" && source.path === "builtin:codemode";
+  };
+  const guard = createDispatchGuard(
+    () => authority,
+    (name, input) => canonical(name) && !planToolCallDecision(name, input),
+    nativeCodeMode,
+  );
+  let guarded = new Set<string>();
+  const prepareLoadout: typeof guard = (loadout) => {
+    guard(loadout);
+    guarded = new Set(loadout.registered.map((tool) => tool.name));
+    return undefined;
+  };
+  pi.events?.on?.(LOADOUT_CHANNEL, (loadout) =>
+    prepareLoadout(loadout as Parameters<typeof guard>[0]),
+  );
+  pi.events?.on?.(AUTHORITY_CHANNEL, (receive) => {
+    if (typeof receive === "function") receive(authority);
+  });
+  // A headless Pi host without UI/command bindings can reload the extension
+  // runner without emitting session_start. Adopt its handoff on first use.
+  const recoverReload = (ctx: ExtensionContext) => {
+    if (reloads.has(ctx.sessionManager)) startSession(true, ctx);
+  };
+  pi.on("agent_start", (_event, ctx) => {
+    recoverReload(ctx);
+    authority.startTurn();
+  });
+  pi.on("agent_settled", () => authority.endTurn());
+  pi.on("tool_execution_end", (event) => {
+    authority.endCall(event.toolCallId, event.isError ? "failed" : "completed");
+  });
+  const changeWrites = (ctx: ExtensionContext, pause: boolean) => {
+    const receipt = pause ? authority.pauseWrites() : authority.resumeWrites();
+    setStatus(ctx);
+    if (ctx.hasUI)
+      ctx.ui.setStatus("pause-writes", pause ? "writes paused" : undefined);
+    return receipt;
+  };
+  pi.registerCommand("pause-writes", {
+    description: "Revoke controlled writes and report outstanding effects",
+    async handler(_args, ctx) {
+      recoverReload(ctx);
+      const receipt = changeWrites(ctx, true);
+      ctx.ui.notify(receipt.lines.join("\n"), "info");
+    },
+  });
+  pi.registerCommand("resume-writes", {
+    description: "Grant fresh write authority subject to Plan mode",
+    async handler(_args, ctx) {
+      recoverReload(ctx);
+      const receipt = changeWrites(ctx, false);
+      ctx.ui.notify(receipt.lines[0]!, "info");
+    },
+  });
   let suspendedCodeMode = false;
   let unregisterControl: (() => void) | undefined;
   let readyPlan: string | undefined;
@@ -231,12 +321,16 @@ export default function planMode(pi: ExtensionAPI) {
       return;
     }
     const active = pi.getActiveTools();
-    if (planning) {
+    if (planning || authority.paused) {
       // Pi's native `codemode.mode: "only"` hides direct tool declarations while
       // plan mode's fail-closed allowlist blocks `codemode`. Suspend `codemode`
       // for the planning boundary so read-only tools stay directly usable.
       if (active.includes("codemode")) {
-        suspendedCodeMode = true;
+        let managed = false;
+        pi.events.emit(CODE_MODE_OWNERSHIP_CHANNEL, () => {
+          managed = true;
+        });
+        suspendedCodeMode = !managed;
         pi.setActiveTools(active.filter((name) => name !== "codemode"));
       }
       return;
@@ -262,6 +356,7 @@ export default function planMode(pi: ExtensionAPI) {
     hasUI: boolean;
     ui: { setStatus: (key: string, value?: string) => void };
   }) => {
+    authority.setPlanning(planning);
     syncPlanTool();
     pi.events.emit(PLAN_MODE_CHANNEL, { planning } satisfies PlanModeState);
     if (!ctx.hasUI) return;
@@ -404,6 +499,7 @@ export default function planMode(pi: ExtensionAPI) {
 
   pi.registerTool({
     name: "plan_ready",
+    prepareLoadout,
     label: "Plan Ready",
     exposure: "model-only",
     description:
@@ -411,6 +507,7 @@ export default function planMode(pi: ExtensionAPI) {
     promptSnippet:
       "Complete active Plan Mode with one explicit implementation-ready plan",
     promptGuidelines: [
+      EXAMPLE_GUIDANCE,
       "When Plan Mode is active and the plan is decision-complete, call plan_ready alone as the final action with the complete Markdown plan; do not infer approval or begin implementation.",
     ],
     parameters: Type.Object({
@@ -536,6 +633,7 @@ export default function planMode(pi: ExtensionAPI) {
     description:
       "Plan read-only, then use an explicit Plan Ready action: `/plan`, `/plan done`, `/plan implement`, `/plan fresh`, `/plan off`",
     handler: async (rawArgs, ctx) => {
+      recoverReload(ctx);
       const action = rawArgs.trim().toLowerCase();
 
       if (action === "off" || action === "cancel") {
@@ -621,8 +719,50 @@ export default function planMode(pi: ExtensionAPI) {
   });
 
   pi.on("tool_call", (event, ctx) => {
-    if (!planning) return;
+    const token = authority.bindCall(event.toolCallId, event.parentToolCallId);
+    const decision =
+      planToolCallDecision(event.toolName, event.input) ??
+      (canonical(event.toolName)
+        ? undefined
+        : { block: true as const, reason: BLOCK_REASON });
+    const spawn = event.toolName === "agent" && event.input?.op === "spawn";
+    if (!decision && event.toolName === "agent" && event.input?.op === "cancel")
+      return;
+    if (!planning) {
+      if (!decision && !spawn) return;
+      // A named role may be observational. Runtime checks its resolved tools
+      // (including custom overrides) before admission.
+      if (
+        spawn &&
+        !decision &&
+        ["explorer", "advisor", "reviewer"].includes(
+          String(event.input.agent_type),
+        ) &&
+        token &&
+        !token.isEffectAuthorized()
+      )
+        return;
+      if (!token?.isEffectAuthorized()) return authority.deny();
+      if (!guarded.has(event.toolName))
+        return {
+          block: true,
+          reason: "Execution guard unavailable. Writes denied.",
+        };
+      // Keep the original grant bound for nested dispatch. Only the nested
+      // effects count toward draining, even while the script is still running.
+      if (nativeCodeMode(event.toolName)) return;
+      const kind =
+        event.toolName === "agent" &&
+        (event.input.op === "apply" || event.input.op === "trial")
+          ? event.input.op
+          : event.parentToolCallId
+            ? "nested_tool"
+            : "parent_tool";
+      authority.trackCall(event.toolCallId, kind);
+      return;
+    }
     if (readyPlan) {
+      if (decision) authority.deny();
       return {
         block: true as const,
         reason:
@@ -637,7 +777,8 @@ export default function planMode(pi: ExtensionAPI) {
           )
         : undefined;
     if (batchDecision) return batchDecision;
-    return planToolCallDecision(event.toolName, event.input);
+    if (decision) authority.deny();
+    return decision;
   });
 
   const restoreRuntimeState = (ctx: ExtensionContext) => {
@@ -651,7 +792,7 @@ export default function planMode(pi: ExtensionAPI) {
 
   const bindControl = (ctx: ExtensionContext) => {
     unregisterControl?.();
-    unregisterControl = registerPlanControl(ctx.sessionManager, (request) => {
+    const unbind = registerPlanControl(ctx.sessionManager, (request) => {
       if (request.action === "cancel") {
         if (
           pendingImplementationApproval?.revision === request.expectedRevision
@@ -733,6 +874,27 @@ export default function planMode(pi: ExtensionAPI) {
         commitPlanState({ version: 1, status: target }, ctx);
       return projectPlanControl(ctx.sessionManager.getBranch());
     });
+    let unregisterExecution;
+    try {
+      unregisterExecution = registerExecutionControl(ctx.sessionManager, {
+        captureAuthority: authority.captureAuthority,
+        snapshot: authority.snapshot,
+        subscribe: authority.subscribe,
+        updateChildren: authority.updateChildren,
+        pauseWrites: () => changeWrites(ctx, true),
+        resumeWrites: () => changeWrites(ctx, false),
+      });
+    } catch (error) {
+      unbind();
+      throw error;
+    }
+    unregisterControl = () => {
+      try {
+        unregisterExecution();
+      } finally {
+        unbind();
+      }
+    };
   };
 
   const cleanBranchScanMemo = new WeakMap<
@@ -865,7 +1027,8 @@ export default function planMode(pi: ExtensionAPI) {
   // before_agent_start carries the raw user prompt, so use it only to bind an
   // explicit Web approval to the prompt Pi is about to admit. The context hook
   // above remains the single source of Plan instructions for provider calls.
-  pi.on("before_agent_start", (event) => {
+  pi.on("before_agent_start", (event, ctx) => {
+    recoverReload(ctx);
     if (
       "prompt" in event &&
       planning &&
@@ -875,25 +1038,86 @@ export default function planMode(pi: ExtensionAPI) {
       pendingImplementationApproval.beforeAgentStart = true;
   });
 
-  pi.on("session_start", (_event, ctx) => {
-    cleanBranchScanMemo.delete(ctx.sessionManager);
-    restoreRuntimeState(ctx);
-    bindControl(ctx);
-  });
-
-  pi.on("session_tree", (_event, ctx) => {
-    cleanBranchScanMemo.delete(ctx.sessionManager);
-    restoreRuntimeState(ctx);
-    bindControl(ctx);
-  });
-
-  pi.on("session_shutdown", () => {
+  const startSession = (reload: boolean, ctx: ExtensionContext) => {
     unregisterControl?.();
     unregisterControl = undefined;
+    const id = ctx.sessionManager.getSessionId?.();
+    const saved = reloads.get(ctx.sessionManager);
+    reloads.delete(ctx.sessionManager);
+    if (reload && id === (saved ? saved.id : sessionId)) {
+      if (saved) {
+        authority = saved.authority;
+        suspendedCodeMode = saved.suspended;
+      }
+      authority.reload();
+      if (
+        typeof authority.snapshot !== "function" ||
+        typeof authority.subscribe !== "function" ||
+        typeof authority.updateChildren !== "function"
+      ) {
+        // Pre-Web owners have no notification channel for late effects.
+        // Revoke old grants and carry their uncertainty under a new identity.
+        const receipt = authority.buildQuiescenceReceipt();
+        const unknown = receipt.running + receipt.unknown;
+        const paused = authority.paused || unknown > 0;
+        authority.pauseWrites();
+        authority = createExecutionAuthority({
+          generation: authority.generation,
+          paused,
+          unknown,
+        });
+      }
+    } else {
+      authority.pauseWrites();
+      authority = createExecutionAuthority();
+    }
+    sessionId = id;
+    // A host may explicitly exclude agent. Use the existing Plan boundary
+    // hook to wrap that loadout too, restoring the exact active set immediately.
+    if (
+      !guarded.size &&
+      pi.getAllTools?.().some((tool) => tool.name === "plan_ready")
+    ) {
+      const active = pi.getActiveTools();
+      pi.setActiveTools([...active, "plan_ready"]);
+      pi.setActiveTools(active);
+    }
+    if (ctx.hasUI)
+      ctx.ui.setStatus(
+        "pause-writes",
+        authority.paused ? "writes paused" : undefined,
+      );
+    cleanBranchScanMemo.delete(ctx.sessionManager);
+    restoreRuntimeState(ctx);
+    bindControl(ctx);
+  };
+  pi.on("session_start", (event, ctx) =>
+    startSession(event.reason === "reload", ctx),
+  );
+
+  pi.on("session_tree", (_event, ctx) => {
+    recoverReload(ctx);
+    authority.advance();
+    cleanBranchScanMemo.delete(ctx.sessionManager);
+    restoreRuntimeState(ctx);
+    bindControl(ctx);
+  });
+
+  pi.on("session_shutdown", (event, ctx) => {
+    unregisterControl?.();
+    unregisterControl = undefined;
+    if (event?.reason === "reload") {
+      authority.advance();
+      reloads.set(ctx.sessionManager, {
+        id: sessionId,
+        authority,
+        suspended: suspendedCodeMode,
+      });
+    } else authority.pauseWrites();
     pendingImplementationApproval = undefined;
     planning = false;
     readyPlan = undefined;
-    syncPlanTool();
+    if (event?.reason !== "reload") syncPlanTool();
     // Broadcast without a ctx: subagents keeps its own copy of the stance, and
     // leaving it armed would restrict children in whatever session comes next.
     pi.events.emit(PLAN_MODE_CHANNEL, { planning } satisfies PlanModeState);

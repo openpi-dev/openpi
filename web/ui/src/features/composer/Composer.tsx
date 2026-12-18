@@ -108,10 +108,12 @@ import {
 } from "./SlashCommandMenu.tsx";
 
 interface ComposerProps {
+  executionControl?: React.ReactNode;
   addSourcesRequest?: {
     sessionId: string;
     path: string;
     revision: number;
+    exploration?: string;
     feedback?: DiffLineReference | PlanTextReference;
   };
   planSelectionPending?: boolean;
@@ -1120,6 +1122,7 @@ export function Composer(props: ComposerProps) {
       selected.path !== request.path
     )
       return;
+    let quote = request.exploration;
     if (request.feedback) {
       const feedback = request.feedback;
       let label: string;
@@ -1142,9 +1145,22 @@ export function Composer(props: ComposerProps) {
       const bounded = excerpt
         .slice(0, REVIEW_REFERENCE_TEXT_LIMIT)
         .replace(/[\uD800-\uDBFF]$/u, "");
-      const quote = `${label}\n> ${bounded.split("\n").join("\n> ")}${excerpt.length > bounded.length ? `\n${t("sourceFeedbackTruncated")}` : ""}`;
+      quote = `${label}\n> ${bounded.split("\n").join("\n> ")}${excerpt.length > bounded.length ? `\n${t("sourceFeedbackTruncated")}` : ""}`;
+    }
+    if (quote) {
       const current = currentDraft.current.prompt;
       const value = `${current}${current ? "\n\n" : ""}${quote}`;
+      if (request.exploration && value.length > WEB_PROMPT_MAX_TEXT_LENGTH) {
+        setCommandError(
+          t("exploreTooLong", {
+            size: value.length,
+            limit: WEB_PROMPT_MAX_TEXT_LENGTH,
+            available: Math.max(0, WEB_PROMPT_MAX_TEXT_LENGTH - current.length),
+          }),
+        );
+        return;
+      }
+      if (request.exploration) setCommandError(null);
       if (!updateDraft({ prompt: value, caret: value.length })) return;
       setActionMenu(null);
       setMenuDismissed(true);
@@ -3191,7 +3207,10 @@ export function Composer(props: ComposerProps) {
                 actions={props.actions}
               />
             </div>
-            {(canCompose || workspaceTrigger || canStop) && (
+            {(canCompose ||
+              workspaceTrigger ||
+              canStop ||
+              props.executionControl) && (
               <div
                 className="composer-send-group"
                 data-has-draft={
@@ -3266,6 +3285,7 @@ export function Composer(props: ComposerProps) {
                     hasChevron
                   />
                 )}
+                {props.executionControl}
                 {canStop && (
                   <Tooltip content={t("stopTurn")} placement="above">
                     <button

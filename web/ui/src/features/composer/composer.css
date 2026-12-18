@@ -1938,3 +1938,59 @@ button.composer-workspace-label:focus-visible {
     animation: none;
   }
 }
+
+.execution-control {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--text);
+}
+.execution-control button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 14px;
+  background: var(--dsw-alias-button-elevated-fill);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.execution-control button:disabled { opacity: .6; cursor: default; }
+.execution-control button:hover:not(:disabled) { background: var(--dsw-alias-button-floating-hover); }
+.execution-control [role="status"] {
+  max-width: 13ch;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.execution-receipt {
+  position: absolute;
+  z-index: 30;
+  bottom: calc(100% + 10px);
+  right: 0;
+  width: min(340px, 90vw);
+  max-height: 60dvh;
+  overflow: auto;
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--dsw-alias-button-elevated-fill);
+  border: 1px solid var(--dsw-alias-border-l3);
+  box-shadow: 0 8px 32px #0002;
+  line-height: 1.5;
+  white-space: normal;
+}
+.execution-receipt dl { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 16px; }
+.execution-receipt dl div { display: flex; justify-content: space-between; }
+.execution-receipt dd { margin: 0; font-variant-numeric: tabular-nums; }
+.execution-receipt button { margin: 3px; }
+.question-composer-stop .execution-receipt { right: auto; left: 50%; transform: translateX(-40%); }
+.settings-interaction .execution-control { margin: 8px 6px 8px 0; }
+.settings-interaction .execution-receipt { position: fixed; left: 50%; transform: translateX(-50%); bottom: 20dvh; }
+@media (max-width: 900px) {
+  .execution-control > button span { position: absolute; clip-path: inset(50%); width: 1px; }
+  .execution-control .execution-receipt { position: fixed; left: 5vw; right: auto; bottom: 20dvh; transform: none; }
+}

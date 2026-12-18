@@ -243,7 +243,7 @@ Details — limits, Result Handoff, Invocation Ledger, Safe Replay, Operator, Wo
 
 ### Web workbench
 
-- Workspace and session management in the browser, with saved prompts, tool evidence, and persistent trajectory inspection.
+- Workspace and session management in the browser, with saved prompts, tool evidence, persistent trajectory inspection, live write-authority pause/resume, evidence-bound and `Since Last Review` incremental Git diff, conflict-safe selective turn undo, and side-by-side `/explore` comparison cards.
 - Runs as a separate process with its own sessions — it never takes over a terminal conversation.
 - Run `/web` inside Pi, or install the matching CLI:
 
@@ -263,6 +263,8 @@ Details — sessions, host and forks, credentials, models, files, preview, chang
 ### Plan mode & human input
 
 `/plan [goal]` runs read-only research with read-only Git tools and `ask_user`; only an explicit Plan Ready turns into an implementation prompt. `ask_user` collects reviewed decisions, and the parent-only `human_handoff` waits for operations only the user can perform. Details: [USAGE.md](USAGE.md#plan-mode-与人工输入)
+
+Use `/pause-writes` to revoke controlled writes in the current Session while inspection continues. The receipt counts outstanding operations and flags unknown termination. Already dispatched writes, detached processes and external effects may survive. `/resume-writes` grants fresh authority subject to Plan mode. Previously revoked children and scripts stay revoked. During planning, `agent({ op: "cancel", ids: ["sa-1"] })` can stop a specific child.
 
 ### Terminal experience
 

@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
+import { disableGitFilters } from "../shared/git-filters.ts";
 import type { SessionInfoLike } from "./sessions.ts";
 
 export interface SessionStats {
@@ -108,12 +109,29 @@ function createQueue(maxConcurrency: number) {
   return { run };
 }
 
-const runGit = (args: string[], cwd: string, signal: AbortSignal) =>
-  new Promise<string>((resolveOutput, reject) => {
+const runGit = async (args: string[], cwd: string, signal: AbortSignal) => {
+  const filters = await disableGitFilters(cwd, {
+    timeout: GIT_STATS_TIMEOUT_MS,
+    signal,
+  });
+  return new Promise<string>((resolveOutput, reject) => {
     try {
       execFile(
         "git",
-        args,
+        [
+          "--no-pager",
+          "--no-optional-locks",
+          "-c",
+          "core.fsmonitor=false",
+          "-c",
+          "core.hooksPath=/dev/null",
+          "-c",
+          "log.showSignature=false",
+          ...filters,
+          ...args,
+          "--no-ext-diff",
+          "--no-textconv",
+        ],
         {
           cwd,
           encoding: "utf8",
@@ -129,6 +147,7 @@ const runGit = (args: string[], cwd: string, signal: AbortSignal) =>
       reject(error);
     }
   });
+};
 
 const calculateStats = (outputs: readonly string[]) => {
   let added = 0;
@@ -382,6 +401,10 @@ export function createSessionStatsLoader(options: StatsLoaderOptions = {}) {
       if (!wanted.has(key)) cancelKey(key);
     }
 
+    const restoredCache = requests.some(
+      ({ session, request }) =>
+        pathKeys.get(session.path) !== request.key && cache.has(request.key),
+    );
     pathKeys.clear();
     const pending: Promise<void>[] = [];
     for (const { session, request } of requests) {
@@ -390,6 +413,7 @@ export function createSessionStatsLoader(options: StatsLoaderOptions = {}) {
       const current = active.get(request.key) ?? start(request);
       pending.push(current.promise);
     }
+    if (restoredCache) notify();
     await Promise.all(pending);
   };
 

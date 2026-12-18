@@ -24,7 +24,7 @@ if (
 
 const files = discoverTestFiles(resolve("tests"));
 const nodeTests = files.filter((file) => file.endsWith(".test.ts"));
-const vitestTests = files.filter((file) => file.endsWith(".spec.ts"));
+const vitestTests = files.filter((file) => /\.spec\.tsx?$/.test(file));
 
 if (nodeTests.length === 0 || vitestTests.length === 0) {
   throw new Error(

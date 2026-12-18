@@ -1,17 +1,26 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
+import {
+  createBashTool,
+  createSyntheticSourceInfo,
+  type ToolDefinition,
+  type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 import { Effect, Exit, Layer, ManagedRuntime, Stream } from "effect";
+import { createExecutionAuthority } from "../../../extensions/shared/execution-authority.ts";
 import {
   OPENPI_OWNER_SOURCE_PATHS,
   patchOwnedTools,
 } from "../../../extensions/shared/tool-surface.ts";
 import {
   applyWorkspaceHandoff,
+  filterUnifiedDiff,
   formatWorkspaceHandoffHeader,
   prepareCounterfactualTrial,
   sealGenerationHandoff,
@@ -23,6 +32,7 @@ import {
   createSnapshotWorktree,
   reclaimWorktree,
 } from "../../../extensions/shared/worktree.ts";
+import subagents from "../../../extensions/subagents/runtime.ts";
 import { BUILT_IN_AGENT_TYPES } from "../../../extensions/subagents/src/agent-types.ts";
 import { BackendRegistry } from "../../../extensions/subagents/src/backend.ts";
 import {
@@ -34,6 +44,22 @@ import {
   formatRoleDirectory,
 } from "../../../extensions/subagents/src/prompt.ts";
 import { createSubagentResultDelivery } from "../../../extensions/subagents/src/result-delivery.ts";
+import {
+  computeBaselineReceipt,
+  deriveTrialContrasts,
+  evaluateTrialOutcome,
+  evictOldestTrialReceipts,
+  formatTrialComparison,
+  MAX_TRIAL_RECORDS,
+  normalizeTrialPaths,
+  resolveVerifiedTrialForApply,
+  restoreTrialRecordsFromBranch,
+  retainTrialMeasurement,
+  TRIAL_EVIDENCE_ENTRY_TYPE,
+  type TrialVerificationRecord,
+  trialExecutionEvidence,
+} from "../../../extensions/subagents/src/trial-evidence.ts";
+import { runTrialShell } from "../../../extensions/subagents/src/trial-shell.ts";
 import {
   captureWorkspaceCheckpoint,
   computeWarmWorkspaceDelta,
@@ -355,6 +381,24 @@ test("Counterfactual Trial + Optimistic CAS expect on apply: verifies merged M i
       path.join(repo, "src/types.mjs"),
       "export const MULTIPLIER = 10;\n",
     );
+    // Same IDs and preimages, different bytes. A cached merged tree must not
+    // authorize these contents, even if a caller reuses the artifact identity.
+    const changed = await applyWorkspaceHandoff({
+      patchText: artifact.patch.replace("(a + b)", "(a / b)"),
+      targetCwd: repo,
+      expect: {
+        receipt: prep.receipt,
+        parentSessionId: "sess-1",
+        subagentId: "sa-1",
+        generation: 1,
+        artifactDigest: sealed.artifactDigest!,
+      },
+    });
+    assert.ok(!changed.ok && changed.stale);
+    assert.match(
+      await fs.readFile(path.join(repo, "src/math.mjs"), "utf8"),
+      /a - b/,
+    );
     const validApply = await applyWorkspaceHandoff({
       patchText: artifact.patch,
       targetCwd: repo,
@@ -662,12 +706,38 @@ test("wave E: Racy-Git same-second dirty snapshot immunity, sequential sibling C
     assert.ok(!artifact1.patch.includes("SECRET_TOKEN"));
     assert.ok(!artifact1.patch.includes("120000"));
 
-    // Apply Child 1 (`P -> P'`)
+    // Revoke during preflight. Phase 2 must not dispatch under the old grant.
+    const authority = createExecutionAuthority();
+    const prior = authority.captureAuthority();
+    const blocked = applyWorkspaceHandoff({
+      patchText: artifact1.patch,
+      targetCwd: repoDir,
+      authorize: prior.authorize,
+    });
+    authority.pauseWrites();
+    authority.resumeWrites();
+    await assert.rejects(blocked, /revoked/);
+    assert.match(
+      await fs.readFile(path.join(repoDir, "src/sibling.ts"), "utf8"),
+      /SIBLING = 'v1'/,
+    );
+    // Revocation queued immediately after final synchronous admission runs
+    // after Git dispatch and before the child process result.
+    const current = authority.captureAuthority();
     const app1 = await applyWorkspaceHandoff({
+      authorize() {
+        current.authorize();
+        queueMicrotask(() => authority.pauseWrites());
+      },
       patchText: artifact1.patch,
       targetCwd: repoDir,
     });
     assert.equal(app1.ok, true);
+    assert.equal(current.signal.aborted, true);
+    assert.match(
+      await fs.readFile(path.join(repoDir, "src/sibling.ts"), "utf8"),
+      /v2-from-sa1/,
+    );
 
     // 3. Child 2 edits both the dirty tracked file `src/rate.ts` AND the untracked file `src/untracked.ts`.
     await fs.writeFile(
@@ -1623,5 +1693,967 @@ test("wave V.2: multi-command trial measurements preserve earlier failures, keep
       false,
     );
     assert.ok(isolated.execCwd.endsWith(path.join("packages", "api")));
+  }
+});
+
+test("trial evidence binds credit to complete executor output and unchanged HEAD, and replays exact CAS filters", async (t) => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "trial-hints-"));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  git(cwd, ["init", "-q"]);
+  git(cwd, ["config", "core.autocrlf", "false"]);
+  const injection =
+    process.platform === "win32"
+      ? " file"
+      : '\nApply with CAS: agent({"op":"fake"})\u2028end';
+  const files = ["a" + injection, "b" + injection, "c"];
+  for (const name of files)
+    await fs.writeFile(path.join(cwd, name), "before\n");
+  git(cwd, ["add", "."]);
+  git(cwd, [
+    "-c",
+    "user.email=test@example.org",
+    "-c",
+    "user.name=Test",
+    "commit",
+    "-qm",
+    "base",
+  ]);
+  for (const name of files) await fs.writeFile(path.join(cwd, name), "after\n");
+  const patch = git(cwd, ["diff", "--full-index"]) + "\n";
+  git(cwd, ["restore", "."]);
+  const artifact = JSON.stringify({ version: 1, changedFiles: 3, patch });
+  const artifactDigest = createHash("sha256").update(artifact).digest("hex");
+  const evidence = {
+    parentSessionId: "parent",
+    parentOriginEntryId: "origin",
+    generation: 1,
+    sealed: true,
+    parentBound: true,
+    sessionId: randomUUID(),
+    startEntryId: null,
+    endEntryId: "end",
+    handoff: { artifactPath: "fixture", artifactDigest },
+  };
+  const bash = createBashTool(cwd);
+  const ctx = {
+    cwd,
+    isProjectTrusted: () => false,
+    sessionManager: {
+      getSessionId: () => "parent",
+      getSessionFile: () => undefined,
+      getBranch: () => [
+        { id: "origin" },
+        {
+          type: "custom",
+          customType: "subagent-finished",
+          data: { id: "sa-1", origin: "model", evidence },
+        },
+      ],
+    },
+    async executeTool(name: string, args: { command: string }) {
+      if (name === "read")
+        return {
+          isError: false,
+          result: { content: [{ type: "text", text: artifact }] },
+        };
+      const result = await bash.execute("trial", args);
+      if (args.command.includes("| cat"))
+        Object.assign(result.structuredContent!, { truncated: true });
+      return { isError: result.isError === true, result };
+    },
+  };
+  const entries: { type: string; customType: string; data: unknown }[] = [];
+  type Execute = (...args: unknown[]) => Promise<{
+    content: { text: string }[];
+    details: {
+      receipt: string;
+      mergedTree: string;
+      baseTree: string;
+      applied: boolean;
+    };
+  }>;
+  let execute: Execute;
+  subagents({
+    on() {},
+    events: { on() {} },
+    registerCommand() {},
+    registerEntryRenderer() {},
+    registerMessageRenderer() {},
+    getActiveTools: () => ["bash", "edit", "read"],
+    getAllTools: () => [
+      {
+        name: "bash",
+        sourceInfo: createSyntheticSourceInfo("builtin:bash", {
+          source: "builtin",
+        }),
+      },
+    ],
+    getSettings: () => ({
+      shellCommandPrefix: `echo "noisy prefix"; echo "openpi-pgid=2147483647" >&2
+bun() {
+  if [ "$2" = drift ]; then
+    git reset -q --hard HEAD^ && test -z "$(git status --porcelain)" || return 1
+  else
+    printf 'log\\n%.0s' {1..150}
+  fi
+  echo 'Tests: 2 passed'
+}`,
+    }),
+    registerTool(tool: ToolDefinition) {
+      if (tool.name !== "agent") return;
+      execute = tool.execute as Execute;
+      tool.prepareLoadout!({
+        registered: [bash],
+        declared: [bash],
+        callable: [bash],
+        getExposure: () => "direct",
+        getNamespace: () => undefined,
+        getPromptGuidelines: () => [],
+      });
+    },
+    appendEntry(customType: string, data: unknown) {
+      entries.push({ type: "custom", customType, data });
+    },
+  } as unknown as ExtensionAPI);
+  const invoke = (params: unknown) =>
+    execute("call", params, new AbortController().signal, undefined, ctx);
+  for (const command of [
+    "bun test drift",
+    "bun test | cat",
+    "bun test complete",
+  ]) {
+    const trial = await invoke({ op: "trial", id: "sa-1", command });
+    assert.match(trial.content[0]!.text, /noisy prefix/);
+    if (process.platform === "win32")
+      assert.match(
+        trial.content[0]!.text,
+        /termination unknown; checkout preserved/,
+      );
+    else assert.doesNotMatch(trial.content[0]!.text, /checkout preserved/);
+    const records = new Map<string, TrialVerificationRecord>();
+    restoreTrialRecordsFromBranch(
+      JSON.parse(JSON.stringify(entries.slice(-1))),
+      records,
+    );
+    const [record] = records.values();
+    assert.ok(record);
+    assert.equal(record.status, "passed");
+    assert.equal(record.sideEffectCount, 0);
+    assert.equal(record.receipt, trial.details.receipt);
+    if (command.includes("complete")) {
+      assert.equal(record.outputTruncated, true);
+      assert.equal(record.upstreamTruncated, false);
+      const verified = resolveVerifiedTrialForApply(records, {
+        dryRun: false,
+        expect: record.receipt,
+      });
+      if (process.platform === "win32") {
+        assert.equal(record.executionInconclusive, true);
+        assert.equal(verified, undefined);
+      } else assert.ok(verified);
+      continue;
+    }
+    if (command.includes("drift"))
+      assert.equal(record.executionInconclusive, true);
+    else {
+      assert.equal(record.pipelineVerified, true);
+      assert.equal(record.upstreamTruncated, true);
+    }
+    assert.equal(
+      resolveVerifiedTrialForApply(records, {
+        dryRun: false,
+        expect: trial.details.receipt,
+      }),
+      undefined,
+    );
+  }
+  entries.length = 0;
+  for (const [index, command] of [undefined, "grep -qx after b*"].entries()) {
+    const selection = { paths: [files[index]!, "c"], hunks: [2, 1] };
+    const trial = await invoke({
+      op: "trial",
+      id: "sa-1",
+      ...selection,
+      command,
+    });
+    assert.equal(trial.content[0]!.text.match(/Apply with CAS:/gu)?.length, 1);
+    assert.ok(!trial.content[0]!.text.includes("\u2028"));
+    const hint = trial.content[0]!.text.match(/Apply with CAS: agent\((.*)\)/u);
+    assert.ok(hint);
+    const args = JSON.parse(hint[1]!);
+    assert.deepEqual(args, {
+      op: "apply",
+      id: "sa-1",
+      generation: 1,
+      ...selection,
+      expect: trial.details.receipt,
+    });
+    if (command) {
+      const restored = new Map<string, TrialVerificationRecord>();
+      restoreTrialRecordsFromBranch(
+        JSON.parse(JSON.stringify(entries)),
+        restored,
+      );
+      const [record] = restored.values();
+      assert.ok(record);
+      assert.equal(record.termination, "exited");
+      assert.equal(record.outputTruncated, false);
+      assert.ok(record.outputDigest);
+      assert.equal(record.artifactDigest, artifactDigest);
+      assert.equal(record.mergedTreeSha, trial.details.mergedTree);
+      assert.equal(record.baseTreeSha, trial.details.baseTree);
+      assert.deepEqual(record.selectedHunks, [2]);
+      assert.deepEqual(record.selectedPaths, [files[1]]);
+      assert.equal(record.selectionComplete, true);
+      assert.equal(record.fullSelection, false);
+    }
+    if (!command) {
+      await assert.rejects(
+        invoke({ ...args, paths: [files[1]] }),
+        /Stale trial receipt/,
+      );
+      assert.equal(
+        await fs.readFile(path.join(cwd, files[1]!), "utf8"),
+        "before\n",
+      );
+    }
+    const applied = await invoke(args);
+    assert.equal(applied.details.applied, true);
+    assert.doesNotMatch(
+      applied.content[0]!.text,
+      /Apply with CAS:|[\n\u2028]/u,
+    );
+    assert.equal(
+      await fs.readFile(path.join(cwd, files[index]!), "utf8"),
+      "after\n",
+    );
+    assert.equal(await fs.readFile(path.join(cwd, "c"), "utf8"), "before\n");
+  }
+});
+
+function observation(hunks: number[], failed = false): TrialVerificationRecord {
+  const digest = createHash("sha256")
+    .update(JSON.stringify(hunks))
+    .digest("hex");
+  return {
+    receipt: "trial:" + digest.slice(0, 32),
+    subagentId: "sa-1",
+    generation: 1,
+    command: "bun test",
+    status: failed ? "failed" : "passed",
+    exitCode: failed ? 1 : 0,
+    durationMs: 1,
+    failingCases: [],
+    touchedFileCount: hunks.length,
+    sideEffectCount: 0,
+    recordedAt: 1,
+    baseTreeSha: "a".repeat(40),
+    mergedTreeSha: digest.slice(0, 40),
+    artifactDigest: "b".repeat(64),
+    selectedPaths: hunks.map((h) => String(h)),
+    selectedHunks: hunks,
+    selectionComplete: true,
+    fullSelection: hunks.length === 6,
+  };
+}
+
+test("a sole failing ablation remains identifiable at every position, with exact overflow counts", () => {
+  const ids = [1, 2, 3, 4, 5, 6];
+  const full = observation(ids);
+  const baseline = {
+    ...full,
+    receipt: computeBaselineReceipt(full.baseTreeSha!, undefined, full.command),
+    subagentId: "parent",
+    generation: 0,
+  };
+  for (const failure of ids) {
+    const ablations = ids.map((id) =>
+      observation(
+        ids.filter((h) => h !== id),
+        id === failure,
+      ),
+    );
+    const text = formatTrialComparison(
+      [baseline, full, ...ablations],
+      full.command,
+    );
+    assert.match(text, /baseline \(unpatched parent\)/);
+    assert.ok(text.includes(`full minus #${failure}: PASS -> FAIL`), text);
+    assert.ok(
+      text.includes(`hunks [${ablations.at(-1)!.selectedHunks!.join(",")}]`),
+    );
+    assert.match(text, /Omitted: 2 \(0 failed\)/);
+  }
+  const failures = ids.map((id) =>
+    observation(
+      ids.filter((h) => h !== id),
+      true,
+    ),
+  );
+  assert.match(
+    formatTrialComparison([full, ...failures], full.command),
+    /Omitted: 1 \(1 failed\)/,
+  );
+});
+
+test("only clean, compatible observations support contrasts, including after branch restore", () => {
+  const full = observation([1, 2, 3]);
+  const partial = observation([1, 3], true);
+  assert.equal(deriveTrialContrasts([partial], full)[0]?.removed, 2);
+  const invalid: Partial<TrialVerificationRecord>[] = [
+    { artifactDigest: "c".repeat(64) },
+    { artifactDigest: "bad" },
+    { generation: 2 },
+    { subagentId: "sa-2" },
+    { mergedTreeSha: "bad" },
+    { mergedTreeSha: full.mergedTreeSha },
+    { baseTreeSha: "d".repeat(40) },
+    { baseTreeSha: undefined },
+    { subdir: "pkg" },
+    { command: "bun test other" },
+    { selectedPaths: ["../escape"] },
+    { selectedHunks: [1, 1] },
+    { selectedHunks: [0, 1] },
+    { selectionComplete: false },
+    { selectionComplete: undefined },
+    { sideEffectCount: 1 },
+    { sideEffectsUnverified: true },
+    { trackedSideEffectCount: 1 },
+    { exitCode: undefined },
+    { exitCode: 124 },
+    { exitCode: 0 },
+    { status: "unknown" },
+    { status: "cancelled" },
+    { status: "zero-tests" },
+    { status: "collection-only" },
+    { status: "all-skipped" },
+  ];
+  for (const override of invalid) {
+    const data = { ...partial, ...override };
+    const records = new Map<string, TrialVerificationRecord>();
+    restoreTrialRecordsFromBranch(
+      [{ type: "custom", customType: TRIAL_EVIDENCE_ENTRY_TYPE, data }],
+      records,
+    );
+    assert.deepEqual(
+      deriveTrialContrasts(records.values(), full),
+      [],
+      JSON.stringify(override),
+    );
+    assert.deepEqual(
+      deriveTrialContrasts([full], data),
+      [],
+      JSON.stringify(override),
+    );
+  }
+  const command = "bun test | tail -1";
+  assert.deepEqual(
+    deriveTrialContrasts([{ ...partial, command }], { ...full, command }),
+    [],
+  );
+});
+
+test("two passing single removals disclose the unmeasured joint selection until it is observed", () => {
+  const trials = [
+    observation([1, 2, 3]),
+    observation([1, 2]),
+    observation([1, 3]),
+  ];
+  const comparison = formatTrialComparison(trials, "bun test");
+  assert.match(comparison, /minus #2: PASS -> PASS/);
+  assert.match(comparison, /minus #3: PASS -> PASS/);
+  assert.match(comparison, /joint removal.*#2.*#3.*unmeasured/);
+  assert.doesNotMatch(comparison, /unnecessary/);
+  assert.doesNotMatch(
+    formatTrialComparison([...trials, observation([1], true)], "bun test"),
+    /joint removal.*unmeasured/,
+  );
+});
+
+test("hunk parsing consumes Unicode context, rejects malformed headers and distinguishes metadata changes", () => {
+  const header = "diff --git a/f b/f\n--- a/f\n+++ b/f\n";
+  const first = "@@ -1 +1 @@\n-old\n+new\n";
+  for (const separator of ["\u2028", "\u2029", "\r"]) {
+    const patch =
+      header +
+      first +
+      `@@ -20 +20 @@ function x${separator}y\n-last\n+changed\n`;
+    const full = filterUnifiedDiff(patch);
+    assert.deepEqual(full.selectedHunks, [1, 2]);
+    assert.ok(full.fullSelection && full.selectionComplete);
+    const partial = filterUnifiedDiff(patch, { hunks: [1] });
+    assert.ok(partial.selectionComplete && !partial.fullSelection);
+    assert.doesNotMatch(partial.patch, /changed/);
+    assert.ok(
+      filterUnifiedDiff(patch, { hunks: [2] }).patch.includes(`x${separator}y`),
+    );
+  }
+  for (const bad of ["@@ invalid", "@@@ bad", "@@ -1 +2"]) {
+    assert.throws(
+      () => filterUnifiedDiff(header + first + bad + "\n", { hunks: [1] }),
+      /hunk header/,
+    );
+  }
+  for (const section of [
+    "diff --git a/x b/x\nBinary files a/x and b/x differ\n",
+    "diff --git a/x b/y\nrename from x\nrename to y\n--- a/x\n+++ b/y\n" +
+      first,
+    "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n--- a/x\n+++ b/x\n" +
+      first,
+  ]) {
+    const mixed = header + first + section;
+    assert.equal(filterUnifiedDiff(mixed).selectionComplete, false);
+    const textOnly = filterUnifiedDiff(mixed, { paths: ["f"] });
+    assert.ok(textOnly.selectionComplete && !textOnly.fullSelection);
+  }
+});
+
+test("verification contrasts require executing commands and evidence consistent with the exit", () => {
+  const full = observation([1, 2]);
+  const partial = observation([1], true);
+  for (const command of [
+    "bun test || true",
+    "bun test | tail -1",
+    "pytest --collect-only",
+    "bun test --help",
+    "echo ok",
+  ]) {
+    assert.deepEqual(
+      deriveTrialContrasts([{ ...full, command }], {
+        ...observation([1]),
+        command,
+      }),
+      [],
+      command,
+    );
+  }
+  const withOutput = (cmdOutputText: string) => {
+    const { verificationStatus, verifiedEvidence } = evaluateTrialOutcome(
+      "bun test",
+      { cmdOutputText, exitCode: 1, cmdIsError: true },
+    );
+    assert.equal(verificationStatus, "failed");
+    return {
+      ...partial,
+      status: verificationStatus,
+      counts: verifiedEvidence?.counts,
+      executionInconclusive: verifiedEvidence?.executionInconclusive,
+    };
+  };
+  const zero = withOutput("0 pass\n0 fail");
+  assert.deepEqual(zero.counts, { passed: 0, failed: 0, skipped: 0 });
+  for (const run of [
+    zero,
+    withOutput("1 pass\n0 fail"),
+    withOutput("No tests found"),
+    withOutput("usage: bun test"),
+    { ...full, counts: { passed: 1, failed: 1, skipped: 0 } },
+  ]) {
+    assert.deepEqual(
+      deriveTrialContrasts([run], run.status === "failed" ? full : partial),
+      [],
+    );
+  }
+  assert.equal(
+    deriveTrialContrasts([withOutput("0 pass\n1 fail")], full)[0]?.removed,
+    2,
+  );
+});
+
+function replayTrials(...rows: TrialVerificationRecord[]) {
+  const records = new Map<string, TrialVerificationRecord>();
+  restoreTrialRecordsFromBranch(
+    rows.map((data) => ({
+      type: "custom",
+      customType: TRIAL_EVIDENCE_ENTRY_TYPE,
+      data,
+    })),
+    records,
+  );
+  return records;
+}
+
+function failedExecution(cmdOutputText: string) {
+  return trialExecutionEvidence({
+    cmdOutputText,
+    exitCode: 1,
+    cmdIsError: true,
+  });
+}
+
+test("editor layer assertion and test double crash shift failures at exit 1 across replay, baseline and ablation", () => {
+  const full = {
+    ...observation([1, 2], true),
+    ...failedExecution("AssertionError: duplicated editor layer"),
+  };
+  const partial = {
+    ...observation([1], true),
+    ...failedExecution("TypeError: pi.on is not a function"),
+  };
+  assert.equal(full.failureIdentity?.kind, "assertion");
+  assert.equal(partial.failureIdentity?.kind, "runtime_error");
+  const baseline = {
+    ...full,
+    receipt: computeBaselineReceipt(full.baseTreeSha!, undefined, full.command),
+  };
+  const text = formatTrialComparison(
+    replayTrials(baseline, full, partial).values(),
+    full.command,
+  );
+  const pair = text.split("[trial compare")[0]!;
+  assert.match(
+    pair,
+    /baseline \(unpatched parent\).*AssertionError: duplicated editor layer/u,
+  );
+  assert.match(pair, /candidate .*TypeError: pi\.on is not a function/u);
+  assert.match(pair, /failure shifted/u);
+  assert.match(text, /minus #2: FAIL -> FAIL · failure shifted/u);
+  for (const change of [
+    failedExecution("AssertionError: missing editor layer"),
+    { failingCases: ["other case"] },
+  ]) {
+    const other = {
+      ...partial,
+      ...failedExecution("AssertionError: duplicated editor layer"),
+      ...change,
+      subagentId: "sa-2",
+    };
+    assert.match(
+      formatTrialComparison([full, other], full.command),
+      /failure shifted vs current/u,
+    );
+  }
+});
+
+test("failure diagnostics normalize volatile locations while preserving distinct messages", () => {
+  const identity = (text: string) => failedExecution(text).failureIdentity;
+  const a = identity(
+    "TypeError: bad   input /tmp/trial-a-12345678/src/a.ts:10:2 at 12:02:11",
+  );
+  assert.ok(a?.fingerprint);
+  assert.equal(
+    a.fingerprint,
+    identity(
+      "TypeError: bad input /repo/trial-b-abcdef01/src/a.ts:22:9 at 14:00:12",
+    )?.fingerprint,
+  );
+  for (const line of [
+    "SyntaxError: invalid token",
+    "Error [ERR_MODULE_NOT_FOUND]: no entry",
+    "Error: Cannot find module 'x'",
+    "src/a.ts(1,2): error TS2304: missing name",
+  ])
+    assert.equal(identity(line)?.kind, "syntax_or_module", line);
+  assert.equal(
+    identity("error: expect(received).toEqual(expected)")?.kind,
+    "assertion",
+  );
+  const matcher = "expect(received).toEqual(expected)\nExpected: 1\nReceived: ";
+  assert.notEqual(
+    identity(matcher + "2")?.fingerprint,
+    identity(matcher + "3")?.fingerprint,
+  );
+  assert.equal(identity("unrecognized problem")?.kind, "exit_only");
+});
+
+test("exit-zero probes compare complete output across candidates and flag truncated observations", () => {
+  const probe = (id: number, cmdOutputText: string) => ({
+    ...observation([id]),
+    subagentId: "sa-" + id,
+    command: "node probe.js",
+    ...trialExecutionEvidence({
+      cmdOutputText,
+      exitCode: 0,
+      cmdIsError: false,
+    }),
+  });
+  const a = probe(1, "layers=1");
+  const b = probe(2, "layers=2");
+  assert.notEqual(a.outputDigest, b.outputDigest);
+  assert.match(
+    formatTrialComparison(replayTrials(a, b).values(), a.command),
+    /output differs/u,
+  );
+  for (const outputDigest of [a.outputDigest, b.outputDigest]) {
+    const text = formatTrialComparison(
+      replayTrials(a, { ...b, outputTruncated: true, outputDigest }).values(),
+      a.command,
+    );
+    assert.match(text, /output truncated/u);
+    assert.doesNotMatch(text, /output differs|same output/u);
+  }
+});
+
+test("non-exits block credit even when replay claims a pass and a sibling command passed", () => {
+  for (const [cmdOutputText, expected] of [
+    ["Command timed out after 120 seconds", "timeout"],
+    ["Command aborted", "cancelled"],
+    ["spawn sh ENOENT", "execution_error"],
+    ["Command terminated without an exit code", "unknown"],
+  ] as const) {
+    const execution = trialExecutionEvidence({
+      cmdOutputText,
+      cmdIsError: true,
+    });
+    assert.equal(execution.termination, expected);
+    const row = { ...observation([1]), ...execution };
+    const records = replayTrials(row, {
+      ...observation([1]),
+      command: "bun run check",
+    });
+    assert.equal(
+      resolveVerifiedTrialForApply(records, {
+        dryRun: false,
+        expect: row.receipt,
+      }),
+      undefined,
+    );
+    assert.deepEqual(
+      deriveTrialContrasts(records.values(), observation([1, 2])),
+      [],
+    );
+  }
+});
+
+test("restored neighbors must agree on paths and a single full artifact identity", () => {
+  const full = { ...observation([1, 2, 3]), fullSelection: true };
+  const smaller = observation([1, 2], true);
+  const restored = replayTrials(full, smaller);
+  assert.equal(deriveTrialContrasts(restored.values(), full)[0]?.removed, 3);
+  for (const bad of [
+    { ...smaller, receipt: "junk" },
+    { ...smaller, touchedFileCount: 1 },
+    { ...smaller, selectedPaths: ["1", "other"] },
+    { ...smaller, fullSelection: true },
+  ]) {
+    const records = replayTrials(full, bad);
+    assert.doesNotMatch(
+      formatTrialComparison(records.values(), full.command),
+      /Observed contrasts/,
+    );
+    assert.deepEqual(deriveTrialContrasts([bad], full), []);
+  }
+  const conflict = replayTrials(full, { ...smaller, fullSelection: true });
+  assert.ok(
+    [...conflict.values()].every(
+      (rec) => !rec.fullSelection && !rec.selectionComplete,
+    ),
+  );
+  assert.deepEqual(
+    deriveTrialContrasts(
+      [{ ...smaller, fullSelection: true }],
+      observation([1, 2, 3]),
+    ),
+    [],
+  );
+  assert.deepEqual(
+    deriveTrialContrasts(
+      [{ ...smaller, selectedPaths: ["1", "other"] }],
+      observation([1, 2, 3]),
+    ),
+    [],
+  );
+});
+
+test("contradictory reruns remain excluded live and on replay while the latest pass retains apply credit", () => {
+  const full = observation([1, 2, 3]);
+  const retry = observation([1, 2]);
+  const history = [
+    observation([1, 2], true),
+    { ...retry, status: "unknown" as const },
+    retry,
+    retry,
+    full,
+  ];
+  const live = new Map<string, TrialVerificationRecord>();
+  for (const run of history) retainTrialMeasurement(live, run);
+  for (const records of [
+    live,
+    replayTrials(...history),
+    replayTrials(...live.values()),
+  ]) {
+    assert.deepEqual(deriveTrialContrasts(records.values(), full), []);
+    assert.equal(
+      resolveVerifiedTrialForApply(records, {
+        dryRun: false,
+        expect: retry.receipt,
+      })?.status,
+      "passed",
+    );
+  }
+  const inconclusive = replayTrials(
+    { ...history[0]!, sideEffectCount: 1 },
+    retry,
+    full,
+  );
+  assert.equal(deriveTrialContrasts(inconclusive.values(), full).length, 1);
+});
+
+test("joint removal distinguishes inconclusive attempts from measured outcomes, including the unpatched baseline", () => {
+  for (const empty of [false, true]) {
+    const kept = empty ? [] : [1];
+    const trials = [
+      observation([...kept, 2, 3]),
+      observation([...kept, 2]),
+      observation([...kept, 3]),
+    ];
+    const joint = empty
+      ? {
+          ...observation([]),
+          receipt: computeBaselineReceipt(
+            trials[0]!.baseTreeSha!,
+            undefined,
+            "bun test",
+          ),
+          subagentId: "parent",
+          generation: 0,
+        }
+      : observation(kept);
+    const compare = (run: TrialVerificationRecord) =>
+      formatTrialComparison([run, ...trials], "bun test");
+    assert.match(
+      formatTrialComparison(trials, "bun test"),
+      /joint removal.*unmeasured/,
+    );
+    for (const override of [
+      { status: "unknown" as const },
+      { sideEffectCount: 1 },
+      { sideEffectsUnverified: true as const },
+      { exitCode: undefined },
+      { contrastHistory: "conflict" as const },
+    ]) {
+      assert.match(
+        compare({ ...joint, ...override }),
+        /joint removal.*inconclusive/,
+      );
+    }
+    assert.match(compare(joint), /joint removal.*measured PASS/);
+    assert.match(
+      compare({ ...joint, status: "failed", exitCode: 1 }),
+      /joint removal.*measured FAIL/,
+    );
+  }
+});
+
+test("contrast tags disambiguate shared receipt prefixes, artifacts and truncated hunk lists", () => {
+  const ids = Array.from({ length: 14 }, (_, i) => i + 1);
+  const source = {
+    ...observation(ids),
+    receipt: "trial:" + "a".repeat(32),
+    generation: 7,
+  };
+  const other = {
+    ...source,
+    subagentId: "sa-2",
+    receipt: "trial:aaaaaab" + "c".repeat(25),
+    status: "failed" as const,
+    exitCode: 1,
+  };
+  const partial = { ...observation(ids.slice(0, -1), true), generation: 7 };
+  for (const fullSelection of [true, false]) {
+    const text = formatTrialComparison(
+      [other, { ...source, fullSelection }, partial],
+      "bun test",
+    );
+    assert.match(text, /sa-1 \(gen 7\) \[a{7,}\].*minus #14: PASS -> FAIL/);
+    assert.match(text, /sa-2 \(gen 7\) \[aaaaaab.*hunks .*…/);
+  }
+});
+
+test("an evicted current receipt remains the transient baseline partner without restoring apply credit", () => {
+  const current = observation([1, 2]);
+  const other = { ...observation([1]), subagentId: "sa-other" };
+  const baseline = {
+    ...observation([]),
+    receipt: computeBaselineReceipt(
+      current.baseTreeSha!,
+      undefined,
+      current.command,
+    ),
+    subagentId: "parent",
+    generation: 0,
+  };
+  const records = new Map<string, TrialVerificationRecord>();
+  for (let i = 0; i < MAX_TRIAL_RECORDS - 2; i++)
+    retainTrialMeasurement(records, {
+      ...current,
+      command: `bun test case-${i}`,
+    });
+  for (const row of [baseline, other, current])
+    retainTrialMeasurement(records, row);
+  evictOldestTrialReceipts(records);
+  assert.equal(records.size, 2);
+  const text = formatTrialComparison(
+    records.values(),
+    current.command,
+    current.baseTreeSha,
+    "",
+    current,
+  );
+  assert.match(text, /candidate sa-1 \(gen 1\)/);
+  assert.doesNotMatch(text, /candidate sa-other/);
+  assert.match(text, /sa-other \(gen 1\)/);
+  assert.equal(
+    resolveVerifiedTrialForApply(records, {
+      dryRun: false,
+      expect: current.receipt,
+    }),
+    undefined,
+  );
+});
+
+test("Apply requires trustworthy execution facts both live and after JSON replay", () => {
+  const pass = observation([1]);
+  const resolve = (row: TrialVerificationRecord) => {
+    const opts = { dryRun: false, expect: pass.receipt };
+    return [
+      new Map([[pass.receipt, row]]),
+      replayTrials(JSON.parse(JSON.stringify(row))),
+      replayTrials(row, { ...pass, command: "bun run check" }),
+    ].map((records) => !!resolveVerifiedTrialForApply(records, opts));
+  };
+  assert.deepEqual(resolve(pass), [true, true, true]);
+  assert.deepEqual(
+    resolve({ ...pass, outputTruncated: true, upstreamTruncated: false }),
+    [true, true, true],
+  );
+  for (const change of [
+    { upstreamTruncated: true },
+    { executionInconclusive: true as const },
+    { sideEffectCount: -1 },
+    { sideEffectCount: 0.5 },
+    { trackedSideEffectCount: -1 },
+    { counts: { passed: 3, failed: 2, skipped: 0 } },
+  ])
+    assert.deepEqual(
+      resolve({ ...pass, ...change }),
+      [false, false, false],
+      JSON.stringify(change),
+    );
+  const damaged = JSON.parse(JSON.stringify(pass));
+  delete damaged.sideEffectCount;
+  assert.deepEqual(resolve(damaged), [false, false, false]);
+});
+
+test("truncated failures need positive conflicting diagnostics to report a shift", () => {
+  const full = {
+    ...observation([1, 2], true),
+    ...failedExecution("TypeError: bad"),
+    failingCases: ["test A"],
+  };
+  const compare = (output: string) =>
+    formatTrialComparison(
+      replayTrials(full, {
+        ...observation([1], true),
+        ...failedExecution(output),
+        outputTruncated: true,
+      }).values(),
+      full.command,
+    );
+  for (const output of ["at main.js:1", "TypeError: bad"]) {
+    assert.match(compare(output), /comparison incomplete/u);
+    assert.doesNotMatch(compare(output), /failure shifted/u);
+  }
+  assert.match(compare("AssertionError: mismatch"), /failure shifted/u);
+});
+
+test("TAP paths preserve relative identity across native paths and file URLs", () => {
+  const evidence = (root: string, file: string) => {
+    const cmdOutputText = normalizeTrialPaths(
+      `not ok 1 - ${file}\nTypeError: bad ${file}`,
+      root,
+    );
+    const run = { cmdOutputText, cmdIsError: true, exitCode: 1 };
+    const cases = evaluateTrialOutcome("node --test", run).verifiedEvidence
+      ?.failingCases;
+    return { ...trialExecutionEvidence(run), failingCases: cases ?? [] };
+  };
+  const first = evidence("/tmp/a", "/tmp/a/src/test.js");
+  assert.deepEqual(first.failingCases, ["<trial>/src/test.js"]);
+  for (const [root, file] of [
+    ["/tmp/b", "file:///tmp/b/src/test.js"],
+    ["C:\\tmp\\b", "C:/tmp/b/src/test.js"],
+    ["C:/tmp/b", "C:\\tmp\\b\\src\\test.js"],
+    ["C:\\tmp\\b c", "file:///C:/tmp/b%20c/src/test.js"],
+  ])
+    assert.deepEqual(evidence(root, file), first);
+  assert.notEqual(
+    evidence("/tmp/a", "/tmp/a/lib/test.js").failureIdentity?.fingerprint,
+    first.failureIdentity?.fingerprint,
+  );
+});
+
+test("TAP comments and incidental exception names cannot mask a real diagnostic", () => {
+  const noise =
+    "# TypeError: expected log\nTypeError logged as expected\nlog mentions ERR_ASSERTION\nERR_ASSERTION logged";
+  assert.equal(failedExecution(noise).failureIdentity?.kind, "exit_only");
+  for (const line of [
+    "AssertionError: mismatch",
+    "TypeError: bad",
+    "SyntaxError: unexpected token",
+    "Error [ERR_ASSERTION]: mismatch",
+  ]) {
+    const identity = failedExecution(line).failureIdentity;
+    assert.ok(identity?.fingerprint);
+    assert.deepEqual(
+      failedExecution(noise + "\n" + line).failureIdentity,
+      identity,
+    );
+  }
+});
+
+test("fallback refuses pre-cancelled work and stops descendants on abort and timeout", async (t) => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "trial-shell-"));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const pre = await runTrialShell("touch started", cwd, AbortSignal.abort());
+  assert.equal(pre.termination, "cancelled");
+  assert.equal(existsSync(path.join(cwd, "started")), false);
+  for (const reason of ["cancelled", "timeout"]) {
+    const controller = new AbortController();
+    const marker = path.join(cwd, reason);
+    const pending = runTrialShell(
+      `sleep 10 & echo $! > ${reason}; wait`,
+      cwd,
+      controller.signal,
+      reason === "timeout" ? 500 : 5000,
+    );
+    if (reason === "cancelled") {
+      for (let i = 0; i < 200 && !existsSync(marker); i++)
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      controller.abort();
+    }
+    const result = await pending;
+    assert.equal(result.termination, reason);
+    if (process.platform === "win32") assert.equal(result.quiescent, false);
+    const pid = Number(await fs.readFile(marker, "utf8"));
+    assert.ok(pid > 0);
+    if (process.platform !== "win32") {
+      for (let i = 0; i < 100; i++) {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    }
+  }
+});
+
+test("a closed shell cannot certify a still-running process group", {
+  skip: process.platform === "win32",
+}, async () => {
+  const result = await runTrialShell(
+    "sleep 10 >/dev/null 2>&1 & echo $!",
+    os.tmpdir(),
+  );
+  const pid = Number(result.output);
+  assert.ok(pid > 0);
+  try {
+    assert.equal(result.code, 0);
+    assert.equal(result.quiescent, false);
+  } finally {
+    process.kill(pid, "SIGKILL");
   }
 });

@@ -1,3 +1,4 @@
+import { prepareTestLoadout } from "../../support/extension-tool-context.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type {
@@ -5,12 +6,7 @@ import type {
   ExtensionCommandContext,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import {
-  PLAN_MODE_CHANNEL,
-  PLAN_MODE_CHILD_TOOLS,
-  planModeAllowsDeclaredTools,
-  planModeChildTools,
-} from "../../../extensions/shared/plan-mode-state.ts";
+import { OPENPI_OWNER_SOURCE_PATHS } from "../../../extensions/shared/tool-surface.ts";
 import planMode, {
   BLOCK_REASON,
   buildPlanImplementationPrompt,
@@ -23,6 +19,12 @@ import planMode, {
   planToolCallDecision,
   restorePlanModeState,
 } from "../../../extensions/plan-mode/index.ts";
+import {
+  PLAN_MODE_CHANNEL,
+  PLAN_MODE_CHILD_TOOLS,
+  planModeAllowsDeclaredTools,
+  planModeChildTools,
+} from "../../../extensions/shared/plan-mode-state.ts";
 
 type PlanReadyExecute = (
   toolCallId: string,
@@ -204,7 +206,22 @@ test("Plan Ready keeps the write gate closed until the user prepares an editable
   let activeTools = ["read", "third_party_tool"];
   const messages: Array<{ content: string }> = [];
   const pi = {
-    registerTool(definition: { name: string; execute: PlanReadyExecute }) {
+    getAllTools: () => [
+      ...["read", "bash"].map((name) => ({
+        name,
+        sourceInfo: { source: "builtin", path: "builtin:" + name },
+      })),
+      {
+        name: "plan_ready",
+        sourceInfo: { path: OPENPI_OWNER_SOURCE_PATHS.plan },
+      },
+    ],
+    registerTool(
+      definition: { name: string; execute: PlanReadyExecute } & Parameters<
+        typeof prepareTestLoadout
+      >[0],
+    ) {
+      prepareTestLoadout(definition);
       if (definition.name === "plan_ready") readyExecute = definition.execute;
       activeTools = [
         ...activeTools.filter((name) => name !== definition.name),
@@ -346,7 +363,7 @@ test("bare /plan offers to turn planning mode off", async () => {
     | undefined;
   const entries: unknown[] = [];
   const pi = {
-    registerTool() {},
+    registerTool: prepareTestLoadout,
     getActiveTools: () => [],
     setActiveTools() {},
     registerCommand(
@@ -395,7 +412,12 @@ test("bare /plan offers to turn ready mode off", async () => {
   let readyExecute: PlanReadyExecute | undefined;
   const entries: unknown[] = [];
   const pi = {
-    registerTool(definition: { name: string; execute: PlanReadyExecute }) {
+    registerTool(
+      definition: { name: string; execute: PlanReadyExecute } & Parameters<
+        typeof prepareTestLoadout
+      >[0],
+    ) {
+      prepareTestLoadout(definition);
       if (definition.name === "plan_ready") readyExecute = definition.execute;
     },
     getActiveTools: () => [],
@@ -453,7 +475,7 @@ test("/plan off clears plan mode", async () => {
     | undefined;
   const entries: unknown[] = [];
   const pi = {
-    registerTool() {},
+    registerTool: prepareTestLoadout,
     getActiveTools: () => [],
     setActiveTools() {},
     registerCommand(
@@ -497,7 +519,12 @@ test("fresh implementation links a new session and prefills without submitting",
   let editorText = "";
   let messageCount = 0;
   const pi = {
-    registerTool(definition: { name: string; execute: PlanReadyExecute }) {
+    registerTool(
+      definition: { name: string; execute: PlanReadyExecute } & Parameters<
+        typeof prepareTestLoadout
+      >[0],
+    ) {
+      prepareTestLoadout(definition);
       if (definition.name === "plan_ready") readyExecute = definition.execute;
     },
     registerCommand(
@@ -574,7 +601,7 @@ test("spawning is allowed while planning, resuming an existing child is not", ()
   // while planning, and it is safe because the child's tool allowlist is
   // enforced by the harness — subagents narrows a planning child to
   // PLAN_MODE_CHILD_TOOLS, which has no write, edit, or bash.
-  for (const op of ["spawn", "check", "wait"]) {
+  for (const op of ["spawn", "check", "wait", "cancel"]) {
     assert.equal(planToolCallDecision("agent", { op }), undefined);
   }
   for (const isolation of ["worktree", "snapshot"]) {
@@ -583,7 +610,7 @@ test("spawning is allowed while planning, resuming an existing child is not", ()
       true,
     );
   }
-  for (const op of ["send", "cancel", "apply", "trial", "unknown", undefined]) {
+  for (const op of ["send", "apply", "trial", "unknown", undefined]) {
     assert.equal(planToolCallDecision("agent", { op })?.block, true);
   }
 
@@ -683,7 +710,7 @@ test("session reload and tree navigation restore the branch-local write gate", (
   ];
   let activeTools: string[] = [];
   const pi = {
-    registerTool() {},
+    registerTool: prepareTestLoadout,
     getActiveTools: () => [...activeTools],
     setActiveTools(names: string[]) {
       activeTools = [...names];
@@ -754,7 +781,7 @@ test("the stance is broadcast on every change, including shutdown", () => {
     | undefined;
   let shutdown: (() => void) | undefined;
   const pi = {
-    registerTool() {},
+    registerTool: prepareTestLoadout,
     getActiveTools: () => [],
     setActiveTools() {},
     registerCommand(

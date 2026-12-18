@@ -1,3 +1,5 @@
+import { registerExecutionControl } from "../../extensions/shared/execution-control.ts";
+import { createExecutionAuthority } from "../../extensions/shared/execution-authority.ts";
 import assert from "node:assert/strict";
 import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -129,28 +131,42 @@ test("an in-memory Session accepts only its own current identity token", () => {
 });
 
 test("projects current Pi token and context statistics without inference", () => {
-  const getSessionUsage = PiWebRuntime.prototype.getSessionUsage;
-  const usage = getSessionUsage.call({
-    runtime: {
-      session: {
-        getSessionStats: () => ({
-          tokens: {
-            input: 53_000,
-            output: 13_000,
-            cacheRead: 480_000,
-            cacheWrite: 2_000,
-            total: 548_000,
-          },
-          contextUsage: {
-            tokens: 43_520,
-            contextWindow: 272_000,
-            percent: 16,
-          },
-        }),
-      },
-    },
+  const sessionManager = SessionManager.inMemory();
+  const valid = {
+    input: 53000,
+    output: 13000,
+    cacheRead: 480000,
+    cacheWrite: 2000,
+    totalTokens: 548000,
+    cost: { input: 0.2, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.2 },
+  };
+  for (const record of [
+    { input: 1 },
+    { ...valid, input: -1 },
+    { ...valid, output: NaN },
+    { ...valid, cost: { ...valid.cost, total: Infinity } },
+    valid,
+  ]) {
+    sessionManager.appendUsage(
+      "subagent",
+      "fixture",
+      "model",
+      record as typeof valid,
+    );
+  }
+  const session = Object.assign(Object.create(AgentSession.prototype), {
+    sessionManager,
+    getContextUsage: () => ({
+      tokens: 43520,
+      contextWindow: 272000,
+      percent: 16,
+    }),
+  });
+  const usage = PiWebRuntime.prototype.getSessionUsage.call({
+    runtime: { session },
   } as unknown as PiWebRuntime);
   assert.deepEqual(usage, {
+    cost: 0.2,
     input: 53_000,
     output: 13_000,
     cacheRead: 480_000,
@@ -4240,4 +4256,108 @@ test("a reentrant native start during end projection is not cleared by the prior
     "live-1",
   );
   assert.equal(f.events.at(-1)?.detail?.messageKey, "live-2");
+});
+
+test("Pause bypasses pending native Stop, rejects stale tabs and observes idle child settlement", async () => {
+  const session = promptSession("live");
+  const runtime = promptHarness(session);
+  const api = runtime as unknown as PiWebRuntime;
+  const scope = session.sessionManager;
+  const events: WebRuntimeEvent[] = [];
+  runtime.subscribe(() => {
+    throw new Error("broken observer");
+  });
+  runtime.subscribe((event) => events.push(event));
+  (
+    runtime as unknown as {
+      attachActiveSession(
+        owner: FakeAgentRuntime,
+        session: PromptSession,
+      ): void;
+    }
+  ).attachActiveSession(runtime.runtime, session);
+  const owner = createExecutionAuthority();
+  const remove = registerExecutionControl(scope, owner);
+  const { authorityId, sessionId, sessionPath, generation } =
+    api.getExecutionAuthority()!;
+  const request = {
+    authorityId,
+    sessionId,
+    sessionPath,
+    expectedGeneration: generation,
+    action: "pauseWrites" as const,
+  };
+  const mutate = api.controlExecutionAuthority.bind(api);
+  const extra = { ...request, force: true };
+  assert.throws(() => mutate(extra), {
+    code: "INVALID_EXECUTION_AUTHORITY_REQUEST",
+  });
+  assert.throws(() => mutate({ ...request, sessionPath: "other" }), {
+    code: "SESSION_CONFLICT",
+  });
+  const entered = deferred(),
+    release = deferred();
+  projectNativeTurnEvent.call(runtime, session, { type: "agent_start" });
+  session.abort = async () => {
+    entered.resolve();
+    await release.promise;
+    projectNativeTurnEvent.call(runtime, session, {
+      type: "agent_settled",
+      aborted: true,
+    });
+  };
+  const stop = runtime.cancelTurn(activeNativeTurn(runtime)!);
+  await entered.promise;
+  const paused = mutate(request);
+  assert.equal(paused.paused, true);
+  assert.throws(() => mutate(request), {
+    code: "EXECUTION_AUTHORITY_CONFLICT",
+  });
+  assert.throws(
+    () =>
+      mutate({
+        ...request,
+        action: "resumeWrites",
+        expectedGeneration: undefined,
+      }),
+    { code: "EXECUTION_AUTHORITY_PRECONDITION_REQUIRED" },
+  );
+  release.resolve();
+  await stop;
+  const lease = await sessionChildExecutionAdmission(scope, {}).acquire(
+    "direct",
+  );
+  assert.equal(api.getExecutionAuthority()?.quiescence, "unknown");
+  lease.classify("writer");
+  assert.equal(
+    mutate({ ...request, expectedGeneration: undefined }).quiescence,
+    "draining",
+  );
+  lease.release();
+  assert.deepEqual(
+    events.at(-1)?.detail?.executionAuthority,
+    api.getExecutionAuthority(),
+  );
+  assert.equal(api.getExecutionAuthority()?.quiescence, "quiescent");
+  mutate({
+    ...request,
+    action: "resumeWrites",
+    expectedGeneration: paused.generation,
+  });
+  mutate({ ...request, expectedGeneration: undefined });
+  assert.throws(
+    () =>
+      mutate({
+        ...request,
+        action: "resumeWrites",
+        expectedGeneration: paused.generation,
+      }),
+    { code: "EXECUTION_AUTHORITY_CONFLICT" },
+  );
+  remove();
+  assert.equal(events.at(-1)?.detail?.executionAuthority, null);
+  assert.throws(() => mutate(request), { statusCode: 501 });
+  const end = registerExecutionControl(scope, createExecutionAuthority());
+  assert.throws(() => mutate(request), { code: "SESSION_CONFLICT" });
+  end();
 });

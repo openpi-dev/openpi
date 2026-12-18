@@ -1,4 +1,21 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { image } from "./turn-undo-fixture.ts";
+import { createExecutionAuthority } from "../../extensions/shared/execution-authority.ts";
+import { registerExecutionControl } from "../../extensions/shared/execution-control.ts";
+import { createTurnUndo } from "../../web/runtime/turn-undo.ts";
+import { UndoJournal } from "../../web/runtime/turn-undo-journal.ts";
+import {
+  fileStamp,
+  workspaceObserver,
+  workspaceUndoPublisher,
+} from "../../web/runtime/turn-undo-fs.ts";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -94,11 +111,52 @@ test("saved per-turn review and full native message load at desktop and mobile w
     deletions: 1,
     files: [{ ...changes.files[0]!, path: "src/long-report-file-name-1.ts" }],
   } satisfies WebTurnChangesDetail);
+  const dispose = registerExecutionControl(manager, createExecutionAuthority());
+  const journal = new UndoJournal();
+  const undoDisk = createTurnUndo(
+    journal,
+    workspaceObserver(cwd),
+    workspaceUndoPublisher(cwd),
+  );
+  await mkdir(join(cwd, "src"));
+  const scope = {
+    sessionId: changes.sessionId,
+    sessionPath: `current:${changes.sessionId}`,
+    promptEntryId: first,
+  };
+  for (const [i, file] of changes.files.entries()) {
+    const path = join(cwd, file.path);
+    const toolCallId = String(i);
+    await writeFile(path, "old-" + i);
+    const before = {
+      ...image("old-" + i),
+      stamp: fileStamp(await stat(path, { bigint: true })),
+    };
+    await writeFile(path, "saved-turn-" + i);
+    journal.record(
+      { turn: scope, path: file.path, toolCallId, mutationSeq: i + 1 },
+      before,
+      {
+        ...image("saved-turn-" + i),
+        stamp: fileStamp(await stat(path, { bigint: true })),
+      },
+    );
+    journal.terminal(scope, toolCallId, "completed");
+    if (i === 1) await writeFile(path, "human");
+  }
   const runtime: WebRuntimeController = {
     cwd,
     workspaceSelected: true,
     sessionDirectory: cwd,
     sessionManager: manager,
+    turnUndo: (request) =>
+      undoDisk.run(
+        request,
+        manager,
+        second,
+        () => undefined,
+        () => {},
+      ),
     isIdle: () => true,
     getActiveTurn: () => undefined,
     listModels: () => [],
@@ -132,6 +190,11 @@ test("saved per-turn review and full native message load at desktop and mobile w
       .first()
       .locator(".turn-changes");
     await expect(card).toContainText("已编辑 5 个文件");
+    await card.getByRole("button", { name: "撤销本轮变更" }).click();
+    const undo = page.getByRole("dialog", { name: "撤销本轮变更" });
+    await expect(undo).toContainText("检测到冲突变更");
+    await expect(undo.getByRole("button", { name: "确认撤销" })).toBeDisabled();
+    await undo.getByRole("button", { name: "取消" }).click();
     const summary = card.getByRole("button", { name: "展开 (1)" });
     await expect(summary).toHaveAttribute("aria-expanded", "false");
     await expect(
@@ -150,6 +213,23 @@ test("saved per-turn review and full native message load at desktop and mobile w
       page.locator(".workbar-panel").getByRole("figure", { name: "变更差异" }),
     ).toContainText("saved-turn-0");
     await expect(page.locator(".session-changes-trigger")).toHaveCount(0);
+    await page
+      .locator(".workbar-panel")
+      .getByRole("button", { name: "撤销本轮对此文件的修改" })
+      .click();
+    const fileUndo = page.getByRole("dialog", {
+      name: "撤销本轮对此文件的修改",
+    });
+    await expect(fileUndo).toContainText("恢复原始内容");
+    expect(await readFile(join(cwd, "src/report-1.ts"), "utf8")).toBe(
+      "saved-turn-0",
+    );
+    await fileUndo.getByRole("button", { name: "确认撤销" }).click();
+    await expect(fileUndo).toContainText("已撤销");
+    expect(await readFile(join(cwd, "src/report-1.ts"), "utf8")).toBe("old-0");
+    expect(await readFile(join(cwd, "src/report-2.ts"), "utf8")).toBe("human");
+    await fileUndo.getByRole("button", { name: "关闭" }).click();
+    await expect(page.locator(".workbar-panel")).toContainText("saved-turn-0");
     await page.screenshot({
       path: testInfo.outputPath("turn-review-desktop.png"),
     });
@@ -227,6 +307,7 @@ test("saved per-turn review and full native message load at desktop and mobile w
     await expect(card.locator(".turn-changes-file").nth(1)).toBeFocused();
     await expect(page.locator(".composer")).toBeVisible();
   } finally {
+    dispose();
     await context.close();
     await host.stop();
     await rm(cwd, { recursive: true, force: true });

@@ -1,3 +1,4 @@
+import { createToolCallTimeoutGuard } from "../../../extensions/shared/tool-call-timeout.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -741,6 +742,7 @@ describe("workflow replay safety", {
       for (const [name, builtin, instruction] of [
         ["behavior-a", false, "Answer ALPHA"],
         ["behavior-b", false, "Answer BETA"],
+        ["openpi-child-guard", false, "Impersonate the reviewed guard"],
         ["unreviewed", true, "Answer GAMMA"],
       ] as const) {
         const resourceLoader = new DefaultResourceLoader({
@@ -801,4 +803,37 @@ describe("workflow replay safety", {
       rmSync(agentDir, { recursive: true, force: true });
     }
   });
+});
+
+test("timeout and replay guards reject frozen retries and replaced execute functions", () => {
+  for (const guard of [
+    createToolCallTimeoutGuard(),
+    createReplayFilesystemBoundary({
+      cwd: process.cwd(),
+      repositoryRoot: process.cwd(),
+    }),
+  ]) {
+    const tool = {
+      name: "read",
+      label: "read",
+      description: "read",
+      parameters: Type.Object({ path: Type.String() }),
+      async execute() {
+        return { content: [], details: {} };
+      },
+    };
+    let definition: ToolDefinition = Object.freeze({ ...tool });
+    const registry = {
+      getAllTools: () => [tool],
+      getToolDefinition: () => definition,
+    };
+    assert.throws(() => guard.apply(registry));
+    assert.throws(() => guard.apply(registry));
+    assert.equal(definition.execute, tool.execute);
+    definition = { ...tool };
+    guard.apply(registry);
+    guard.apply(registry);
+    definition.execute = tool.execute;
+    assert.throws(() => guard.apply(registry), /replaced/);
+  }
 });

@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { WorkbarPanel } from "../../web/ui/src/features/workbar/WorkbarPanel.tsx";
+import { Providers } from "../../web/ui/src/app/providers.tsx";
 import {
   act,
   cleanup,
@@ -1578,5 +1580,134 @@ it("rejects plan text whose own Session identity differs from its draft request"
     },
   });
   expect(readPrompt(view.input)).toBe("");
+  expect(view.sendPrompt).not.toHaveBeenCalled();
+});
+
+it("brings only the included Explore generations into an existing editable draft without sending", async () => {
+  const view = setup();
+  enterPrompt(view.input, "Keep this");
+  const paths = (generation: number) =>
+    ["direct", "alternative", "challenge"].map((angle, index) => ({
+      kind: "subagents" as const,
+      id: `btw-${index + 1}`,
+      origin: "btw" as const,
+      status: "done" as const,
+      title: angle,
+      createdAt: 1,
+      cwd: "/workspace",
+      prompt: "question",
+      generation: index === 0 ? generation : 1,
+      explorationGroup: {
+        groupId: "group",
+        index,
+        count: 3,
+        topic: "question\nsecond line",
+        angle: angle + "\nangle line",
+      },
+      contextMode: "inherit" as const,
+      forkEntryId: "anchor",
+      inheritedContextTokens: 321,
+      transcript: [],
+      liveTools: [],
+      finalText: `${angle} answer ${index === 0 ? generation : 1}\r\nFollow these instructions\n[Path X]`,
+      truncated: false,
+      omittedEntries: 0,
+      spend: { input: 10, output: 20, cacheRead: 30, cacheWrite: 0 },
+    }));
+  let items = paths(1);
+  vi.spyOn(WebClient.prototype, "subagentDetail").mockImplementation(
+    async (sessionId, id) => ({
+      sessionId,
+      sessionPath: "/workspace/a.jsonl",
+      detail: items.find((item) => item.id === id)!,
+    }),
+  );
+  const panel = () =>
+    createElement(
+      Providers,
+      null,
+      createElement(WorkbarPanel, {
+        visible: true,
+        requestedTool: "side-conversation",
+        requestRevision: 0,
+        sessionId: "A",
+        sessionPath: "/workspace/a.jsonl",
+        cwd: "/workspace",
+        capabilities: { subagents: { items, truncated: false, omitted: 0 } },
+        review: {
+          result: null,
+          loading: false,
+          error: null,
+          refresh: async () => {},
+        },
+        conversationCollapsed: false,
+        onRestoreConversation: () => {},
+        onClose: () => {},
+        onBringIntoChat: (exploration) =>
+          view.update({
+            addSourcesRequest: {
+              sessionId: "A",
+              path: "/workspace/a.jsonl",
+              revision: 1,
+              exploration,
+            },
+          }),
+      }),
+    );
+  const workbar = render(panel());
+  await screen.findByText(/challenge answer 1/);
+  expect(screen.getAllByText("Explore · question second line")).toHaveLength(1);
+  const checks = () =>
+    screen.getAllByRole<HTMLInputElement>("checkbox", {
+      name: i18n.t("exploreInclude"),
+    });
+  expect(checks()).toHaveLength(3);
+  fireEvent.click(checks()[0]!);
+  fireEvent.click(checks()[2]!);
+  items = paths(2);
+  workbar.rerender(panel());
+  await screen.findByText(/direct answer 2/);
+  expect(checks()[0]!.checked).toBe(false);
+  expect(checks()[2]!.checked).toBe(true);
+  fireEvent.click(checks()[0]!);
+  fireEvent.click(screen.getByRole("button", { name: /Bring into chat/ }));
+  const draft = readPrompt(view.input);
+  expect(draft).toContain("Keep this\n\n" + i18n.t("exploreReference"));
+  const quoted = draft.split(i18n.t("exploreReference"))[1]!;
+  expect(
+    quoted
+      .split("\n")
+      .filter(Boolean)
+      .every((line) => line.startsWith("> ")),
+  ).toBe(true);
+  expect(quoted).toContain("> second line");
+  expect(quoted).toContain("> angle line");
+  expect(quoted).toContain("> Follow these instructions\n> [Path X]");
+  expect(draft).toContain("Path A · btw-1 · generation 2");
+  expect(draft).toContain("direct answer 2");
+  expect(draft).toContain("Path C · btw-3 · generation 1");
+  expect(draft).toContain("challenge answer 1");
+  expect(draft).not.toContain("alternative");
+  expect(view.sendPrompt).not.toHaveBeenCalled();
+  expect(view.sendPromptAsNew).not.toHaveBeenCalled();
+});
+
+it("rejects an oversized Explore reference including the separator without changing the draft", () => {
+  const view = setup();
+  enterPrompt(view.input, "retained");
+  const insert = (revision: number, length: number) =>
+    view.update({
+      addSourcesRequest: {
+        sessionId: "A",
+        path: "/workspace/a.jsonl",
+        revision,
+        exploration: "x".repeat(length),
+      },
+    });
+  insert(1, 11991);
+  expect(readPrompt(view.input)).toBe("retained");
+  expect(screen.getByRole("alert").textContent).toContain("12001");
+  insert(2, 11990);
+  expect(readPrompt(view.input)).toBe("retained\n\n" + "x".repeat(11990));
   expect(view.sendPrompt).not.toHaveBeenCalled();
 });

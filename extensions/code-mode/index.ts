@@ -1,8 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+  CODE_MODE_OWNERSHIP_CHANNEL,
   PLAN_MODE_CHANNEL,
   type PlanModeState,
 } from "../shared/plan-mode-state.ts";
+import { sessionAuthority } from "../shared/execution-authority.ts";
 import { onSetupApply } from "../shared/setup-apply.ts";
 import { loadSetupConfig } from "../shared/setup-config.ts";
 
@@ -13,7 +15,7 @@ export function createCodeModeExtension(loadConfig = loadSetupConfig) {
     let planning = false;
     const reconcile = () => {
       // Plan mode suspends codemode for its read-only boundary.
-      if (planning) return;
+      if (planning || sessionAuthority(pi.events)?.paused) return;
       // Native tool selections and SDK/CLI allowlists remain authoritative.
       if (pi.getSettings().defaultTools !== undefined) return;
       if (
@@ -38,6 +40,9 @@ export function createCodeModeExtension(loadConfig = loadSetupConfig) {
       );
       activatedByOpenPi = enabled;
     };
+    pi.events.on(CODE_MODE_OWNERSHIP_CHANNEL, (claim) => {
+      if (activatedByOpenPi && typeof claim === "function") claim();
+    });
     pi.events.on(PLAN_MODE_CHANNEL, (state) => {
       planning = (state as PlanModeState | undefined)?.planning === true;
       if (!planning) reconcile();

@@ -1,12 +1,6 @@
+import type { AskUserAnswer, AskUserInput } from "./index.ts";
 import { sanitizeTerminalText } from "../shared/terminal-text.ts";
-
-interface AskUserAnswer {
-  readonly id: string;
-  readonly selected?: string;
-  readonly note?: string;
-  readonly custom?: string;
-  readonly rephrase?: true;
-}
+import { isCompactPreview, literalQuestionText } from "./limits.ts";
 
 function safeSingleLine(value: string) {
   return sanitizeTerminalText(value).replace(/\s+/g, " ").trim();
@@ -28,6 +22,7 @@ export const ASK_USER_PROMPT_SNIPPET = "Ask 1-3 structured user questions";
 
 export const ASK_USER_PROMPT_GUIDELINES = [
   'Only for genuine ambiguity that materially changes the result. Never use it to ask whether to continue. Put your recommendation first, suffixed with "(Recommended)". For review findings needing disposition, ask one question per independent finding. A blank free-form answer must be rephrased or split, never treated as consent.',
+  "For ambiguous product behavior, use the smallest example that distinguishes the choices: put the shared input in the question and each candidate output in its option preview.",
 ];
 
 export function buildAskUserResultMessage(
@@ -35,7 +30,11 @@ export function buildAskUserResultMessage(
     | { kind: "no-ui" }
     | { kind: "cancelled" }
     | { kind: "dismissed" }
-    | { kind: "answered"; answers: readonly AskUserAnswer[] },
+    | {
+        kind: "answered";
+        answers: readonly AskUserAnswer[];
+        questions: AskUserInput["questions"];
+      },
 ) {
   switch (outcome.kind) {
     case "no-ui":
@@ -56,7 +55,30 @@ export function buildAskUserResultMessage(
           const note = answer.note
             ? ` — note: ${safeSingleLine(answer.note)}`
             : "";
-          return `- ${id}: ${value}${note}`;
+          const summary = `- ${id}: ${value}${note}`;
+          if (
+            answer.custom !== undefined ||
+            answer.rephrase ||
+            !answer.selected?.trim()
+          )
+            return summary;
+          const question = outcome.questions.find((q) => q.id === answer.id);
+          if (!question) return summary;
+          const preview = question.options.find(
+            (o) => o.label === answer.selected,
+          )?.preview;
+          if (!preview) return summary;
+          const literal = literalQuestionText(preview);
+          if (!literal.trim()) return summary;
+          // Only inline examples are shown in full without a separate disclosure.
+          const attribution = isCompactPreview(preview)
+            ? "Confirmed example (candidate behavior)"
+            : "Selected option preview (candidate behavior; full preview may not have been expanded)";
+          const data = JSON.stringify({
+            question: literalQuestionText(question.question),
+            preview: literal,
+          });
+          return `${summary}\n  ${attribution}: ${data}`;
         })
         .join("\n")}`;
   }

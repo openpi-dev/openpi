@@ -8,9 +8,13 @@
 
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { Data } from "effect";
+import type { ChildWriteCapability } from "../../shared/child-execution-admission.ts";
 import type { ChildToolSources } from "../../shared/child-session.ts";
+import type { DelegatedUsageWriter } from "../../shared/delegated-usage.ts";
+import type { ExecutionAuthority } from "../../shared/execution-authority.ts";
 import type { ToolArgumentPreview } from "../../shared/tool-arguments.ts";
 import type { WorkspaceHandoffSummary } from "../../shared/workspace-handoff.ts";
+import type { InheritedContext } from "./context-inherit.ts";
 
 import {
   BACKEND_NAMES,
@@ -38,6 +42,7 @@ export type SubagentOutcome = "completed" | "failed" | "interrupted";
 
 /** Parent-session context resolved by the tool layer and passed opaquely. */
 export interface ParentContext {
+  readonly writeUsage?: DelegatedUsageWriter;
   readonly parentCwd: string;
   readonly sessionId?: string;
   readonly originEntryId?: string | null;
@@ -49,7 +54,21 @@ export interface ParentContext {
   readonly modelRegistry?: ModelRegistry;
 }
 
+export interface ExplorationGroup {
+  readonly groupId: string;
+  readonly index: number;
+  readonly count: number;
+  readonly topic: string;
+  readonly angle?: string;
+}
+
 export interface SpawnTask {
+  readonly retainStartup?: (quiescence: Promise<boolean>) => void;
+  readonly reportCapability?: (value: ChildWriteCapability) => void;
+  readonly authority?: ExecutionAuthority;
+  readonly canWakeParent?: () => boolean;
+  readonly explorationGroup?: ExplorationGroup;
+  readonly fork?: InheritedContext;
   /** Omitted for normal tool-driven spawns. */
   readonly origin?: SubagentOrigin;
   readonly prompt: string;
@@ -108,7 +127,13 @@ export interface SpawnTask {
   readonly parent: ParentContext;
 }
 
-export interface SubagentMeta {
+export interface ForkProvenance {
+  readonly contextMode?: "inherit";
+  readonly inheritedContextTokens?: number;
+  readonly forkEntryId?: string;
+}
+
+export interface SubagentMeta extends ForkProvenance {
   readonly backend: BackendName;
   /** Requested model hint when explicitly supplied or configured by role. */
   readonly requestedModel?: string;
@@ -198,6 +223,7 @@ export type SubagentEvent =
   // lifecycle (a session can run multiple turns via send())
   | {
       readonly _tag: "RunStarted";
+      readonly canWakeParent?: () => boolean;
       readonly generation?: number;
       readonly startEntryId?: string | null;
     }
@@ -246,7 +272,8 @@ export type SubagentEvent =
       readonly _tag: "UsageChanged";
       readonly tokens?: number;
       readonly contextWindow?: number;
-      readonly spend?: SubagentSpend;
+      /** null invalidates a prior measurement when the baseline no longer reconciles. */
+      readonly spend?: SubagentSpend | null;
     }
   | { readonly _tag: "MetaChanged"; readonly meta: Partial<SubagentMeta> }
   /** Non-fatal diagnostics. Fatal failures arrive as a RunSettled outcome. */
@@ -271,6 +298,8 @@ export interface SubagentSpend {
  * everything the tools, footer status, and both TUI views read.
  */
 export interface SubagentSnapshot {
+  readonly canWakeParent?: () => boolean;
+  readonly explorationGroup?: ExplorationGroup;
   readonly id: string;
   readonly origin: SubagentOrigin;
   readonly backend: BackendName;
@@ -320,12 +349,12 @@ export interface SubagentSnapshot {
 }
 
 /** Private owner binding, persisted only in the parent's subagent-finished entry. */
-export interface DirectEvidenceBinding {
+export interface DirectEvidenceBinding extends ForkProvenance {
   readonly generation: number;
   readonly sessionId: string;
   readonly sessionPath?: string;
   /** SessionManager's file name alone is not proof that evidence reached disk. */
-  readonly sessionPersistence?: "unknown";
+  readonly sessionPersistence?: "unknown" | "memory";
   readonly startEntryId: string | null;
   readonly endEntryId: string | null;
   readonly finalEntryId?: string;

@@ -488,3 +488,122 @@ it("drops a queued page refresh while the panel is hidden during a running turn"
   await act(() => vi.advanceTimersByTimeAsync(200));
   expect(read).toHaveBeenCalledTimes(3);
 });
+
+it("does not combine verification across page leaves and withdraws it after refresh failure", async () => {
+  vi.useFakeTimers();
+  const page = (leaf: string, nextOffset?: number, path = leaf) => ({
+    ...oldResult,
+    snapshot: {
+      ...oldResult.snapshot,
+      nextOffset,
+      files: [{ ...oldResult.snapshot.files[0]!, path }],
+      verification: {
+        leafEntryId: leaf,
+        runs: [],
+        files: [{ path, status: "fresh" as const }],
+      },
+    },
+  });
+  vi.spyOn(WebClient.prototype, "gitReview")
+    .mockResolvedValueOnce(page("a", 1))
+    .mockResolvedValueOnce(page("b"))
+    .mockResolvedValueOnce(page("b", 1, "first"))
+    .mockResolvedValueOnce(page("b", undefined, "second"))
+    .mockResolvedValueOnce(page("c", 1, "first"))
+    .mockResolvedValueOnce(page("c", undefined, "second"))
+    .mockRejectedValueOnce(new Error("lost"));
+  const { result } = renderHook(() => useGitReview(session("a"), 1));
+  await act(() => vi.advanceTimersByTimeAsync(200));
+  await act(() => result.current.loadMore());
+  const current = () =>
+    result.current.result?.ok ? result.current.result.snapshot : undefined;
+  expect(current()?.verification).toBeUndefined();
+  await act(() => vi.advanceTimersByTimeAsync(200));
+  for (const leaf of ["b", "c"]) {
+    if (leaf === "c") await act(() => result.current.refresh());
+    expect(current()?.files.map((f) => f.path)).toEqual(["first"]);
+    expect(current()?.nextOffset).toBe(1);
+    await act(() => result.current.loadMore());
+    expect(current()?.verification?.leafEntryId).toBe(leaf);
+    expect(current()?.verification?.files.map((f) => f.path)).toEqual([
+      "first",
+      "second",
+    ]);
+    expect(current()?.nextOffset).toBeUndefined();
+  }
+  await act(() => result.current.refresh());
+  expect(current()?.verification).toBeUndefined();
+  expect(current()?.files).toHaveLength(2);
+});
+
+it("purges retained review bytes on workspace, Session id and Session path changes", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(WebClient.prototype, "gitReview").mockResolvedValue({
+    ...oldResult,
+    snapshot: { ...oldResult.snapshot, comparisonIdentity: "same" },
+  });
+  const original = session("a");
+  const { result, rerender } = renderHook(
+    ({ selected }) => useGitReview(selected, 1),
+    { initialProps: { selected: original } },
+  );
+  const store = result.current.checkpoints;
+  for (const selected of [
+    { ...original, cwd: "/other" },
+    { ...original, cwd: "/other", id: "b" },
+    { ...original, cwd: "/other", id: "b", path: "/copy" },
+  ]) {
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    store.mark("same", "x", true, {
+      available: true,
+      text: "x",
+      bytes: 1,
+      contentIdentity: "hash",
+      gitBase: "base",
+    });
+    expect(store.paths("same")).toEqual(["x"]);
+    rerender({ selected });
+    expect(store.paths("same")).toEqual([]);
+  }
+});
+
+it("undo immediately clears fresh badges and rejects an older in-flight response", async () => {
+  vi.useFakeTimers();
+  const fresh = {
+    ...oldResult,
+    snapshot: {
+      ...oldResult.snapshot,
+      verification: {
+        leafEntryId: "entry",
+        runs: [],
+        files: [{ path: "a", status: "fresh" as const }],
+      },
+    },
+  };
+  let finish!: (result: WebGitReviewResult) => void;
+  const read = vi
+    .spyOn(WebClient.prototype, "gitReview")
+    .mockResolvedValueOnce(fresh)
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    )
+    .mockResolvedValue(oldResult);
+  const selected = session("a");
+  const { result, rerender } = renderHook(
+    ({ undoRevision }) => useGitReview(selected, 1, { undoRevision }),
+    { initialProps: { undoRevision: 0 } },
+  );
+  await act(() => vi.advanceTimersByTimeAsync(200));
+  expect(result.current.result).toEqual(fresh);
+  act(() => {
+    void result.current.refresh();
+  });
+  rerender({ undoRevision: 1 });
+  expect(read.mock.calls[1]?.[2]?.aborted).toBe(true);
+  expect(result.current.result).toEqual(oldResult);
+  await act(async () => finish(fresh));
+  expect(result.current.result).toEqual(oldResult);
+});

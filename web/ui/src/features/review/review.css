@@ -1178,3 +1178,98 @@
   width: 12px;
   height: 12px;
 }
+
+.review-verification, .review-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  max-height: 28vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 6px 12px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--dsw-alias-border-l3);
+}
+.review-verification summary { cursor: pointer; }
+.review-facts, .review-run { display: grid; gap: 4px; min-width: 0; }
+.review-run { margin: 4px 0; }
+.review-run code { white-space: pre-wrap; }
+.review-verification-tag {
+  padding: 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.review-verification-tag:hover, .review-verification-tag[aria-expanded=true] { background: var(--dsw-alias-border-l3); }
+.review-verification-tag small { display: block; }
+.review-verification-tag[data-status=fresh] { color: var(--success-text); }
+.review-verification-tag[data-status=failed] { color: var(--deletion-text); }
+.review-verification-tag[data-status=unverified] { color: var(--muted); }
+
+.review-scope,
+.review-previous {
+  padding: 6px 12px;
+  overflow-wrap: anywhere;
+  color: var(--subtle);
+  font-size: 12px;
+}
+
+.review-scope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.review-scope fieldset {
+  padding: 0;
+  min-width: 0;
+  display: flex;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 6px;
+}
+
+.review-scope button {
+  padding: 5px 8px;
+  color: var(--text);
+  border-radius: 5px;
+}
+
+.review-scope button[aria-pressed="true"] {
+  background: var(--dsw-alias-markdown-code-block-banner);
+  font-weight: 600;
+}
+
+.review-scope button:disabled {
+  color: var(--subtle);
+  cursor: not-allowed;
+}
+
+.turn-undo,
+.turn-undo-dialog button {
+  padding: 4px 8px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--sidebar-active);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.turn-undo-dialog {
+  width: min(420px, 90vw);
+  max-height: 75vh;
+  margin: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 20px;
+  background: var(--bg, Canvas);
+  color: var(--text);
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.turn-undo-dialog::backdrop { background: rgb(0 0 0 / 32%); }
+.turn-undo-dialog p { margin: 12px 0; }
+.turn-undo-dialog footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.turn-undo-dialog button:disabled { opacity: 0.5; cursor: default; }

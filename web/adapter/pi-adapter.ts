@@ -1,3 +1,4 @@
+import { collectReviewEvidence } from "../host/review-verification.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { readMessageRerun } from "../protocol/message-rerun.ts";
 import { readSessionFork } from "../protocol/session-fork.ts";
@@ -809,6 +810,10 @@ export class PiWebAdapter {
       draft.hiddenWorkspaces.delete(canonical);
       return canonical;
     });
+  }
+
+  workspaceVisible(path: string) {
+    return !this.hiddenWorkspaces.has(resolve(path));
   }
 
   async requireWorkspace(path: string) {
@@ -1683,6 +1688,8 @@ export class PiWebAdapter {
       ...(selectedExecution ? { selectedExecution } : {}),
       ...(usage ? { usage } : {}),
       runtime: {
+        undoRevision: Math.max(0, ...this.runtime.undoWatermark?.(this.runtime.sessionManager)?.values() ?? []),
+        executionAuthority: this.runtime.getExecutionAuthority?.(),
         status: this.runtime.isIdle()
           ? ("idle" as const)
           : ("running" as const),
@@ -1938,6 +1945,34 @@ export class PiWebAdapter {
     });
   }
 
+  private async sessionManagerForSummary(summary: SessionIdentity) {
+    return this.runtime.getSessionManagerForRead?.(summary.id, summary.path) ??
+      (this.isCurrentSession(summary) ? this.runtime.sessionManager : await this.readSession(summary.path));
+  }
+
+  async getReviewContext(sessionId: string, path: string, summaryOnly: boolean) {
+    const summary = (await this.listSessions(path)).find(s => s.path === path && s.id === sessionId);
+    if (!summary) return;
+    const manager = await this.sessionManagerForSummary(summary);
+    const matches = () => matchesSessionIdentity(manager, { expectedSessionId: sessionId, expectedSessionPath: path });
+    if (!matches()) return;
+    if (summaryOnly) {
+      try {
+        const leaf = manager.getLeafId();
+        const undo = this.runtime.undoWatermark?.(manager);
+        const index = collectReviewEvidence(manager.getBranch(), { sessionId, cwd: summary.cwd, undo });
+        if (index.runs.length || index.writes.size || index.partial) {
+          const current = async () => {
+            const latest = await this.sessionManagerForSummary(summary);
+            return latest === manager && matches() && latest.getLeafId() === leaf && undo === this.runtime.undoWatermark?.(manager);
+          };
+          return { ...summary, evidence: { index, current } };
+        }
+      } catch { /* Optional evidence cannot suppress a Git review. */ }
+    }
+    return { ...summary, evidence: undefined };
+  }
+
   async getSession(
     path: string,
     knownSessions?: WebSessionSummary[],
@@ -1947,11 +1982,7 @@ export class PiWebAdapter {
     const summary = sessions.find((session) => session.path === path);
     if (!summary) return undefined;
 
-    const manager =
-      this.runtime.getSessionManagerForRead?.(summary.id, summary.path) ??
-      (this.isCurrentSession(summary)
-        ? this.runtime.sessionManager
-        : await this.readSession(path));
+    const manager = await this.sessionManagerForSummary(summary);
     const branch = manager.getBranch();
     const projected = alignHistoryPage(
       projectEntries(branch, (path) => resolve(summary.cwd, path)),

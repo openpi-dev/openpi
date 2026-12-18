@@ -20,6 +20,7 @@ installCheckVisibilityFixture();
 afterEach(cleanup);
 
 const usage: WebSessionUsage = {
+  cost: 0.2,
   input: 6_835,
   output: 6,
   cacheRead: 300,
@@ -73,6 +74,7 @@ it("opens precise context and native cumulative totals together in one click", a
   expect(details.getByText("6,835")).toBeTruthy();
   // Pi's total includes cache usage; do not replace it with input + output.
   expect(details.getByText("7,141")).toBeTruthy();
+  expect(details.getByText("$0.20")).toBeTruthy();
   expect(details.getByText(i18n.t("usageTotalLabel"))).toBeTruthy();
   expect(details.getByText("fixture-workspace")).toBeTruthy();
   expect(details.getByText(i18n.t("usageTotalsHelp"))).toBeTruthy();
@@ -179,4 +181,22 @@ it("labels hook bytes independently of native token usage and states missing obs
     dialog.getByText(i18n.t("usageObservationOmitted", { count: 1 })),
   ).toBeTruthy();
   expect(dialog.getByText("7,141")).toBeTruthy();
+});
+
+it("hides incomplete or invalid numeric counters", () => {
+  for (const value of [
+    { input: 1 },
+    ...[-1, NaN, Infinity].map((input) => ({ ...usage, input })),
+  ]) {
+    const view = render(usageView(value as WebSessionUsage));
+    expect(screen.queryByRole("button")).toBeNull();
+    view.unmount();
+  }
+});
+
+it.each([null, -1, NaN, Infinity])("omits invalid cost %s", async (cost) => {
+  render(usageView({ ...usage, cost } as WebSessionUsage));
+  fireEvent.click(usageTrigger());
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).queryByText(i18n.t("usageCostLabel"))).toBeNull();
 });

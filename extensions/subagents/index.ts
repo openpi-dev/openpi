@@ -6,6 +6,10 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import {
+  createAuthorityResolver,
+  LOADOUT_CHANNEL,
+} from "../shared/execution-authority.ts";
 import { createLazyExtensionDelegate } from "../shared/lazy-extension-delegate.ts";
 import { PLAN_MODE_CHANNEL } from "../shared/plan-mode-state.ts";
 import { onSetupApply, SETUP_APPLY_CHANNEL } from "../shared/setup-apply.ts";
@@ -13,6 +17,8 @@ import {
   registerWebCapabilityActions,
   runWebCapabilityAction,
 } from "../shared/web-observer-registry.ts";
+import { createTrialDispatcher } from "./src/trial-shell.ts";
+import { registerContextInheritance } from "./src/context-inherit.ts";
 import {
   createAgentToolSurface,
   SUBAGENT_SPAWN_PROMPT_GUIDELINES,
@@ -63,10 +69,14 @@ export default function (
   pi: ExtensionAPI,
   options?: Parameters<typeof import("./runtime.ts").default>[1],
 ) {
+  const trials = createTrialDispatcher(pi);
+  const authority = createAuthorityResolver(pi.events);
+  const boundaries = registerContextInheritance(pi);
   let bridge: ReturnType<typeof createLazyExtensionDelegate> | undefined;
   let lastSessionStart:
     | { readonly event: unknown; readonly ctx: ExtensionContext }
     | undefined;
+  let parentActive = false;
   let lastPlanModeState: unknown;
   let sawPlanModeEvent = false;
   let unregisterLazyWebActions: (() => void) | undefined;
@@ -76,7 +86,7 @@ export default function (
       unregisterLazyWebActions?.();
       unregisterLazyWebActions = undefined;
       const next = createLazyExtensionDelegate(pi);
-      mod.default(next.delegatePi, options);
+      mod.default(next.delegatePi, options, boundaries, authority, trials);
       bridge = next;
       if (sawPlanModeEvent) {
         next.emitChannel(PLAN_MODE_CHANNEL, lastPlanModeState);
@@ -88,6 +98,7 @@ export default function (
           lastSessionStart.ctx,
         );
       }
+      if (parentActive) next.invokeHooks("agent_start");
     }
     return bridge;
   };
@@ -101,7 +112,12 @@ export default function (
     ensureRuntime();
   }
 
+  pi.on("agent_start", (event, ctx) => {
+    parentActive = true;
+    bridge?.invokeHooks("agent_start", event, ctx);
+  });
   pi.on("agent_settled", (event, ctx) => {
+    parentActive = false;
     bridge?.invokeHooks("agent_settled", event, ctx);
   });
 
@@ -112,6 +128,7 @@ export default function (
       await Promise.all(request.tasks);
     });
     pi.events.on(PLAN_MODE_CHANNEL, (state: unknown) => {
+      authority.requireProvider();
       sawPlanModeEvent = true;
       lastPlanModeState = state;
       bridge?.emitChannel(PLAN_MODE_CHANNEL, state);
@@ -127,6 +144,11 @@ export default function (
     promptSnippet: SUBAGENT_SPAWN_PROMPT_SNIPPET,
     promptGuidelines: SUBAGENT_SPAWN_PROMPT_GUIDELINES,
     parameters: surface.parameters,
+    prepareLoadout(loadout) {
+      trials.prepareLoadout(loadout);
+      pi.events.emit(LOADOUT_CHANNEL, loadout);
+      return undefined;
+    },
     async execute(...args) {
       const tool = (await ensureRuntimeAsync()).captured.tools.get("agent");
       return (await tool?.execute?.(...args)) as never;
@@ -142,6 +164,8 @@ export default function (
   });
 
   pi.on("session_start", (event, ctx) => {
+    authority.observe();
+    boundaries.reset();
     lastSessionStart = { event, ctx };
     if (bridge) {
       bridge.invokeHooks("session_start", event, ctx);
@@ -161,11 +185,16 @@ export default function (
       unregisterLazyWebActions?.();
       unregisterLazyWebActions = registerWebCapabilityActions(scope, {
         kind: "subagents",
-        run: async (request, signal) => {
+        run: async (request, signal, assertCurrent) => {
           unregisterLazyWebActions?.();
           unregisterLazyWebActions = undefined;
           await ensureRuntimeAsync();
-          const detail = await runWebCapabilityAction(scope, request, signal);
+          const detail = await runWebCapabilityAction(
+            scope,
+            request,
+            signal,
+            assertCurrent,
+          );
           if (!detail) {
             throw new Error(
               "The active Session changed. Reopen side conversation.",
@@ -178,6 +207,7 @@ export default function (
   });
 
   pi.on("session_tree", (event, ctx) => {
+    boundaries.clear();
     bridge?.invokeHooks("session_tree", event, ctx);
   });
 
@@ -186,7 +216,10 @@ export default function (
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
+    boundaries.reset();
     lastSessionStart = undefined;
+    parentActive = false;
+    sawPlanModeEvent = false;
     unregisterLazyWebActions?.();
     unregisterLazyWebActions = undefined;
     if (!bridge) return;
@@ -215,9 +248,18 @@ export default function (
     }
   }
 
+  pi.registerCommand("explore", {
+    description:
+      "Explore a topic along two or three read-only paths using current context.",
+    handler: async (args, ctx) => {
+      const cmd = (await ensureRuntimeAsync()).captured.commands.get("explore");
+      await cmd?.handler?.(args, ctx);
+    },
+  });
+
   pi.registerCommand("btw", {
     description:
-      "Ask a one-off side question while the main agent keeps working",
+      "Ask a side question. Use --inherit for read-only conversation context.",
     handler: async (args, ctx) => {
       const cmd = (await ensureRuntimeAsync()).captured.commands.get("btw");
       await cmd?.handler?.(args, ctx);

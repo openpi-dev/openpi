@@ -19,7 +19,9 @@ export interface ChildExecutionAdmissionOptions {
   readonly maxQueued?: number;
 }
 
+export type ChildWriteCapability = "writer" | "read-only" | "unknown";
 export interface ChildExecutionLease {
+  classify(value: ChildWriteCapability): void;
   readonly origin: ChildExecutionOrigin;
   /** Idempotent and scoped to this exact execution attempt. */
   release(): void;
@@ -30,6 +32,9 @@ type OriginCounts = Record<ChildExecutionOrigin, number>;
 export interface ChildExecutionAdmissionSnapshot {
   readonly enabled: boolean;
   readonly limit?: number;
+  readonly writers: number;
+  readonly readOnly: number;
+  readonly unknown: number;
   readonly held: number;
   readonly queued: number;
   readonly heldByOrigin: OriginCounts;
@@ -78,7 +83,10 @@ const abortError = (signal?: AbortSignal) =>
 export class ChildExecutionAdmission {
   private limit: number | undefined;
   private readonly maxQueued: number;
-  private readonly held = new Map<number, ChildExecutionOrigin>();
+  private readonly held = new Map<
+    number,
+    { origin: ChildExecutionOrigin; capability: ChildWriteCapability }
+  >();
   private readonly waiters: Waiter[] = [];
   private readonly listeners = new Set<() => void>();
   private nextAttempt = 0;
@@ -95,13 +103,22 @@ export class ChildExecutionAdmission {
 
   snapshot(): ChildExecutionAdmissionSnapshot {
     const heldByOrigin = counts();
-    for (const origin of this.held.values()) heldByOrigin[origin]++;
+    let writers = 0,
+      readOnly = 0;
+    for (const { origin, capability } of this.held.values()) {
+      heldByOrigin[origin]++;
+      if (capability === "writer") writers++;
+      if (capability === "read-only") readOnly++;
+    }
     const queuedByOrigin = counts();
     for (const waiter of this.waiters) queuedByOrigin[waiter.origin]++;
     return {
       enabled: this.limit !== undefined,
       ...(this.limit === undefined ? {} : { limit: this.limit }),
       held: this.held.size,
+      writers,
+      readOnly,
+      unknown: this.held.size - writers - readOnly,
       queued: this.waiters.length,
       heldByOrigin,
       queuedByOrigin,
@@ -179,6 +196,8 @@ export class ChildExecutionAdmission {
   shutdown() {
     if (this.closed) return;
     this.closed = true;
+    // Outstanding attempts survive reload without a live supervisor.
+    for (const entry of this.held.values()) entry.capability = "unknown";
     for (const waiter of this.waiters.splice(0)) {
       waiter.signal?.removeEventListener("abort", waiter.abort!);
       waiter.reject(
@@ -192,11 +211,20 @@ export class ChildExecutionAdmission {
 
   private claim(origin: ChildExecutionOrigin): ChildExecutionLease {
     const attempt = ++this.nextAttempt;
-    this.held.set(attempt, origin);
+    const entry: {
+      origin: ChildExecutionOrigin;
+      capability: ChildWriteCapability;
+    } = { origin, capability: "unknown" };
+    this.held.set(attempt, entry);
     this.notify();
     let released = false;
     return {
       origin,
+      classify: (value) => {
+        if (released || this.closed || entry.capability === value) return;
+        entry.capability = value;
+        this.notify();
+      },
       release: () => {
         if (released) return;
         released = true;
@@ -265,6 +293,49 @@ export function sessionChildExecutionAdmission(
   if (!admission || (admission.isShutdown && admission.snapshot().held === 0)) {
     admission = new ChildExecutionAdmission(options);
     sessionAdmissions.set(sessionOwner, admission);
+    for (const bind of observers.get(sessionOwner) ?? []) bind();
   }
   return admission;
+}
+
+const observerKey = Symbol.for("@tt-a1i/openpi/child-admission-observers/v1");
+const observers: WeakMap<object, Set<() => void>> = Reflect.get(
+  globalThis,
+  observerKey,
+) ?? new WeakMap();
+if (!Reflect.has(globalThis, observerKey))
+  Object.defineProperty(globalThis, observerKey, { value: observers });
+
+// The Plan owner can bind before either child extension creates its pool.
+export function observeSessionAdmission(
+  scope: object,
+  listener: (state: ChildExecutionAdmissionSnapshot | undefined) => void,
+) {
+  const bindings = observers.get(scope) ?? new Set<() => void>();
+  observers.set(scope, bindings);
+  let unsubscribe: (() => void) | undefined;
+  const bind = () => {
+    unsubscribe?.();
+    const pool = sessionAdmissions.get(scope);
+    const update = () => {
+      try {
+        listener(pool?.snapshot());
+      } catch {
+        /* projections cannot block admission */
+      }
+    };
+    unsubscribe = pool?.subscribe(update);
+    update();
+  };
+  bindings.add(bind);
+  try {
+    bind();
+  } catch (error) {
+    bindings.delete(bind);
+    throw error;
+  }
+  return () => {
+    bindings.delete(bind);
+    unsubscribe?.();
+  };
 }

@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  SessionManager,
+  type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 import uiCustomization from "../../../extensions/ui-customization/index.ts";
 import {
   GIT_INFO_CHANNEL,
@@ -8,11 +14,29 @@ import {
 } from "../../../extensions/shared/dashboard-state.ts";
 import { SETUP_APPLY_CHANNEL } from "../../../extensions/shared/setup-apply.ts";
 
+// The default layout omits cost. Exercise the opt-in segment in isolation.
+const agentDir = mkdtempSync(join(tmpdir(), "openpi-footer-"));
+const previousDir = process.env.PI_CODING_AGENT_DIR;
+process.env.PI_CODING_AGENT_DIR = agentDir;
+test.after(() => {
+  if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = previousDir;
+  rmSync(agentDir, { recursive: true, force: true });
+});
+writeFileSync(
+  join(agentDir, "my-pi-setup.json"),
+  JSON.stringify({
+    ui: {
+      footerLines: [["model", "context", "cost", "flex", "git", "pr", "cwd"]],
+    },
+  }),
+);
+
 const identityTheme = {
   fg: (_name: string, text: string) => text,
 };
 
-function createHarness() {
+function createHarness(sessionManager?: SessionManager) {
   const listeners = new Map<string, Set<(value: unknown) => void>>();
   const hooks = new Map<string, (event: unknown, ctx: unknown) => void>();
   let footerFactory:
@@ -47,6 +71,7 @@ function createHarness() {
 
   const ctx = {
     mode: "tui",
+    sessionManager,
     cwd: "/tmp/project",
     ui: {
       setHeader: () => undefined,
@@ -73,6 +98,25 @@ function createHarness() {
     },
   };
 }
+
+test("idle usage refreshes footer spend without another model turn", () => {
+  const manager = SessionManager.inMemory();
+  const harness = createHarness(manager);
+  assert.match(harness.render().join(" "), /\$0\.00/);
+  manager.appendUsage("subagent", "fixture", "bad", { input: 1 } as Parameters<
+    SessionManager["appendUsage"]
+  >[3]);
+  assert.match(harness.render().join(" "), /\$0\.00/);
+  manager.appendUsage("cache_warm", "fixture", "warm", {
+    input: 100,
+    output: 1,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 101,
+    cost: { input: 0.2, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.2 },
+  });
+  assert.match(harness.render().join(" "), /\$0\.20/);
+});
 
 test("marks context occupancy unknown instead of guessing a percentage", () => {
   const harness = createHarness();

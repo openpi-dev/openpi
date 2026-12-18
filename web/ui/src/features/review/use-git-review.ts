@@ -12,17 +12,31 @@ import type {
   WebGitReviewSource,
   WebSessionProjection,
 } from "../../../../protocol/types.ts";
+import { ReviewCheckpoints } from "./review-checkpoints.ts";
 import { WebClient } from "../../protocol/client.ts";
+
+class RevisionChanged extends Error {}
+
+function withoutEvidence(previous: WebGitReviewResult | null) {
+  return previous?.ok && previous.snapshot.verification
+    ? {
+        ...previous,
+        snapshot: { ...previous.snapshot, verification: undefined },
+      }
+    : previous;
+}
 
 export function useGitReview(
   session: WebSessionProjection | undefined,
   refreshKey: number | undefined,
   {
+    undoRevision,
     active = true,
     running = false,
     initialSource = "unstaged",
     initialBaseRef,
   }: {
+    undoRevision?: number;
     active?: boolean;
     running?: boolean;
     initialSource?: WebGitReviewSource;
@@ -39,6 +53,10 @@ export function useGitReview(
   const [result, setResult] = useState<WebGitReviewResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const store = useRef<ReviewCheckpoints | null>(null);
+  if (!store.current) store.current = new ReviewCheckpoints();
+  const checkpoints = store.current;
+  const workspace = session?.cwd;
   const sessionId = session?.id;
   const sessionPath = session?.path;
   const [sourceSelection, setSourceSelection] = useState({
@@ -77,13 +95,21 @@ export function useGitReview(
 
   useLayoutEffect(() => {
     // A new target must not display the previous target's files, even briefly.
+    checkpoints.reset();
+    void workspace;
     void sessionPath;
     void source;
     void baseRef;
     setResult(null);
     setError(null);
     setLoading(Boolean(sessionId));
-  }, [sessionId, sessionPath, source, baseRef]);
+  }, [sessionId, sessionPath, workspace, source, baseRef, checkpoints]);
+
+  const identity = result?.ok ? result.snapshot.comparisonIdentity : undefined;
+  useLayoutEffect(() => {
+    checkpoints.reset(identity);
+    return () => checkpoints.reset();
+  }, [checkpoints, identity]);
 
   const finishRequest = useCallback(
     (controller: AbortController, refreshSummary: () => Promise<void>) => {
@@ -108,6 +134,7 @@ export function useGitReview(
   );
 
   const refresh = useCallback(async () => {
+    void workspace;
     if (!sessionId || !sessionPath) return;
     if (document.visibilityState === "hidden") return;
     if (request.current) {
@@ -146,22 +173,60 @@ export function useGitReview(
           );
         setResult((previous) => {
           if (!next.ok && previous?.ok)
-            return next.branches
-              ? { ...previous, branches: next.branches }
-              : previous;
+            return withoutEvidence(
+              next.branches
+                ? { ...previous, branches: next.branches }
+                : previous,
+            );
           if (
             next.ok &&
             previous?.ok &&
+            next.snapshot.comparisonIdentity ===
+              previous.snapshot.comparisonIdentity &&
             next.snapshot.revision === previous.snapshot.revision
-          )
-            return JSON.stringify(next.branches) ===
-              JSON.stringify(previous.branches)
+          ) {
+            const before = previous.snapshot.verification;
+            let verification = next.snapshot.verification;
+            // A different leaf invalidates subsequent pages. Adopt the new
+            // first page together with its cursor so they can be loaded again.
+            if (
+              verification &&
+              (!before ||
+                before.leafEntryId !== verification.leafEntryId ||
+                JSON.stringify(before.runs) !==
+                  JSON.stringify(verification.runs))
+            )
+              return next;
+            if (
+              verification &&
+              before &&
+              previous.snapshot.files.length > next.snapshot.files.length
+            ) {
+              const first = new Set(next.snapshot.files.map((f) => f.path));
+              verification = {
+                ...verification,
+                partial: verification.partial || before.partial,
+                files: [
+                  ...verification.files,
+                  ...before.files.filter((f) => !first.has(f.path)),
+                ],
+              };
+            }
+            const snapshot =
+              JSON.stringify(verification) === JSON.stringify(before)
+                ? previous.snapshot
+                : { ...previous.snapshot, verification };
+            return snapshot === previous.snapshot &&
+              JSON.stringify(next.branches) ===
+                JSON.stringify(previous.branches)
               ? previous
-              : { ...previous, branches: next.branches };
+              : { ...previous, snapshot, branches: next.branches };
+          }
           return next;
         });
       }
     } catch (nextError) {
+      if (!controller.signal.aborted) setResult(withoutEvidence);
       if (!controller.signal.aborted)
         setError(
           nextError instanceof Error
@@ -171,7 +236,27 @@ export function useGitReview(
     } finally {
       finishRequest(controller, refresh);
     }
-  }, [client, sessionId, sessionPath, source, baseRef, t, finishRequest]);
+  }, [
+    client,
+    sessionId,
+    sessionPath,
+    source,
+    baseRef,
+    workspace,
+    t,
+    finishRequest,
+  ]);
+
+  const lastUndo = useRef(undoRevision);
+  useLayoutEffect(() => {
+    if (lastUndo.current === undoRevision) return;
+    lastUndo.current = undoRevision;
+    request.current?.abort();
+    request.current = null;
+    queued.current = false;
+    setResult(withoutEvidence);
+    void refresh();
+  }, [undoRevision, refresh]);
 
   const loadMore = useCallback(async () => {
     if (
@@ -208,16 +293,34 @@ export function useGitReview(
               : "gitReviewFailed",
           ),
         );
+      const before = snapshot.verification;
+      const page = next.snapshot.verification;
+      if (
+        page?.leafEntryId !== before?.leafEntryId ||
+        JSON.stringify(page?.runs) !== JSON.stringify(before?.runs)
+      ) {
+        setResult(withoutEvidence);
+        queued.current = true;
+        return;
+      }
+      const verification = page &&
+        before && {
+          ...page,
+          partial: page.partial || before.partial,
+          files: [...before.files, ...page.files],
+        };
       setResult({
         ...next,
         snapshot: {
           ...next.snapshot,
+          verification,
           files: [...snapshot.files, ...next.snapshot.files],
           additions: snapshot.additions + next.snapshot.additions,
           deletions: snapshot.deletions + next.snapshot.deletions,
         },
       });
     } catch (error) {
+      if (!controller.signal.aborted) setResult(withoutEvidence);
       if (!controller.signal.aborted)
         setError(error instanceof Error ? error.message : t("gitReviewFailed"));
     } finally {
@@ -235,7 +338,7 @@ export function useGitReview(
     refresh,
   ]);
 
-  const readFile = useCallback(
+  const readCheckpointFile = useCallback(
     async (file: string, signal: AbortSignal, expectedRevision: string) => {
       if (!sessionId || !sessionPath) return;
       const response = await client.gitReview(sessionId, sessionPath, signal, {
@@ -244,23 +347,32 @@ export function useGitReview(
         revision: expectedRevision,
         ...(source === "branch" && baseRef ? { baseRef } : {}),
       });
-      if (!response.ok || response.summaryRevision !== expectedRevision) {
-        if (
-          (response.ok || response.reason === "revision_changed") &&
-          !signal.aborted
-        )
-          void refresh();
-        throw new Error(
-          t(
-            !response.ok && response.reason !== "revision_changed"
-              ? "gitReviewFailed"
-              : "gitReviewChanged",
-          ),
-        );
-      }
+      if (!response.ok && response.reason !== "revision_changed")
+        throw new Error(t("gitReviewFailed"));
+      if (
+        !response.ok ||
+        response.summaryRevision !== expectedRevision ||
+        response.snapshot.comparisonIdentity !== identity
+      )
+        throw new RevisionChanged(t("gitReviewChanged"));
       return response.snapshot.files.find((entry) => entry.path === file);
     },
-    [client, sessionId, sessionPath, source, baseRef, refresh, t],
+    [client, sessionId, sessionPath, source, baseRef, identity, t],
+  );
+
+  const readFile = useCallback(
+    async (file: string, signal: AbortSignal, expectedRevision: string) => {
+      try {
+        return await readCheckpointFile(file, signal, expectedRevision);
+      } catch (error) {
+        if (error instanceof RevisionChanged && !signal.aborted) {
+          setResult(withoutEvidence);
+          void refresh();
+        }
+        throw error;
+      }
+    },
+    [readCheckpointFile, refresh],
   );
 
   useEffect(() => {
@@ -330,6 +442,9 @@ export function useGitReview(
       baseRef,
       setBaseRef,
       readFile,
+      readCheckpointFile,
+      workspace,
+      checkpoints,
       loadMore,
     }),
     [
@@ -342,6 +457,9 @@ export function useGitReview(
       baseRef,
       setBaseRef,
       readFile,
+      readCheckpointFile,
+      workspace,
+      checkpoints,
       loadMore,
     ],
   );

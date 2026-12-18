@@ -2,7 +2,7 @@ import { readdirSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const TEST_FILE_PATTERN = /\.(test|spec)\.ts$/;
+const TEST_FILE_PATTERN = /\.(test\.ts|spec\.tsx?)$/;
 const compareNames = (left, right) =>
   left < right ? -1 : left > right ? 1 : 0;
 

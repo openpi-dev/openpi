@@ -1,7 +1,16 @@
+import { invalidateUndo, undoBoundary, restoreInvalidation, UNDO_INVALIDATION } from "./undo-invalidation.ts";
+import { createTurnUndo } from "./turn-undo.ts";
+import { workspaceObserver, workspaceUndoPublisher } from "./turn-undo-fs.ts";
+import { isTurnUndoRequest, type TurnUndoRequest, type UndoReason } from "../protocol/turn-undo.ts";
+import type { WebTurnUndoEvent } from "../protocol/types.ts";
+import { verificationObserver } from "./verification-receipts.ts";
 import { createContextObservation } from "./context-observation.ts";
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, unlinkSync } from "node:fs";
 import { readConfiguredPackages } from "./configured-packages.ts";
+import { createSessionTotals } from "../../extensions/model-info/session-metrics.ts";
+import { controlExecution, readExecutionControl, subscribeExecutionControl } from "../../extensions/shared/execution-control.ts";
+import { isExecutionAuthorityRequest, type WebExecutionAuthorityRequest, type WebExecutionAuthorityEvent } from "../protocol/types.ts";
 import { getSessionChildExecutionAdmission } from "../../extensions/shared/child-execution-admission.ts";
 import { mkdir, readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -99,6 +108,8 @@ import { applySetupConfiguration } from "../../extensions/shared/setup-apply.ts"
 import { loadSetupConfig } from "../../extensions/shared/setup-config.ts";
 import { resolveWebSearchSupport } from "../../extensions/web-search/support.ts";
 import { createSessionWorktree, inspectSessionWorktree, cleanupSessionWorktree, bindSessionWorktree, listSessionWorktrees, readSessionWorktreeReceipt, sessionWorktreeReleaseTarget, SessionWorktreeError } from "./session-worktree.ts";
+
+const undoOwners = new WeakMap<object, ReturnType<typeof createTurnUndo>>();
 
 const contextObservations = new WeakMap<object, ReturnType<typeof createContextObservation>>();
 
@@ -893,6 +904,7 @@ export class PiWebRuntime implements WebRuntimeController {
       await new DefaultPackageManager({ cwd: this.cwd, agentDir, settingsManager }).resolve(async () => {
         throw new Error("Resolve missing or version-mismatched packages through Pi setup before reloading.");
       });
+      undoOwners.get(this.runtime.services)?.clear();
       await this.runtime.session.reload();
     }));
   }
@@ -1183,24 +1195,24 @@ export class PiWebRuntime implements WebRuntimeController {
   }
 
   getSessionUsage() {
-    const stats = this.runtime.session.getSessionStats();
-    const observedContext = contextObservations.get(this.runtime.services)?.read(this.runtime.session);
+    const session = this.runtime.session;
+    // Pi's native accumulator dereferences cost.total even on malformed history.
+    const totals = createSessionTotals()(session.sessionManager)!;
+    const context = session.getContextUsage();
+    const observedContext = contextObservations.get(this.runtime.services)?.read(session);
     return {
       ...(observedContext ? { observedContext } : {}),
-      input: stats.tokens.input,
-      output: stats.tokens.output,
-      cacheRead: stats.tokens.cacheRead,
-      cacheWrite: stats.tokens.cacheWrite,
-      total: stats.tokens.total,
-      ...(stats.contextUsage
-        ? {
-            context: {
-              tokens: stats.contextUsage.tokens,
-              contextWindow: stats.contextUsage.contextWindow,
-              percent: stats.contextUsage.percent,
-            },
-          }
-        : {}),
+      cost: totals.cost,
+      input: totals.input,
+      output: totals.output,
+      cacheRead: totals.cacheRead,
+      cacheWrite: totals.cacheWrite,
+      total: totals.totalTokens,
+      ...(context ? { context: {
+        tokens: context.tokens,
+        contextWindow: context.contextWindow,
+        percent: context.percent,
+      } } : {}),
     };
   }
 
@@ -1212,6 +1224,95 @@ export class PiWebRuntime implements WebRuntimeController {
     return this.serializeControllerMutation(() =>
       this.applyModelSelection(provider, modelId, options),
     );
+  }
+
+  private executionIdentity(manager: AgentSession["sessionManager"]) {
+    const sessionId = manager.getSessionId();
+    return { sessionId, sessionPath: manager.getSessionFile() ?? `current:${sessionId}` };
+  }
+
+  undoWatermark(manager: SessionManager) {
+    return undoBoundary(manager.getCwd());
+  }
+
+  turnUndo(request: TurnUndoRequest, available = () => true) {
+    return this.serializeControllerMutation(async () => {
+      this.assertActive();
+      this.assertWorkspaceSelected();
+      if (!isTurnUndoRequest(request))
+        throw new WebRuntimeRequestError("Invalid undo request", "INVALID_TURN_UNDO", 400);
+      const owner = this.runtime;
+      const manager = owner.session.sessionManager;
+      const undo = undoOwners.get(owner.services);
+      const branch = manager.getLeafId();
+      // Pi entries are immutable. Rechecking the leaf pins this branch without
+      // rebuilding the entire history on every filesystem await.
+      const hasPrompt = manager.getBranch().some(e => e.id === request.promptEntryId && e.type === "message" && e.message.role === "user");
+      const guard = (): UndoReason | undefined => {
+        const identity = this.executionIdentity(manager);
+        if (
+          !available() || this.disposed ||
+          !this.workspaceSelected ||
+          owner !== this.runtime ||
+          manager !== owner.session.sessionManager ||
+          identity.sessionId !== request.sessionId ||
+          identity.sessionPath !== request.sessionPath ||
+          manager.getLeafId() !== branch ||
+          !hasPrompt
+        )
+          return "unavailable";
+        if (
+          owner.session.isBashRunning || this.forkSourceHasWork(owner) ||
+          this.activePromptTrace ||
+          this.pendingPromptTraces.length ||
+          this.retainedRuntimes.size ||
+          this.candidateRuntimes.size ||
+          this.endingSessions?.has(owner.session)
+        )
+          return "busy";
+      };
+      if (!undo || !branch) throw new WebRuntimeRequestError("Undo unavailable", "UNDO_UNAVAILABLE", 409);
+      return undo.run(request, manager, branch, guard, (paths) => {
+        const revision = invalidateUndo(manager, paths, branch);
+        const detail: WebTurnUndoEvent["detail"] = {
+          ...this.executionIdentity(manager),
+          revision,
+        };
+        this.emit("turn_changes", detail);
+      });
+    });
+  }
+
+  getExecutionAuthority() {
+    if (this.disposed || !this.workspaceSelected) return;
+    const manager = this.runtime.session.sessionManager;
+    const state = readExecutionControl(manager);
+    if (state) return { ...this.executionIdentity(manager), ...state };
+  }
+
+  // Deliberately synchronous. Stop can occupy the mutation queue until Pi settles.
+  controlExecutionAuthority(request: WebExecutionAuthorityRequest) {
+    this.assertActive();
+    this.assertWorkspaceSelected();
+    if (!isExecutionAuthorityRequest(request))
+      throw new WebRuntimeRequestError("Invalid execution authority request", "INVALID_EXECUTION_AUTHORITY_REQUEST", 400);
+    this.assertNoSessionMutation();
+    const manager = this.runtime.session.sessionManager;
+    const identity = this.executionIdentity(manager);
+    if (request.sessionPath !== identity.sessionPath || !matchesSessionIdentity(manager, {
+      expectedSessionId: request.sessionId, expectedSessionPath: request.sessionPath,
+    })) throw new WebRuntimeRequestError("The active Session changed", "SESSION_CONFLICT", 409);
+    try {
+      return { ...identity, ...controlExecution(manager, request) };
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error) {
+        const { code } = error;
+        if (code === "EXECUTION_AUTHORITY_UNAVAILABLE" || code === "EXECUTION_AUTHORITY_CONFLICT" ||
+            code === "SESSION_CONFLICT" || code === "EXECUTION_AUTHORITY_PRECONDITION_REQUIRED")
+          throw new WebRuntimeRequestError("Write authority could not be confirmed", code, code === "EXECUTION_AUTHORITY_UNAVAILABLE" ? 501 : 409);
+      }
+      throw error;
+    }
   }
 
   setPlanMode(
@@ -2603,7 +2704,7 @@ export class PiWebRuntime implements WebRuntimeController {
       }
       const contextObservation = createContextObservation();
       const commandDiscovery = createCommandDiscoveryBridge();
-      const turnChanges = createTurnChangeRecorder(options.sessionManager, options.cwd);
+      const turnChanges = createTurnChangeRecorder(options.sessionManager, options.cwd, { customShell: () => Boolean(settingsManager.getShellCommandPrefix() || settingsManager.getShellPath()) });
       const eventBus = createEventBus();
       const services = await createAgentSessionServices({
         cwd: options.cwd,
@@ -2617,9 +2718,13 @@ export class PiWebRuntime implements WebRuntimeController {
             commandDiscovery.extension,
             contextObservation.extension,
             turnChanges.extension,
+            verificationObserver(options.sessionManager, options.cwd, turnChanges.currentTurn, settingsManager),
           ],
         },
       });
+      for (const entry of options.sessionManager.getEntries())
+        if (entry.type === "custom" && entry.customType === UNDO_INVALIDATION) restoreInvalidation(options.cwd, entry.data);
+      undoOwners.set(services, createTurnUndo(turnChanges.journal, workspaceObserver(options.cwd), workspaceUndoPublisher(options.cwd)));
       contextObservations.set(services, contextObservation);
       setupEvents.set(services, eventBus);
       registerCommandDiscoveryBridge(services, commandDiscovery);
@@ -2742,7 +2847,14 @@ export class PiWebRuntime implements WebRuntimeController {
       this.projectEvent(session, event),
     );
     const previous = this.unsubscribeSession;
-    this.unsubscribeSession = unsubscribe;
+    const detach = subscribeExecutionControl(session.sessionManager, () => {
+      if (this.disposed || this.runtime !== runtime || runtime.session !== session) return;
+      const detail: WebExecutionAuthorityEvent["detail"] = {
+        ...this.executionIdentity(session.sessionManager), executionAuthority: this.getExecutionAuthority() ?? null,
+      };
+      this.emit("execution_authority_changed", detail);
+    });
+    this.unsubscribeSession = () => { detach(); unsubscribe(); };
     previous?.();
   }
 
@@ -3026,7 +3138,13 @@ export class PiWebRuntime implements WebRuntimeController {
   }
 
   private emit(type: string, detail?: Record<string, unknown>) {
-    for (const listener of this.listeners) listener({ type, detail });
+    for (const listener of [...this.listeners]) {
+      try {
+        listener({ type, detail });
+      } catch {
+        // A failed observer cannot interrupt delivery to other subscribers.
+      }
+    }
   }
 
   private observeRunStart(session: AgentSession, trace?: PromptTrace, publish = true) {
@@ -3207,6 +3325,7 @@ export class PiWebRuntime implements WebRuntimeController {
   }
 
   private disposeAgentRuntime(runtime: AgentSessionRuntime) {
+    undoOwners.get(runtime.services)?.clear();
     const existing = this.runtimeDisposalPromises.get(runtime);
     if (existing) return existing;
     const disposal = Promise.resolve().then(() => runtime.dispose());
@@ -3225,6 +3344,7 @@ export class PiWebRuntime implements WebRuntimeController {
   }
 
   private retainRuntime(runtime: AgentSessionRuntime) {
+    undoOwners.get(runtime.services)?.clear();
     this.retainedRuntimes.add(runtime);
     const session = runtime.session;
     let progressTimer: ReturnType<typeof setTimeout> | undefined;
@@ -3289,6 +3409,7 @@ export class PiWebRuntime implements WebRuntimeController {
   }
 
   private async promoteRetainedRuntime(runtime: AgentSessionRuntime) {
+    undoOwners.get(runtime.services)?.clear();
     const previous = this.runtime;
     this.retainedSubscriptions.get(runtime)?.();
     this.retainedSubscriptions.delete(runtime);

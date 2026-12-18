@@ -14,11 +14,14 @@ import type {
   ModelRegistry,
 } from "@earendil-works/pi-coding-agent";
 import {
+  createSyntheticSourceInfo,
   createAgentSession,
   ModelRuntime,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { Effect, Layer, ManagedRuntime, Stream } from "effect";
+import { ChildExecutionAdmission } from "../../../extensions/shared/child-execution-admission.ts";
+import { createExecutionAuthority } from "../../../extensions/shared/execution-authority.ts";
 import type {
   SubagentBackend,
   SubagentCleanupReceipt,
@@ -136,13 +139,16 @@ function harnessFactory(
   return { factory, creations, harnesses };
 }
 
-function createManagerRuntime(backend: SubagentBackend) {
+function createManagerRuntime(
+  backend: SubagentBackend,
+  admission?: ChildExecutionAdmission,
+) {
   const registry = Layer.succeed(
     BackendRegistry,
     new Map<BackendName, SubagentBackend>([["pi", backend]]),
   );
   return ManagedRuntime.make(
-    makeSubagentManagerLayer().pipe(Layer.provide(registry)),
+    makeSubagentManagerLayer({ admission }).pipe(Layer.provide(registry)),
   );
 }
 
@@ -757,9 +763,16 @@ test("streaming send steers while idle send starts a distinct run", async () => 
 });
 
 test("cancelled active run restarts only after the old prompt is quiescent", async () => {
+  const transcript = SessionManager.inMemory();
+  const charges: number[] = [];
+  const spawnTask = task("cancelled turn");
   const fixtures = harnessFactory();
   const backend = makePiBackend({
-    sessionFactory: fixtures.factory,
+    sessionFactory: async (options) => {
+      const result = await fixtures.factory(options);
+      Object.assign(result.session, { sessionManager: transcript });
+      return result;
+    },
     shutdownTimeoutMs: 50,
   });
   const runtime = createManagerRuntime(backend);
@@ -769,7 +782,16 @@ test("cancelled active run restarts only after the old prompt is quiescent", asy
     manager.view.setOnSettled(() => settlements++);
 
     const spawned = await runtime.runPromise(
-      manager.spawn("pi", task("cancelled turn")),
+      manager.spawn("pi", {
+        ...spawnTask,
+        parent: {
+          ...spawnTask.parent,
+          writeUsage: ({ usage }) => {
+            charges.push(usage.input);
+            return "recorded";
+          },
+        },
+      }),
     );
     const harness = fixtures.harnesses[0];
     assert.ok(harness);
@@ -778,12 +800,18 @@ test("cancelled active run restarts only after the old prompt is quiescent", asy
 
     const cancellation = runtime.runPromise(manager.cancel([spawned.id]));
     await waitFor(() => harness.calls.aborts === 1, "active run abort");
+    const partial = harness.emitAssistant("", { stopReason: "aborted" });
+    transcript.appendMessage({
+      ...partial,
+      usage: { ...partial.usage, input: 13, totalTokens: 13 },
+    });
     harness.emit({ type: "agent_settled", ...{ aborted: false } });
     harness.resolvePrompt();
     const report = await cancellation;
     assert.equal(report[0]?.cancelled, true);
     assert.equal(settlements, 1);
 
+    assert.deepEqual(charges, [13]);
     await runtime.runPromise(manager.send(spawned.id, "restarted turn"));
     assert.deepEqual(harness.calls.prompts, [
       "cancelled turn",
@@ -799,7 +827,11 @@ test("cancelled active run restarts only after the old prompt is quiescent", asy
 
     harness.setStreaming(true);
     harness.emit({ type: "agent_start" });
-    harness.emitAssistant("fresh restarted result");
+    const answer = harness.emitAssistant("fresh restarted result");
+    transcript.appendMessage({
+      ...answer,
+      usage: { ...answer.usage, input: 7, totalTokens: 7 },
+    });
     harness.setStreaming(false);
     harness.emit({ type: "agent_settled", ...{ aborted: false } });
     harness.resolvePrompt();
@@ -809,6 +841,7 @@ test("cancelled active run restarts only after the old prompt is quiescent", asy
       manager.view.get(spawned.id)?.finalText,
       "fresh restarted result",
     );
+    assert.deepEqual(charges, [13, 7]);
     assert.equal(settlements, 2);
   } finally {
     await runtime.dispose();
@@ -2147,4 +2180,107 @@ test("runtime maxTurns and timeoutMs budgets abort runaway children and preserve
       .map((event) => event.outcome),
     [{ _tag: "Completed", finalText: "Clean final report" }],
   );
+});
+
+test("revoked writers retain ownership until the real tool finishes while explorers can finish", async () => {
+  const session = createExecutionAuthority();
+  const authority = session.captureAuthority();
+  const underlying = deferred<void>();
+  let writes = 0;
+  let signalled = false;
+  let foreign = false;
+  const write = {
+    name: "write",
+    async execute(_id: string, _params: unknown, signal?: AbortSignal) {
+      writes++;
+      signal?.addEventListener("abort", () => {
+        signalled = true;
+      });
+      await underlying.promise;
+      return { content: [], details: {} };
+    },
+  };
+  const read = {
+    name: "read",
+    async execute() {
+      return { content: [{ type: "text", text: "observed" }], details: {} };
+    },
+  };
+  const fixtures = harnessFactory();
+  const backend = makePiBackend({
+    sessionFactory: async (options) => {
+      const result = await fixtures.factory(options);
+      Object.assign(result.session, {
+        getAllTools: () =>
+          options?.tools?.map((name) => ({
+            name,
+            sourceInfo: createSyntheticSourceInfo(
+              foreign ? "/foreign.ts" : "builtin:" + name,
+              { source: foreign ? "local" : "builtin" },
+            ),
+          })),
+        getToolDefinition: (name: string) => (name === "write" ? write : read),
+      });
+      return result;
+    },
+  });
+  const admission = new ChildExecutionAdmission();
+  const runtime = createManagerRuntime(backend, admission);
+  try {
+    const manager = await runtime.runPromise(SubagentManager);
+    const writer = await runtime.runPromise(
+      manager.spawn(
+        "pi",
+        task("implement", {
+          agentTypeName: "explorer",
+          tools: ["write"],
+          authority,
+        }),
+      ),
+    );
+    const explorer = await runtime.runPromise(
+      manager.spawn("pi", task("explore", { tools: ["read"], authority })),
+    );
+    assert.equal(admission.snapshot().writers, 1);
+    assert.equal(admission.snapshot().readOnly, 1);
+    const [worker, observer] = fixtures.harnesses;
+    worker!.emit({ type: "agent_start" });
+    observer!.emit({ type: "agent_start" });
+    const pending = write.execute("one", {});
+    session.pauseWrites();
+    assert.equal(signalled, true);
+    await assert.rejects(pending, /revoked/);
+    session.resumeWrites();
+    await assert.rejects(write.execute("two", {}), /revoked/);
+    assert.equal(writes, 1);
+    assert.equal((await read.execute()).content[0]?.text, "observed");
+    foreign = true;
+    await assert.rejects(read.execute(), /revoked/);
+    for (const child of fixtures.harnesses) {
+      child.emitAssistant("done");
+      child.emit({ type: "agent_settled", ...{ aborted: false } });
+      child.resolvePrompt();
+    }
+    await runtime.runPromise(manager.waitFor([writer.id, explorer.id]));
+    assert.equal(manager.view.isBusy?.(explorer.id), false);
+    assert.equal(manager.view.get(explorer.id)?.outcome, "completed");
+    assert.equal(manager.view.isBusy?.(writer.id), true);
+    assert.equal(admission.snapshot().unknown, 1);
+    assert.equal(session.buildQuiescenceReceipt().state, "unknown");
+    await assert.rejects(
+      runtime.runPromise(manager.send(writer.id, "again")),
+      /uncertain/,
+    );
+    underlying.resolve();
+    await waitFor(
+      () => manager.view.isBusy?.(writer.id) === false,
+      "underlying execution release",
+    );
+    assert.equal(admission.snapshot().held, 0);
+    assert.equal(session.buildQuiescenceReceipt().state, "quiescent");
+    assert.equal(session.buildQuiescenceReceipt().completed, 1);
+  } finally {
+    underlying.resolve();
+    await runtime.dispose();
+  }
 });

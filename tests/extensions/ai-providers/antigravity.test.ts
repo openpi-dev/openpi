@@ -1238,6 +1238,66 @@ after(() => {
   }
 });
 
+test("fallback IDs avoid prior provider and generated IDs across SSE chunks", async () => {
+  const parts = [
+    "call_bash_1",
+    "call_bash_2",
+    undefined,
+    "call_bash_1",
+    "call_bash_3",
+  ].map((id) => ({ functionCall: { id, name: "bash", args: {} } }));
+  const events = await collectEvents(
+    streamAntigravity(CLAUDE_MODEL, SIMPLE_CONTEXT, {
+      apiKey: API_KEY,
+      fetch: async () =>
+        sseResponse(
+          parts.map((part, index) => ({
+            response: {
+              candidates: [
+                {
+                  content: { parts: [part] },
+                  ...(index === parts.length - 1
+                    ? { finishReason: "STOP" }
+                    : {}),
+                },
+              ],
+            },
+          })),
+        ),
+    }),
+  );
+  const ids = events.flatMap((event) =>
+    event.type === "toolcall_end" ? [event.toolCall.id] : [],
+  );
+  assert.deepEqual(ids.slice(0, 2), ["call_bash_1", "call_bash_2"]);
+  assert.equal(ids.length, parts.length);
+  assert.equal(new Set(ids).size, parts.length);
+});
+
+test("throwing onResponse cancels the unread body and preserves the hook error", async () => {
+  let cancelled = false;
+  const events = await collectEvents(
+    streamAntigravity(CLAUDE_MODEL, SIMPLE_CONTEXT, {
+      apiKey: API_KEY,
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            cancel() {
+              cancelled = true;
+              throw new Error("cleanup failed");
+            },
+          }),
+        ),
+      onResponse() {
+        throw new Error("hook failed");
+      },
+    }),
+  );
+  const error = events.find((event) => event.type === "error");
+  assert.equal(error?.error.errorMessage, "hook failed");
+  assert.equal(cancelled, true);
+});
+
 test("streamAntigravity maps SSE parts to pi events", async () => {
   const requests: { url: string; body: string }[] = [];
   globalThis.fetch = (async (input: unknown, init?: { body?: string }) => {

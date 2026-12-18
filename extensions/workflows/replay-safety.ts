@@ -9,7 +9,10 @@ import {
   type DefaultResourceLoader,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { effectiveChildToolAllowlist } from "../shared/child-session.ts";
+import {
+  childGuardSource,
+  effectiveChildToolAllowlist,
+} from "../shared/child-session.ts";
 import { isPiBuiltinExtensionPath } from "../shared/pi-builtin-extensions.ts";
 
 // Git observers see the index and refs outside the repository fingerprint.
@@ -183,7 +186,7 @@ export function createReplayFilesystemBoundary(
   if (!pathIsWithin(repositoryRoot, cwd)) {
     throw new Error("Replay cwd is outside the canonical repository");
   }
-  const wrapped = new WeakSet<ToolDefinition>();
+  const wrapped = new WeakMap<ToolDefinition, ToolDefinition["execute"]>();
 
   const deny = () => {
     options.onViolation?.();
@@ -236,8 +239,11 @@ export function createReplayFilesystemBoundary(
     tool: ReturnType<ReplayFilesystemToolRegistry["getAllTools"]>[number],
     definition: ToolDefinition,
   ) => {
-    if (wrapped.has(definition)) return;
-    wrapped.add(definition);
+    if (wrapped.has(definition)) {
+      if (wrapped.get(definition) !== definition.execute)
+        throw new Error(`Protected tool was replaced: ${definition.name}`);
+      return;
+    }
     const knownImplementation =
       definition.name === tool.name &&
       hasPathParameter(definition) &&
@@ -245,7 +251,13 @@ export function createReplayFilesystemBoundary(
       (tool.sourceInfo.path === `builtin:${tool.name}` ||
         tool.sourceInfo.path === `<builtin:${tool.name}>`);
     const execute = definition.execute;
-    definition.execute = async (toolCallId, params, signal, onUpdate, ctx) => {
+    const wrappedExecute: ToolDefinition["execute"] = async (
+      toolCallId,
+      params,
+      signal,
+      onUpdate,
+      ctx,
+    ) => {
       try {
         if (!knownImplementation) {
           throw new ReplayFilesystemBoundaryViolation();
@@ -271,6 +283,10 @@ export function createReplayFilesystemBoundary(
         throw error;
       }
     };
+    definition.execute = wrappedExecute;
+    if (definition.execute !== wrappedExecute)
+      throw new Error(`Failed to protect tool: ${definition.name}`);
+    wrapped.set(definition, wrappedExecute);
   };
 
   return {
@@ -536,6 +552,8 @@ function resourceFingerprint(loader: ReplayResourceLoader) {
   const extensions = loader
     .getExtensions()
     .extensions.map((extension) => {
+      const guard = childGuardSource(extension);
+      if (guard) return resourceFile(guard);
       const extensionPath = extension.resolvedPath;
       if (isPiBuiltinExtensionPath(extensionPath)) {
         return { path: extensionPath, runtimeVersion: PI_VERSION };

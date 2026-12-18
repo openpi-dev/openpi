@@ -20,6 +20,7 @@ import {
   matchesKey,
   Text,
   truncateToWidth,
+  visibleWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
@@ -44,8 +45,12 @@ import {
   answerDraftFits,
   BRACKETED_PASTE_END,
   BRACKETED_PASTE_START,
+  isCompactPreview,
+  literalQuestionText,
+  previewFits,
   longerThanAnswerDraftLimit,
   MAX_ANSWER_DRAFT_UTF8_BYTES,
+  MAX_PREVIEW_CHARS,
   prospectiveAnswerDraftFits,
   sanitizeAnswerDraftEditorInput,
 } from "./limits.ts";
@@ -79,7 +84,7 @@ const OptionSchema = Type.Object({
   }),
   preview: Type.Optional(
     Type.String({
-      maxLength: 2_000,
+      maxLength: MAX_PREVIEW_CHARS,
       description: ASK_USER_PARAMETER_DESCRIPTIONS.optionPreview,
     }),
   ),
@@ -137,7 +142,7 @@ type ScreenMode = "question" | "review";
 interface DisplayOption {
   label: string;
   description?: string;
-  /** Optional artifact shown while this option is highlighted. */
+  /** Literal candidate behavior. */
   preview?: string;
   isOther?: boolean;
 }
@@ -185,6 +190,29 @@ const optionLabelIdentity = (label: string) =>
     // composition of the characters on either side.
     .replace(/\p{Cf}/gu, "")
     .normalize("NFC");
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+// Soft wraps get a gutter marker so they cannot be mistaken for literal newlines.
+function* literalRows(preview: string, width: number) {
+  for (const line of literalQuestionText(preview).split("\n")) {
+    let row = "";
+    let columns = 0;
+    let continued = false;
+    for (const { segment } of graphemes.segment(line)) {
+      const cells = visibleWidth(segment);
+      if (columns && columns + cells > width) {
+        yield { row, continued };
+        continued = true;
+        row = "";
+        columns = 0;
+      }
+      row += segment;
+      columns += cells;
+    }
+    yield { row, continued };
+  }
+}
 
 function wrapText(text: string, width: number): string[] {
   const safe = sanitizeTerminalText(text);
@@ -270,10 +298,10 @@ async function collectDialogAnswer(
 
     if (choiceIndex < question.options.length) {
       const selected = question.options[choiceIndex]!;
-      if (selected.preview) {
+      if (selected.preview?.trim()) {
         const accepted = await ctx.ui.confirm(
-          `Review preview for ${safeSingleLine(selected.label)}`,
-          sanitizeTerminalText(selected.preview),
+          `Candidate behavior for ${safeSingleLine(selected.label)}`,
+          literalQuestionText(selected.preview),
           dialogOptions(signal),
         );
         if (signal?.aborted) return undefined;
@@ -420,6 +448,16 @@ export default function askUser(pi: ExtensionAPI) {
         } satisfies AskUserDetails,
       });
 
+      const answered = (answers: AskUserAnswer[]) =>
+        reply(
+          buildAskUserResultMessage({
+            kind: "answered",
+            answers,
+            questions: params.questions,
+          }),
+          answers,
+        );
+
       if (
         params.questions.length < MIN_QUESTIONS ||
         params.questions.length > MAX_QUESTIONS
@@ -439,6 +477,15 @@ export default function askUser(pi: ExtensionAPI) {
         ) {
           throw new Error(
             `ask_user question "${question.id}" requires between ${MIN_OPTIONS} and ${MAX_OPTIONS} options.`,
+          );
+        }
+        if (
+          question.options.some(
+            ({ preview }) => preview !== undefined && !previewFits(preview),
+          )
+        ) {
+          throw new Error(
+            `ask_user previews must be at most ${MAX_PREVIEW_CHARS} characters.`,
           );
         }
         const labels = question.options.map((option) =>
@@ -461,7 +508,7 @@ export default function askUser(pi: ExtensionAPI) {
         if (pending) {
           const result = await pending;
           if (result.kind === "answered") {
-            return reply(buildAskUserResultMessage(result), result.answers);
+            return answered(result.answers);
           }
           if (result.kind === "expired")
             return reply(
@@ -997,7 +1044,7 @@ export default function askUser(pi: ExtensionAPI) {
               ),
             );
             for (const line of wrapText(
-              current.question,
+              literalQuestionText(current.question),
               Math.max(10, width - 2),
             )) {
               add(` ${theme.fg("text", theme.bold(line))}`);
@@ -1025,18 +1072,32 @@ export default function askUser(pi: ExtensionAPI) {
                   add(`      ${theme.fg("muted", line)}`);
                 }
               }
+              if (option.preview && isCompactPreview(option.preview)) {
+                add(theme.fg("muted", "      Candidate behavior"));
+                const gutter = Math.min(6, Math.max(0, width - 2));
+                for (const { row, continued } of literalRows(
+                  option.preview,
+                  width - gutter,
+                )) {
+                  const prefix = continued && gutter >= 2 ? "↪ " : "";
+                  add(
+                    theme.fg("muted", prefix.padStart(gutter)) +
+                      theme.fg("text", row),
+                  );
+                }
+              }
             }
 
-            // Preview for the highlighted option: a concrete artifact the
+            // Long preview for the highlighted option: a concrete artifact the
             // user compares against the other options. Rendered verbatim
             // (indentation preserved, hard-truncated) because re-wrapping
             // would destroy code and ASCII layouts.
             const preview = currentOptions[optionIndex]?.preview;
-            if (preview) {
+            if (preview?.trim() && !isCompactPreview(preview)) {
               lines.push("");
-              add(theme.fg("muted", " ┌ preview"));
+              add(theme.fg("muted", " ┌ Candidate behavior"));
               const inner = Math.max(10, width - 4);
-              const previewLines = sanitizeTerminalText(preview).split("\n");
+              const previewLines = literalQuestionText(preview).split("\n");
               const shown = previewLines.slice(0, PREVIEW_MAX_LINES);
               for (const raw of shown) {
                 const line = formatPreviewLine(raw, inner);
@@ -1138,10 +1199,7 @@ export default function askUser(pi: ExtensionAPI) {
       if (!answers) {
         return reply(buildAskUserResultMessage({ kind: "dismissed" }));
       }
-      return reply(
-        buildAskUserResultMessage({ kind: "answered", answers }),
-        answers,
-      );
+      return answered(answers);
     },
 
     renderCall(args, theme) {

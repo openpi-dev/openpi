@@ -18,6 +18,11 @@ import type {
   AgentSession,
 } from "@earendil-works/pi-coding-agent";
 import { createSyntheticSourceInfo } from "@earendil-works/pi-coding-agent";
+import {
+  createExecutionAuthority,
+  AUTHORITY_CHANNEL,
+} from "../../../extensions/shared/execution-authority.ts";
+import { registerExecutionControl } from "../../../extensions/shared/execution-control.ts";
 import subagents from "../../../extensions/subagents/index.ts";
 import { SpawnError } from "../../../extensions/subagents/src/domain.ts";
 import { makePiBackend } from "../../../extensions/subagents/src/backends/pi.ts";
@@ -37,8 +42,9 @@ function deferred() {
   return { promise, resolve };
 }
 
-for (const interrupted of [true, false]) {
-  test(`isolated startup ${interrupted ? "interruption preserves a pending hook cwd" : "known failure reclaims the empty checkout"}`, async () => {
+for (const cause of ["pause", "abort", "failure"]) {
+  const interrupted = cause !== "failure";
+  test(`isolated startup ${interrupted ? cause + " preserves a pending hook cwd" : "known failure reclaims the empty checkout"}`, async () => {
     const root = mkdtempSync(path.join(tmpdir(), "openpi-startup-worktree-"));
     const cwd = path.join(root, "repo");
     mkdirSync(cwd);
@@ -100,8 +106,16 @@ for (const interrupted of [true, false]) {
     ]);
     const hooks = new Map<string, (...args: unknown[]) => unknown>();
     let spawn: ((...args: unknown[]) => Promise<unknown>) | undefined;
+    const authority = createExecutionAuthority();
+    authority.bindCall("spawn");
     const pi = {
-      events: { on() {}, emit() {} },
+      events: {
+        on() {},
+        emit(channel: string, receive: unknown) {
+          if (channel === AUTHORITY_CHANNEL && typeof receive === "function")
+            receive(authority);
+        },
+      },
       on(name: string, handler: (...args: unknown[]) => unknown) {
         hooks.set(name, handler);
       },
@@ -129,6 +143,7 @@ for (const interrupted of [true, false]) {
     const ctx = {
       cwd,
       hasUI: false,
+      sessionManager: { getBranch: () => [] },
       isProjectTrusted: () => false,
       model,
       modelRegistry: {
@@ -139,6 +154,8 @@ for (const interrupted of [true, false]) {
     } as unknown as ExtensionContext;
     subagents(pi);
     const abort = new AbortController();
+    const unregister = registerExecutionControl(ctx.sessionManager, authority);
+    await hooks.get("session_start")?.({}, ctx);
     try {
       assert.ok(spawn);
       const result = spawn(
@@ -156,7 +173,8 @@ for (const interrupted of [true, false]) {
       ).catch((error: unknown) => error);
       if (interrupted) {
         await entered.promise;
-        abort.abort();
+        if (cause === "pause") authority.pauseWrites();
+        else abort.abort();
       }
       const error = await result;
       assert.ok(error instanceof Error);
@@ -177,8 +195,17 @@ for (const interrupted of [true, false]) {
           error.message.includes(branch),
           "failure identifies preserved branch",
         );
+        assert.equal(authority.snapshot().quiescence, "unknown");
+        assert.equal(authority.snapshot().children.unknown, 1);
+        const settled = deferred();
+        const stop = authority.subscribe((state) => {
+          if (state.quiescence === "quiescent") settled.resolve();
+        });
         release.resolve();
         await resumed.promise;
+        await settled.promise;
+        stop();
+        assert.equal(authority.snapshot().children.unknown, 0);
         assert.equal(
           readFileSync(path.join(childCwd, "late-hook.txt"), "utf8"),
           "late evidence",
@@ -200,6 +227,7 @@ for (const interrupted of [true, false]) {
       release.resolve();
       if (childCwd) await resumed.promise;
       await hooks.get("session_shutdown")?.({}, ctx);
+      unregister();
       __setSubagentTestBackends(undefined);
       if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = previous;

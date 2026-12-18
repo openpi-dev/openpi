@@ -1,6 +1,9 @@
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { collectReviewEvidence } from "../../web/host/review-verification.ts";
+import { recordReviewFixture } from "./review-evidence-fixture.ts";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   cp,
   lstat,
@@ -19,6 +22,7 @@ import { after, before, describe, test } from "node:test";
 import { promisify } from "node:util";
 import {
   countGitDiffLines,
+  untrackedPaths,
   GitReviewBaselineStore,
   readGitReview,
 } from "../../web/host/git-review.ts";
@@ -72,6 +76,44 @@ async function repository() {
 describe("git review", {
   concurrency: process.env.CI || process.platform === "win32" ? 1 : 4,
 }, () => {
+  test("Git review reads tracked changes without invoking repository helpers", async () => {
+    const root = await repository();
+    await writeFile(join(root, "base.txt"), "changed\n");
+    await git(root, "config", "core.fsmonitor", "echo ran > .git/helper; :");
+    const result = await readGitReview(root, { source: "unstaged" });
+    assert.equal(result.ok, true);
+    await assert.rejects(lstat(join(root, ".git/helper")), { code: "ENOENT" });
+  });
+
+  for (const driver of ["clean", "process"]) {
+    test(`review and baseline never execute ${driver} filters`, async () => {
+      const root = await repository();
+      const dir = await mkdtemp(join(tmpdir(), "review-filter-"));
+      roots.add(dir);
+      const store = new GitReviewBaselineStore(root, dir);
+      const session = join(dir, "session.jsonl");
+      await writeFile(join(root, "base.txt"), "modified\n");
+      await writeFile(join(root, ".gitattributes"), "*.txt filter=evil\n");
+      await git(
+        root,
+        "config",
+        "filter.evil." + driver,
+        "echo ran > .git/filter-marker; " +
+          (driver === "clean" ? "cat" : "exit 1"),
+      );
+      const review = await readGitReview(root, { source: "unstaged" });
+      await store.capture(session, root);
+      await assert.rejects(lstat(join(root, ".git/filter-marker")), {
+        code: "ENOENT",
+      });
+      assert.ok(
+        review.ok &&
+          review.snapshot.files.some((file) => file.path === "base.txt"),
+      );
+      assert.ok((await store.read(session, root)).ok);
+    });
+  }
+
   test("Git review combines branch, staged, unstaged, and untracked changes", async () => {
     const root = await repository();
     await git(root, "checkout", "-b", "feature/review");
@@ -97,6 +139,34 @@ describe("git review", {
     ]);
     assert.ok(result.snapshot.additions >= 4);
     assert.equal(result.snapshot.truncated, false);
+    await writeFile(join(root, "staged.txt"), "worktree");
+    const manager = SessionManager.inMemory(root);
+    recordReviewFixture(manager, "staged.txt", "worktree");
+    const index = collectReviewEvidence(manager.getBranch(), {
+      cwd: manager.getCwd(),
+      sessionId: manager.getSessionId(),
+    });
+    for (const source of ["staged", "unstaged"] as const) {
+      const summary = await readGitReview(root, {
+        source,
+        summary: true,
+        evidence: { index, current: () => true },
+      });
+      assert.ok(summary.ok);
+      assert.equal(
+        summary.snapshot.verification?.files.find(
+          (f) => f.path === "staged.txt",
+        )?.status,
+        source === "staged" ? "inconclusive" : "fresh",
+      );
+    }
+    const raced = await readGitReview(root, {
+      source: "unstaged",
+      summary: true,
+      evidence: { index, current: () => false },
+    });
+    assert.ok(raced.ok);
+    assert.equal(raced.snapshot.verification, undefined);
   });
 
   test("branch review requires a concrete base and selects qualified local/remote refs", async () => {
@@ -384,6 +454,11 @@ process.stdout.write(JSON.stringify(await readGitReview(process.argv[2], { sourc
     assert.ok(second.ok);
     if (!second.ok) return;
     assert.equal(second.snapshot.files.length, 5);
+    assert.ok(
+      second.snapshot.files.every(
+        (file) => !file.diff && !("reviewText" in file),
+      ),
+    );
     assert.deepEqual(second.snapshot.totals, first.snapshot.totals);
     assert.equal(second.snapshot.nextOffset, undefined);
     assert.equal(second.snapshot.revision, first.snapshot.revision);
@@ -553,6 +628,10 @@ process.stdout.write(JSON.stringify(await readGitReview(process.argv[2], { sourc
       }
       throw error;
     }
+    assert.deepEqual((await fencedFile(root, "linked.txt")).reviewText, {
+      available: false,
+      reason: "unsafe_path",
+    });
     const result = await readGitReview(root, {
       source: "unstaged",
       summary: true,
@@ -859,5 +938,161 @@ process.stdout.write(JSON.stringify(await readGitReview(process.argv[2], { sourc
       }),
       { ok: false, reason: "revision_changed" },
     );
+  });
+});
+
+async function fencedFile(
+  root: string,
+  filePath: string,
+  source: "unstaged" | "staged" | "branch" = "unstaged",
+) {
+  const summary = await readGitReview(root, {
+    source,
+    summary: true,
+    offset: 0,
+  });
+  assert.ok(summary.ok);
+  assert.match(summary.snapshot.comparisonIdentity!, /^[0-9a-f]{64}$/u);
+  for (const file of summary.snapshot.files) {
+    assert.equal(file.diff, "");
+    assert.ok(!("reviewText" in file));
+  }
+  const detail = await readGitReview(root, {
+    source,
+    filePath,
+    expectedRevision: summary.snapshot.revision,
+  });
+  assert.ok(detail.ok);
+  assert.equal(
+    detail.snapshot.comparisonIdentity,
+    summary.snapshot.comparisonIdentity,
+  );
+  assert.equal(detail.summaryRevision, summary.snapshot.revision);
+  assert.ok(jsonByteLength(detail) <= WEB_MAX_SNAPSHOT_BYTES);
+  return detail.snapshot.files.find((file) => file.path === filePath)!;
+}
+
+test("only fenced details carry exact bytes and an index preimage, without writing objects", async () => {
+  const root = await repository();
+  const text = "\uFEFF雪\r\nlast";
+  for (const path of ["base.txt", "new"])
+    await writeFile(join(root, path), text);
+  const count = await looseObjectCount(root);
+  const index = await readFile(join(root, ".git/index"));
+  const oid = (await git(root, "rev-parse", ":base.txt")).trim();
+  for (const path of ["base.txt", "new"]) {
+    const file = await fencedFile(root, path);
+    assert.ok(file.reviewText?.available);
+    assert.equal(file.reviewText.text, text);
+    assert.equal(file.reviewText.bytes, Buffer.byteLength(text));
+    assert.equal(
+      file.reviewText.contentIdentity,
+      createHash("sha256").update(text).digest("hex"),
+    );
+    assert.ok(
+      file.reviewText.gitBase.includes(path === "new" ? "untracked" : oid),
+    );
+  }
+  assert.equal(await looseObjectCount(root), count);
+  assert.deepEqual(await readFile(join(root, ".git/index")), index);
+  const plain = await readGitReview(root, {
+    source: "unstaged",
+    filePath: "new",
+  });
+  assert.ok(plain.ok);
+  assert.equal(plain.snapshot.files[0]?.reviewText, undefined);
+});
+
+test("staged, renamed, deleted, invalid, binary and oversized details fail closed", async () => {
+  const root = await repository();
+  await git(root, "mv", "base.txt", "moved.txt");
+  assert.deepEqual((await fencedFile(root, "moved.txt", "branch")).reviewText, {
+    available: false,
+    reason: "renamed",
+  });
+  await writeFile(join(root, "moved.txt"), "different worktree");
+  assert.deepEqual((await fencedFile(root, "moved.txt", "staged")).reviewText, {
+    available: false,
+    reason: "unsupported_source",
+  });
+  await unlink(join(root, "moved.txt"));
+  assert.deepEqual((await fencedFile(root, "moved.txt")).reviewText, {
+    available: false,
+    reason: "deleted",
+  });
+  for (const [payload, reason] of [
+    [Buffer.from([255]), "binary"],
+    ["x\0", "binary"],
+    ["x".repeat(262145), "too_large"],
+    ["a\n".repeat(5001), "too_large"],
+  ] as const) {
+    await writeFile(join(root, "new"), payload);
+    assert.deepEqual((await fencedFile(root, "new")).reviewText, {
+      available: false,
+      reason,
+    });
+  }
+});
+
+test("JSON expansion drops optional review text before a valid native patch", async () => {
+  const root = await repository();
+  await writeFile(join(root, "base.txt"), "\x01".repeat(260000));
+  await git(root, "add", "base.txt");
+  await writeFile(join(root, "base.txt"), "\x02".repeat(260000));
+  const file = await fencedFile(root, "base.txt");
+  assert.deepEqual(file.reviewText, {
+    available: false,
+    reason: "response_limit",
+  });
+  assert.equal(file.diffTruncated, false);
+  assert.ok(file.diff.includes("+" + "\x02".repeat(260000)));
+});
+
+test("advancing the selected branch changes identity even with a fixed HEAD and merge base", async () => {
+  const root = await repository();
+  const base = (await git(root, "rev-parse", "HEAD")).trim();
+  await git(root, "checkout", "-b", "feature");
+  await git(root, "commit", "--allow-empty", "-m", "F");
+  const head = await git(root, "rev-parse", "HEAD");
+  const compare = async (message: string) => {
+    const commit = (
+      await git(root, "commit-tree", "HEAD^{tree}", "-p", "main", "-m", message)
+    ).trim();
+    await git(root, "update-ref", "refs/heads/main", commit);
+    assert.equal(await git(root, "rev-parse", "HEAD"), head);
+    assert.equal((await git(root, "merge-base", "HEAD", "main")).trim(), base);
+    const result = await readGitReview(root, {
+      source: "branch",
+      baseRef: "refs/heads/main",
+      summary: true,
+    });
+    assert.ok(result.ok);
+    return result.snapshot;
+  };
+  const c = await compare("C");
+  const d = await compare("D");
+  assert.notEqual(c.comparisonIdentity, d.comparisonIdentity);
+  assert.notEqual(c.revision, d.revision);
+});
+
+test("untracked UTF-8 replacement characters retain their full patch", async () => {
+  const root = await repository();
+  const path = "notes-\uFFFD.txt";
+  await writeFile(join(root, path), "valid text\n");
+  const file = await fencedFile(root, path);
+  assert.match(file.diff, /\+valid text\n/u);
+  assert.equal(file.diffTruncated, false);
+  assert.ok(file.reviewText?.available);
+});
+
+test("invalid Git path bytes cannot alias a UTF-8 replacement character", () => {
+  const bytes = Buffer.concat([
+    Buffer.from("notes-"),
+    Buffer.from([0xff]),
+    Buffer.from(".txt\0notes-\uFFFD.txt\0"),
+  ]);
+  assert.deepEqual(untrackedPaths(bytes), {
+    paths: ["notes-\uFFFD.txt"],
+    incomplete: true,
   });
 });

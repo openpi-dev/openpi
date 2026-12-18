@@ -12,6 +12,8 @@ import { useTranslation } from "react-i18next";
 import {
   answerDraftByteLength,
   answerDraftFits,
+  isCompactPreview,
+  literalQuestionText,
   MAX_ANSWER_DRAFT_UTF8_BYTES,
 } from "../../../../../extensions/ask-user/limits.ts";
 import type {
@@ -171,6 +173,13 @@ export function QuestionCard({
   const heading = useRef<HTMLHeadingElement>(null);
   const question = request.questions[index]!;
   const draft = drafts[index]!;
+  const compare =
+    question.options.filter((option) => isCompactPreview(option.preview))
+      .length >= 2;
+  const preview =
+    typeof draft.choice === "number"
+      ? question.options[draft.choice]?.preview
+      : undefined;
   const locked = busy || submitted || !connected;
   const overflow = drafts.some((d) =>
     d.choice === "custom"
@@ -307,7 +316,9 @@ export function QuestionCard({
       </header>
       <div className="question-card-body" key={`${index}:${review}`}>
         <h2 id={`${id}-title`} ref={heading} tabIndex={-1}>
-          {review ? t("questionReviewTitle") : question.question}
+          {review
+            ? t("questionReviewTitle")
+            : literalQuestionText(question.question)}
         </h2>
         {request.handoff && (
           <div className="handoff-instructions">
@@ -354,7 +365,14 @@ export function QuestionCard({
           </>
         ) : (
           <>
-            <fieldset disabled={locked} className="question-choices">
+            <fieldset
+              disabled={locked}
+              className={
+                compare
+                  ? "question-choices question-compare"
+                  : "question-choices"
+              }
+            >
               <legend className="sr-only">{question.header}</legend>
               {question.options.map((option, i) => (
                 <label
@@ -378,6 +396,14 @@ export function QuestionCard({
                         ? t(i === 0 ? "handoffDoneHelp" : "handoffUnableHelp")
                         : option.description}
                     </span>
+                    {option.preview && isCompactPreview(option.preview) && (
+                      <>
+                        <span>{t("questionCandidateBehavior")}</span>
+                        <code className="question-preview">
+                          {literalQuestionText(option.preview)}
+                        </code>
+                      </>
+                    )}
                   </span>
                 </label>
               ))}
@@ -399,18 +425,17 @@ export function QuestionCard({
                   <Pencil aria-hidden="true" />
                   {t("questionNotes")}
                 </button>
-                {typeof draft.choice === "number" &&
-                  question.options[draft.choice]?.preview && (
-                    <details
-                      className="question-preview-disclosure"
-                      key={`${question.id}-${draft.choice}`}
-                    >
-                      <summary>{t("questionPreview")}</summary>
-                      <pre className="question-preview">
-                        {question.options[draft.choice]!.preview}
-                      </pre>
-                    </details>
-                  )}
+                {preview?.trim() && !isCompactPreview(preview) && (
+                  <details
+                    className="question-preview-disclosure"
+                    key={`${question.id}-${draft.choice}`}
+                  >
+                    <summary>{t("questionPreview")}</summary>
+                    <pre className="question-preview">
+                      {literalQuestionText(preview)}
+                    </pre>
+                  </details>
+                )}
               </div>
             )}
             {(draft.choice === "custom" ||

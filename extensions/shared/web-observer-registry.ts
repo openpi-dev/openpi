@@ -1,4 +1,6 @@
 import type {
+  ForkProvenance,
+  ExplorationGroup,
   LiveToolState,
   SubagentSnapshot,
   SubagentSpend,
@@ -19,7 +21,10 @@ const WEB_MAX_ACTIVITY_TEXT = 160;
 const WEB_MAX_WORKFLOW_AGENTS_SCANNED = 1_024;
 const WEB_MAX_CAPABILITY_ID = 160;
 
-export interface WebSubagentActivity {
+export interface WebSubagentActivity extends ForkProvenance {
+  readonly explorationGroup?: ExplorationGroup;
+  readonly generation?: number;
+  readonly executionUncertain?: boolean;
   readonly id: string;
   readonly title: string;
   /** Short assigned input for the task list, never a result or reasoning preview. */
@@ -72,6 +77,7 @@ export interface WebSubagentDetail extends WebSubagentActivity {
   readonly liveAssistant?: { readonly text: string; readonly thinking: string };
   readonly liveTools: readonly LiveToolState[];
   readonly finalText: string;
+  readonly finalTextTruncated?: boolean;
   readonly errorText?: string;
   /** Cumulative token spend for the child session. */
   readonly spend?: SubagentSpend;
@@ -87,10 +93,24 @@ export interface WebWorkflowAgentDetail
   readonly transcriptUnavailable: boolean;
 }
 
+export interface WebExploreSummary {
+  readonly kind: "explore";
+  readonly id: string;
+  readonly forkEntryId: string;
+  readonly inheritedContextTokens: number;
+  readonly started: readonly { index: number; id: string }[];
+  readonly failed: readonly { index: number; error: string }[];
+}
+
 export type WebCapabilityActionRequest =
+  | ({
+      readonly kind: "subagents";
+      readonly action: "spawn-explore";
+    } & import("../subagents/src/explore.ts").ExploreInput)
   | {
       readonly kind: "subagents";
       readonly action: "spawn-btw";
+      readonly contextual?: boolean;
       readonly prompt: string;
     }
   | {
@@ -110,7 +130,8 @@ export interface WebCapabilityActionProvider {
   readonly run: (
     request: WebCapabilityActionRequest,
     signal?: AbortSignal,
-  ) => Promise<WebCapabilityDetail>;
+    assertCurrent?: () => void,
+  ) => Promise<WebCapabilityDetail | WebExploreSummary>;
 }
 
 export type WebCapabilityDetail = WebSubagentDetail | WebWorkflowAgentDetail;
@@ -242,12 +263,40 @@ function boundedActivityProjection<
   };
 }
 
+type Provenance = Pick<
+  SubagentSnapshot,
+  "explorationGroup" | "runGeneration" | "executionUncertain"
+> & { readonly meta?: ForkProvenance };
+function provenance(value: Provenance) {
+  const meta = value.meta;
+  return {
+    ...(value.executionUncertain ? { executionUncertain: true } : {}),
+    ...(value.explorationGroup
+      ? { explorationGroup: value.explorationGroup }
+      : {}),
+    ...(value.runGeneration !== undefined
+      ? { generation: value.runGeneration }
+      : {}),
+    ...(meta?.contextMode
+      ? {
+          contextMode: meta.contextMode,
+          inheritedContextTokens: meta.inheritedContextTokens,
+          forkEntryId: meta.forkEntryId,
+        }
+      : {}),
+  };
+}
+
 export function projectSubagentCapability(
   source: readonly {
     readonly id: string;
     readonly title: string;
     readonly prompt?: string;
     readonly origin?: WebSubagentActivity["origin"];
+    readonly explorationGroup?: ExplorationGroup;
+    readonly executionUncertain?: boolean;
+    readonly runGeneration?: number;
+    readonly meta?: ForkProvenance;
     readonly status: WebSubagentActivity["status"];
     readonly outcome?: WebSubagentActivity["outcome"];
     readonly createdAt: number;
@@ -263,6 +312,7 @@ export function projectSubagentCapability(
       : undefined;
     return {
       item: {
+        ...provenance(value),
         id: id.value,
         title: title.value,
         ...(task?.value ? { taskPreview: task.value } : {}),
@@ -289,6 +339,7 @@ export function projectSubagentDetail(
 ): WebSubagentDetail {
   return {
     kind: "subagents",
+    ...provenance(source),
     ...boundedAgentDetail(
       { ...source, model: source.meta.modelLabel },
       Math.max(0, source.transcriptVersion - source.transcript.length),
@@ -482,6 +533,7 @@ function boundedAgentDetail<Status extends WebWorkflowAgentActivity["status"]>(
     ...(liveAssistant ? { liveAssistant } : {}),
     liveTools,
     finalText,
+    ...(finalText !== source.finalText ? { finalTextTruncated: true } : {}),
     ...(errorText !== undefined ? { errorText } : {}),
     ...(source.spend !== undefined ? { spend: source.spend } : {}),
     truncated:
@@ -779,10 +831,12 @@ export async function runWebCapabilityAction(
   scope: WebCapabilityScope,
   request: WebCapabilityActionRequest,
   signal?: AbortSignal,
+  assertCurrent?: () => void,
 ) {
+  assertCurrent?.();
   const provider = actions.get(scope)?.get(request.kind);
   if (!provider) return undefined;
-  return provider.run(request, signal);
+  return provider.run(request, signal, assertCurrent);
 }
 
 function connect(

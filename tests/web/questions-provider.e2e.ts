@@ -11,7 +11,12 @@ import {
 import { questionFixture } from "./question-fixtures.ts";
 
 const headers = { Authorization: `Bearer ${process.env.OPENPI_WEB_E2E_TOKEN}` };
-function stream(_body: unknown, index: number, handoff = false) {
+function stream(
+  _body: unknown,
+  index: number,
+  handoff = false,
+  questions = questionFixture,
+) {
   const delta =
     index === 0
       ? {
@@ -30,7 +35,7 @@ function stream(_body: unknown, index: number, handoff = false) {
                         instructions: "请在测试页面完成登录。",
                         completionSignal: "页面出现账户名称",
                       }
-                    : { questions: questionFixture },
+                    : { questions },
                 ),
               },
             },
@@ -109,6 +114,67 @@ async function startQuestions(
   await expect(page.locator(".question-card")).toBeVisible();
   return sessionId as string;
 }
+
+test("compact preview tail is reachable on mobile and closed disclosures are not confirmations", async ({
+  page,
+}) => {
+  const question = {
+    ...questionFixture[0]!,
+    options: [
+      {
+        label: "Inline",
+        description: "Wrapped output",
+        preview: "界".repeat(239) + "尾",
+      },
+      {
+        label: "Details",
+        description: "Long output",
+        preview: "x".repeat(241),
+      },
+    ],
+  };
+  const provider = await startFakeProvider((body, index) =>
+    stream(body, index, false, [question]),
+  );
+  const workspace = await mkdtemp(join(tmpdir(), "openpi-preview-e2e-"));
+  try {
+    await page.setViewportSize({ width: 375, height: 812 });
+    await startQuestions(page, workspace);
+    const preview = page.locator(".question-choice .question-preview");
+    await expect(preview).toHaveText(question.options[0]!.preview);
+    // Only scroll the surrounding card. The overlaid radio owns pointer input.
+    const reachable = await preview.evaluate((el) => {
+      const body = el.closest(".question-card-body")!;
+      const tail = document.createRange();
+      tail.setStart(el.firstChild!, el.textContent!.length - 1);
+      tail.setEnd(el.firstChild!, el.textContent!.length);
+      body.scrollTop +=
+        tail.getBoundingClientRect().bottom -
+        body.getBoundingClientRect().bottom +
+        16;
+      const line = tail.getBoundingClientRect();
+      return [body, el].every((parent) => {
+        const bounds = parent.getBoundingClientRect();
+        return line.top >= bounds.top && line.bottom <= bounds.bottom;
+      });
+    });
+    expect(reachable).toBe(true);
+    await page.getByRole("radio", { name: /Details/ }).check();
+    await expect(page.locator(".question-preview-disclosure")).toHaveJSProperty(
+      "open",
+      false,
+    );
+    await page.getByRole("button", { name: "复核答案" }).click();
+    await page.getByRole("button", { name: "提交答案", exact: true }).click();
+    await expect.poll(() => provider.requests.length).toBe(2);
+    const next = JSON.stringify(provider.requests[1]!.body);
+    expect(next).toContain("Selected option preview (candidate behavior");
+    expect(next).not.toContain("Confirmed example (candidate behavior)");
+  } finally {
+    await provider.close();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
 
 for (const theme of ["light", "dark"] as const) {
   test(`native ask_user waits for reviewed Web answers in ${theme}, with refresh and controller isolation`, async ({

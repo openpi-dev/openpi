@@ -145,6 +145,20 @@ test("Wave AI-1: soft-split uses Pi toolSnippets, preserves overrides/MCP/setup 
   );
 });
 
+test("native api() discovery needs no soft-split even without a codemode section", () => {
+  const plan = buildSoftSplitCodemodePlan({
+    selectedTools: ["read", "bash", "codemode"],
+    allTools: [
+      {
+        name: "codemode",
+        description: "Use `await api(...)` to discover tools.",
+      },
+    ],
+    codemodeMode: "on",
+  });
+  assert.equal(plan, null);
+});
+
 test("Wave AI-2: model-info mutates Pi toolSnippets without freezing sections.tools, respects custom sections, and stays silent for children", () => {
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
   const fakePi = {
@@ -224,6 +238,23 @@ test("Wave AI-2: model-info mutates Pi toolSnippets without freezing sections.to
       promptGuidelines: [] as string[],
     },
   };
+  const nativeEvent = structuredClone(parentEvent);
+  const nativeOptions = nativeEvent.systemPromptOptions;
+  nativeOptions.sections.codemode = "Native workspace declarations";
+  const snippets = { ...nativeOptions.toolSnippets };
+  beforeStart(nativeEvent, { cwd: process.cwd(), mode: "json" });
+  assert.equal(
+    nativeOptions.sections.codemode,
+    "Native workspace declarations",
+  );
+  assert.deepEqual(nativeOptions.toolSnippets, snippets);
+  assert.equal(nativeOptions.sections.codemode_tools, undefined);
+  assert.ok(
+    nativeOptions.promptGuidelines.includes(
+      INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE,
+    ),
+  );
+
   beforeStart(parentEvent, { cwd: process.cwd(), mode: "json" });
   assert.equal(
     parentEvent.systemPromptOptions.sections.tools,

@@ -5,6 +5,10 @@ import * as path from "node:path";
 import { test } from "node:test";
 import {
   type AgentSession,
+  createAgentSession,
+  createSyntheticSourceInfo,
+  ModelRuntime,
+  type ExtensionAPI,
   type AgentSessionEvent,
   type AgentSessionEventListener,
   DefaultResourceLoader,
@@ -12,6 +16,10 @@ import {
   SettingsManager,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { childToolGuard } from "../../../extensions/shared/child-session.ts";
+import { RunController } from "../../../extensions/workflows/controller.ts";
+import { ChildExecutionAdmission } from "../../../extensions/shared/child-execution-admission.ts";
 import { Type } from "typebox";
 import { workflowToolRenderer } from "../../../extensions/workflows/tool-renderer.ts";
 import {
@@ -416,6 +424,61 @@ test("assistant settlement survives failed compaction and clears after recovery"
     agentFailureMessage(settlement, "prompt rejected"),
     "prompt rejected",
     "a thrown prompt error must remain independent from assistant recovery",
+  );
+});
+
+test("a reused operator reports only the current activation's preview and usage", async () => {
+  const sessionManager = SessionManager.inMemory(process.cwd());
+  const charged: number[] = [];
+  const activate = async (answer: string, input: number) => {
+    const previews: string[] = [];
+    const harness = runnerHarness({
+      prompt: async () => {
+        const message = assistantTextMessage(answer);
+        message.usage = {
+          ...zeroUsage,
+          input,
+          output: 3,
+          cacheRead: 2,
+          cacheWrite: 1,
+          totalTokens: input + 6,
+          cost: { ...zeroUsage.cost, total: 0.25 },
+        };
+        sessionManager.appendMessage(message);
+        harness.messages.push(message);
+        harness.emit({ type: "message_end", message });
+      },
+    });
+    Object.assign(harness.session, { sessionManager });
+    harness.replaceMessages(sessionManager.buildSessionContext().messages);
+    const outcome = await runHarnessAgent(harness, {
+      sessionManager,
+      writeUsage: ({ usage }) => {
+        charged.push(usage.input);
+        return "recorded";
+      },
+      onProgress: (event) => previews.push(event.preview),
+    });
+    return { outcome, previews };
+  };
+  const first = await activate("first", 19);
+  assert.equal(first.outcome.output, "first");
+  const { outcome: second, previews } = await activate("", 7);
+  assert.equal(second.ok, true);
+  assert.ok(previews.length > 0);
+  assert.ok(previews.every((preview) => preview === ""));
+  assert.deepEqual(charged, [19, 7]);
+  assert.equal(second.output, "");
+  assert.deepEqual(
+    [
+      second.usage.turns,
+      second.usage.input,
+      second.usage.output,
+      second.usage.cacheRead,
+      second.usage.cacheWrite,
+      second.usage.cost,
+    ],
+    [1, 7, 3, 2, 1, 0.25],
   );
 });
 
@@ -1152,17 +1215,15 @@ test("workflow child guards enforce the replay filesystem boundary", async () =>
       getAllTools: () => [
         {
           name: "read",
-          sourceInfo: {
-            path: "<builtin:read>",
+          sourceInfo: createSyntheticSourceInfo("<builtin:read>", {
             source: "builtin",
-            origin: "top-level",
-          },
+          }),
         },
       ],
       getToolDefinition: () => read,
       subscribe: () => () => {},
     };
-    const unsubscribe = guardWorkflowChildTools(session, 1_000, {
+    const { dispose: unsubscribe } = guardWorkflowChildTools(session, 1_000, {
       repositoryRoot: cwd,
       cwd,
       onViolation: () => {
@@ -1214,7 +1275,7 @@ test("workflow children guard structured, normal, and dynamically registered too
     },
   };
 
-  const unsubscribe = guardWorkflowChildTools(session, 10);
+  const { dispose: unsubscribe } = guardWorkflowChildTools(session, 10);
   assert.equal(await structured.execute(), structuredResult);
 
   let dynamicSignal: AbortSignal | undefined;
@@ -1282,4 +1343,100 @@ test("runAgent captures tools absent from messages and classifies cancellation i
   assert.equal(outcome.timing?.summary.coverage, "partial-tool-events");
   assert.equal(outcome.transcript.length, 0);
   assert.ok(!JSON.stringify(outcome.timing).includes("secret"));
+});
+
+test("late Pi workflow tool retaining execution after timeout keeps admission until settlement", async () => {
+  await withTempDir(async (cwd) => {
+    const admission = new ChildExecutionAdmission({ maxActive: 1 });
+    const controller = new RunController(undefined, 1, 1, admission);
+    const settingsManager = SettingsManager.inMemory();
+    let host!: ExtensionAPI;
+    const loader = new DefaultResourceLoader({
+      cwd,
+      agentDir: cwd,
+      settingsManager,
+      noExtensions: true,
+      noSkills: true,
+      noThemes: true,
+      noPromptTemplates: true,
+      extensionFactories: [
+        (pi) => {
+          host = pi;
+        },
+        childToolGuard,
+      ],
+    });
+    await loader.reload();
+    const modelRuntime = await ModelRuntime.create({
+      credentials: new InMemoryCredentialStore(),
+      modelsPath: null,
+      refreshOnCreate: false,
+    });
+    const stop = deferred<void>();
+    let disposed = false;
+    let aborted = false;
+    const outcome = await controller.schedule(async (signal, retain) => {
+      const result = await runAgent({
+        prompt: "test",
+        cwd,
+        settingsManager,
+        loader,
+        tools: ["late"],
+        inheritedTools: true,
+        signal,
+        toolCallTimeoutMs: 5,
+        modelRegistry: {} as Parameters<typeof runAgent>[0]["modelRegistry"],
+        sessionFactory: async (options) => {
+          const { session } = await createAgentSession({
+            ...options,
+            agentDir: cwd,
+            modelRuntime,
+          });
+          const dispose = session.dispose.bind(session);
+          session.dispose = () => {
+            disposed = true;
+            dispose();
+          };
+          session.prompt = async () => {
+            host.registerTool({
+              name: "late",
+              label: "late",
+              description: "late",
+              parameters: Type.Object({}),
+              async execute(_, __, signal) {
+                signal?.addEventListener("abort", () => {
+                  aborted = true;
+                });
+                await stop.promise;
+                return { content: [], details: {} };
+              },
+            });
+            session.agent.state.messages = [assistantTextMessage("before")];
+            const call = await session.extensionRunner
+              .createToolContext("parent", undefined)
+              .executeTool("late", {});
+            assert.match(JSON.stringify(call.result.content), /timed out/);
+            session.agent.state.messages.push(
+              assistantTextMessage("handled timeout"),
+            );
+          };
+          return { session };
+        },
+      });
+      if (result.retainAdmissionLease) retain(result.lateSessionQuiescence);
+      return result;
+    });
+    assert.equal(aborted, true, outcome.error ?? "tool was not aborted");
+    assert.equal(outcome.ok, false);
+    assert.match(
+      outcome.quiescenceError ?? "",
+      /tool execution did not settle/,
+    );
+    assert.equal(admission.snapshot().held, 1);
+    assert.equal(disposed, false);
+    stop.resolve();
+    assert.equal(await outcome.lateSessionQuiescence, true);
+    assert.equal(disposed, true);
+    assert.equal(admission.snapshot().held, 0);
+  });
 });

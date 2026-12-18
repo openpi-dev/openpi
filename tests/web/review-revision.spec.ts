@@ -1,3 +1,6 @@
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { recordReviewFixture } from "./review-evidence-fixture.ts";
+import { collectReviewEvidence } from "../../web/host/review-verification.ts";
 // @vitest-environment jsdom
 
 import { execFileSync } from "node:child_process";
@@ -64,12 +67,19 @@ it("rejects changed contents when switching files in a pinned comparison until l
         disconnect() {}
       },
     );
+    const manager = SessionManager.inMemory(root);
+    recordReviewFixture(manager, "b.txt", "OLD_PINNED_B\n");
+    const index = collectReviewEvidence(manager.getBranch(), {
+      cwd: manager.getCwd(),
+      sessionId: manager.getSessionId(),
+    });
     const read = vi
       .spyOn(WebClient.prototype, "gitReview")
       .mockImplementation(async (_id, _path, _signal, options) =>
         readGitReview(root, {
           source: options?.source,
           summary: !options?.file,
+          evidence: options?.file ? undefined : { index, current: () => true },
           ...(options?.file ? { filePath: options.file } : {}),
           ...(options?.offset === undefined
             ? {}
@@ -105,6 +115,9 @@ it("rejects changed contents when switching files in a pinned comparison until l
     }
     const { rerender } = render(createElement(Panel, { refreshKey: 0 }));
     await screen.findByRole("figure", {}, asyncWait);
+    expect(
+      screen.getByRole("button", { name: "b.txt ✓ Verified" }),
+    ).toBeTruthy();
     writeFileSync(join(root, "b.txt"), "NEW_UNADOPTED_B\n");
     rerender(createElement(Panel, { refreshKey: 1 }));
     await screen.findByRole("button", { name: "Show latest diff" }, asyncWait);
@@ -129,6 +142,12 @@ it("rejects changed contents when switching files in a pinned comparison until l
         ),
       asyncWait,
     );
+    expect(
+      screen.getByRole("button", { name: "b.txt ? Inconclusive" }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "b.txt ✓ Verified" }),
+    ).toBeNull();
     expect(
       screen.queryByRole("button", { name: "Show latest diff" }),
     ).toBeNull();

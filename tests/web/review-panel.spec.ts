@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { incrementalDiff } from "../../web/ui/src/features/review/incremental-diff.ts";
 import {
   act,
   cleanup,
@@ -1240,7 +1241,23 @@ it("references the pinned displayed review revision after a newer summary arrive
     withI18n(
       createElement(ReviewPanel, {
         review: {
-          result: { ok: true, snapshot: { ...snapshot, revision } },
+          result: {
+            ok: true,
+            snapshot: {
+              ...snapshot,
+              revision,
+              verification: {
+                leafEntryId: revision,
+                runs: [],
+                files: [
+                  {
+                    path: snapshot.files[0]!.path,
+                    status: revision === "displayed-v1" ? "failed" : "fresh",
+                  },
+                ],
+              },
+            },
+          },
           loading: false,
           error: null,
           refresh: async () => {},
@@ -1253,6 +1270,8 @@ it("references the pinned displayed review revision after a newer summary arrive
   const view = render(node("displayed-v1"));
   await act(async () => {});
   view.rerender(node("latest-v2"));
+  expect(screen.getByText("× Failed 1")).toBeTruthy();
+  expect(screen.queryByText("✓ Verified 1")).toBeNull();
   fireEvent.click(
     screen.getByRole("button", {
       name: i18n.t("reviewSelectNewLine", { line: 1 }),
@@ -1271,6 +1290,7 @@ it("references the pinned displayed review revision after a newer summary arrive
     }),
   );
   fireEvent.click(screen.getByRole("button", { name: "Show latest diff" }));
+  expect(screen.getByText("✓ Verified 1")).toBeTruthy();
   fireEvent.click(
     screen.getByRole("button", {
       name: i18n.t("reviewSelectNewLine", { line: 1 }),
@@ -1285,3 +1305,134 @@ it("references the pinned displayed review revision after a newer summary arrive
     }),
   );
 });
+
+it("exposes five accessible statuses and safely expands receipts without opening, quoting or marking files", () => {
+  const statuses = [
+    "fresh",
+    "stale",
+    "failed",
+    "inconclusive",
+    "unverified",
+  ] as const;
+  const quote = vi.fn();
+  const files = statuses.map((status) => ({
+    ...snapshot.files[0]!,
+    path: status + ".ts",
+  }));
+  const verification = {
+    leafEntryId: "leaf",
+    runs: [
+      {
+        id: "run",
+        kind: "test" as const,
+        scope: "file" as const,
+        command: "bun test <img src=x>",
+        exitCode: 1,
+        termination: "exited",
+        outcome: "failed" as const,
+        failure: {
+          kind: "assertion",
+          fingerprint: "abcd",
+          summary: "<script>oops</script>",
+        },
+      },
+    ],
+    files: statuses.map((status, i) => ({
+      path: files[i]!.path,
+      status,
+      runId: status === "failed" ? "run" : undefined,
+    })),
+  };
+  render(
+    withI18n(
+      createElement(ReviewPanel, {
+        onClose: () => {},
+        onReferenceLine: quote,
+        review: {
+          loading: false,
+          error: null,
+          refresh: async () => {},
+          result: {
+            ok: true,
+            snapshot: {
+              ...snapshot,
+              files: [...files, { ...files[0]!, path: "pending.ts" }],
+              verification,
+              nextOffset: 6,
+            },
+          },
+        },
+      }),
+    ),
+  );
+  expect(screen.getByText("6 files loaded")).toBeTruthy();
+  expect(screen.getByText(i18n.t("reviewUnavailable"))).toBeTruthy();
+  expect(
+    screen.queryByRole("button", { name: /pending.ts .*Unverified/u }),
+  ).toBeNull();
+  for (const status of statuses) {
+    const tag = screen.getByRole("button", {
+      name: status + ".ts " + i18n.t(`reviewStatus_${status}`),
+    });
+    fireEvent.click(tag);
+    expect(tag.getAttribute("aria-expanded")).toBe("true");
+    if (status === "failed") {
+      const area = document.querySelector(".review-facts")!;
+      for (const text of [
+        "bun test <img src=x>",
+        "exit 1",
+        "exited",
+        "assertion",
+        "abcd",
+        "<script>oops</script>",
+      ])
+        expect(area.textContent).toContain(text);
+      expect(area.querySelector("img,script")).toBeNull();
+    }
+  }
+  expect(screen.queryByRole("figure")).toBeNull();
+  expect(
+    screen.getAllByRole<HTMLInputElement>("checkbox").some((c) => c.checked),
+  ).toBe(false);
+  expect(quote).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["x", "x\n", true, false],
+  ["x\n", "x", false, true],
+  ["a\nx", "b\nx", true, true],
+] as const)(
+  "attributes missing newline metadata for %j to %j",
+  (before, after, left, right) => {
+    const delta = incrementalDiff(before, after);
+    if (delta.kind !== "diff") throw new Error(delta.kind);
+    const view = render(
+      createElement(
+        I18nextProvider,
+        { i18n },
+        createElement(DiffCodePreview, {
+          incremental: true,
+          file: {
+            path: "x",
+            status: "modified",
+            diffTruncated: false,
+            ...delta,
+          },
+        }),
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("diffSplit") }));
+    const pair = view.container.querySelector(
+      '[data-kind="removed"]',
+    )?.parentElement;
+    expect(pair?.querySelector('[data-kind="added"]')).toBeTruthy();
+    const marker = screen
+      .getAllByText(/No newline at end of file/u)[0]!
+      .closest(".review-diff-pair")!;
+    expect(
+      Array.from(marker.children, (cell) =>
+        cell.textContent?.includes("No newline"),
+      ),
+    ).toEqual([left, right]);
+  },
+);

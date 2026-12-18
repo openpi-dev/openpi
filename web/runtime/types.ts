@@ -1,3 +1,4 @@
+import type { TurnUndoRequest, TurnUndoResult } from "../protocol/turn-undo.ts";
 import type { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevelMap } from "@earendil-works/pi-ai";
 import type { LiveToolEvidence } from "../protocol/evidence.ts";
@@ -6,6 +7,7 @@ import type {
   projectPlanControl,
 } from "../../extensions/plan-mode/control.ts";
 import type {
+  WebExecutionAuthorityRequest, WebExecutionAuthorityState,
   WebModelSearchResult,
   WebCommandDiscoveryResult,
   WebModelSummary,
@@ -106,6 +108,12 @@ export interface WebRuntimeEvent {
 }
 
 export type WebRuntimeRequestErrorCode =
+  | "INVALID_TURN_UNDO"
+  | "UNDO_UNAVAILABLE"
+  | "EXECUTION_AUTHORITY_PRECONDITION_REQUIRED"
+  | "EXECUTION_AUTHORITY_CONFLICT"
+  | "EXECUTION_AUTHORITY_UNAVAILABLE"
+  | "INVALID_EXECUTION_AUTHORITY_REQUEST"
   | "PLAN_BUSY"
   | "PLAN_CONFLICT"
   | "PLAN_CONTROL_UNAVAILABLE"
@@ -345,6 +353,10 @@ export interface WebRuntimeController {
   getProjectTrustStatus?(): WebProjectTrustStatus;
   isIdle(): boolean;
   getActiveTurn(): WebActiveTurn | undefined;
+  turnUndo?(request: TurnUndoRequest, available?: () => boolean): Promise<TurnUndoResult>;
+  undoWatermark?(manager: SessionManager): ReadonlyMap<string, number> | undefined;
+  getExecutionAuthority?(): WebExecutionAuthorityState | undefined;
+  controlExecutionAuthority?(request: WebExecutionAuthorityRequest): WebExecutionAuthorityState;
   getSessionExecution?(sessionId: string, sessionPath: string): WebSessionExecution;
   /** Internal read seam; never activates a Session or grants input authority. */
   getSessionManagerForRead?(sessionId: string, sessionPath: string): SessionManager | undefined;

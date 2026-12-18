@@ -41,7 +41,11 @@ it("pauses side-conversation polling across hidden panels and inactive tabs, the
   };
   const read = vi
     .spyOn(WebClient.prototype, "subagentDetail")
-    .mockResolvedValue({ sessionId: "session-a", detail });
+    .mockResolvedValue({
+      sessionId: "session-a",
+      sessionPath: "/workspace/session.jsonl",
+      detail,
+    });
   const changes = vi.fn();
   const node = (
     visible: boolean,
@@ -77,6 +81,13 @@ it("pauses side-conversation polling across hidden panels and inactive tabs, the
   fireEvent.click(screen.getByRole("button", { name: /Side question/u }));
   await act(async () => {});
   expect(read).toHaveBeenCalledTimes(1);
+  expect(read).toHaveBeenCalledWith(
+    "session-a",
+    detail.id,
+    expect.any(AbortSignal),
+    "/workspace/session.jsonl",
+    true,
+  );
   await act(() => vi.advanceTimersByTimeAsync(1_000));
   expect(read).toHaveBeenCalledTimes(2);
   view.rerender(node(false, "side-conversation", 0));

@@ -11,6 +11,7 @@ import {
   getAgentDir,
   getPackageDir,
 } from "@earendil-works/pi-coding-agent";
+import { isCanonicalInspection } from "../shared/child-session.ts";
 import {
   filterHeadlessChildPromptSkills,
   isBoundChildSessionManager,
@@ -39,6 +40,7 @@ import type {
   SyntaxCheckResult,
   Turn0SuccessfulMutationObservation,
 } from "./edit-diagnostics.ts";
+import { createObservationCoherence } from "./observation-coherence.ts";
 import type { Turn0ShellObservation } from "./output-projection.ts";
 import {
   createResourceMeterTracker,
@@ -466,6 +468,35 @@ export default function modelInfo(pi: ExtensionAPI) {
   let runStartedAt: number | null = null;
   let lastObservedPhysicalModelId: string | undefined;
   let externalDeadline: ExternalDeadline | null = null;
+  function workspaceAccess() {
+    const tools = pi.getActiveTools?.() ?? [];
+    // An active codemode cannot invoke an inactive direct tool.
+    const active = new Set(tools);
+    const registered = pi.getAllTools?.() ?? [];
+    const source = registered.find((t) => t.name === "codemode")?.sourceInfo;
+    if (source?.source !== "builtin" || source.path !== "builtin:codemode")
+      active.delete("codemode");
+    if (active.has("codemode")) {
+      for (const tool of registered) {
+        if (tool.exposure === "codemode" || tool.exposure === "deferred")
+          active.add(tool.name);
+      }
+    }
+    return (kind: string) =>
+      active.has(kind) &&
+      (kind === "codemode" || isCanonicalInspection(kind, registered));
+  }
+  function canSampleWorkspace() {
+    // Preserve legacy diagnostic behavior on hosts without exposure metadata.
+    // Observation registration always requires positive tool evidence.
+    if (!pi.getActiveTools) return true;
+    if (!pi.getAllTools) {
+      const active = pi.getActiveTools();
+      return active.includes("read") || active.includes("codemode");
+    }
+    return workspaceAccess()("read");
+  }
+  const coherence = createObservationCoherence(workspaceAccess);
   let workspaceMutationProbe:
     | ReturnType<
         typeof import("./workspace-mutation-probe.ts").createWorkspaceMutationProbe
@@ -519,10 +550,14 @@ export default function modelInfo(pi: ExtensionAPI) {
   }
 
   const stopRefreshListener = pi.events.on(REFRESH_CHANNEL, () => {
-    if (currentContext) refresh(currentContext);
+    if (currentContext) {
+      syncSessionMetrics(currentContext);
+      refresh(currentContext);
+    }
   });
 
   pi.on("session_start", (_event, ctx) => {
+    coherence.reset();
     resetMessageTracking();
     runContentTokens = 0;
     runContentStreamMs = 0;
@@ -736,10 +771,8 @@ export default function modelInfo(pi: ExtensionAPI) {
           event.systemPromptOptions.promptGuidelines.push(headlessGuideline);
         }
       }
-      // Wave AI-1 / AI-2: Adaptive Soft-Split Codemode presentation (`codemode: "on"`)
-      // and zero-new-tool independent executable acceptance check guidance (parent only,
-      // 100% KV-cache frozen on Turn 1). Uses Pi's native `toolSnippets` so `<tools>`
-      // stays dynamically synchronized with loadout changes and curated snippets.
+      // Only legacy Pi needs soft-split. Acceptance guidance is independent
+      // of how Pi presents Code Mode.
       if (Array.isArray(selectedToolsForSkills)) {
         const isChildSession = isBoundChildSessionManager(ctx?.sessionManager);
         const allTools =
@@ -747,6 +780,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         if (
           event.systemPromptOptions.sections &&
           event.systemPromptOptions.sections.tools === undefined &&
+          event.systemPromptOptions.sections.codemode === undefined &&
           event.systemPromptOptions.sections.codemode_tools === undefined &&
           event.systemPromptOptions.toolSnippets &&
           typeof event.systemPromptOptions.toolSnippets === "object"
@@ -840,9 +874,13 @@ export default function modelInfo(pi: ExtensionAPI) {
       toolSurfaceFingerprint: fingerprintCacheSurface(selectedTools),
       systemPromptFingerprint: fingerprintCacheSurface(event.systemPrompt),
     };
+    const message = coherence.boundary(ctx);
+    if (message) return { message };
   });
 
   pi.on("turn_start", (event, ctx) => {
+    coherence.clearCalls();
+    coherence.active(ctx);
     turnStartedAtMono = performance.now();
     currentTurnIndex =
       typeof event.turnIndex === "number"
@@ -1004,6 +1042,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     // Descendants of `agent` (e.g. `agent.trial` executing bash in an ephemeral checkout)
     // must never be attributed to the parent workspace.
     if (underAgent) return undefined;
+    coherence.onToolCall(event, ctx);
 
     staleVerification.observeToolCall(event);
     thrashSensor.observeToolCall(event, ctx?.cwd);
@@ -1049,6 +1088,7 @@ export default function modelInfo(pi: ExtensionAPI) {
       }
     } else if (
       (event.toolName === "edit" || event.toolName === "write") &&
+      canSampleWorkspace() &&
       ctx?.cwd &&
       event.input &&
       typeof event.input === "object" &&
@@ -1143,6 +1183,7 @@ export default function modelInfo(pi: ExtensionAPI) {
     }
 
     if (anc?.underAgent) return undefined;
+    coherence.onToolResult(event, ctx);
 
     if (
       event.toolName === "read" &&
@@ -1355,6 +1396,7 @@ export default function modelInfo(pi: ExtensionAPI) {
                 cwd: ctx.cwd,
               });
             }
+            coherence.observeChangedPath(ctx, abs);
             workspaceMutationProbe?.syncKnownPath(ctx.cwd, abs);
           }
         }
@@ -1456,6 +1498,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         shellDiff.artifactDeletedPaths.length > 0);
     if ((allShellMutatedPaths.length > 0 || hasShellArtifacts) && ctx?.cwd) {
       for (const rel of allShellMutatedPaths) {
+        coherence.observeChangedPath(ctx, rel);
         sessionMutatedAbsPaths.add(path.resolve(ctx.cwd, rel));
         sessionEditedRangesByRelPath.delete(rel);
       }
@@ -2043,6 +2086,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("turn_end", (event, ctx) => {
+    coherence.active(ctx);
     syncSessionMetrics(ctx);
     refresh(ctx);
     // Failed/cancelled responses may carry placeholder zero usage. They do
@@ -2121,12 +2165,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         getContextFolding().DEFAULT_COMPACTION_RESERVE_TOKENS;
       const effectiveCompactionEnabled = compactionSettings?.enabled ?? true;
 
-      const activeTools =
-        typeof pi.getActiveTools === "function"
-          ? pi.getActiveTools()
-          : ["read"];
-      const canReadWorkspaceFiles =
-        activeTools.includes("read") || activeTools.includes("codemode");
+      const canReadWorkspaceFiles = canSampleWorkspace();
 
       if (
         event.message &&
@@ -2390,7 +2429,8 @@ export default function modelInfo(pi: ExtensionAPI) {
         turnIndex: event.turnIndex,
       });
 
-      if (folding.edits.length > 0 || meterLine || thrashLine) {
+      const delta = coherence.boundary(ctx);
+      if (folding.edits.length > 0 || meterLine || thrashLine || delta) {
         return {
           entries: [
             ...event.entries,
@@ -2416,6 +2456,7 @@ export default function modelInfo(pi: ExtensionAPI) {
                   },
                 ]
               : []),
+            ...(delta ? [{ type: "custom_message" as const, ...delta }] : []),
           ],
         };
       }
@@ -2427,6 +2468,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   // stale the moment they land. Pi reports unknown occupancy until the next
   // assistant reply, which is the honest state to show.
   pi.on("session_compact", (event, ctx) => {
+    coherence.reset();
     cacheDiagnostics.mark("compaction");
     resourceMeter.resetContextThresholds();
     cachedLedger = undefined;
@@ -2461,6 +2503,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("session_before_tree", (event, ctx) => {
+    coherence.invalidateCalls();
     pendingBranchLessons = undefined;
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
@@ -2506,6 +2549,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("session_tree", (event, ctx) => {
+    coherence.reset();
     const pending = pendingBranchLessons;
     pendingBranchLessons = undefined;
     frozenWorkspaceMap = undefined;
@@ -2722,6 +2766,8 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("agent_settled", (_event, ctx) => {
+    coherence.clearCalls();
+    coherence.active(ctx);
     runStartedAt = null;
     turnStartedAtMono = null;
     if (externalDeadline?.kind === "relative") {
@@ -2741,6 +2787,7 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
+    coherence.reset(true);
     frozenWorkspaceMap = undefined;
     releaseBoundChildSessionManager(ctx?.sessionManager);
     stopRefreshListener();

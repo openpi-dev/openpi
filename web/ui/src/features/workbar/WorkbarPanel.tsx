@@ -1,3 +1,4 @@
+import { ExploreComparison } from "./ExploreComparison.tsx";
 import { ComplexSelector } from "@astryxdesign/core/ComplexSelector";
 import { Dialog } from "@astryxdesign/core/Dialog";
 import { DropdownMenu } from "@astryxdesign/core/DropdownMenu";
@@ -52,6 +53,7 @@ import {
 import { useTranslation } from "react-i18next";
 import type {
   WebCapabilityProjection,
+  WebExploreSummary,
   WebCapabilitySnapshot,
   WebSubagentActivity,
   WebSubagentDetail,
@@ -235,12 +237,16 @@ function WorkbarLauncher({
 }
 
 function SideConversationPanel({
+  onBringIntoChat,
   sessionId,
+  sessionPath,
   cwd,
   snapshot,
   activity,
 }: {
+  onBringIntoChat?: (text: string) => void;
   sessionId: string;
+  sessionPath: string;
   cwd: string;
   snapshot?: WebSnapshot;
   activity?: WebCapabilityProjection<WebSubagentActivity>;
@@ -248,15 +254,29 @@ function SideConversationPanel({
   const { t } = useTranslation();
   const client = useMemo(() => new WebClient(), []);
   const reading = useWorkbarReadingState();
+  const owner = JSON.stringify([sessionId, sessionPath]);
+  const saved = reading?.sideConversation;
+  const restored = saved?.owner && saved.owner !== owner ? undefined : saved;
+  const [mode, setMode] = useState(() =>
+    restored?.mode && ["inherit", "fresh", "2", "3"].includes(restored.mode)
+      ? restored.mode
+      : restored?.drafts[""]
+        ? ""
+        : "fresh",
+  );
+  const [receipts, setReceipts] = useState<WebExploreSummary[]>(
+    () => restored?.receipts ?? [],
+  );
   const [selectedId, setSelectedId] = useState<string | null>(
-    reading?.sideConversation?.selectedId ?? null,
+    restored?.selectedId ?? null,
   );
   const [drafts, setDrafts] = useState<Record<string, string>>(
-    reading?.sideConversation?.drafts ?? {},
+    restored?.drafts ?? {},
   );
   useLayoutEffect(() => {
-    if (reading) reading.sideConversation = { selectedId, drafts };
-  }, [reading, selectedId, drafts]);
+    if (reading)
+      reading.sideConversation = { owner, selectedId, drafts, mode, receipts };
+  }, [reading, owner, selectedId, drafts, mode, receipts]);
   const draft = drafts[selectedId ?? ""] ?? "";
   const navigation = useRef(0);
   const [identity, setIdentity] = useState<Pick<
@@ -276,6 +296,26 @@ function SideConversationPanel({
   >(null);
   const abort = useRef<AbortController | null>(null);
   useEffect(() => () => abort.current?.abort(), []);
+  const launch = useRef<AbortController | null>(null);
+  const [launching, setLaunching] = useState(false);
+  useEffect(() => () => launch.current?.abort(), []);
+  const [invalidated, setInvalidated] = useState<Record<string, number>>({});
+  const [included, setIncluded] = useState<Record<string, number>>({});
+  // Keep selections as the same branch grows, but require confirmation after navigation.
+  const parent = snapshot?.selectedSession;
+  const leaf = parent?.history?.leafEntryId;
+  const previousLeaf = useRef(leaf);
+  useLayoutEffect(() => {
+    const previous = previousLeaf.current;
+    previousLeaf.current = leaf;
+    if (
+      previous &&
+      previous !== leaf &&
+      !parent?.entries.some((entry) => entry.id === previous)
+    )
+      setIncluded({});
+  }, [leaf, parent]);
+  const count = mode === "2" ? 2 : mode === "3" ? 3 : undefined;
   const items = (activity?.items ?? []).filter((item) => item.origin === "btw");
   const selected = items.find((item) => item.id === selectedId);
   const status = selected?.status ?? lastStatus;
@@ -314,15 +354,58 @@ function SideConversationPanel({
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     const text = draft.trim();
-    if (!text || busyRef.current) return;
+    if (!text || busyRef.current || (!selectedId && (!mode || launch.current)))
+      return;
+    const controller = new AbortController();
+    setError(null);
+    if (!selectedId && count) {
+      launch.current = controller;
+      setLaunching(true);
+      try {
+        const response = await client.subagentAction(
+          sessionId,
+          { kind: "subagents", action: "spawn-explore", topic: text, count },
+          controller.signal,
+          sessionPath,
+        );
+        if (controller.signal.aborted) return;
+        const result = response.detail;
+        if (
+          response.sessionId !== sessionId ||
+          response.sessionPath !== sessionPath ||
+          result.kind !== "explore" ||
+          !result.id ||
+          result.started.length + result.failed.length !== count
+        )
+          throw new Error(t("inspectionChanged"));
+        setReceipts((current) =>
+          [result, ...current.filter((r) => r.id !== result.id)].slice(0, 32),
+        );
+        if (result.started.length)
+          setDrafts((current) =>
+            current[""] === draft ? { ...current, "": "" } : current,
+          );
+      } catch (caught) {
+        if (!controller.signal.aborted)
+          setError(
+            caught instanceof Error
+              ? caught.message
+              : t("inspectionUnavailable"),
+          );
+      } finally {
+        if (!controller.signal.aborted) {
+          launch.current = null;
+          setLaunching(false);
+        }
+      }
+      return;
+    }
     busyRef.current = true;
     abort.current?.abort();
-    const controller = new AbortController();
     const generation = navigation.current;
     const draftKey = selectedId ?? "";
     abort.current = controller;
     setBusy(true);
-    setError(null);
     try {
       const response = await client.subagentAction(
         sessionId,
@@ -333,15 +416,37 @@ function SideConversationPanel({
               id: selectedId,
               text,
             }
-          : { kind: "subagents", action: "spawn-btw", prompt: text },
+          : {
+              kind: "subagents",
+              action: "spawn-btw",
+              prompt: text,
+              ...(mode === "inherit" ? { contextual: true } : {}),
+            },
         controller.signal,
+        sessionPath,
       );
       if (controller.signal.aborted) return;
       if (
         response.sessionId !== sessionId ||
+        response.sessionPath !== sessionPath ||
+        response.detail.origin !== "btw" ||
         (selectedId && response.detail.id !== selectedId)
       )
         throw new Error(t("inspectionChanged"));
+      if (
+        selected?.generation &&
+        selected.explorationGroup &&
+        selected.status !== "running"
+      ) {
+        const previous = selected.generation;
+        setInvalidated((current) => ({ ...current, [selected.id]: previous }));
+      }
+      if (selectedId)
+        setIncluded((current) => {
+          const next = { ...current };
+          delete next[selectedId];
+          return next;
+        });
       setDrafts((current) =>
         current[draftKey] === draft ? { ...current, [draftKey]: "" } : current,
       );
@@ -362,8 +467,8 @@ function SideConversationPanel({
     }
   };
 
-  const stop = async () => {
-    if (!selectedId || busyRef.current) return;
+  const stop = async (id = selectedId) => {
+    if (!id || busyRef.current) return;
     busyRef.current = true;
     abort.current?.abort();
     const controller = new AbortController();
@@ -374,14 +479,20 @@ function SideConversationPanel({
     try {
       const response = await client.subagentAction(
         sessionId,
-        { kind: "subagents", action: "cancel-btw", id: selectedId },
+        { kind: "subagents", action: "cancel-btw", id },
         controller.signal,
+        sessionPath,
       );
       if (controller.signal.aborted || generation !== navigation.current)
         return;
-      if (response.sessionId !== sessionId || response.detail.id !== selectedId)
+      if (
+        response.sessionId !== sessionId ||
+        response.sessionPath !== sessionPath ||
+        response.detail.origin !== "btw" ||
+        response.detail.id !== id
+      )
         throw new Error(t("inspectionChanged"));
-      setLastStatus(response.detail.status);
+      if (selectedId) setLastStatus(response.detail.status);
       setDetailRevision((value) => value + 1);
     } catch (caught) {
       if (!controller.signal.aborted && generation === navigation.current)
@@ -410,6 +521,8 @@ function SideConversationPanel({
           <SubagentDetailView
             key={`${sessionId}:${selectedId}`}
             sessionId={sessionId}
+            sessionPath={sessionPath}
+            side
             id={selectedId}
             activity={selected}
             client={client}
@@ -433,26 +546,66 @@ function SideConversationPanel({
             <h3>{t("sideConversation")}</h3>
             <p>{t("sideConversationDescription")}</p>
           </div>
-          {items.length > 0 && (
+          <ExploreComparison
+            sessionPath={sessionPath}
+            sessionId={sessionId}
+            client={client}
+            items={items}
+            inspect={selectConversation}
+            stop={stop}
+            busy={busy}
+            bring={onBringIntoChat}
+            invalidated={invalidated}
+            included={included}
+            include={(key, value) =>
+              setIncluded((current) => {
+                const next = { ...current };
+                if (value) next[key] = value;
+                else delete next[key];
+                return next;
+              })
+            }
+          />
+          {items.some((item) => !item.explorationGroup) && (
             <ul>
-              {items.map((item) => (
-                <li key={item.id}>
-                  <button
-                    type="button"
-                    onClick={() => selectConversation(item.id)}
-                  >
-                    <span>
-                      <strong>{item.title || item.id}</strong>
-                      <small>{t(`subagentState_${item.status}`)}</small>
-                    </span>
-                    <ChevronRight aria-hidden="true" />
-                  </button>
-                </li>
-              ))}
+              {items
+                .filter((item) => !item.explorationGroup)
+                .map((item) => (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      onClick={() => selectConversation(item.id)}
+                    >
+                      <span>
+                        <strong>{item.title || item.id}</strong>
+                        <small>{t(`subagentState_${item.status}`)}</small>
+                      </span>
+                      <ChevronRight aria-hidden="true" />
+                    </button>
+                  </li>
+                ))}
             </ul>
           )}
         </div>
       )}
+      <div className="explore-receipts">
+        {receipts
+          .filter((r) => r.failed.length)
+          .map((receipt) => (
+            <div key={receipt.id} role="status" className="workbar-error">
+              {t("exploreReceipt", {
+                group: receipt.id.slice(0, 8),
+                started: receipt.started.map((s) => s.id).join(", ") || "—",
+              })}
+              {receipt.failed.map((failure) => (
+                <div key={failure.index}>
+                  {"ABC"[failure.index]} · {t("subagentState_error")} ·{" "}
+                  {failure.error}
+                </div>
+              ))}
+            </div>
+          ))}
+      </div>
       {error && (
         <p className="workbar-error" role="alert">
           {error}
@@ -464,10 +617,32 @@ function SideConversationPanel({
           onSubmit={submit}
           aria-busy={busy}
         >
+          {!selectedId && (
+            <select
+              className="side-conversation-mode"
+              aria-label={t("sideMode")}
+              value={mode}
+              disabled={busy || (!selectedId && launching)}
+              onChange={(e) => setMode(e.currentTarget.value)}
+            >
+              {!mode && (
+                <option value="" disabled>
+                  {t("chooseSideMode")}
+                </option>
+              )}
+              <option value="fresh">{t("sideFresh")}</option>
+              <option value="inherit">{t("sideInherit")}</option>
+              {[2, 3].map((n) => (
+                <option key={n} value={n}>
+                  {t("exploreMode", { paths: n })}
+                </option>
+              ))}
+            </select>
+          )}
           <textarea
             rows={1}
             value={draft}
-            disabled={busy}
+            disabled={busy || (!selectedId && launching)}
             aria-label={inputLabel}
             placeholder={inputLabel}
             onChange={(event) => {
@@ -500,7 +675,7 @@ function SideConversationPanel({
                   type="button"
                   className="composer-context-trigger icon-button"
                   aria-label={t("addContext")}
-                  disabled={busy}
+                  disabled={busy || (!selectedId && launching)}
                   onClick={() =>
                     setFileReferenceOwner({
                       key: selectedId ?? "",
@@ -564,7 +739,7 @@ function SideConversationPanel({
                     type="button"
                     className="send-button"
                     aria-label={t("stop")}
-                    disabled={busy}
+                    disabled={busy || (!selectedId && launching)}
                     onClick={() => void stop()}
                   >
                     <Square aria-hidden="true" />
@@ -578,7 +753,11 @@ function SideConversationPanel({
                   <button
                     type="submit"
                     className="send-button"
-                    disabled={busy || !draft.trim()}
+                    disabled={
+                      busy ||
+                      !draft.trim() ||
+                      (!selectedId && (!mode || launching))
+                    }
                     aria-label={submitLabel}
                   >
                     <ArrowUp aria-hidden="true" />
@@ -1092,6 +1271,7 @@ function useMediaMatch(query: string) {
 }
 
 export function WorkbarPanel({
+  onBringIntoChat,
   visible,
   requestedTool,
   requestRevision,
@@ -1123,6 +1303,7 @@ export function WorkbarPanel({
   onReferencePlan,
   onBrowserReady,
 }: {
+  onBringIntoChat?: (text: string) => void;
   visible: boolean;
   requestedTool: WorkbarTool;
   requestRevision: number;
@@ -2333,6 +2514,9 @@ export function WorkbarPanel({
     if (kind === "side-conversation") {
       return (
         <SideConversationPanel
+          key={JSON.stringify([sessionId, sessionPath])}
+          onBringIntoChat={onBringIntoChat}
+          sessionPath={sessionPath}
           sessionId={sessionId}
           cwd={cwd}
           snapshot={snapshot}

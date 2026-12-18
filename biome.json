@@ -4,6 +4,7 @@
     "includes": [
       "extensions/**/*.ts",
       "tests/**/*.ts",
+      "tests/**/*.tsx",
       "extensions/**/*.cjs",
       ".github/actions/**/*.cjs",
       "benchmarks/**/*.ts",

@@ -27,6 +27,35 @@
  */
 
 /**
+ * Fail-closed allow-list for planning. Unknown and newly installed tools are
+ * blocked until they are deliberately classified here as observational.
+ * `bash` is absent from this set on purpose but is NOT blocked outright:
+ * whether an arbitrary command is read-only cannot be decided by tool name, so
+ * it is decided one level down, per command, by `planBashDecision`.
+ */
+export const PLAN_SAFE_TOOLS = new Set([
+  // Local repository investigation.
+  "read",
+  "grep",
+  "find",
+  "ls",
+  "git_show",
+  "git_diff",
+  "git_log",
+  // Web research without write actions.
+  "web_search",
+  "source_check",
+  "fetch_content",
+  "get_search_content",
+  // Read-only inspection of work already in flight.
+  "workflow_status",
+  // An explicit user clarification.
+  "ask_user",
+  // The model's explicit, terminating transition from planning to ready.
+  "plan_ready",
+]);
+
+/**
  * This module does not parse shell or admit shell composition. Its small
  * tokenizer only recognizes words and quoted literal spans. `$`, backticks
  * and `\` are refused everywhere; shell metacharacters are refused outside

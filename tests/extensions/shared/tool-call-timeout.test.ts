@@ -251,6 +251,9 @@ test("explicit bash/powershell timeout widens the child guard up to the 30-minut
     ),
     ToolCallTimeoutError,
   );
+  assert.equal(guard.hasUnsettledExecution, true);
+  await guard.unsettledExecutions();
+  assert.equal(guard.hasUnsettledExecution, false);
   const widened = await bashDef.execute(
     "tc-explicit",
     { command: "make", timeout: 1 },
@@ -262,4 +265,41 @@ test("explicit bash/powershell timeout widens the child guard up to the 30-minut
     widened.content[0]?.type === "text" ? widened.content[0].text : "",
     "finished long build",
   );
+});
+
+test("undefined custom tool fulfillment fails accounting without unhandled rejection or stranded ownership", async () => {
+  const { createExecutionAuthority } = await import(
+    "../../../extensions/shared/execution-authority.ts"
+  );
+  const session = createExecutionAuthority();
+  const guard = createToolCallTimeoutGuard(undefined, undefined, {
+    authority: session.captureAuthority(),
+    observational: () => false,
+  });
+  const definition: ToolDefinition = {
+    name: "custom",
+    label: "custom",
+    description: "custom",
+    parameters: Type.Object({}),
+    async execute() {
+      return undefined as never;
+    },
+  };
+  guard.apply({
+    getAllTools: () => [definition],
+    getToolDefinition: () => definition,
+  });
+  const unhandled: unknown[] = [];
+  const record = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", record);
+  try {
+    await definition.execute("bad", {}, undefined, undefined, {} as never);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(unhandled, []);
+    assert.equal(guard.hasUnsettledExecution, false);
+    assert.equal(session.buildQuiescenceReceipt().failed, 1);
+    assert.equal(session.buildQuiescenceReceipt().unknown, 0);
+  } finally {
+    process.off("unhandledRejection", record);
+  }
 });

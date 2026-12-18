@@ -1,3 +1,4 @@
+import type { WebFileVerification } from "../../../../protocol/review-verification.ts";
 import { ChevronRight, FileCode2, FileText, Image } from "lucide-react";
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
@@ -21,6 +22,11 @@ export function ReviewFileTree({
   searching,
   onToggle,
   onSelect,
+  evidence,
+  expanded,
+  onEvidence,
+  needsReview,
+  checkpointStatus,
   viewed,
   onViewedChange,
   viewedLimitReached = false,
@@ -31,6 +37,11 @@ export function ReviewFileTree({
   searching: boolean;
   onToggle: (path: string) => void;
   onSelect: (path: string) => void;
+  evidence?: ReadonlyMap<string, WebFileVerification>;
+  expanded?: string;
+  onEvidence?: (path: string) => void;
+  checkpointStatus?: (path: string) => string | undefined;
+  needsReview?: ReadonlySet<string>;
   viewed?: ReadonlySet<string>;
   onViewedChange?: (path: string, checked: boolean) => void;
   viewedLimitReached?: boolean;
@@ -86,6 +97,7 @@ export function ReviewFileTree({
       })}
       {parent.files.map((file) => {
         const name = file.path.split("/").at(-1) ?? file.path;
+        const status = evidence?.get(file.path)?.status;
         const Icon = /\.(png|jpe?g|gif|webp|svg)$/iu.test(name)
           ? Image
           : /\.(md|txt|log)$/iu.test(name)
@@ -130,6 +142,33 @@ export function ReviewFileTree({
                 )}
               </span>
             </button>
+            {status && (
+              <button
+                type="button"
+                className="review-verification-tag"
+                data-status={status}
+                aria-expanded={expanded === file.path}
+                aria-label={[
+                  file.path,
+                  t(`reviewStatus_${status}`),
+                  needsReview?.has(file.path) ? t("reviewAgain") : "",
+                ]
+                  .join(" ")
+                  .trim()}
+                onClick={() => onEvidence?.(file.path)}
+              >
+                {t(`reviewStatus_${status}`)}
+                {needsReview?.has(file.path) && (
+                  <small>{t("reviewAgain")}</small>
+                )}
+              </button>
+            )}
+            {!status && needsReview?.has(file.path) && (
+              <small>{t("reviewAgain")}</small>
+            )}
+            {checkpointStatus?.(file.path) && (
+              <small role="status">{checkpointStatus(file.path)}</small>
+            )}
             {onViewedChange && (
               <label
                 className="review-viewed-control"

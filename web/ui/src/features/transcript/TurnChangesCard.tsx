@@ -1,3 +1,4 @@
+import { TurnUndoPreview } from "../review/TurnUndoPreview.tsx";
 import { ChevronDown, FileDiff, FileOutput } from "lucide-react";
 import {
   useCallback,
@@ -363,6 +364,15 @@ export function TurnChangesCard({
 
   if (changes.state === "unavailable" || changes.files.length === 0)
     return null;
+  const undo = toolEvidence && sessionPath && (
+    <TurnUndoPreview
+      selection={{
+        sessionId: changes.sessionId,
+        sessionPath,
+        promptEntryId: changes.promptEntryId,
+      }}
+    />
+  );
   const partial = changes.state === "partial";
   const incompleteList = changes.fileCount === null;
   const singleFile =
@@ -450,6 +460,7 @@ export function TurnChangesCard({
             </button>
           )}
         </div>
+        {undo}
         {renderHoverPopover()}
       </article>
     );
@@ -594,6 +605,7 @@ export function TurnChangesCard({
           <ChevronDown className={expanded ? "up" : ""} aria-hidden="true" />
         </button>
       )}
+      {undo}
       {renderHoverPopover()}
     </article>
   );

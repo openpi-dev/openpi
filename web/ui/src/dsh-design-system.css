@@ -2054,6 +2054,8 @@ dialog[aria-modal="true"]::backdrop {
   display: flex;
   justify-content: center;
   padding: 0 16px 4px;
+  gap: 8px;
+  align-items: center;
 }
 
 .question-composer-stop > button {

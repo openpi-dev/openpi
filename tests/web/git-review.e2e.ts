@@ -1,3 +1,4 @@
+import { recordReviewFixture } from "./review-evidence-fixture.ts";
 import { execFile, execFileSync } from "node:child_process";
 import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -33,6 +34,7 @@ test("explicit review bases recover missing/deleted refs and lazy detail drift u
   await git("add", ".");
   await git("commit", "-m", "feature");
   const manager = SessionManager.inMemory(root);
+  recordReviewFixture(manager, "feature.txt", "old feature\n");
   let modelCalls = 0;
   const runtime: WebRuntimeController = {
     cwd: root,
@@ -123,6 +125,14 @@ test("explicit review bases recover missing/deleted refs and lazy detail drift u
       exact: true,
     });
     await expect(featureViewed).not.toBeChecked();
+    const tag = review.getByRole("button", { name: /feature.txt ✓ 已验证/u });
+    await tag.click();
+    await expect(review.locator(".review-facts")).toContainText(
+      "bun test feature.txt",
+    );
+    await expect(review.locator(".review-facts")).toContainText("exit 0");
+    await expect(featureViewed).not.toBeChecked();
+    await tag.click();
     await featureViewed.focus();
     await page.keyboard.press("Space");
     await expect(featureViewed).toBeChecked();
@@ -145,7 +155,13 @@ test("explicit review bases recover missing/deleted refs and lazy detail drift u
       review.locator('[data-review-file="release-only.txt"]'),
     ).toHaveCount(0);
     await expect(featureViewed).not.toBeChecked();
+    const captured = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).searchParams.get("file") === "feature.txt",
+    );
     await featureViewed.check();
+    await captured;
+    await expect(review.getByText("正在保存审阅基准…")).toHaveCount(0);
     const detailGate = new Promise<void>((resolve) => {
       releaseDetail = resolve;
     });
@@ -167,6 +183,12 @@ test("explicit review bases recover missing/deleted refs and lazy detail drift u
       join(root, "feature.txt"),
       "NEW AFTER SUMMARY\nsecond line\nthird line\n",
     );
+    recordReviewFixture(
+      manager,
+      "feature.txt",
+      "NEW AFTER SUMMARY\nsecond line\nthird line\n",
+      false,
+    );
     releaseDetail();
     await expect(
       review.getByRole("button", { name: "查看最新差异", exact: true }),
@@ -185,6 +207,25 @@ test("explicit review bases recover missing/deleted refs and lazy detail drift u
       .click();
     await expect(review.getByRole("figure")).toContainText("NEW AFTER SUMMARY");
     await expect(currentFeatureViewed).not.toBeChecked();
+    await expect(review.locator(".review-verification")).toContainText(
+      "验后又改",
+    );
+    await review.getByRole("button", { name: "自上次审阅以来" }).click();
+    await expect(review.getByRole("figure")).toContainText("old feature");
+    await expect(review.getByRole("figure")).toContainText("NEW AFTER SUMMARY");
+    await expect(review.locator(".review-verification")).toContainText(
+      "验后又改",
+    );
+    await expect(
+      review.getByRole("button", { name: "选择新版本第 1 行" }),
+    ).toHaveCount(0);
+    await review.getByRole("button", { name: "完整差异", exact: true }).click();
+    await expect(review.getByRole("figure")).not.toContainText("old feature");
+    await review.getByRole("button", { name: "选择新版本第 1 行" }).click();
+    await review.getByRole("button", { name: "引用此行" }).click();
+    await expect(
+      page.locator('[contenteditable="true"]').first(),
+    ).toContainText("NEW AFTER SUMMARY");
     await page.screenshot({
       path: testInfo.outputPath("review-detail-latest-confirmed.png"),
     });

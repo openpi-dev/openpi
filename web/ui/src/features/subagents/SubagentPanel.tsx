@@ -26,6 +26,7 @@ import "./session-sources.css";
 export function SubagentDetailView({
   sessionId,
   sessionPath,
+  side = false,
   id,
   kind = "subagents",
   activity,
@@ -41,6 +42,7 @@ export function SubagentDetailView({
 }: {
   sessionId: string;
   sessionPath?: string;
+  side?: boolean;
   id: string;
   kind?: "subagents" | "workflows";
   activity?: WebSubagentActivity | WebWorkflowAgentActivity;
@@ -109,15 +111,28 @@ export function SubagentDetailView({
               controller.signal,
               ...(sessionPath ? ([sessionPath] as const) : []),
             )
-          : client.subagentDetail(
-              sessionId,
-              id,
-              controller.signal,
-              ...(sessionPath ? ([sessionPath] as const) : []),
-            ));
+          : side
+            ? client.subagentDetail(
+                sessionId,
+                id,
+                controller.signal,
+                sessionPath,
+                true,
+              )
+            : client.subagentDetail(
+                sessionId,
+                id,
+                controller.signal,
+                ...(sessionPath ? ([sessionPath] as const) : []),
+              ));
         if (controller.signal.aborted) return;
         if (
           response.sessionId !== sessionId ||
+          (side &&
+            (!("sessionPath" in response) ||
+              response.sessionPath !== sessionPath ||
+              response.detail.kind !== "subagents" ||
+              response.detail.origin !== "btw")) ||
           response.detail.kind !== kind ||
           response.detail.id !== id
         ) {
@@ -164,6 +179,7 @@ export function SubagentDetailView({
     client,
     sessionId,
     sessionPath,
+    side,
     id,
     kind,
     activity?.status,

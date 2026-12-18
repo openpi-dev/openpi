@@ -1,3 +1,6 @@
+import { withWorkspaceWrite, workspaceState } from "../runtime/turn-undo-fs.ts";
+import { isTurnUndoRequest } from "../protocol/turn-undo.ts";
+import { parseSideAction, SIDE_ACTION_MAX_BYTES } from "../protocol/side-conversation.ts";
 import { webRuntimeStartup } from "./runtime-info.ts";
 import { execFile } from "node:child_process";
 import { registerWebBrowserBridge } from "../../extensions/browser/web-bridge.ts";
@@ -32,7 +35,6 @@ import {
 import {
   runWebCapabilityAction,
   subscribeWebCapabilities,
-  type WebCapabilityActionRequest,
   webCapabilityDetail,
   webCapabilitySnapshot,
 } from "../../extensions/shared/web-observer-registry.ts";
@@ -48,6 +50,7 @@ import {
   WebReadOnlySessionError,
 } from "../adapter/pi-adapter.ts";
 import {
+  isExecutionAuthorityRequest,
   fitLiveMessage,
   jsonByteLength,
   boundThinkingProjection,
@@ -81,6 +84,7 @@ import type { LiveToolEvidence } from "../protocol/evidence.ts";
 import { ArtifactError, ArtifactReader } from "./artifacts.ts";
 import { WEB_PROMPT_FILE_MAX_BYTES } from "../protocol/prompt-files.ts";
 import {
+  boundReviewText,
   GitReviewBaselineStore,
   type GitReviewService,
 } from "./git-review.ts";
@@ -394,6 +398,16 @@ type PromptAdmission = {
   result?: PromptAdmissionResponse;
   state?: WebPromptAdmissionState;
 };
+
+function matchesSideSession(
+  manager: WebRuntimeController["sessionManager"],
+  id: unknown,
+  path: unknown,
+) {
+  const file = manager.getSessionFile();
+  return id === manager.getSessionId() &&
+    (path === undefined ? file === undefined : path === (file ?? `current:${id}`));
+}
 
 function validSessionPath(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && !value.includes("\u0000");
@@ -1025,6 +1039,7 @@ export class WebHost {
     if (pathname === "/api/questions/answer") return true;
     if (pathname.startsWith("/api/browser/")) return true;
     if (pathname === "/api/session/fork") return true;
+    if (pathname === "/api/execution-authority" || pathname === "/api/turn-undo") return true;
     if (pathname.startsWith("/api/plan")) return true;
     if (pathname === "/api/compact" || pathname === "/api/prompt-queue") return true;
     return pathname.startsWith("/api/workspaces") ||
@@ -1259,6 +1274,7 @@ export class WebHost {
         return this.serializeSessionFileMutation(async () => {
           const cwd = await this.requireActiveToolSession(terminalRequest.sessionId, response);
           if (!cwd) return;
+          workspaceState(cwd).opaqueGeneration++;
           const terminal = await this.interactiveTerminals.create({
             ...terminalRequest,
             cwd,
@@ -1389,7 +1405,8 @@ export class WebHost {
         else if (imported && typeof body.data === "string") mutation = { ...common, kind: "import-file", data: body.data, ...(body.createParents === true ? { createParents: true } : {}) };
         else mutation = { ...common, kind: body.kind === "create-directory" ? "create-directory" : "create-file" };
       } else return this.json(response, 400, { error: "Invalid workspace file operation" });
-      const result = await this.artifacts.mutateFile(body.sessionId, body.sessionPath, mutation);
+      const {sessionId, sessionPath} = body;
+      const result = await withWorkspaceWrite(this.runtime.cwd, () => this.artifacts.mutateFile(sessionId, sessionPath, mutation));
       return this.json(response, 201, result);
     }
     if (url.pathname === "/api/artifacts/trash") {
@@ -1428,7 +1445,8 @@ export class WebHost {
       if (request.method !== "POST") return this.json(response, 405, { error: "Saving requires POST" });
       const body = await this.readJson(request, 6 * 1024 * 1024 + 2048);
       if (body.access !== "write-workspace-file" || typeof body.sessionId !== "string" || typeof body.handle !== "string" || typeof body.revision !== "string" || typeof body.text !== "string") return this.json(response, 400, { error: "An explicit versioned workspace-file save is required" });
-      return this.json(response, 200, await this.artifacts.save(body.handle, body.sessionId, body.revision, body.text));
+      const {handle, sessionId, revision, text} = body;
+      return this.json(response, 200, await withWorkspaceWrite(this.runtime.cwd, () => this.artifacts.save(handle, sessionId, revision, text)));
     }
     if (url.pathname === "/api/artifacts/content") {
       const handle = url.searchParams.get("handle");
@@ -2243,6 +2261,53 @@ export class WebHost {
         return this.json(response, failure.status, { code: failure.code, error: failure.error });
       }
     }
+    if (url.pathname === "/api/turn-undo") {
+      if (request.method !== "POST") return this.json(response, 405, { error: "POST required" });
+      if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json")
+        return this.json(response, 400, { error: "JSON required" });
+      const body = await this.readJson(request, 256 * 1024);
+      if (url.search || !isTurnUndoRequest(body))
+        return this.json(response, 400, { error: "Invalid undo request" });
+      if (this.stopping || !this.runtime.turnUndo)
+        return this.json(response, 501, { error: "Undo unavailable" });
+      if (!this.adapter.isCurrentSession({ id: body.sessionId, path: body.sessionPath }))
+        return this.json(response, 409, { error: "Session changed" });
+      try {
+        const cwd = this.runtime.cwd;
+        const available = () => !this.stopping && cwd === this.runtime.cwd && this.adapter.workspaceVisible(cwd) &&
+          this.interactiveTerminals.hasWorktreeReferences?.(cwd) === false;
+        if (!await this.adapter.requireWorkspace(cwd).catch(() => undefined) || !available())
+          return this.json(response, 409, { mode: body.mode, ok: false, canApply: false, files: [], reason: "busy", refused: [{reason:"busy"}] });
+        const result = await this.runtime.turnUndo(body, available);
+        return this.json(response, result.ok ? 200 : 409, result);
+      } catch (error) {
+        return this.json(response, error instanceof WebRuntimeRequestError ? error.statusCode : 500, {
+          error: "Undo unavailable",
+        });
+      }
+    }
+
+    if (url.pathname === "/api/execution-authority" && request.method === "POST") {
+      const body = await this.readJson(request, 8192);
+      if (!isExecutionAuthorityRequest(body))
+        return this.json(response, 400, { code: "INVALID_EXECUTION_AUTHORITY_REQUEST", error: "Invalid execution authority request" });
+      if (this.stopping || !this.runtime.controlExecutionAuthority)
+        return this.json(response, 501, { code: "EXECUTION_AUTHORITY_UNAVAILABLE", error: "Write authority is unavailable" });
+      const { sessionId, sessionPath, action, expectedGeneration } = body;
+      if (action === "resumeWrites" && expectedGeneration === undefined)
+        return this.json(response, 409, { code: "EXECUTION_AUTHORITY_PRECONDITION_REQUIRED", error: "Resume requires the current generation" });
+      try {
+        if (!this.adapter.isCurrentSession({ id: sessionId, path: sessionPath }))
+          throw new WebRuntimeRequestError("The active Session changed", "SESSION_CONFLICT", 409);
+        const executionAuthority = this.runtime.controlExecutionAuthority(body);
+        return this.json(response, 200, { executionAuthority });
+      } catch (error) {
+        const known = error instanceof WebRuntimeRequestError;
+        return this.json(response, known ? error.statusCode : 500, {
+          code: known ? error.code : "EXECUTION_AUTHORITY_FAILED", error: "Write authority could not be confirmed",
+        });
+      }
+    }
     if (url.pathname === "/api/plan" && request.method === "POST") {
       const body = await this.readJson(request, 1024);
       if (typeof body.sessionId !== "string" || !body.sessionId || body.sessionId.length > 256 ||
@@ -2368,59 +2433,20 @@ export class WebHost {
       url.pathname === "/api/capabilities/action" &&
       request.method === "POST"
     ) {
-      const body = await this.readJson(request);
-      const keys = Object.keys(body);
+      const body = await this.readJson(request, SIDE_ACTION_MAX_BYTES);
       const sessionId = body.sessionId;
-      const kind = body.kind;
-      const action = body.action;
-      const id = body.id;
-      const prompt = body.prompt;
-      const text = body.text;
-      const validBase =
-        typeof sessionId === "string" &&
-        sessionId.length > 0 &&
-        sessionId.length <= 128 &&
-        kind === "subagents";
-      const validId =
-        typeof id === "string" &&
-        id.length > 0 &&
-        id.length <= 160 &&
-        !/[\u0000-\u001f\u007f]/u.test(id);
-      const validPrompt =
-        typeof prompt === "string" &&
-        prompt.trim().length > 0 &&
-        prompt.length <= 12_000;
-      const validText =
-        typeof text === "string" &&
-        text.trim().length > 0 &&
-        text.length <= 12_000;
-      const validAction =
-        (action === "spawn-btw" &&
-          validPrompt &&
-          keys.length === 4 &&
-          keys.every((key) =>
-            ["sessionId", "kind", "action", "prompt"].includes(key),
-          )) ||
-        (action === "send-btw" &&
-          validId &&
-          validText &&
-          keys.length === 5 &&
-          keys.every((key) =>
-            ["sessionId", "kind", "action", "id", "text"].includes(key),
-          )) ||
-        (action === "cancel-btw" &&
-          validId &&
-          keys.length === 4 &&
-          keys.every((key) =>
-            ["sessionId", "kind", "action", "id"].includes(key),
-          ));
-      if (!validBase || !validAction) {
+      const requestAction = parseSideAction(body);
+      if (typeof sessionId !== "string" || !sessionId || sessionId.length > 128 || !requestAction) {
         return this.json(response, 400, {
           code: "INVALID_CAPABILITY_ACTION",
           error: "a bounded action for the active Session is required",
         });
       }
-      if (sessionId !== this.runtime.sessionManager.getSessionId()) {
+      const scope = this.runtime.sessionManager;
+      const sessionPath = body.sessionPath;
+      const current = () => scope === this.runtime.sessionManager &&
+        matchesSideSession(scope, sessionId, sessionPath);
+      if (!current()) {
         return this.json(response, 409, {
           code: "SESSION_CHANGED",
           error: "The active Session changed. Reopen the tool panel.",
@@ -2437,36 +2463,14 @@ export class WebHost {
       request.once("aborted", abort);
       response.once("close", abort);
       try {
-        let requestAction: WebCapabilityActionRequest;
-        if (action === "spawn-btw" && typeof prompt === "string") {
-          requestAction = {
-            kind: "subagents",
-            action,
-            prompt: prompt.trim(),
-          };
-        } else if (
-          action === "send-btw" &&
-          typeof id === "string" &&
-          typeof text === "string"
-        ) {
-          requestAction = {
-            kind: "subagents",
-            action,
-            id,
-            text: text.trim(),
-          };
-        } else if (action === "cancel-btw" && typeof id === "string") {
-          requestAction = { kind: "subagents", action, id };
-        } else {
-          return this.json(response, 400, {
-            code: "INVALID_CAPABILITY_ACTION",
-            error: "a bounded action for the active Session is required",
-          });
-        }
         const detail = await runWebCapabilityAction(
-          this.runtime.sessionManager,
+          scope,
           requestAction,
           controller.signal,
+          () => {
+            if (!current() || !this.runtime.workspaceSelected)
+              throw new Error("The active Session changed. Reopen the tool panel.");
+          },
         );
         if (!detail) {
           return this.json(response, 501, {
@@ -2474,7 +2478,8 @@ export class WebHost {
             error: "This Session does not expose the requested action",
           });
         }
-        return this.json(response, 200, { sessionId, detail });
+        if (!current()) return this.json(response, 409, { code: "SESSION_CHANGED", error: "The active Session changed" });
+        return this.json(response, 200, { sessionId, sessionPath, detail });
       } catch (error) {
         return this.json(response, 409, {
           code: "CAPABILITY_ACTION_FAILED",
@@ -2653,25 +2658,26 @@ export class WebHost {
           error: "an exact Session id and path are required",
         });
       }
-      const session = await this.adapter.getSession(sessionPath);
+      const session = await this.adapter.getReviewContext(sessionId, sessionPath, filePath === null);
       if (!session || session.id !== sessionId) {
         return this.json(response, 404, {
           code: "SESSION_NOT_FOUND",
           error: "the Session is not available in the current workspace",
         });
       }
-      return this.json(
-        response,
-        200,
-        await this.gitReviews.read(session.path, session.cwd, {
-          source: source as import("../protocol/types.ts").WebGitReviewSource,
-          summary: filePath === null,
-          ...(offset === null ? {} : { offset: Number(offset) }),
-          ...(expectedRevision === null ? {} : { expectedRevision }),
-          ...(filePath === null ? {} : { filePath }),
-          ...(baseRef === null ? {} : { baseRef }),
-        }),
-      );
+      const result = await this.gitReviews.read(session.path, session.cwd, {
+        evidence: session.evidence,
+        source: source as import("../protocol/types.ts").WebGitReviewSource,
+        summary: filePath === null,
+        ...(offset === null ? {} : { offset: Number(offset) }),
+        ...(expectedRevision === null ? {} : { expectedRevision }),
+        ...(filePath === null ? {} : { filePath }),
+        ...(baseRef === null ? {} : { baseRef }),
+      });
+      if (result.ok) boundReviewText(result);
+      if (result.ok && result.snapshot.verification && jsonByteLength(result) > WEB_MAX_SNAPSHOT_BYTES)
+        delete result.snapshot.verification;
+      return this.json(response, 200, result);
     }
     if (url.pathname === "/api/sessions") {
       const projection = await this.adapter.listSessionProjection(undefined, loadSetupConfig().ui.webChatsSort);
@@ -2892,6 +2898,25 @@ export class WebHost {
         });
       }
       const sessionPath = url.searchParams.get("sessionPath");
+      // Side controls only read the currently running manager. Historical
+      // inspection below retains its separate, exact saved-session lookup.
+      const side = url.searchParams.get("side");
+      if (side !== null || (kind === "subagents" && id.startsWith("btw-") &&
+          (sessionPath === null || diagnosticSession === this.runtime.sessionManager.getSessionId()))) {
+        if ((side !== null && side !== "true") || !id || id.length > 160 ||
+          /[\u0000-\u001f\u007f]/u.test(id) ||
+          [...url.searchParams.keys()].some(key =>
+            !["kind", "id", "sessionId", "sessionPath", "side"].includes(key) ||
+            url.searchParams.getAll(key).length !== 1))
+          return this.json(response, 400, { code: "INVALID_CAPABILITY_DETAIL_TARGET", error: "An exact Session and child identity are required" });
+        const manager = this.runtime.sessionManager;
+        if (kind !== "subagents" || !matchesSideSession(manager, diagnosticSession, sessionPath ?? undefined))
+          return this.json(response, 409, { code: "SESSION_CHANGED", error: "The active Session changed" });
+        const receipt = webCapabilityDetail(manager, kind, id);
+        if (receipt.status !== "found" || receipt.detail.kind !== "subagents" || receipt.detail.origin !== "btw")
+          return this.json(response, 404, { code: "CAPABILITY_NOT_FOUND", error: "Side conversation unavailable" });
+        return this.json(response, 200, { sessionId: diagnosticSession, sessionPath, detail: receipt.detail });
+      }
       if (sessionPath !== null) {
         if (!diagnosticSession || !validSessionPath(sessionPath) || !id || id.length > 160 || /[\u0000-\u001f\u007f]/u.test(id) ||
           ["kind", "id", "sessionId", "sessionPath"].some((key) => url.searchParams.getAll(key).length !== 1) ||

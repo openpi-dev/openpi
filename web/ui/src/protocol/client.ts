@@ -1,5 +1,10 @@
 import type {
+  TurnUndoRequest,
+  TurnUndoResult,
+} from "../../../protocol/turn-undo.ts";
+import type {
   WebCapabilityActionRequest,
+  WebExploreSummary,
   WebSubagentDetail,
   WebWorkflowAgentDetail,
 } from "../../../../extensions/shared/web-observer-registry.ts";
@@ -190,6 +195,12 @@ export class WebClient {
         code?: string;
       } & T;
       if (controller.signal.aborted) throw new Error("Request aborted");
+      if (
+        path === "/api/turn-undo" &&
+        response.status === 409 &&
+        "refused" in body
+      )
+        return body as T;
       if (!response.ok)
         throw new WebApiError(
           body.error || `Request failed (${response.status})`,
@@ -329,6 +340,13 @@ export class WebClient {
       `/api/session/item?${new URLSearchParams({ sessionId, sessionPath, entryId, cursor: String(cursor), ...(purpose ? { purpose } : {}), ...(partIndex !== undefined ? { partIndex: String(partIndex) } : {}) })}`,
       { signal, timeoutMessage: "Message request timed out. Please retry." },
     );
+  }
+
+  turnUndo(body: TurnUndoRequest) {
+    return this.request<TurnUndoResult>("/api/turn-undo", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
   }
 
   turnChanges(
@@ -882,6 +900,17 @@ export class WebClient {
     );
   }
 
+  controlExecutionAuthority(
+    request: import("../../../protocol/types.ts").WebExecutionAuthorityRequest,
+  ) {
+    return this.request<{
+      executionAuthority: import("../../../protocol/types.ts").WebExecutionAuthorityState;
+    }>("/api/execution-authority", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  }
+
   setPlanMode(
     sessionId: string,
     sessionPath: string,
@@ -1115,9 +1144,14 @@ export class WebClient {
     id: string,
     signal: AbortSignal,
     sessionPath?: string,
+    side = false,
   ) {
-    return this.request<{ sessionId: string; detail: WebSubagentDetail }>(
-      `/api/capabilities/detail?kind=subagents&id=${encodeURIComponent(id)}&sessionId=${encodeURIComponent(sessionId)}${sessionPath ? `&sessionPath=${encodeURIComponent(sessionPath)}` : ""}`,
+    return this.request<{
+      sessionId: string;
+      sessionPath?: string;
+      detail: WebSubagentDetail;
+    }>(
+      `/api/capabilities/detail?kind=subagents&${side ? "side=true&" : ""}id=${encodeURIComponent(id)}&sessionId=${encodeURIComponent(sessionId)}${sessionPath ? `&sessionPath=${encodeURIComponent(sessionPath)}` : ""}`,
       { signal },
     );
   }
@@ -1134,19 +1168,23 @@ export class WebClient {
     );
   }
 
-  subagentAction(
+  subagentAction<T extends WebCapabilityActionRequest>(
     sessionId: string,
-    action: WebCapabilityActionRequest,
-    signal?: AbortSignal,
+    action: T,
+    signal: AbortSignal,
+    sessionPath: string,
   ) {
-    return this.request<{ sessionId: string; detail: WebSubagentDetail }>(
-      "/api/capabilities/action",
-      {
-        method: "POST",
-        body: JSON.stringify({ sessionId, ...action }),
-        signal,
-      },
-    );
+    return this.request<{
+      sessionId: string;
+      sessionPath: string;
+      detail: T extends { action: "spawn-explore" }
+        ? WebExploreSummary
+        : WebSubagentDetail;
+    }>("/api/capabilities/action", {
+      method: "POST",
+      body: JSON.stringify({ sessionId, sessionPath, ...action }),
+      signal,
+    });
   }
 
   modelDefaults(sessionId: string, signal?: AbortSignal) {

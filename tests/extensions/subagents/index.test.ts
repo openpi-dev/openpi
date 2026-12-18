@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -28,6 +29,10 @@ import {
   delegationCompletionText,
   projectDelegationCompletion,
 } from "../../../extensions/shared/delegation-completion.ts";
+import {
+  AUTHORITY_CHANNEL,
+  createExecutionAuthority,
+} from "../../../extensions/shared/execution-authority.ts";
 import { PLAN_MODE_CHANNEL } from "../../../extensions/shared/plan-mode-state.ts";
 import { encodeStructuredResult } from "../../../extensions/shared/structured-output.ts";
 import subagents, {
@@ -1012,12 +1017,14 @@ test("wave R: id-less agent trial measures a baseline on the unpatched live pare
     assert.equal(details.baseline, true);
     assert.match(String(details.baselineKey), /^baseline:[0-9a-f]{32}$/);
     assert.deepEqual(details.verification?.metrics, ["p99_ms=9"]);
+    if (process.platform === "win32")
+      assert.match(text, /termination unknown; checkout preserved/);
 
     assert.equal(git("status", "--porcelain"), statusBefore);
     assert.equal(
       git("worktree", "list", "--porcelain").match(/^worktree /gmu)?.length,
-      1,
-      "the ephemeral baseline checkout is reclaimed",
+      process.platform === "win32" ? 2 : 1,
+      "reclaim the checkout only with process-group evidence",
     );
 
     await assert.rejects(
@@ -1028,6 +1035,60 @@ test("wave R: id-less agent trial measures a baseline on the unpatched live pare
       invoke({ op: "trial", command: "sh check.sh", paths: ["x"] }),
       /a baseline trial takes only command/,
     );
+    // Pi can return a bounded structured stream even when the displayed text is short.
+    Object.assign(ctx, {
+      executeTool: () => ({
+        isError: true,
+        result: {
+          content: [{ type: "text", text: "Command exited with code 1" }],
+          structuredContent: {
+            exit_code: 1,
+            output:
+              "openpi-pgid=2147483647\nTypeError: pi.on is not a function",
+            truncated: true,
+          },
+        },
+      }),
+    });
+    const failed = await invoke({ op: "trial", command: "bun test" });
+    assert.match(
+      failed.content[0]!.text,
+      /runtime_error .*TypeError: pi\.on is not a function/u,
+    );
+    assert.match(failed.content[0]!.text, /output truncated/u);
+    assert.match(
+      failed.content[0]!.text,
+      /termination unknown; checkout preserved/u,
+    );
+    Object.assign(ctx, {
+      executeTool: () => ({
+        isError: true,
+        result: {
+          content: [
+            { type: "text", text: "Command timed out after 120 seconds" },
+          ],
+        },
+      }),
+    });
+    const timedOut = await invoke({ op: "trial", command: "bun test" });
+    assert.match(timedOut.content[0]!.text, /termination=timeout/u);
+    assert.match(
+      timedOut.content[0]!.text,
+      /termination unknown; checkout preserved/u,
+    );
+    const preserved = (
+      timedOut.details as { cleanupWarning: string }
+    ).cleanupWarning.split("preserved at ")[1]!;
+    assert.ok(
+      git("worktree", "list", "--porcelain")
+        .replaceAll("\\", "/")
+        .includes(preserved.replaceAll("\\", "/")),
+    );
+    assert.equal(
+      (await realpath(preserved)).replaceAll("\\", "/"),
+      preserved.replaceAll("\\", "/"),
+    );
+
     activeTools = [];
     await assert.rejects(
       invoke({ op: "trial", command: "sh check.sh" }),
@@ -1181,6 +1242,14 @@ test("session_start re-registers agent types for its cwd and live trust decision
       /Unknown or blocked agent_type "session-only"/,
     );
 
+    const plan = createExecutionAuthority();
+    plan.setPlanning(true);
+    plan.bindCall("tc-plan");
+    Object.assign(pi.events, {
+      emit(channel: string, receive: (value: typeof plan) => void) {
+        if (channel === AUTHORITY_CHANNEL) receive(plan);
+      },
+    });
     eventHandlers.get(PLAN_MODE_CHANNEL)!({ planning: true });
     for (const isolation of ["worktree", "snapshot", undefined]) {
       await assert.rejects(
@@ -1276,6 +1345,9 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
               prompts++;
               child.emitAssistant("intercom boundary verified");
             },
+          });
+          Object.assign(harness.session, {
+            getAllTools: () => parent.getAllTools(),
           });
           return { session: harness.session };
         },
@@ -1373,6 +1445,14 @@ test("ordinary and typed Direct spawns inherit real single-file package provenan
 
       // An rpc host stays alive across turns, so it keeps the interactive
       // auto-delivery guidance instead of the non-interactive wait rule.
+      const plan = createExecutionAuthority();
+      plan.setPlanning(true);
+      for (const id of ["spawn-rpc", "wait", "spawn-sync"]) plan.bindCall(id);
+      Object.assign(pi.events, {
+        emit(channel: string, receive: (value: typeof plan) => void) {
+          if (channel === AUTHORITY_CHANNEL) receive(plan);
+        },
+      });
       channels.get(PLAN_MODE_CHANNEL)!({ planning: true });
       const rpcSpawn = (await tools
         .get("agent")!
@@ -2076,6 +2156,156 @@ test("check view=models projects credential-free compute palette and spawn rejec
       assert.equal(backendSpawns, 0);
     } finally {
       await hooks.get("session_shutdown")?.({}, ctx);
+      __setSubagentTestBackends(undefined);
+    }
+  });
+});
+
+test("aborted and revoked parents retain late child evidence without waking, and Plan rejects a pending spawn", async () => {
+  await withTempDir(async (cwd) => {
+    const hooks = new Map<string, (...args: unknown[]) => unknown>();
+    const events = new EventEmitter();
+    const model = {
+      provider: "fixture",
+      id: "model",
+      contextWindow: 8192,
+    } as NonNullable<AgentSession["model"]>;
+    const authority = createExecutionAuthority();
+    events.on(AUTHORITY_CHANNEL, (receive) => receive(authority));
+    events.on(PLAN_MODE_CHANNEL, ({ planning }) =>
+      authority.setPlanning(planning),
+    );
+    const messages: { text: string; triggerTurn: boolean }[] = [];
+    const children: ReturnType<typeof createPiAgentSessionHarness>[] = [];
+    let finished = Promise.withResolvers<void>();
+    let resolvingTools: (() => void) | undefined;
+    let agent: ToolDefinition;
+    const ctx = {
+      cwd,
+      hasUI: false,
+      model,
+      isIdle: () => true,
+      isProjectTrusted: () => false,
+      getContextUsage: () => undefined,
+      modelRegistry: { find: () => model, getAll: () => [model] },
+      sessionManager: SessionManager.inMemory(cwd),
+    } as unknown as ExtensionContext;
+    const pi = {
+      events,
+      on(name: string, handler: (...args: unknown[]) => unknown) {
+        hooks.set(name, handler);
+      },
+      registerTool(tool: ToolDefinition) {
+        agent = tool;
+      },
+      registerMessageRenderer() {},
+      registerEntryRenderer() {},
+      registerCommand() {},
+      getActiveTools: () => ["read", "write"],
+      setActiveTools() {},
+      getAllTools: () => {
+        resolvingTools?.();
+        return ["read", "write"].map((name) => ({
+          name,
+          sourceInfo: createSyntheticSourceInfo("builtin:" + name, {
+            source: "builtin",
+          }),
+        }));
+      },
+      getThinkingLevel: () => "off",
+      appendEntry(name: string) {
+        if (name === "subagent-finished") finished.resolve();
+      },
+      sendMessage(
+        message: { content: string },
+        options: { triggerTurn: boolean },
+      ) {
+        messages.push({
+          text: message.content,
+          triggerTurn: options.triggerTurn,
+        });
+      },
+    } as unknown as ExtensionAPI;
+    __setSubagentTestBackends([
+      makePiBackend({
+        sessionFactory: async (options) => {
+          const child = createPiAgentSessionHarness({
+            model,
+            activeTools: options?.tools,
+          });
+          children.push(child);
+          return { session: child.session };
+        },
+      }),
+    ]);
+    const emit = (name: string, data: unknown = {}) =>
+      hooks.get(name)!(data, ctx);
+    const spawn = () => {
+      authority.bindCall("spawn");
+      return agent.execute(
+        "spawn",
+        { op: "spawn", prompt: "inspect" },
+        undefined,
+        undefined,
+        toolExecutionContext(ctx),
+      );
+    };
+    try {
+      subagents(pi);
+      await emit("session_start");
+      for (const reason of ["abort", "plan", "normal"]) {
+        finished = Promise.withResolvers<void>();
+        await emit("agent_start");
+        await spawn();
+        const child = children.at(-1)!;
+        child.emit({ type: "agent_start" });
+        await emit("agent_settled", { aborted: reason === "abort" });
+        if (reason === "plan") {
+          events.emit(PLAN_MODE_CHANNEL, { planning: true });
+          events.emit(PLAN_MODE_CHANNEL, { planning: false });
+        }
+        child.emitAssistant("evidence " + reason);
+        child.emit({ type: "agent_settled", ...{ aborted: false } });
+        child.resolvePrompt();
+        await finished.promise;
+        if (reason !== "normal") {
+          assert.equal(messages.length, 0);
+          await emit("input", { source: "interactive" });
+        }
+        assert.equal(messages.length, 1);
+        assert.equal(messages[0]!.triggerTurn, reason === "normal");
+        assert.match(messages.pop()!.text, new RegExp("evidence " + reason));
+        if (reason === "abort") {
+          finished = Promise.withResolvers<void>();
+          await emit("agent_start");
+          authority.bindCall("restart");
+          await agent!.execute(
+            "restart",
+            { op: "send", id: "sa-1", text: "continue" },
+            undefined,
+            undefined,
+            toolExecutionContext(ctx),
+          );
+          child.emit({ type: "agent_start" });
+          await emit("agent_settled", { aborted: false });
+          child.emitAssistant("restarted evidence");
+          child.emit({ type: "agent_settled", ...{ aborted: false } });
+          child.resolvePrompt();
+          await finished.promise;
+          assert.equal(children.length, 1);
+          assert.equal(messages[0]?.triggerTurn, true);
+          assert.match(messages.pop()!.text, /restarted evidence/);
+        }
+      }
+      const boundary = Promise.withResolvers<void>();
+      resolvingTools = boundary.resolve;
+      const pending = spawn();
+      await boundary.promise;
+      events.emit(PLAN_MODE_CHANNEL, { planning: true });
+      await assert.rejects(pending, /revoked/);
+      assert.equal(children.length, 3);
+    } finally {
+      await emit("session_shutdown");
       __setSubagentTestBackends(undefined);
     }
   });

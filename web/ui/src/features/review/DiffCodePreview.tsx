@@ -5,7 +5,7 @@ import type { WebGitReviewFile } from "../../../../protocol/types.ts";
 
 import type { ReviewSourceIdentity } from "./review-reference.ts";
 
-const DIFF_LINE_CAP = 5000;
+import { MAX_LINES as DIFF_LINE_CAP } from "./incremental-diff.ts";
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/u;
 
 export interface DiffLineReference {
@@ -115,10 +115,12 @@ export function parseDiffRows(diff: string) {
 
 export function DiffCodePreview({
   file,
+  incremental,
   source,
   onReferenceLine,
 }: {
   file: WebGitReviewFile;
+  incremental?: boolean;
   source?: ReviewSourceIdentity;
   onReferenceLine?: (reference: DiffLineReference) => void;
 }) {
@@ -189,6 +191,7 @@ export function DiffCodePreview({
       index += 1;
       continue;
     }
+    const markers = new Map<number, DiffRow>();
     const removed: DiffRow[] = [],
       added: DiffRow[] = [];
     while (
@@ -197,9 +200,21 @@ export function DiffCodePreview({
     ) {
       const changed = visibleRows[index++]!;
       (changed.kind === "removed" ? removed : added).push(changed);
+      const next = visibleRows[index];
+      if (next?.kind === "meta" && next.code.startsWith("\\ No newline")) {
+        markers.set(changed.id, next);
+        index++;
+      }
     }
-    for (let at = 0; at < Math.max(removed.length, added.length); at += 1)
-      pairs.push({ old: removed[at], new: added[at] });
+    for (let at = 0; at < Math.max(removed.length, added.length); at += 1) {
+      const old = removed[at],
+        current = added[at];
+      pairs.push({ old, new: current });
+      const oldMarker = old && markers.get(old.id);
+      const newMarker = current && markers.get(current.id);
+      if (oldMarker || newMarker)
+        pairs.push({ old: oldMarker, new: newMarker });
+    }
   }
   const renderRow = (row: DiffRow | undefined, pane?: "old" | "new") => {
     if (!row)
@@ -291,7 +306,9 @@ export function DiffCodePreview({
         <span className="review-diff-marker" aria-hidden="true">
           {row.marker}
         </span>
-        <span className="review-diff-code">{row.code}</span>
+        <span className="review-diff-code">
+          {incremental ? row.code.replaceAll("\r", "␍") : row.code}
+        </span>
         {reference && isSelected && (
           <button
             type="button"
@@ -367,8 +384,12 @@ export function DiffCodePreview({
         ) : (
           <div className="review-diff-split">
             <div className="review-diff-pair review-diff-column-headings">
-              <span>{t("diffBefore")}</span>
-              <span>{t("diffAfter")}</span>
+              <span>
+                {t(incremental ? "gitReviewLastReviewed" : "diffBefore")}
+              </span>
+              <span>
+                {t(incremental ? "gitReviewCurrentText" : "diffAfter")}
+              </span>
             </div>
             {pairs.map((pair, index) => (
               <div

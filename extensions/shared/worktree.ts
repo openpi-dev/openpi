@@ -857,11 +857,16 @@ export async function checkoutDetachedTrialWorktree(options: {
       readonly ok: true;
       readonly worktreePath: string;
       readonly execCwd: string;
+      readonly commitSha: string;
     }
   | { readonly ok: false; readonly reason: string }
 > {
   const committed = await runGit(
     [
+      "-c",
+      "user.name=OpenPI",
+      "-c",
+      "user.email=openpi@local",
       "commit-tree",
       options.treeSha,
       "-p",
@@ -931,7 +936,7 @@ export async function checkoutDetachedTrialWorktree(options: {
   if (options.linkNodeModules !== false) {
     linkNodeModules(options.repoRoot, worktreePath);
   }
-  return { ok: true, worktreePath, execCwd };
+  return { ok: true, worktreePath, execCwd, commitSha };
 }
 
 export async function cleanupEphemeralTrialWorktree(
@@ -1007,6 +1012,10 @@ export async function createSnapshotWorktree(options: {
         }
         const committed = await runGit(
           [
+            "-c",
+            "user.name=OpenPI",
+            "-c",
+            "user.email=openpi@local",
             "commit-tree",
             treeSha,
             "-p",
