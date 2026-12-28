@@ -14,7 +14,7 @@ export const SUBAGENT_SPAWN_PROMPT_SNIPPET =
 
 /** Guides the parent model to delegate standalone tasks and avoid unnecessary blocking waits. */
 export const SUBAGENT_SPAWN_PROMPT_GUIDELINES = [
-  "Batch reads; do small tasks directly; reuse via send. In TUI, end your turn if idle (never poll or wait if a later step depends on it).",
+  "Batch reads; do small tasks directly; reuse via send.",
 ];
 
 /** Model-facing schema descriptions for agent task and execution options. */

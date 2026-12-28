@@ -6,12 +6,8 @@ import test from "node:test";
 import { zipSync } from "fflate";
 import { planTurnEndContextFolding } from "../../../extensions/model-info/context-folding.ts";
 import { probeDeliverableInvariants } from "../../../extensions/model-info/deliverable-probe.ts";
-import {
-  buildSoftSplitCodemodePlan,
-  INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE,
-} from "../../../extensions/model-info/soft-split-codemode.ts";
+import { buildSoftSplitCodemodePlan } from "../../../extensions/model-info/soft-split-codemode.ts";
 import { createThrashSensorTracker } from "../../../extensions/model-info/thrash-sensor.ts";
-import { createStaleVerificationTracker } from "../../../extensions/model-info/verification-guard.ts";
 
 function makeTempDir(prefix: string) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -84,6 +80,7 @@ test("Wave AJ-P0: context-folding clamps compaction ceiling below provider cost 
   // - Without tier cliff: ceiling = 384K -> occupancy = 62.5% < 90% -> frozen (0 historical edits).
   // - With 272K tier cliff: ceiling = 272K - 8192 = 263,808 -> occupancy = 91.0% >= 90% -> folds historical duplicate r1!
   const withoutTier = planTurnEndContextFolding({
+    foldHistory: true,
     contextEntries: contextEntries as never,
     currentTurnToolResultIds: new Set(["r3"]),
     alreadyEditedTargetIds: new Set(),
@@ -96,6 +93,7 @@ test("Wave AJ-P0: context-folding clamps compaction ceiling below provider cost 
   assert.equal(withoutTier.edits.length, 0);
 
   const withTier = planTurnEndContextFolding({
+    foldHistory: true,
     contextEntries: contextEntries as never,
     currentTurnToolResultIds: new Set(["r3"]),
     alreadyEditedTargetIds: new Set(),
@@ -110,127 +108,6 @@ test("Wave AJ-P0: context-folding clamps compaction ceiling below provider cost 
     withTier.edits.length > 0,
     "expected historical duplicate fold when approaching 272K tier cliff",
   );
-});
-
-test("Wave AJ-P0: verification-guard catches non-whitelist post-edit non-zero exits and Vision-in-the-Loop blind spots", () => {
-  const guard = createStaleVerificationTracker();
-
-  // Edit executable script, run a clean prep command (`python3 prepare.py` exit 0),
-  // THEN run a non-whitelist command (`python3 impeller.py`) that crashes exit 1.
-  // The earlier clean run at the same mutationSeq must NOT suppress the later failure!
-  guard.observeToolCall({
-    toolCallId: "e1",
-    toolName: "write",
-    input: { path: "impeller.py" },
-  });
-  guard.observeToolResult({
-    toolCallId: "e1",
-    toolName: "write",
-    isError: false,
-  });
-  guard.observeToolCall({
-    toolCallId: "b0",
-    toolName: "bash",
-    input: { command: "python3 prepare.py" },
-  });
-  guard.observeToolResult({
-    toolCallId: "b0",
-    toolName: "bash",
-    isError: false,
-    structuredContent: { exit_code: 0 },
-    content: [{ type: "text", text: "prepared" }],
-  });
-  guard.observeToolCall({
-    toolCallId: "b1",
-    toolName: "bash",
-    input: { command: "python3 impeller.py" },
-  });
-  guard.observeToolResult({
-    toolCallId: "b1",
-    toolName: "bash",
-    isError: false,
-    structuredContent: { exit_code: 1 },
-    content: [{ type: "text", text: "Traceback: ValueError" }],
-  });
-
-  const failNotice = guard.checkBeforeSettle({
-    allowUnexecutedFallback: true,
-    modelSupportsImages: true,
-    sawImageInspection: false,
-  });
-  assert.ok(failNotice?.includes("exited with code 1"));
-  assert.ok(failNotice?.includes("python3 impeller.py"));
-
-  // Clean run clears failure and produces .FCStd deliverable -> Vision-in-the-Loop settle fact fires once!
-  guard.observeToolCall({
-    toolCallId: "b2",
-    toolName: "bash",
-    input: { command: "python3 impeller.py" },
-  });
-  guard.observeToolResult({
-    toolCallId: "b2",
-    toolName: "bash",
-    isError: false,
-    structuredContent: { exit_code: 0 },
-    content: [{ type: "text", text: "OK" }],
-  });
-  guard.observeSessionDeliverable("answer_base.FCStd", { created: true });
-
-  // Non-vision model or child session stays silent
-  assert.equal(
-    guard.checkBeforeSettle({
-      allowUnexecutedFallback: true,
-      modelSupportsImages: false,
-      sawImageInspection: false,
-    }),
-    null,
-  );
-  assert.equal(
-    guard.checkBeforeSettle({
-      allowUnexecutedFallback: false,
-      modelSupportsImages: true,
-      sawImageInspection: false,
-    }),
-    null,
-  );
-  // Vision-capable model that already inspected an image stays silent
-  assert.equal(
-    guard.checkBeforeSettle({
-      allowUnexecutedFallback: true,
-      modelSupportsImages: true,
-      sawImageInspection: true,
-    }),
-    null,
-  );
-  // Vision-capable parent with 0 image inspections gets one factual reminder (with deterministic CAD renderer fixture)
-  const rendererDir = makeTempDir("openpi-wave-aj-bin-");
-  try {
-    fs.writeFileSync(
-      path.join(rendererDir, "freecadcmd"),
-      "#!/bin/sh\nexit 0\n",
-      { mode: 0o755 },
-    );
-    const visionNotice = guard.checkBeforeSettle({
-      allowUnexecutedFallback: true,
-      modelSupportsImages: true,
-      sawImageInspection: false,
-      envPath: rendererDir,
-    });
-    assert.ok(visionNotice?.includes("answer_base.FCStd"));
-    assert.ok(visionNotice?.includes("0 rendered images"));
-    // Never loops a second time
-    assert.equal(
-      guard.checkBeforeSettle({
-        allowUnexecutedFallback: true,
-        modelSupportsImages: true,
-        sawImageInspection: false,
-        envPath: rendererDir,
-      }),
-      null,
-    );
-  } finally {
-    fs.rmSync(rendererDir, { recursive: true, force: true });
-  }
 });
 
 test("Wave AJ-P0: thrash-sensor detects command-agnostic post-edit non-zero failure loops (Lean/Coq/CAD) without false positives on rg", () => {
@@ -261,9 +138,11 @@ test("Wave AJ-P0: thrash-sensor detects command-agnostic post-edit non-zero fail
       content: [{ type: "text", text: "error: tactic failed" }],
     });
   }
-  const nudge = sensor.evaluateAtTurnEnd({ turnIndex: 4 });
-  assert.ok(nudge?.includes("3 consecutive post-edit non-zero exits"));
-  assert.ok(nudge?.includes("lake env lean Takens.lean"));
+  assert.equal(sensor.getSnapshot().consecutiveFailedCommands, 3);
+  assert.equal(
+    sensor.getSnapshot().lastFailedCmdDisplay,
+    "lake env lean Takens.lean",
+  );
 
   // Benign boolean probe (`rg` exit 1) must NEVER trigger thrash
   sensor.reset();
@@ -291,7 +170,7 @@ test("Wave AJ-P0: thrash-sensor detects command-agnostic post-edit non-zero fail
       content: [{ type: "text", text: "" }],
     });
   }
-  assert.equal(sensor.evaluateAtTurnEnd({ turnIndex: 5 }), null);
+  assert.equal(sensor.getSnapshot().consecutiveFailedCommands, 0);
 });
 
 test("Wave AJ-P0: deliverable-probe validates .FCStd, .stl, and .step structural invariants without subprocesses", () => {
@@ -369,7 +248,7 @@ test("Wave AJ-P0: deliverable-probe validates .FCStd, .stl, and .step structural
   }
 });
 
-test("Wave AJ-P0: soft-split codemode documents store/load persistent experiments and physical/unit/sign sanity", () => {
+test("Wave AJ-P0: soft-split codemode documents store/load persistent experiments", () => {
   const plan = buildSoftSplitCodemodePlan({
     selectedTools: [
       "read",
@@ -386,9 +265,4 @@ test("Wave AJ-P0: soft-split codemode documents store/load persistent experiment
   assert.ok(plan);
   assert.ok(plan.codemodeToolsSection.includes("store(k, v)"));
   assert.ok(plan.codemodeToolsSection.includes("load(k)"));
-  assert.ok(
-    INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE.includes(
-      "executable negative control",
-    ),
-  );
 });

@@ -45,7 +45,6 @@ import {
   createVerificationDeltaTracker,
 } from "../../../extensions/model-info/verification-evidence.ts";
 import {
-  createStaleVerificationTracker,
   isCodeOrConfigPath,
   isVerificationCommand,
 } from "../../../extensions/model-info/verification-guard.ts";
@@ -842,7 +841,7 @@ test("post-edit turn-end sensor catches valid->broken syntax regressions quietly
   }
 });
 
-test("Wave D: template-aware Turn-0 edge compression (-70%+), post-compaction redaction invalidation, TAP-vs-Go disambiguation, duplicate lexical check in TS enum files, and trial CAS verification handoff", () => {
+test("Wave D: template-aware Turn-0 edge compression (-70%+), post-compaction redaction invalidation, TAP-vs-Go disambiguation, and duplicate lexical check in TS enum files", () => {
   // 1. D1: 384-line NDJSON flood starting at line 0 collapses to <2,800 chars while preserving interior anomalies.
   const ndjsonLines = Array.from({ length: 384 }, (_, partition) => {
     if (partition === 173) {
@@ -1011,66 +1010,6 @@ test("Wave D: template-aware Turn-0 edge compression (-70%+), post-compaction re
       "export enum Kind { A = 1 }\nconst x = 1;\nconst x = 2;\n",
     ).kind,
     "syntax_error",
-  );
-
-  // 5. D2.2: CAS-verified `agent({ op: "apply", details: { verifiedTrialCommand } })` satisfies verification-guard and clears thrash-sensor.
-  const guard = createStaleVerificationTracker();
-  const thrash = createThrashSensorTracker();
-  guard.observeToolCall({
-    toolCallId: "b1",
-    toolName: "bash",
-    input: { command: "node --test" },
-  });
-  const failEv = analyzeVerificationExecution({
-    command: "node --test",
-    scopeKey: "node --test",
-    isError: true,
-    exitCode: 1,
-    rawOutput: "✖ suite (2ms)\nℹ fail 1\n",
-  });
-  guard.observeToolResult(
-    {
-      toolCallId: "b1",
-      toolName: "bash",
-      isError: true,
-      content: [{ type: "text", text: "fail" }],
-    },
-    failEv,
-  );
-  thrash.observeToolCall({
-    toolCallId: "b1",
-    toolName: "bash",
-    input: { command: "node --test" },
-  });
-  thrash.observeToolResult(
-    {
-      toolCallId: "b1",
-      toolName: "bash",
-      isError: true,
-      content: [{ type: "text", text: "fail" }],
-    },
-    failEv,
-  );
-
-  const casApplyResult = {
-    toolCallId: "ap1",
-    toolName: "agent",
-    isError: false,
-    details: {
-      op: "apply",
-      applied: true,
-      dryRun: false,
-      target: "parent",
-      touchedPaths: ["src/router.ts"],
-      verifiedTrialCommand: "node --test",
-    },
-  };
-  guard.observeToolResult(casApplyResult);
-  thrash.observeToolResult(casApplyResult);
-  assert.equal(
-    guard.checkBeforeSettle(),
-    null,
-    "CAS-verified apply must satisfy verification-guard without forcing a redundant parent test turn",
   );
 });
 
@@ -1542,11 +1481,7 @@ test("wave G: parent docs compaction, grep file-coverage projection, git-ignored
     details: { exitCode: 1 },
     content: [{ type: "text", text: "FAILED test_case_b\n1 failed" }],
   });
-  assert.equal(
-    thrash.evaluateAtTurnEnd({ turnIndex: 2, canUseAgentTool: true }),
-    null,
-    "distinct pre-fix reproduction runs with zero code mutations must not trigger thrash nudge",
-  );
+  assert.equal(thrash.getSnapshot().consecutiveFailedVerifications, 1);
 
   // 3. G1, G3a, G3b & G5 in a real git temp repo
   const tmpRepo = await fs.mkdtemp(path.join(os.tmpdir(), "openpi-wave-g-"));
@@ -2030,13 +1965,8 @@ test("wave K: codemode-only skill compaction, nested sensor rollup preserving id
       });
     }
     assert.equal(
-      nestedThrash.evaluateAtTurnEnd({
-        turnIndex: 1,
-        canUseAgentTool: true,
-        codemodeOnly: true,
-      }),
-      null,
-      "3 failed edits inside a single codemode try/fallback script must count as 1, not trip thrash-sensor",
+      nestedThrash.getSnapshot().failedEditsByPath.get("calc.js"),
+      1,
     );
     for (const root of ["cm-root-2", "cm-root-3"]) {
       nestedThrash.observeToolCall(
@@ -2055,14 +1985,9 @@ test("wave K: codemode-only skill compaction, nested sensor rollup preserving id
         isError: true,
       });
     }
-    assert.match(
-      nestedThrash.evaluateAtTurnEnd({
-        turnIndex: 2,
-        canUseAgentTool: true,
-        codemodeOnly: true,
-      }) ?? "",
-      /3 consecutive failed edits on `calc\.js`/,
-      "3 failed edits across distinct codemode turns must fire pure factual evidence",
+    assert.equal(
+      nestedThrash.getSnapshot().failedEditsByPath.get("calc.js"),
+      3,
     );
 
     // 2. Nested tools.edit (syntax regression) + nested tools.bash (zero-tests) inside codemode
@@ -2238,9 +2163,8 @@ test("wave K: codemode-only skill compaction, nested sensor rollup preserving id
   }
 });
 
-test("wave N: lossless grep column preservation, honest thrash-sensor unchanged/critic facts, inline multi-export & gitignore dedup, and unknown-occupancy cache freeze", async () => {
-  // N1: thrash-sensor must NOT falsely claim [unchanged: ...] when failure changes A -> B,
-  // and must NOT recommend a same-model reviewer when no cross-model critic is configured.
+test("wave N: lossless grep column preservation, failure fingerprint tracking, inline multi-export & gitignore dedup, and unknown-occupancy cache freeze", async () => {
+  // Distinct failure fingerprints must remain distinguishable.
   const tracker = createThrashSensorTracker();
   tracker.observeToolCall({
     toolCallId: "b1",
@@ -2286,16 +2210,7 @@ test("wave N: lossless grep column preservation, honest thrash-sensor unchanged/
     ],
   });
   // First edit + first post-edit failure after pre-edit baseline repro stays silent (normal TDD).
-  assert.equal(
-    tracker.evaluateAtTurnEnd({
-      turnIndex: 2,
-      canUseAgentTool: true,
-      currentModelKey: "openai-codex/gpt-6.3-astra",
-      roleModels: {},
-    }),
-    null,
-    "pre-edit baseline failure + first edit attempt must not false-alarm as thrash",
-  );
+  assert.equal(tracker.getSnapshot().consecutiveFailedVerifications, 1);
   tracker.observeToolCall({
     toolCallId: "e2",
     toolName: "edit",
@@ -2323,23 +2238,8 @@ test("wave N: lossless grep column preservation, honest thrash-sensor unchanged/
       },
     ],
   });
-  const sameModelNudge = tracker.evaluateAtTurnEnd({
-    turnIndex: 3,
-    canUseAgentTool: true,
-    currentModelKey: "openai-codex/gpt-6.3-astra",
-    roleModels: {},
-  });
-  assert.ok(sameModelNudge, "expected thrash nudge on 2nd post-edit failure");
-  assert.doesNotMatch(
-    sameModelNudge!,
-    /\[unchanged:/,
-    "distinct failure B after failure A must NOT be labeled unchanged",
-  );
-  assert.doesNotMatch(
-    sameModelNudge!,
-    /reviewer/i,
-    "same-model fallback must NOT suggest reviewer subagent",
-  );
+  assert.equal(tracker.getSnapshot().consecutiveFailedVerifications, 2);
+  assert.equal(tracker.getSnapshot().lastFailureWasUnchanged, false);
 
   // N2: lossless grep file grouping preserves column numbers (`file:line:col:text`).
   const grepLines = Array.from(

@@ -1,11 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import modelInfoExtension from "../../../extensions/model-info/index.ts";
-import {
-  buildSoftSplitCodemodePlan,
-  INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE,
-  shouldSuggestIndependentAcceptanceChecks,
-} from "../../../extensions/model-info/soft-split-codemode.ts";
+import { buildSoftSplitCodemodePlan } from "../../../extensions/model-info/soft-split-codemode.ts";
 import {
   boundChildSessionManagers,
   releaseBoundChildSessionManager,
@@ -242,18 +238,20 @@ test("Wave AI-2: model-info mutates Pi toolSnippets without freezing sections.to
   const nativeOptions = nativeEvent.systemPromptOptions;
   nativeOptions.sections.codemode = "Native workspace declarations";
   const snippets = { ...nativeOptions.toolSnippets };
+  const sharedGuidelines = Object.freeze(nativeOptions.promptGuidelines);
   beforeStart(nativeEvent, { cwd: process.cwd(), mode: "json" });
   assert.equal(
     nativeOptions.sections.codemode,
     "Native workspace declarations",
   );
   assert.deepEqual(nativeOptions.toolSnippets, snippets);
-  assert.equal(nativeOptions.sections.codemode_tools, undefined);
-  assert.ok(
-    nativeOptions.promptGuidelines.includes(
-      INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE,
-    ),
+  assert.deepEqual(sharedGuidelines, []);
+  assert.doesNotMatch(
+    nativeOptions.promptGuidelines.join(" "),
+    /negative control|end your turn if idle/i,
   );
+  assert.match(nativeOptions.promptGuidelines.join(" "), /wait: true/);
+  assert.equal(nativeOptions.sections.codemode_tools, undefined);
 
   beforeStart(parentEvent, { cwd: process.cwd(), mode: "json" });
   assert.equal(
@@ -288,11 +286,6 @@ test("Wave AI-2: model-info mutates Pi toolSnippets without freezing sections.to
   assert.ok(
     parentEvent.systemPromptOptions.sections.codemode_tools?.includes(
       "### `read`",
-    ),
-  );
-  assert.ok(
-    parentEvent.systemPromptOptions.promptGuidelines.includes(
-      INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE,
     ),
   );
 
@@ -357,25 +350,4 @@ test("Wave AI-2: model-info mutates Pi toolSnippets without freezing sections.to
   } finally {
     releaseBoundChildSessionManager(childManager);
   }
-
-  assert.equal(
-    shouldSuggestIndependentAcceptanceChecks({
-      selectedTools: ["read", "bash", "edit", "write"],
-    }),
-    false,
-  );
-  // Non-builtin `codemode` replacement must be rejected for acceptance guidance too
-  assert.equal(
-    shouldSuggestIndependentAcceptanceChecks({
-      selectedTools: ["read", "bash", "edit", "write", "codemode"],
-      allTools: [
-        {
-          name: "codemode",
-          exposure: "model-only",
-          sourceInfo: { path: "/custom/fake-codemode.ts" },
-        },
-      ],
-    }),
-    false,
-  );
 });

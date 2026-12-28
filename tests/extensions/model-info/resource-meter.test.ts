@@ -12,7 +12,6 @@ import modelInfo from "../../../extensions/model-info/index.ts";
 import {
   createResourceMeterTracker,
   estimateToolResultsTokens,
-  RESOURCE_METER_CUSTOM_TYPE,
   resolveExternalDeadline,
 } from "../../../extensions/model-info/resource-meter.ts";
 
@@ -41,7 +40,7 @@ test("short low-context turns emit zero resource meter noise", () => {
   assert.equal(line, null);
 });
 
-test("crossing a token or window threshold emits once per cycle and resets on compaction", () => {
+test("resource telemetry records each token or window threshold once per compaction cycle", () => {
   const tracker = createResourceMeterTracker();
 
   // On >=200K windows, 34k (7%) is premature noise and stays silent.
@@ -68,10 +67,7 @@ test("crossing a token or window threshold emits once per cycle and resets on co
     cost: 0.145,
     elapsedMs: 18_200,
   });
-  assert.equal(
-    first,
-    "[resources] context ~34k/128k (27%) · turn 4 · elapsed 18s",
-  );
+  assert.equal(first?.estimatedTokens, 34000);
 
   // Staying between 32k and 64k does not re-emit on subsequent turns.
   const duplicate = tracker.observe({
@@ -106,7 +102,7 @@ test("crossing a token or window threshold emits once per cycle and resets on co
     cost: 0,
     elapsedMs: 500,
   });
-  assert.equal(pctCross, "[resources] context ~380k/500k (76%) · turn 7");
+  assert.equal(pctCross?.estimatedTokens, 380000);
 
   // Resetting after compaction allows re-triggering if context grows large again.
   tracker.reset();
@@ -118,10 +114,10 @@ test("crossing a token or window threshold emits once per cycle and resets on co
     cost: 0.3,
     elapsedMs: 42_000,
   });
-  assert.ok(afterCompact?.includes("context ~33k/128k"));
+  assert.equal(afterCompact?.estimatedTokens, 33000);
 });
 
-test("model-info turn_end does not double-count trailing toolResult tokens already included by Pi getContextUsage", async () => {
+test("model-info keeps resource and repeat-failure telemetry out of turn_end messages", async () => {
   const assistantMsg: AssistantMessage = {
     role: "assistant",
     content: [{ type: "text", text: "running test" }],
@@ -186,10 +182,18 @@ test("model-info turn_end does not double-count trailing toolResult tokens alrea
     ctx,
   )) as { entries?: Array<{ customType?: string }> } | undefined;
 
-  // 31,000 < 32,000: must NOT prematurely fire or consume the 32k alert!
   assert.equal(subThreshold, undefined);
 
-  // Next turn genuinely crosses 32,500 -> now the 32k threshold fires once.
+  // Cross the context threshold and trigger the repeated failure sensor together.
+  for (let i = 0; i < 3; i++) {
+    const call = {
+      toolName: "edit",
+      toolCallId: String(i),
+      input: { path: "src/main.ts" },
+    };
+    handlers.get("tool_call")!(call, ctx);
+    handlers.get("tool_result")!({ ...call, isError: true, content: [] }, ctx);
+  }
   reportedTokens = 32_500;
   const crossed = (await handlers.get("turn_end")?.(
     {
@@ -203,13 +207,10 @@ test("model-info turn_end does not double-count trailing toolResult tokens alrea
   )) as
     | { entries?: Array<{ customType?: string; content?: string }> }
     | undefined;
-
-  assert.equal(crossed?.entries?.length, 1);
-  assert.equal(crossed?.entries?.[0]?.customType, RESOURCE_METER_CUSTOM_TYPE);
-  assert.match(crossed?.entries?.[0]?.content ?? "", /context ~33k\/128k/);
+  assert.deepEqual(crossed?.entries ?? [], []);
 });
 
-test("deadline-aware resource meter fires sparsely at remaining thresholds even without contextTokens", () => {
+test("deadline telemetry tracks remaining time even without contextTokens", () => {
   assert.equal(resolveExternalDeadline({}, 1_000_000, 100), null);
 
   const byBudget = resolveExternalDeadline(
@@ -275,10 +276,8 @@ test("deadline-aware resource meter fires sparsely at remaining thresholds even 
     lastTurnMs: 46_000,
     deadlineBudgetMs: 600_000,
   });
-  assert.equal(
-    firstAlert,
-    "[resources] turn 12 · elapsed 7m07s · remaining 2m53s (~2 rounds at ~46s/round) · last turn 46s",
-  );
+  assert.equal(firstAlert?.remainingMs, 173000);
+  assert.equal(firstAlert?.p75TurnMs, 46000);
 
   // Subsequent turn still above 75s stays silent (no repeat spam).
   assert.equal(
@@ -308,8 +307,8 @@ test("deadline-aware resource meter fires sparsely at remaining thresholds even 
     lastTurnMs: 39_000,
     deadlineBudgetMs: 600_000,
   });
-  assert.ok(finalAlert?.includes("remaining 1m08s"));
-  assert.ok(finalAlert?.includes("last turn 39s"));
+  assert.equal(finalAlert?.remainingMs, 68000);
+  assert.equal(finalAlert?.lastTurnMs, 39000);
 
   // resetDeadline clears deadline alerts for a new run without re-firing context thresholds.
   tracker.resetDeadline();
@@ -324,44 +323,5 @@ test("deadline-aware resource meter fires sparsely at remaining thresholds even 
     lastTurnMs: 20_000,
     deadlineBudgetMs: 600_000,
   });
-  assert.ok(nextRunAlert?.includes("remaining 2m50s"));
-});
-
-test("wave X.2: speed-adaptive pacing widens slow-turn deadline alerts and reports zero workspace writes with /tmp activity", () => {
-  const tracker = createResourceMeterTracker();
-  // Pure read-only long run (sawScratchActivity=false) never emits zero-write scratch notice.
-  assert.equal(
-    tracker.observe({
-      contextTokens: 20_000,
-      contextWindow: 400_000,
-      turnIndex: 8,
-      cachePercent: 97,
-      cost: 0,
-      elapsedMs: 220_000,
-      lastTurnMs: 65_000,
-      workspaceMutationCount: 0,
-      sawScratchActivity: false,
-    }),
-    null,
-  );
-
-  // Slow-turn run (P75 = 65s) with /tmp scratch activity widens 600s early threshold (3.5 * 65s = 227.5s > 180s).
-  const slowEarly = tracker.observe({
-    contextTokens: 30_000,
-    contextWindow: 400_000,
-    turnIndex: 9,
-    cachePercent: 98,
-    cost: 0,
-    elapsedMs: 390_000,
-    remainingMs: 210_000,
-    lastTurnMs: 65_000,
-    deadlineBudgetMs: 600_000,
-    workspaceMutationCount: 0,
-    sawScratchActivity: true,
-  });
-  assert.ok(slowEarly?.includes("remaining 3m30s (~2 rounds at ~1m05s/round)"));
-  assert.ok(
-    slowEarly?.includes("0 non-/tmp workspace writes observed"),
-    `expected zero-write scratch fact, got: ${slowEarly}`,
-  );
+  assert.equal(nextRunAlert?.remainingMs, 170000);
 });

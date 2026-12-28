@@ -218,6 +218,7 @@ export interface Turn0ShellObservation {
   readonly exitCode?: number;
   readonly rescuedHeadBlock?: string;
   readonly fullOutputPath?: string;
+  readonly diagnosticNotice?: string;
   readonly verificationNotice?: string;
   readonly verificationOutcome?: VerificationOutcome;
 }

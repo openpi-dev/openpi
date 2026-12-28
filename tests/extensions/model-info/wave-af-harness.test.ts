@@ -14,10 +14,7 @@ import {
   diagnoseShellFailureEnvironment,
   PROJECTED_OUTPUT_MARKER,
 } from "../../../extensions/model-info/output-projection.ts";
-import {
-  createStaleVerificationTracker,
-  isWorkspaceScratchFilePath,
-} from "../../../extensions/model-info/verification-guard.ts";
+import { isWorkspaceScratchFilePath } from "../../../extensions/model-info/verification-guard.ts";
 import { buildWorkspaceMap } from "../../../extensions/model-info/workspace-map.ts";
 import { createWorkspaceMutationProbe } from "../../../extensions/model-info/workspace-mutation-probe.ts";
 import { createAgentToolSurface } from "../../../extensions/subagents/src/wire-schema.ts";
@@ -388,14 +385,11 @@ test("Wave AF-2: codemode fast projection enforces passed verification & ok muta
   }
 });
 
-test("Wave AF-3: real shell mutation probe + physical settlement causality, trust/symlink containment, and combined notices", () => {
+test("Wave AF-3: real shell mutation probe distinguishes artifacts and scratch files", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-af-settle-"));
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-af-escape-"));
   try {
     fs.mkdirSync(path.join(dir, "src"), { recursive: true });
     fs.mkdirSync(path.join(dir, "tests"), { recursive: true });
-    fs.mkdirSync(path.join(dir, "packages", "a", "dist"), { recursive: true });
-    fs.mkdirSync(path.join(dir, "packages", "b", "src"), { recursive: true });
     const srcPath = path.join(dir, "src", "app.ts");
     const testPath = path.join(dir, "tests", "app.test.ts");
     fs.writeFileSync(srcPath, "export const v = 1;\n");
@@ -427,173 +421,19 @@ test("Wave AF-3: real shell mutation probe + physical settlement causality, trus
       `expected shell build artifacts captured, got: ${JSON.stringify(buildDiff.artifactChangedPaths)}`,
     );
 
-    // 2. Two outputs from ONE build with different mtimes and NO later source edit -> MUST stay silent (P1-06)!
-    const tracker = createStaleVerificationTracker();
-    tracker.observeShellWorkspaceMutations(buildDiff.changedPaths, {
-      createdPaths: buildDiff.createdPaths,
-      deletedPaths: buildDiff.deletedPaths,
-      artifactChangedPaths: buildDiff.artifactChangedPaths,
-      artifactDeletedPaths: buildDiff.artifactDeletedPaths,
-      cwd: dir,
-    });
-    assert.equal(
-      tracker.checkBeforeSettle({ cwd: dir, isProjectTrusted: true }),
-      null,
-      "two build outputs from the same build must never flag each other as stale",
-    );
-
-    // 3. Test-only edit after build MUST stay silent (P1-06)!
-    fs.writeFileSync(testPath, "export const t = 2;\n");
-    fs.utimesSync(testPath, nowSec - 2, nowSec - 2);
-    tracker.observeToolCall({
-      toolCallId: "e-test",
-      toolName: "edit",
-      input: { path: "tests/app.test.ts" },
-    });
-    tracker.observeToolResult({
-      toolCallId: "e-test",
-      toolName: "edit",
-      isError: false,
-    });
-    tracker.observeToolCall({
-      toolCallId: "v-test",
-      toolName: "bash",
-      input: { command: "vitest run" },
-    });
-    tracker.observeToolResult({
-      toolCallId: "v-test",
-      toolName: "bash",
-      isError: false,
-      content: [{ type: "text", text: "Tests 3 passed (3)\n" }],
-      details: { exitCode: 0 },
-    });
-    assert.equal(
-      tracker.checkBeforeSettle({ cwd: dir, isProjectTrusted: true }),
-      null,
-      "test-only edit must not mark dist/ artifacts stale",
-    );
-
-    // 4. Real later source edit + shell-created scratch file -> untrusted stays silent (P1-05),
-    // trusted reports BOTH stale artifact AND shell-created scratch in ONE combined notice (P2-16)!
-    fs.writeFileSync(srcPath, "export const v = 2;\n");
-    fs.utimesSync(srcPath, nowSec, nowSec);
-    tracker.observeToolCall({
-      toolCallId: "e-src",
-      toolName: "edit",
-      input: { path: "src/app.ts" },
-    });
-    tracker.observeToolResult({
-      toolCallId: "e-src",
-      toolName: "edit",
-      isError: false,
-    });
-    probe.syncKnownPath(dir, "src/app.ts");
-
     // Shell creates tmp_verify.py during verification
     const shellScratch = path.join(dir, "tmp_verify.py");
     fs.writeFileSync(shellScratch, "print('ok')\n");
     const scratchDiff = probe.diffAndAdvance(dir);
     assert.ok(scratchDiff.createdPaths.includes("tmp_verify.py"));
-    tracker.observeToolCall({
-      toolCallId: "v-src",
-      toolName: "bash",
-      input: { command: "vitest run" },
-    });
-    tracker.observeToolResult({
-      toolCallId: "v-src",
-      toolName: "bash",
-      isError: false,
-      content: [{ type: "text", text: "Tests 3 passed (3)\n" }],
-      details: { exitCode: 0 },
-    });
-    tracker.observeShellWorkspaceMutations([], {
-      createdPaths: scratchDiff.createdPaths,
-      cwd: dir,
-    });
-
-    // Untrusted project MUST NOT probe filesystem (P1-05)
-    assert.equal(
-      tracker.checkBeforeSettle({ cwd: dir, isProjectTrusted: false }),
-      null,
-    );
-
-    const combined = tracker.checkBeforeSettle({
-      cwd: dir,
-      isProjectTrusted: true,
-    });
-    assert.ok(
-      combined?.includes("[workspace] Derived artifact(s)") &&
-        combined.includes("dist/app.js") &&
-        combined.includes("tmp_verify.py"),
-      `expected combined stale-artifact + scratch notice, got:\n${combined}`,
-    );
-
-    // 5. Monorepo unrelated package edit MUST NOT flag another package's dist/ (P1-06)
-    const monoTracker = createStaleVerificationTracker();
-    const pkgAArt = path.join(dir, "packages", "a", "dist", "index.js");
-    const pkgBSrc = path.join(dir, "packages", "b", "src", "other.ts");
-    fs.writeFileSync(pkgAArt, "export const a = 1;\n");
-    fs.utimesSync(pkgAArt, nowSec - 10, nowSec - 10);
-    fs.writeFileSync(pkgBSrc, "export const b = 2;\n");
-    fs.utimesSync(pkgBSrc, nowSec, nowSec);
-    monoTracker.observeShellWorkspaceMutations([], {
-      artifactChangedPaths: ["packages/a/dist/index.js"],
-      cwd: dir,
-    });
-    monoTracker.observeToolCall({
-      toolCallId: "eb",
-      toolName: "edit",
-      input: { path: "packages/b/src/other.ts" },
-    });
-    monoTracker.observeToolResult({
-      toolCallId: "eb",
-      toolName: "edit",
-      isError: false,
-    });
-    monoTracker.observeToolCall({
-      toolCallId: "vb",
-      toolName: "bash",
-      input: { command: "vitest run" },
-    });
-    monoTracker.observeToolResult({
-      toolCallId: "vb",
-      toolName: "bash",
-      isError: false,
-      content: [{ type: "text", text: "Tests 1 passed (1)\n" }],
-      details: { exitCode: 0 },
-    });
-    assert.equal(
-      monoTracker.checkBeforeSettle({ cwd: dir, isProjectTrusted: true }),
-      null,
-      "unrelated monorepo package edit must not mark packages/a/dist stale",
-    );
-
-    // 6. Symlink/escape rejection (P1-05) & narrow scratch patterns (P2-15)
     assert.equal(isWorkspaceScratchFilePath("reproduce.py"), false);
     assert.equal(isWorkspaceScratchFilePath("reproduction.md"), false);
     assert.equal(isWorkspaceScratchFilePath("reprocessor.ts"), false);
     assert.equal(isWorkspaceScratchFilePath("tmp_probe.py"), true);
     assert.equal(isWorkspaceScratchFilePath("scratch_check.js"), true);
     assert.equal(isWorkspaceScratchFilePath("a.out"), true);
-
-    const escapeTracker = createStaleVerificationTracker();
-    const outsideTarget = path.join(outside, "tmp_outside.py");
-    fs.writeFileSync(outsideTarget, "x");
-    const symScratch = path.join(dir, "tmp_sym.py");
-    fs.symlinkSync(outsideTarget, symScratch);
-    escapeTracker.observeSessionCreatedScratchFile("tmp_sym.py", dir);
-    escapeTracker.observeSessionCreatedScratchFile(
-      "../escape/tmp_outside.py",
-      dir,
-    );
-    assert.equal(
-      escapeTracker.checkBeforeSettle({ cwd: dir, isProjectTrusted: true }),
-      null,
-      "symlinks and parent-escape paths must be rejected fail-closed",
-    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
-    fs.rmSync(outside, { recursive: true, force: true });
   }
 });
 

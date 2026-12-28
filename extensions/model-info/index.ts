@@ -11,9 +11,9 @@ import {
   getAgentDir,
   getPackageDir,
 } from "@earendil-works/pi-coding-agent";
+import { TERMINAL_BASH_TIMEOUT_SUFFIX_RE } from "../shared/bash-terminal.ts";
 import { isCanonicalInspection } from "../shared/child-session.ts";
 import {
-  filterHeadlessChildPromptSkills,
   isBoundChildSessionManager,
   releaseBoundChildSessionManager,
 } from "../shared/child-identity.ts";
@@ -30,6 +30,10 @@ import {
   createCacheDiagnosticsTracker,
   fingerprintCacheSurface,
 } from "./cache-diagnostics.ts";
+import {
+  diagnoseBashFailure,
+  readCgroupOomSample,
+} from "./bash-diagnostics.ts";
 import type {
   PendingBranchLessons,
   PersistedBranchLessons,
@@ -45,20 +49,12 @@ import type { Turn0ShellObservation } from "./output-projection.ts";
 import {
   createResourceMeterTracker,
   type ExternalDeadline,
-  RESOURCE_METER_CUSTOM_TYPE,
   resetSharedRelativeDeadline,
   resolveExternalDeadline,
 } from "./resource-meter.ts";
 import { createSessionMetricsTracker } from "./session-metrics.ts";
-import {
-  buildSoftSplitCodemodePlan,
-  INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE,
-  shouldSuggestIndependentAcceptanceChecks,
-} from "./soft-split-codemode.ts";
-import {
-  createThrashSensorTracker,
-  THRASH_SENSOR_CUSTOM_TYPE,
-} from "./thrash-sensor.ts";
+import { buildSoftSplitCodemodePlan } from "./soft-split-codemode.ts";
+import { createThrashSensorTracker } from "./thrash-sensor.ts";
 import {
   analyzeVerificationExecution,
   createEvaluationMetricTracker,
@@ -67,86 +63,15 @@ import {
 } from "./verification-evidence.ts";
 import {
   classifyVerificationCommand,
-  createStaleVerificationTracker,
   extractShellExitCode,
   extractToolOutputText,
   isBenignBooleanProbeExit1,
-  STALE_VERIFICATION_CUSTOM_TYPE,
 } from "./verification-guard.ts";
 import { buildWorkspaceMap } from "./workspace-map.ts";
-
-function resolveEffectiveRuntimeModel(
-  model: unknown,
-  modelRegistry?: {
-    find?(provider: string, id: string): unknown;
-    getAll?(): readonly unknown[];
-  },
-  preferredPhysicalModelId?: string,
-): unknown {
-  if (!model || typeof model !== "object") return model;
-  const m = model as { api?: unknown; provider?: unknown; id?: unknown };
-  if (m.api !== "pi-virtual" || !modelRegistry) return model;
-  const candidates: string[] = [];
-  if (preferredPhysicalModelId) candidates.push(preferredPhysicalModelId);
-  if (typeof m.id === "string" && m.id.includes(":")) {
-    const baseId = m.id.slice(0, m.id.indexOf(":"));
-    if (baseId) candidates.push(baseId);
-  }
-  for (const cid of candidates) {
-    if (typeof m.provider === "string" && modelRegistry.find) {
-      const same = modelRegistry.find(m.provider, cid) as
-        | { api?: unknown }
-        | undefined;
-      if (same && same.api !== "pi-virtual") return same;
-    }
-    if (modelRegistry.getAll) {
-      const matches = modelRegistry.getAll().filter((entry) => {
-        const e = entry as { id?: unknown; api?: unknown } | null;
-        return e && e.id === cid && e.api !== "pi-virtual";
-      });
-      if (matches.length === 1) return matches[0];
-    }
-  }
-  return model;
-}
-
-function resolveModelCostTierThreshold(model: unknown): number | undefined {
-  if (!model || typeof model !== "object") return undefined;
-  const tiers = (model as { cost?: { tiers?: unknown } }).cost?.tiers;
-  if (!Array.isArray(tiers)) return undefined;
-  let minThreshold: number | undefined;
-  for (const tier of tiers) {
-    const above =
-      tier && typeof tier === "object"
-        ? (tier as { inputTokensAbove?: unknown }).inputTokensAbove
-        : undefined;
-    if (typeof above === "number" && Number.isFinite(above) && above > 0) {
-      minThreshold =
-        minThreshold === undefined ? above : Math.min(minThreshold, above);
-    }
-  }
-  return minThreshold;
-}
-
-function hasImageContentBlock(content: unknown): boolean {
-  if (!Array.isArray(content)) return false;
-  for (const part of content) {
-    if (
-      part &&
-      typeof part === "object" &&
-      (part as { type?: unknown }).type === "image"
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
 
 const CODEMODE_TRUNC_PREAMBLE_RE =
   /^Warning: truncated output \(original token count: \d+\)\nTotal output lines: \d+\n\n/u;
 const CODEMODE_MIDDLE_TRUNC_GLOBAL_RE = /…(\d+)\s+tokens truncated…/gu;
-const TERMINAL_BASH_TIMEOUT_RE =
-  /(?:^|\n)Command timed out after (\d+(?:\.\d+)?) seconds\s*$/u;
 
 function computeCodemodeOmittedMiddleWindow(
   content: readonly { readonly type?: unknown; readonly text?: unknown }[],
@@ -354,12 +279,12 @@ export default function modelInfo(pi: ExtensionAPI) {
   const sessionMetrics = createSessionMetricsTracker();
   const cacheDiagnostics = createCacheDiagnosticsTracker();
   const resourceMeter = createResourceMeterTracker();
-  const staleVerification = createStaleVerificationTracker();
+  let workspaceMutationCount = 0;
   const thrashSensor = createThrashSensorTracker();
   const verificationDelta = createVerificationDeltaTracker();
   const evalMetrics = createEvaluationMetricTracker();
   let currentTurnIndex = 0;
-  let observedTurnMsEma: number | null = null;
+  let oomBaseline: ReturnType<typeof readCgroupOomSample>;
   const pendingShellCommands = new Map<string, string>();
   const pendingShellStartWallMs = new Map<string, number>();
   const pendingShellStartMutationSeq = new Map<string, number>();
@@ -466,7 +391,6 @@ export default function modelInfo(pi: ExtensionAPI) {
   let pendingBranchLessons: PendingBranchLessons | undefined;
   const cachedBranchLessons = new Map<string, string>();
   let runStartedAt: number | null = null;
-  let lastObservedPhysicalModelId: string | undefined;
   let externalDeadline: ExternalDeadline | null = null;
   function workspaceAccess() {
     const tools = pi.getActiveTools?.() ?? [];
@@ -565,16 +489,15 @@ export default function modelInfo(pi: ExtensionAPI) {
     sessionMetrics.reset();
     cacheDiagnostics.reset();
     resourceMeter.reset();
-    staleVerification.reset();
+    workspaceMutationCount = 0;
     thrashSensor.reset();
-    lastObservedPhysicalModelId = undefined;
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
     verificationDelta.reset();
     evalMetrics.reset();
     currentTurnIndex = 0;
-    observedTurnMsEma = null;
     pendingShellCommands.clear();
+    oomBaseline = undefined;
     pendingShellStartWallMs.clear();
     pendingShellStartMutationSeq.clear();
     activeNestedShellByRoot.clear();
@@ -653,11 +576,10 @@ export default function modelInfo(pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", (event, ctx) => {
-    staleVerification.reset();
+    workspaceMutationCount = 0;
     thrashSensor.reset();
     evalMetrics.reset();
     currentTurnIndex = 0;
-    observedTurnMsEma = null;
     resourceMeter.resetPromptPacing();
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
@@ -675,19 +597,6 @@ export default function modelInfo(pi: ExtensionAPI) {
       ) {
         const pkgDir = getPackageDir();
         event.systemPromptOptions.sections.docs = `For Pi/SDK tasks, read README.md and docs/ under ${pkgDir}.`;
-      }
-      if (
-        isBoundChildSessionManager(ctx.sessionManager) &&
-        Array.isArray(event.systemPromptOptions.skills)
-      ) {
-        const triggerPrompt =
-          "prompt" in event && typeof event.prompt === "string"
-            ? event.prompt
-            : undefined;
-        event.systemPromptOptions.skills = filterHeadlessChildPromptSkills(
-          event.systemPromptOptions.skills,
-          { cwd: ctx.cwd, prompt: triggerPrompt },
-        );
       }
       // Omit OpenPI's bundled orchestration skills (`workflows`, `subagents`) when
       // their backing tools (`workflow`, `agent`) are inactive so Turn 1 stays lean
@@ -734,10 +643,6 @@ export default function modelInfo(pi: ExtensionAPI) {
         selectedToolsForSkills.includes("read") ||
         selectedToolsForSkills.includes("bash") ||
         selectedToolsForSkills.includes("codemode");
-      const hasSourceReadAuthority =
-        !Array.isArray(selectedToolsForSkills) ||
-        selectedToolsForSkills.includes("read") ||
-        selectedToolsForSkills.includes("codemode");
       const isHeadlessWithAgent =
         (ctx?.mode === "print" || ctx?.mode === "json") &&
         (!Array.isArray(selectedToolsForSkills) ||
@@ -768,11 +673,12 @@ export default function modelInfo(pi: ExtensionAPI) {
             headlessGuideline,
           )
         ) {
-          event.systemPromptOptions.promptGuidelines.push(headlessGuideline);
+          event.systemPromptOptions.promptGuidelines = [
+            ...event.systemPromptOptions.promptGuidelines,
+            headlessGuideline,
+          ];
         }
       }
-      // Only legacy Pi needs soft-split. Acceptance guidance is independent
-      // of how Pi presents Code Mode.
       if (Array.isArray(selectedToolsForSkills)) {
         const isChildSession = isBoundChildSessionManager(ctx?.sessionManager);
         const allTools =
@@ -816,25 +722,7 @@ export default function modelInfo(pi: ExtensionAPI) {
               plan.codemodeToolsSection;
           }
         }
-        if (
-          Array.isArray(event.systemPromptOptions.promptGuidelines) &&
-          shouldSuggestIndependentAcceptanceChecks({
-            selectedTools: selectedToolsForSkills,
-            allTools,
-            isChildSession,
-          }) &&
-          !event.systemPromptOptions.promptGuidelines.includes(
-            INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE,
-          )
-        ) {
-          event.systemPromptOptions.promptGuidelines.push(
-            INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE,
-          );
-        }
       }
-      // Wave X.3 / AD-1 / AG-1: Freeze a compact depth-2 workspace map once per trusted session
-      // (only pre-warming prompt-referenced code outlines when the session holds read authority)
-      // while remaining 100% KV-cache safe across turns 2..N.
       const isProjectTrusted =
         typeof ctx?.isProjectTrusted === "function"
           ? ctx.isProjectTrusted() === true
@@ -846,17 +734,10 @@ export default function modelInfo(pi: ExtensionAPI) {
         event.systemPromptOptions.sections.workspace_map === undefined
       ) {
         if (!frozenWorkspaceMap || frozenWorkspaceMap.cwd !== ctx.cwd) {
-          const turn0Prompt =
-            hasSourceReadAuthority &&
-            "prompt" in event &&
-            typeof event.prompt === "string"
-              ? event.prompt
-              : undefined;
           frozenWorkspaceMap = {
             cwd: ctx.cwd,
             value: buildWorkspaceMap(ctx.cwd, {
               includeEnvSummary: true,
-              ...(turn0Prompt ? { prompt: turn0Prompt, maxChars: 2_200 } : {}),
             }),
           };
         }
@@ -887,6 +768,7 @@ export default function modelInfo(pi: ExtensionAPI) {
         ? event.turnIndex
         : currentTurnIndex + 1;
     pendingShellCommands.clear();
+    oomBaseline = undefined;
     pendingShellStartWallMs.clear();
     pendingShellStartMutationSeq.clear();
     activeNestedShellByRoot.clear();
@@ -1044,7 +926,6 @@ export default function modelInfo(pi: ExtensionAPI) {
     if (underAgent) return undefined;
     coherence.onToolCall(event, ctx);
 
-    staleVerification.observeToolCall(event);
     thrashSensor.observeToolCall(event, ctx?.cwd);
     if (
       (event.toolName === "bash" || event.toolName === "powershell") &&
@@ -1053,11 +934,18 @@ export default function modelInfo(pi: ExtensionAPI) {
       typeof (event.input as { command?: unknown }).command === "string"
     ) {
       const cmd = (event.input as { command: string }).command;
+      // A shared cgroup counter cannot distinguish overlapping shells.
+      oomBaseline =
+        event.toolName === "bash" &&
+        event.parentToolCallId === undefined &&
+        pendingShellCommands.size === 0
+          ? readCgroupOomSample()
+          : undefined;
       pendingShellCommands.set(event.toolCallId, cmd);
       pendingShellStartWallMs.set(event.toolCallId, Date.now());
       pendingShellStartMutationSeq.set(
         event.toolCallId,
-        staleVerification.getDeliverySnapshot().workspaceMutationCount,
+        workspaceMutationCount,
       );
       if (event.parentToolCallId !== undefined) {
         let active = activeNestedShellByRoot.get(rootToolCallId);
@@ -1163,7 +1051,11 @@ export default function modelInfo(pi: ExtensionAPI) {
       anc?.rootToolCallId ?? event.parentToolCallId ?? event.toolCallId;
     const isNested = event.parentToolCallId !== undefined;
     const shellCmd = pendingShellCommands.get(event.toolCallId);
-    pendingShellCommands.delete(event.toolCallId);
+    const diagnosticNotice =
+      event.toolName === "bash" && !isNested && shellCmd
+        ? diagnoseBashFailure(event, ctx.cwd, oomBaseline)
+        : undefined;
+    if (pendingShellCommands.delete(event.toolCallId)) oomBaseline = undefined;
     const shellStartWallMs = pendingShellStartWallMs.get(event.toolCallId);
     pendingShellStartWallMs.delete(event.toolCallId);
     const wasOverlappingShell = overlappingShellCallIds.delete(
@@ -1255,6 +1147,7 @@ export default function modelInfo(pi: ExtensionAPI) {
               hadWindowedRead: prevDrift.hadWindowedRead,
             };
       fileDriftByAbsPath.set(editPath.absPath, nextDrift);
+      workspaceMutationCount++;
       sessionMutatedAbsPaths.add(editPath.absPath);
       if (ctx?.cwd) {
         workspaceMutationProbe?.syncKnownPath(ctx.cwd, editPath.rawPath);
@@ -1315,21 +1208,6 @@ export default function modelInfo(pi: ExtensionAPI) {
         (turnEditCountByPath.get(editPath.absPath) ?? 0) + 1;
       turnEditCountByPath.set(editPath.absPath, nextTurnCount);
       const baseline = turnEditBaselines.get(editPath.absPath)?.baseline;
-      if (ctx?.cwd) {
-        const relMut = path
-          .relative(ctx.cwd, editPath.absPath)
-          .split(path.sep)
-          .join("/");
-        if (relMut && !relMut.startsWith("..") && !path.isAbsolute(relMut)) {
-          if (baseline?.isNewFile === true) {
-            staleVerification.observeSessionCreatedScratchFile(relMut, ctx.cwd);
-          }
-          staleVerification.observeSessionDeliverable(relMut, {
-            created: baseline?.isNewFile === true,
-            cwd: ctx.cwd,
-          });
-        }
-      }
       if (baseline) {
         turn0LatestMutationByPath.set(editPath.absPath, {
           toolCallId: event.toolCallId,
@@ -1380,6 +1258,7 @@ export default function modelInfo(pi: ExtensionAPI) {
           typeof details.repoRoot === "string" && details.repoRoot
             ? details.repoRoot
             : ctx.cwd;
+        if (details.touchedPaths.length > 0) workspaceMutationCount++;
         for (const tp of details.touchedPaths) {
           if (typeof tp === "string") {
             const abs = path.resolve(baseDir, tp);
@@ -1391,10 +1270,6 @@ export default function modelInfo(pi: ExtensionAPI) {
               .join("/");
             if (relNorm && !relNorm.startsWith("..")) {
               sessionEditedRangesByRelPath.delete(relNorm);
-              staleVerification.observeSessionDeliverable(relNorm, {
-                created: false,
-                cwd: ctx.cwd,
-              });
             }
             coherence.observeChangedPath(ctx, abs);
             workspaceMutationProbe?.syncKnownPath(ctx.cwd, abs);
@@ -1439,14 +1314,6 @@ export default function modelInfo(pi: ExtensionAPI) {
       }
     }
 
-    if (
-      event.parentToolCallId === undefined &&
-      !event.isError &&
-      hasImageContentBlock(event.content)
-    ) {
-      staleVerification.observeImageInspection();
-    }
-    staleVerification.observeToolResult(event, verificationEvidence);
     let shellDiff:
       | ReturnType<
           ReturnType<
@@ -1455,7 +1322,6 @@ export default function modelInfo(pi: ExtensionAPI) {
         >
       | undefined;
     let passedPureVerification = false;
-    let tailVerificationSegments: string[] = [];
     let hasTailVerification = false;
     let verificationCoversCompound = false;
     if (
@@ -1470,11 +1336,12 @@ export default function modelInfo(pi: ExtensionAPI) {
       const probeMod = getWorkspaceMutationProbeModule();
       if (probeMod.shellCommandMayMutate(shellCmd, event.toolName)) {
         shellDiff = workspaceMutationProbe.diffAndAdvance(ctx.cwd);
-        tailVerificationSegments = probeMod.extractTailVerificationSegments(
-          shellCmd,
-          (seg) => classifyVerificationCommand(seg).isVerification,
-          event.toolName,
-        );
+        const tailVerificationSegments =
+          probeMod.extractTailVerificationSegments(
+            shellCmd,
+            (seg) => classifyVerificationCommand(seg).isVerification,
+            event.toolName,
+          );
         hasTailVerification = tailVerificationSegments.length > 0;
         // Overlapping mutating shells share one rolling baseline, so never discard
         // observed diffs or grant compound verification credit across them.
@@ -1492,53 +1359,27 @@ export default function modelInfo(pi: ExtensionAPI) {
       shellDiff && !passedPureVerification
         ? [...shellDiff.changedPaths, ...shellDiff.deletedPaths]
         : [];
-    const hasShellArtifacts =
-      shellDiff !== undefined &&
-      (shellDiff.artifactChangedPaths.length > 0 ||
-        shellDiff.artifactDeletedPaths.length > 0);
-    if ((allShellMutatedPaths.length > 0 || hasShellArtifacts) && ctx?.cwd) {
+    if (allShellMutatedPaths.length > 0 && ctx?.cwd) {
+      workspaceMutationCount += allShellMutatedPaths.length;
       for (const rel of allShellMutatedPaths) {
         coherence.observeChangedPath(ctx, rel);
         sessionMutatedAbsPaths.add(path.resolve(ctx.cwd, rel));
         sessionEditedRangesByRelPath.delete(rel);
       }
-      if (
-        allShellMutatedPaths.length > 0 &&
-        isNested &&
-        !verificationCoversCompound
-      ) {
+      if (isNested && !verificationCoversCompound) {
         const nestedVerif = getOrCreateNestedVerifState(rootToolCallId);
         nestedVerif.dirtyAfterLastPass = true;
         nestedVerif.passedScopes.clear();
       }
-      if (allShellMutatedPaths.length > 0) {
-        if (hasTailVerification && !wasOverlappingShell) {
-          // Reconcile preceding compound edits BEFORE the tail verification result
-          // (whether passed or failed) so thrash-sensor attributes the mutation first.
-          thrashSensor.observeShellMutations(allShellMutatedPaths);
-          thrashSensor.observeToolResult(event, verificationEvidence);
-        } else {
-          thrashSensor.observeToolResult(event, verificationEvidence);
-          thrashSensor.observeShellMutations(allShellMutatedPaths);
-        }
+      if (hasTailVerification && !wasOverlappingShell) {
+        // Reconcile preceding compound edits BEFORE the tail verification result
+        // (whether passed or failed) so thrash-sensor attributes the mutation first.
+        thrashSensor.observeShellMutations(allShellMutatedPaths);
+        thrashSensor.observeToolResult(event, verificationEvidence);
       } else {
         thrashSensor.observeToolResult(event, verificationEvidence);
+        thrashSensor.observeShellMutations(allShellMutatedPaths);
       }
-      staleVerification.observeShellWorkspaceMutations(
-        allShellMutatedPaths.length > 0 ? shellDiff!.changedPaths : [],
-        {
-          createdPaths:
-            allShellMutatedPaths.length > 0 ? shellDiff!.createdPaths : [],
-          deletedPaths:
-            allShellMutatedPaths.length > 0 ? shellDiff!.deletedPaths : [],
-          artifactChangedPaths: shellDiff!.artifactChangedPaths,
-          artifactDeletedPaths: shellDiff!.artifactDeletedPaths,
-          cwd: ctx.cwd,
-          withinPassingVerification: verificationCoversCompound,
-          toolCallId: event.toolCallId,
-          tailVerificationSegments,
-        },
-      );
     } else {
       thrashSensor.observeToolResult(event, verificationEvidence);
     }
@@ -1729,8 +1570,7 @@ export default function modelInfo(pi: ExtensionAPI) {
             event.toolName,
           )
         ) {
-          const endMutationSeq =
-            staleVerification.getDeliverySnapshot().workspaceMutationCount;
+          const endMutationSeq = workspaceMutationCount;
           const hadOverlappingMutation =
             startMutationSeq !== undefined &&
             endMutationSeq !== startMutationSeq;
@@ -1813,6 +1653,7 @@ export default function modelInfo(pi: ExtensionAPI) {
           ...(exitCode !== undefined ? { exitCode } : {}),
           ...(rescuedHeadBlock ? { rescuedHeadBlock } : {}),
           ...(fullOutputPath ? { fullOutputPath } : {}),
+          ...(diagnosticNotice ? { diagnosticNotice } : {}),
           ...(combinedNotice ? { verificationNotice: combinedNotice } : {}),
           ...(effectiveVerificationOutcome
             ? { verificationOutcome: effectiveVerificationOutcome }
@@ -1869,8 +1710,7 @@ export default function modelInfo(pi: ExtensionAPI) {
             event.toolName,
           )
         ) {
-          const endMutationSeq =
-            staleVerification.getDeliverySnapshot().workspaceMutationCount;
+          const endMutationSeq = workspaceMutationCount;
           const hadOverlappingMutation =
             startMutationSeq !== undefined &&
             endMutationSeq !== startMutationSeq;
@@ -1943,7 +1783,7 @@ export default function modelInfo(pi: ExtensionAPI) {
               `[nested shell fact] tools.${event.toolName} exited ${exitCode}: \`${compactCmd}\`${summary}`,
             );
           } else if (event.isError && exitCode === undefined) {
-            const timeoutMatch = TERMINAL_BASH_TIMEOUT_RE.exec(rawOut);
+            const timeoutMatch = TERMINAL_BASH_TIMEOUT_SUFFIX_RE.exec(rawOut);
             if (timeoutMatch) {
               const compactCmd = (shellCmd ?? event.toolName)
                 .replace(/\s+/gu, " ")
@@ -2137,65 +1977,7 @@ export default function modelInfo(pi: ExtensionAPI) {
           ? null
           : Math.max(0, state.contextTokens - priorDraftSavedTokens);
 
-      const compactionSettings =
-        typeof pi.getSettings === "function"
-          ? (
-              pi.getSettings() as
-                | {
-                    compaction?: {
-                      enabled?: boolean;
-                      reserveTokens?: number;
-                      modelOverrides?: Record<
-                        string,
-                        { reserveTokens?: number }
-                      >;
-                    };
-                  }
-                | undefined
-            )?.compaction
-          : undefined;
-      const modelKey = ctx.model
-        ? `${ctx.model.provider}/${ctx.model.id}`
-        : undefined;
-      const effectiveReserveTokens =
-        (modelKey
-          ? compactionSettings?.modelOverrides?.[modelKey]?.reserveTokens
-          : undefined) ??
-        compactionSettings?.reserveTokens ??
-        getContextFolding().DEFAULT_COMPACTION_RESERVE_TOKENS;
-      const effectiveCompactionEnabled = compactionSettings?.enabled ?? true;
-
       const canReadWorkspaceFiles = canSampleWorkspace();
-
-      if (
-        event.message &&
-        typeof event.message === "object" &&
-        typeof (event.message as { model?: unknown }).model === "string"
-      ) {
-        lastObservedPhysicalModelId = (event.message as { model: string })
-          .model;
-      }
-      const effectiveModel = resolveEffectiveRuntimeModel(
-        ctx.model,
-        ctx.modelRegistry,
-        lastObservedPhysicalModelId,
-      ) as
-        | {
-            api?: string;
-            contextWindow?: number;
-            cost?: { input?: number; cacheRead?: number; tiers?: unknown };
-          }
-        | undefined;
-      const modelCost = effectiveModel?.cost;
-      const cacheReadCostRatio =
-        modelCost &&
-        typeof modelCost.input === "number" &&
-        modelCost.input > 0 &&
-        typeof modelCost.cacheRead === "number" &&
-        modelCost.cacheRead >= 0 &&
-        modelCost.cacheRead < modelCost.input
-          ? modelCost.cacheRead / modelCost.input
-          : undefined;
 
       const turn0PostEditMutations = new Map<
         string,
@@ -2329,23 +2111,9 @@ export default function modelInfo(pi: ExtensionAPI) {
         turnStartedAtMono === null
           ? null
           : Math.max(0, nowMono - turnStartedAtMono);
-      if (lastTurnMs !== null && lastTurnMs > 0) {
-        const clampedSample = Math.max(3_000, lastTurnMs);
-        observedTurnMsEma =
-          observedTurnMsEma === null
-            ? clampedSample
-            : observedTurnMsEma * 0.65 + clampedSample * 0.35;
-      }
       const remainingMs = externalDeadline
         ? Math.max(0, externalDeadline.deadlineMonoMs - nowMono)
         : null;
-      const estimatedRemainingTurns =
-        remainingMs !== null &&
-        observedTurnMsEma !== null &&
-        observedTurnMsEma > 0
-          ? remainingMs / observedTurnMsEma
-          : undefined;
-
       const folding =
         Array.isArray(event.context?.contextEntries) &&
         Array.isArray(event.toolResultEntryIds)
@@ -2362,26 +2130,6 @@ export default function modelInfo(pi: ExtensionAPI) {
               cwd: ctx.cwd,
               offloadRootDir: canReadWorkspaceFiles ? getAgentDir() : undefined,
               sessionScope: ctx.sessionManager?.getSessionId?.(),
-              contextTokens: baselineContextTokens,
-              contextWindow:
-                effectiveModel?.contextWindow ?? state.contextWindow,
-              reserveTokens: effectiveReserveTokens,
-              ...(resolveModelCostTierThreshold(effectiveModel) !== undefined
-                ? {
-                    costTierThreshold:
-                      resolveModelCostTierThreshold(effectiveModel),
-                  }
-                : {}),
-              compactionEnabled: effectiveCompactionEnabled,
-              ...(cacheReadCostRatio !== undefined
-                ? { cacheReadCostRatio }
-                : {}),
-              ...(effectiveModel?.api
-                ? { providerApi: effectiveModel.api }
-                : {}),
-              ...(estimatedRemainingTurns !== undefined
-                ? { estimatedRemainingTurns }
-                : {}),
             })
           : {
               edits: [],
@@ -2410,8 +2158,7 @@ export default function modelInfo(pi: ExtensionAPI) {
           ? null
           : Math.max(0, baselineContextTokens - folding.savedTokensEstimate);
 
-      const deliverySnapshot = staleVerification.getDeliverySnapshot();
-      const meterLine = resourceMeter.observe({
+      resourceMeter.observe({
         contextTokens: adjustedContextTokens,
         contextWindow: state.contextWindow,
         turnIndex: event.turnIndex,
@@ -2421,41 +2168,15 @@ export default function modelInfo(pi: ExtensionAPI) {
         remainingMs,
         lastTurnMs,
         deadlineBudgetMs: externalDeadline?.budgetMs ?? null,
-        workspaceMutationCount: deliverySnapshot.workspaceMutationCount,
-        sawScratchActivity: deliverySnapshot.sawScratchActivity,
-      });
-
-      const thrashLine = thrashSensor.evaluateAtTurnEnd({
-        turnIndex: event.turnIndex,
       });
 
       const delta = coherence.boundary(ctx);
-      if (folding.edits.length > 0 || meterLine || thrashLine || delta) {
+      if (folding.edits.length > 0 || delta) {
         return {
           entries: [
             ...event.entries,
             ...folding.edits,
             ...(folding.provenanceDrafts ?? []),
-            ...(meterLine
-              ? [
-                  {
-                    type: "custom_message" as const,
-                    customType: RESOURCE_METER_CUSTOM_TYPE,
-                    content: meterLine,
-                    display: false,
-                  },
-                ]
-              : []),
-            ...(thrashLine
-              ? [
-                  {
-                    type: "custom_message" as const,
-                    customType: THRASH_SENSOR_CUSTOM_TYPE,
-                    content: thrashLine,
-                    display: false,
-                  },
-                ]
-              : []),
             ...(delta ? [{ type: "custom_message" as const, ...delta }] : []),
           ],
         };
@@ -2555,16 +2276,15 @@ export default function modelInfo(pi: ExtensionAPI) {
     frozenWorkspaceMap = undefined;
     cacheDiagnostics.mark("branch-change");
     resourceMeter.reset();
-    staleVerification.reset();
+    workspaceMutationCount = 0;
     thrashSensor.reset();
-    lastObservedPhysicalModelId = undefined;
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
     verificationDelta.reset();
     evalMetrics.reset();
     currentTurnIndex = 0;
-    observedTurnMsEma = null;
     pendingShellCommands.clear();
+    oomBaseline = undefined;
     pendingShellStartWallMs.clear();
     pendingShellStartMutationSeq.clear();
     activeNestedShellByRoot.clear();
@@ -2722,49 +2442,6 @@ export default function modelInfo(pi: ExtensionAPI) {
     return changed ? { messages: nextMessages } : undefined;
   });
 
-  pi.on("agent_before_settle", (event, ctx) => {
-    if (
-      event.outcome !== "completed" ||
-      event.continue ||
-      event.context.pendingMessages.length > 0
-    ) {
-      return undefined;
-    }
-    const isChild = isBoundChildSessionManager(ctx.sessionManager);
-    const remainingMsAtSettle = externalDeadline
-      ? Math.max(0, externalDeadline.deadlineMonoMs - performance.now())
-      : null;
-    const pacingAtSettle = resourceMeter.getPacingSnapshot();
-    const isProjectTrusted =
-      typeof ctx?.isProjectTrusted === "function"
-        ? ctx.isProjectTrusted() === true
-        : false;
-    const modelSupportsImages =
-      Array.isArray(ctx?.model?.input) && ctx.model.input.includes("image");
-    const notice = staleVerification.checkBeforeSettle({
-      allowUnexecutedFallback: !isChild,
-      allowStaleScopeReminder: !isChild,
-      remainingMs: remainingMsAtSettle,
-      p75TurnMs: pacingAtSettle.p75TurnMs,
-      cwd: ctx.cwd,
-      isProjectTrusted,
-      modelSupportsImages,
-    });
-    if (!notice) return undefined;
-    return {
-      entries: [
-        ...event.entries,
-        {
-          type: "custom_message" as const,
-          customType: STALE_VERIFICATION_CUSTOM_TYPE,
-          content: notice,
-          display: false,
-        },
-      ],
-      continue: true,
-    };
-  });
-
   pi.on("agent_settled", (_event, ctx) => {
     coherence.clearCalls();
     coherence.active(ctx);
@@ -2777,9 +2454,8 @@ export default function modelInfo(pi: ExtensionAPI) {
       externalDeadline = null;
       resourceMeter.resetDeadline();
     }
-    staleVerification.reset();
+    workspaceMutationCount = 0;
     thrashSensor.reset();
-    lastObservedPhysicalModelId = undefined;
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
     state = { ...state, generating: false };
@@ -2795,16 +2471,15 @@ export default function modelInfo(pi: ExtensionAPI) {
     sessionMetrics.reset();
     cacheDiagnostics.reset();
     resourceMeter.reset();
-    staleVerification.reset();
+    workspaceMutationCount = 0;
     thrashSensor.reset();
-    lastObservedPhysicalModelId = undefined;
     workspaceMutationProbe?.reset();
     workspaceMutationProbe = undefined;
     verificationDelta.reset();
     evalMetrics.reset();
     currentTurnIndex = 0;
-    observedTurnMsEma = null;
     pendingShellCommands.clear();
+    oomBaseline = undefined;
     pendingShellStartWallMs.clear();
     pendingShellStartMutationSeq.clear();
     activeNestedShellByRoot.clear();

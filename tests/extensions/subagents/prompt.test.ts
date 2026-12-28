@@ -357,8 +357,7 @@ test("a spawned isolated child reports the branch its work will land on", () => 
 
 test("interactive spawn guidance releases the turn instead of waiting on dependent work", () => {
   const guidance = SUBAGENT_SPAWN_PROMPT_GUIDELINES.join("\n");
-  assert.match(guidance, /end (?:this|your) turn/i);
-  assert.match(guidance, /never poll or wait.*later step.*depend/i);
+  assert.doesNotMatch(guidance, /In TUI|end your turn if idle/i);
 
   const result = buildSubagentSpawnResult({
     id: "sa-1",

@@ -1,9 +1,6 @@
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
-import { formatCompactTokens } from "../shared/context-utilization.ts";
-import { formatTurnDuration } from "../shared/duration.ts";
 
-export const RESOURCE_METER_CUSTOM_TYPE = "openpi-resource-meter";
-
+/** Resource thresholds are internal telemetry only. */
 export const RESOURCE_METER_PERCENT_THRESHOLDS = [75, 88] as const;
 export const RESOURCE_METER_TOKEN_THRESHOLDS = [
   32_000, 64_000, 128_000, 256_000,
@@ -170,104 +167,22 @@ export interface ResourceMeterObservationInput {
   readonly remainingMs?: number | null;
   readonly lastTurnMs?: number | null;
   readonly deadlineBudgetMs?: number | null;
-  /** Number of non-scratch workspace file mutations observed so far in this run. */
-  readonly workspaceMutationCount?: number;
-  /** True when scratch/tmp writes or executions have been observed in this run. */
-  readonly sawScratchActivity?: boolean;
-}
-
-export function formatResourceMeterLine(input: {
-  readonly estimatedTokens: number | null;
-  readonly contextWindow: number;
-  readonly turnIndex: number;
-  readonly cachePercent: number | null;
-  readonly cost: number;
-  readonly elapsedMs: number | null;
-  readonly remainingMs?: number | null;
-  readonly lastTurnMs?: number | null;
-  readonly estRemainingRounds?: number | null;
-  readonly p75TurnMs?: number | null;
-  readonly zeroWorkspaceWritesWithScratch?: boolean;
-}) {
-  const parts: string[] = [];
-  if (input.estimatedTokens !== null) {
-    if (input.contextWindow > 0) {
-      const pct = Math.min(
-        100,
-        Math.max(
-          0,
-          Math.round((input.estimatedTokens / input.contextWindow) * 100),
-        ),
-      );
-      parts.push(
-        `context ~${formatCompactTokens(input.estimatedTokens)}/${formatCompactTokens(input.contextWindow)} (${pct}%)`,
-      );
-    } else {
-      parts.push(`context ~${formatCompactTokens(input.estimatedTokens)}`);
-    }
-  }
-  parts.push(`turn ${input.turnIndex + 1}`);
-  if (
-    input.elapsedMs !== null &&
-    Number.isFinite(input.elapsedMs) &&
-    input.elapsedMs >= 1_000
-  ) {
-    parts.push(`elapsed ${formatTurnDuration(input.elapsedMs)}`);
-  }
-  if (
-    input.remainingMs !== null &&
-    input.remainingMs !== undefined &&
-    Number.isFinite(input.remainingMs)
-  ) {
-    const remLabel =
-      input.remainingMs <= 0 ? "0s" : formatTurnDuration(input.remainingMs);
-    if (
-      input.estRemainingRounds !== null &&
-      input.estRemainingRounds !== undefined &&
-      input.p75TurnMs !== null &&
-      input.p75TurnMs !== undefined &&
-      input.p75TurnMs >= 5_000
-    ) {
-      parts.push(
-        `remaining ${remLabel} (~${input.estRemainingRounds} rounds at ~${formatTurnDuration(input.p75TurnMs)}/round)`,
-      );
-    } else {
-      parts.push(`remaining ${remLabel}`);
-    }
-  }
-  if (
-    input.lastTurnMs !== null &&
-    input.lastTurnMs !== undefined &&
-    Number.isFinite(input.lastTurnMs) &&
-    input.lastTurnMs >= 1_000
-  ) {
-    parts.push(`last turn ${formatTurnDuration(input.lastTurnMs)}`);
-  }
-  if (input.zeroWorkspaceWritesWithScratch) {
-    parts.push(
-      "0 non-/tmp workspace writes observed (recent activity used /tmp)",
-    );
-  }
-  return `[resources] ${parts.join(" · ")}`;
 }
 
 const MAX_TURN_DURATION_SAMPLES = 6;
-const ZERO_DELIVERABLE_ALERT_MIN_TURN_INDEX = 6;
-const ZERO_DELIVERABLE_ALERT_MIN_ELAPSED_MS = 180_000;
-const ROUND_RESERVE_MS = 45_000;
 
 export function createResourceMeterTracker() {
   let crossedPercent = new Set<number>();
   let crossedTokens = new Set<number>();
   let crossedDeadlineTiers = new Set<number>();
-  let emittedZeroDeliverableAlert = false;
+
   let recentTurnDurationsMs: number[] = [];
 
   const reset = () => {
     crossedPercent = new Set();
     crossedTokens = new Set();
     crossedDeadlineTiers = new Set();
-    emittedZeroDeliverableAlert = false;
+
     recentTurnDurationsMs = [];
   };
 
@@ -283,7 +198,6 @@ export function createResourceMeterTracker() {
 
   /** Reset prompt-scoped pacing samples and latches while preserving session context thresholds. */
   const resetPromptPacing = () => {
-    emittedZeroDeliverableAlert = false;
     recentTurnDurationsMs = [];
   };
 
@@ -291,7 +205,7 @@ export function createResourceMeterTracker() {
     p75TurnMs: computeP75(recentTurnDurationsMs),
   });
 
-  const observe = (input: ResourceMeterObservationInput): string | null => {
+  const observe = (input: ResourceMeterObservationInput) => {
     if (
       input.lastTurnMs !== null &&
       input.lastTurnMs !== undefined &&
@@ -313,7 +227,6 @@ export function createResourceMeterTracker() {
       ? input.contextTokens + Math.max(0, input.toolResultsTokens ?? 0)
       : null;
     let triggered = false;
-    let deadlineTriggered = false;
 
     if (estimatedTokens !== null) {
       if (input.contextWindow > 0) {
@@ -337,19 +250,11 @@ export function createResourceMeterTracker() {
       }
     }
 
-    let estRemainingRounds: number | null = null;
     if (
       input.remainingMs !== null &&
       input.remainingMs !== undefined &&
       Number.isFinite(input.remainingMs)
     ) {
-      if (p75TurnMs !== null && p75TurnMs > 0) {
-        const reserve = Math.min(ROUND_RESERVE_MS, input.remainingMs * 0.25);
-        estRemainingRounds = Math.max(
-          0,
-          Math.floor((input.remainingMs - reserve) / p75TurnMs),
-        );
-      }
       const thresholds = deadlineRemainingThresholdsMs(
         input.deadlineBudgetMs ?? null,
         p75TurnMs,
@@ -359,43 +264,13 @@ export function createResourceMeterTracker() {
         if (input.remainingMs <= threshold && !crossedDeadlineTiers.has(tier)) {
           crossedDeadlineTiers.add(tier);
           triggered = true;
-          deadlineTriggered = true;
         }
       }
     }
 
-    const zeroWorkspaceWritesWithScratch =
-      input.workspaceMutationCount === 0 && input.sawScratchActivity === true;
-
-    if (
-      !emittedZeroDeliverableAlert &&
-      zeroWorkspaceWritesWithScratch &&
-      input.turnIndex >= ZERO_DELIVERABLE_ALERT_MIN_TURN_INDEX &&
-      input.elapsedMs !== null &&
-      Number.isFinite(input.elapsedMs) &&
-      input.elapsedMs >= ZERO_DELIVERABLE_ALERT_MIN_ELAPSED_MS
-    ) {
-      emittedZeroDeliverableAlert = true;
-      triggered = true;
-    }
-
     if (!triggered) return null;
 
-    return formatResourceMeterLine({
-      estimatedTokens,
-      contextWindow: input.contextWindow,
-      turnIndex: input.turnIndex,
-      cachePercent: input.cachePercent,
-      cost: input.cost,
-      elapsedMs: input.elapsedMs,
-      remainingMs: input.remainingMs,
-      lastTurnMs: input.lastTurnMs,
-      estRemainingRounds,
-      p75TurnMs,
-      zeroWorkspaceWritesWithScratch:
-        zeroWorkspaceWritesWithScratch &&
-        (deadlineTriggered || emittedZeroDeliverableAlert),
-    });
+    return { ...input, estimatedTokens, p75TurnMs };
   };
 
   return {

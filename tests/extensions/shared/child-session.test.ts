@@ -44,7 +44,6 @@ import {
   createChildResources,
   type DisposableChildSession,
   effectiveChildToolAllowlist,
-  filterHeadlessChildPromptSkills,
   inheritedChildToolAllowlist,
   resolveGitInfoPathOrThrow,
   resolveOrchestrationSkillDirsOrThrow,
@@ -2365,7 +2364,7 @@ test("role lists derive read-only search tools within the parent's read authorit
   );
 });
 
-test("headless child sessions compact Pi internal SDK docs and slim unmentioned global skills while preserving project and named skills", async () => {
+test("headless child sessions compact Pi internal SDK docs and preserve project and global skills regardless of task keywords", async () => {
   await withTempDir(async (directory) => {
     const cwd = path.join(directory, "project");
     const agentDir = path.join(directory, "agent");
@@ -2463,60 +2462,11 @@ test("headless child sessions compact Pi internal SDK docs and slim unmentioned 
       assert.match(capturedMessagesJson, /<name>project-domain<\/name>/);
       assert.match(capturedMessagesJson, /<name>semantic-navigation<\/name>/);
       assert.match(capturedMessagesJson, /<name>custom-helper<\/name>/);
-      assert.doesNotMatch(
-        capturedMessagesJson,
-        /<name>unrelated-personal<\/name>/,
-      );
+      assert.match(capturedMessagesJson, /<name>unrelated-personal<\/name>/);
     } finally {
       await shutdownAndDisposeChildSession(session);
     }
   });
-});
-
-test("filterHeadlessChildPromptSkills enforces token boundaries, short-name markers, and strict cwd path boundaries", () => {
-  const skills = [
-    {
-      name: "git",
-      baseDir: "/Users/alice/.pi/agent/skills/git",
-      sourceInfo: { scope: "user" },
-    },
-    {
-      name: "go",
-      baseDir: "/Users/alice/.pi/agent/skills/go",
-      sourceInfo: { scope: "user" },
-    },
-    {
-      name: "sibling-leak",
-      baseDir: "/tmp/repo-extra/.agents/skills/sibling-leak",
-      sourceInfo: { scope: "user" },
-    },
-    {
-      name: "repo-local",
-      baseDir: "/tmp/repo/.agents/skills/repo-local",
-      sourceInfo: { scope: "user" },
-    },
-  ];
-
-  // "digital" must not trigger "git"; "go to" must not trigger "go"; "/tmp/repo-extra" must not match "/tmp/repo".
-  const cleanFiltered = filterHeadlessChildPromptSkills(skills, {
-    cwd: "/tmp/repo",
-    prompt: "go to src/digital.ts and inspect signatures",
-  });
-  assert.deepEqual(
-    cleanFiltered.map((s) => s.name),
-    ["repo-local"],
-  );
-
-  // Explicit token "git" and backticked/`/skill:go` markers admit those global skills cleanly.
-  const explicitFiltered = filterHeadlessChildPromptSkills(skills, {
-    cwd: "/tmp/repo",
-    prompt: "Use git helper and `/skill:go` conventions",
-  });
-  assert.deepEqual(explicitFiltered.map((s) => s.name).sort(), [
-    "git",
-    "go",
-    "repo-local",
-  ]);
 });
 
 test("Wave Q: explicit restricted child allowlist rejects unrequested callable tools even when codemode is included", async () => {

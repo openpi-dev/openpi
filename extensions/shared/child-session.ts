@@ -19,7 +19,6 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   boundChildSessionManagers,
-  filterHeadlessChildPromptSkills,
   isBoundChildSessionManager,
   releaseBoundChildSessionManager,
 } from "./child-identity.ts";
@@ -1439,5 +1438,3 @@ export function shutdownAndDisposeChildSession(
   childShutdowns.set(session, shutdown);
   return shutdown;
 }
-
-export { filterHeadlessChildPromptSkills };

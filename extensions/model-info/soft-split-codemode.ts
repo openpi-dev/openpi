@@ -34,9 +34,6 @@ const WORKSPACE_TOOL_CODEMODE_DOCS: Readonly<
   ].join("\n"),
 };
 
-export const INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE =
-  "Before finishing non-trivial work, verify the requested behavior directly. If an authoritative test suite already covers the change, run it rather than duplicating harnesses; for uncertain formulas, boundaries, or semantics, construct a small executable negative control that distinguishes your solution from a plausible wrong one (e.g., sign/unit/boundary/constraint error)—a check that accepts both is weak evidence.";
-
 function isBuiltinToolInfo(info: SoftSplitToolInfo | undefined): boolean {
   if (!info || info.sourceInfo === undefined) return true;
   const p = info.sourceInfo.path;
@@ -136,27 +133,4 @@ export function buildSoftSplitCodemodePlan(options: {
     omittedSnippetTools: eligibleWorkspaceTools,
     codemodeToolsSection: codemodeDocs,
   };
-}
-
-/**
- * Wave AI-2: Enable compact independent executable acceptance check guidance in
- * parent coding sessions that hold both `codemode` and execution/mutation tools.
- */
-export function shouldSuggestIndependentAcceptanceChecks(options: {
-  readonly selectedTools: readonly string[];
-  readonly allTools?: readonly SoftSplitToolInfo[];
-  readonly isChildSession?: boolean;
-}): boolean {
-  if (options.isChildSession) return false;
-  if (!options.selectedTools.includes("codemode")) return false;
-  if (options.selectedTools.includes("configure_my_pi_setup")) return false;
-  const codemodeInfo = (options.allTools ?? []).find(
-    (tool) => tool && tool.name === "codemode",
-  );
-  if (codemodeInfo && !isBuiltinToolInfo(codemodeInfo)) return false;
-  return (
-    options.selectedTools.includes("edit") ||
-    options.selectedTools.includes("write") ||
-    options.selectedTools.includes("bash")
-  );
 }

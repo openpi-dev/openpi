@@ -14,9 +14,11 @@ import {
   resetSharedRelativeDeadline,
   resolveExternalDeadline,
 } from "../model-info/resource-meter.ts";
+import { TERMINAL_BASH_TIMEOUT_SUFFIX_RE } from "../shared/bash-terminal.ts";
 import { isBoundChildSessionManager } from "../shared/child-identity.ts";
 
-export const DEFAULT_BASH_TIMEOUT_SECONDS = 120;
+export const DEFAULT_BASH_TIMEOUT_SECONDS = 600;
+const BOUNDED_RUN_DEFAULT_SECONDS = 120;
 export const DEFAULT_HEADLESS_CODEMODE_TIMEOUT_MS = 180_000;
 export const DEADLINE_SAFETY_RESERVE_SECONDS = 45;
 export const MIN_DEADLINE_CLAMP_SECONDS = 10;
@@ -25,7 +27,9 @@ export const MIN_DEADLINE_CLAMP_SECONDS = 10;
 const CODEMODE_LEADING_OPTIONS_LINE_RE =
   /^([ \t]*\/\/ @options:)([^\r\n]*)(\r?\n|$)/u;
 
-export const BASH_TIMEOUT_NOTE = `OpenPI applied its default ${DEFAULT_BASH_TIMEOUT_SECONDS}-second limit because this non-interactive run called bash without a timeout. If the command legitimately needs longer, run it again with a larger timeout (in seconds, up to 1800 in child sessions); start long-running services in the background with nohup … &.`;
+export function formatDefaultTimeoutNote(appliedSec: number) {
+  return `OpenPI applied the default ${appliedSec}-second limit because this bash call omitted timeout.`;
+}
 
 export function formatDeadlineClampedTimeoutNote(appliedSec: number) {
   return `OpenPI clamped this bash timeout to ${appliedSec} seconds to preserve remaining external run time before the deadline.`;
@@ -98,7 +102,7 @@ export default function (pi: ExtensionAPI) {
     { readonly timeoutSec: number; readonly deadlineClamped: boolean }
   >();
   // Track proven bounded parent `codemode` tool calls by toolCallId so nested
-  // `tools.bash` waives the 120s default ONLY when a bounded outer codemode
+  // `tools.bash` waives the default ONLY when a bounded outer codemode
   // parent is genuinely active (fail-closed for non-codemode nested callers).
   const boundedCodemodeParents = new Map<string, number>();
   let externalDeadline: ExternalDeadline | null = null;
@@ -155,7 +159,7 @@ export default function (pi: ExtensionAPI) {
       if (event.input.timeout === undefined) {
         if (parentCodemodeTimeoutSec !== undefined) {
           // Proven bounded outer codemode parent already enforces its timeout_ms.
-          // Do not silently inject a tighter 120s default without attribution;
+          // Do not silently inject a tighter default without attribution;
           // only clamp if an external deadline is tighter than the outer bound.
           if (
             deadlineCapSec !== null &&
@@ -169,12 +173,13 @@ export default function (pi: ExtensionAPI) {
           }
           return;
         }
+        const defaultSec =
+          deadline || isBoundChildSessionManager(ctx.sessionManager)
+            ? BOUNDED_RUN_DEFAULT_SECONDS
+            : DEFAULT_BASH_TIMEOUT_SECONDS;
         const deadlineClamped =
-          deadlineCapSec !== null &&
-          deadlineCapSec < DEFAULT_BASH_TIMEOUT_SECONDS;
-        const applied = deadlineClamped
-          ? deadlineCapSec
-          : DEFAULT_BASH_TIMEOUT_SECONDS;
+          deadlineCapSec !== null && deadlineCapSec < defaultSec;
+        const applied = deadlineClamped ? deadlineCapSec : defaultSec;
         event.input.timeout = applied;
         injected.set(event.toolCallId, {
           timeoutSec: applied,
@@ -222,19 +227,18 @@ export default function (pi: ExtensionAPI) {
     injected.delete(event.toolCallId);
     // Never append prose to nested tool results (e.g. codemode tools.bash); scripts consume the text directly.
     if (event.parentToolCallId !== undefined) return;
+    const last = event.content.at(-1);
     const timedOut =
       event.isError &&
-      event.content.some(
-        (part) =>
-          part.type === "text" &&
-          part.text.includes(
-            `Command timed out after ${applied.timeoutSec} seconds`,
-          ),
-      );
+      Number(
+        TERMINAL_BASH_TIMEOUT_SUFFIX_RE.exec(
+          last?.type === "text" ? last.text : "",
+        )?.[1],
+      ) === applied.timeoutSec;
     if (!timedOut) return;
     const note = applied.deadlineClamped
       ? formatDeadlineClampedTimeoutNote(applied.timeoutSec)
-      : BASH_TIMEOUT_NOTE;
+      : formatDefaultTimeoutNote(applied.timeoutSec);
     return {
       content: [...event.content, { type: "text" as const, text: note }],
     };

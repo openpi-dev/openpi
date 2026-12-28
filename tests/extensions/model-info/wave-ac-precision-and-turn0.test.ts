@@ -16,17 +16,14 @@ import {
   preloadGitIgnoredTargets,
 } from "../../../extensions/model-info/edit-diagnostics.ts";
 import { createResourceMeterTracker } from "../../../extensions/model-info/resource-meter.ts";
-import {
-  classifyVerificationCommand,
-  createStaleVerificationTracker,
-} from "../../../extensions/model-info/verification-guard.ts";
+import { classifyVerificationCommand } from "../../../extensions/model-info/verification-guard.ts";
 import { buildWorkspaceMap } from "../../../extensions/model-info/workspace-map.ts";
 import {
   extractTailVerificationSegments,
   shellCommandMayMutate,
 } from "../../../extensions/model-info/workspace-mutation-probe.ts";
 
-test("wave AC-1: compound tail scopes, concurrent attribution, binary/data exclusion, read-only hardening, and compaction P75 retention", () => {
+test("wave AC-1: compound tail scopes, read-only hardening, and compaction P75 retention", () => {
   const isVerif = (seg: string) =>
     classifyVerificationCommand(seg).isVerification;
 
@@ -45,99 +42,6 @@ test("wave AC-1: compound tail scopes, concurrent attribution, binary/data exclu
     ),
     ["tsc --noEmit"],
   );
-  const compoundTracker = createStaleVerificationTracker();
-  compoundTracker.observeToolCall({
-    toolCallId: "c1",
-    toolName: "bash",
-    input: { command: "pytest && python3 generate.py && tsc --noEmit" },
-  });
-  compoundTracker.observeToolResult({
-    toolCallId: "c1",
-    toolName: "bash",
-    isError: false,
-    details: { exitCode: 0 },
-    content: [{ type: "text", text: "5 passed in 0.1s" }],
-  });
-  compoundTracker.observeShellWorkspaceMutations(["src/generated.ts"], {
-    withinPassingVerification: true,
-    toolCallId: "c1",
-    tailVerificationSegments: ["tsc --noEmit"],
-  });
-  const staleNotice = compoundTracker.checkBeforeSettle();
-  assert.match(
-    staleNotice ?? "",
-    /passed earlier.*src\/generated\.ts.*only.*tsc --noEmit/,
-  );
-
-  // AB-02: concurrent edit overlapping a compound verification cannot be silently cleared.
-  const raceTracker = createStaleVerificationTracker();
-  raceTracker.observeToolCall({
-    toolCallId: "r-base",
-    toolName: "bash",
-    input: { command: "pytest" },
-  });
-  raceTracker.observeToolResult({
-    toolCallId: "r-base",
-    toolName: "bash",
-    isError: false,
-    details: { exitCode: 0 },
-    content: [{ type: "text", text: "5 passed in 0.1s" }],
-  });
-  raceTracker.observeToolCall({
-    toolCallId: "r-shell",
-    toolName: "bash",
-    input: { command: "python3 gen_a.py && pytest" },
-  });
-  raceTracker.observeToolCall({
-    toolCallId: "r-edit",
-    toolName: "edit",
-    input: { path: "src/b.py" },
-  });
-  raceTracker.observeToolResult({
-    toolCallId: "r-edit",
-    toolName: "edit",
-    isError: false,
-  });
-  raceTracker.observeToolResult({
-    toolCallId: "r-shell",
-    toolName: "bash",
-    isError: false,
-    details: { exitCode: 0 },
-    content: [{ type: "text", text: "5 passed in 0.1s" }],
-  });
-  raceTracker.observeShellWorkspaceMutations(["src/a.py"], {
-    withinPassingVerification: true,
-    toolCallId: "r-shell",
-    tailVerificationSegments: ["pytest"],
-  });
-  assert.match(
-    raceTracker.checkBeforeSettle() ?? "",
-    /src\/b\.py.*modified after the last passing check/,
-  );
-
-  // AB-03 / 1B: shell-generated data/binary artifacts count as workspace writes but never stale code verification.
-  const dataTracker = createStaleVerificationTracker();
-  dataTracker.observeToolCall({
-    toolCallId: "d-test",
-    toolName: "bash",
-    input: { command: "pytest" },
-  });
-  dataTracker.observeToolResult({
-    toolCallId: "d-test",
-    toolName: "bash",
-    isError: false,
-    details: { exitCode: 0 },
-    content: [{ type: "text", text: "10 passed" }],
-  });
-  dataTracker.observeShellWorkspaceMutations([
-    "out/result.csv",
-    "shards/shard_0.bin",
-    "weights/model.npy",
-    "weights/ckpt.pt",
-  ]);
-  assert.equal(dataTracker.getDeliverySnapshot().workspaceMutationCount, 4);
-  assert.equal(dataTracker.checkBeforeSettle(), null);
-
   // AB-05: uniq and rg --pre are not treated as strictly read-only.
   assert.equal(shellCommandMayMutate("uniq input.txt output.py"), true);
   assert.equal(shellCommandMayMutate("rg --pre ./helper.sh foo src/"), true);

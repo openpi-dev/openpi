@@ -4,10 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import { createResourceMeterTracker } from "../../../extensions/model-info/resource-meter.ts";
-import {
-  classifyVerificationCommand,
-  createStaleVerificationTracker,
-} from "../../../extensions/model-info/verification-guard.ts";
+import { classifyVerificationCommand } from "../../../extensions/model-info/verification-guard.ts";
 import { buildWorkspaceMap } from "../../../extensions/model-info/workspace-map.ts";
 import {
   createWorkspaceMutationProbe,
@@ -91,110 +88,6 @@ test("wave Z.1a: WorkspaceMutationProbe detects shell-created deliverables while
   }
 });
 
-test("wave AB: factual settle guardrails stay silent on verified work, catch post-verification shell mutations, and respect deadline circuit breaker", () => {
-  // 1. Shell-generated deliverables without a prior failing/passing suite stay silent (no speculative adequacy nag),
-  //    while accurately incrementing workspaceMutationCount.
-  const shellTracker = createStaleVerificationTracker();
-  shellTracker.observeToolCall({
-    toolCallId: "b1",
-    toolName: "bash",
-    input: { command: "python3 /tmp/plan.py" },
-  });
-  shellTracker.observeToolResult({
-    toolCallId: "b1",
-    toolName: "bash",
-    isError: false,
-    details: { exitCode: 0 },
-  });
-  shellTracker.observeShellWorkspaceMutations([
-    "output/erp_writeback.sql",
-    "output/mes_writeback.sql",
-  ]);
-  assert.equal(shellTracker.getDeliverySnapshot().workspaceMutationCount, 2);
-  assert.equal(shellTracker.checkBeforeSettle(), null);
-
-  // 2. Shell mutation AFTER a passing test suite triggers factual Branch 1 stale verification,
-  //    protected by the centralized deadline circuit breaker.
-  const staleAfterShell = createStaleVerificationTracker();
-  staleAfterShell.observeToolCall({
-    toolCallId: "t0",
-    toolName: "bash",
-    input: { command: "pytest" },
-  });
-  staleAfterShell.observeToolResult({
-    toolCallId: "t0",
-    toolName: "bash",
-    isError: false,
-    details: { exitCode: 0 },
-    content: [{ type: "text", text: "20 passed in 0.2s" }],
-  });
-  staleAfterShell.observeShellWorkspaceMutations(["src/post.py"]);
-  assert.equal(
-    staleAfterShell.checkBeforeSettle({ remainingMs: 0, p75TurnMs: 25_000 }),
-    null,
-    "tight deadline suppresses continuation",
-  );
-  assert.match(
-    staleAfterShell.checkBeforeSettle({
-      remainingMs: 300_000,
-      p75TurnMs: 20_000,
-    }) ?? "",
-    /src\/post\.py.*modified after the last passing check.*pytest/,
-  );
-  assert.equal(staleAfterShell.checkBeforeSettle(), null);
-
-  // 3. Compound write + passing tail verification (`withinPassingVerification: true`) stays silent.
-  const compound = createStaleVerificationTracker();
-  compound.observeToolCall({
-    toolCallId: "b1",
-    toolName: "bash",
-    input: {
-      command: "cat > src/snapshot_context.cc && make test",
-    },
-  });
-  compound.observeToolResult({
-    toolCallId: "b1",
-    toolName: "bash",
-    isError: false,
-    details: { exitCode: 0 },
-    content: [{ type: "text", text: "stress reproduction passed" }],
-  });
-  compound.observeShellWorkspaceMutations(["src/snapshot_context.cc"], {
-    withinPassingVerification: true,
-    toolCallId: "b1",
-  });
-  assert.equal(compound.checkBeforeSettle(), null);
-
-  // 4. Substantial production write verified by ad-hoc run or small pre-existing suite stays silent.
-  const adhocTracker = createStaleVerificationTracker();
-  const body25Lines = Array.from(
-    { length: 25 },
-    (_, i) => `x_${i} = ${i}`,
-  ).join("\n");
-  adhocTracker.observeToolCall({
-    toolCallId: "w1",
-    toolName: "write",
-    input: { path: "filter.py", content: body25Lines },
-  });
-  adhocTracker.observeToolResult({
-    toolCallId: "w1",
-    toolName: "write",
-    isError: false,
-  });
-  adhocTracker.observeToolCall({
-    toolCallId: "s1",
-    toolName: "bash",
-    input: { command: "python3 filter.py --check" },
-  });
-  adhocTracker.observeToolResult({
-    toolCallId: "s1",
-    toolName: "bash",
-    isError: false,
-    details: { exitCode: 0 },
-  });
-  assert.equal(adhocTracker.checkBeforeSettle(), null);
-});
-
 test("wave AB: resource-meter stays silent on routine turns without speculative coaching, and resetPromptPacing clears p75TurnMs", () => {
   const meter = createResourceMeterTracker();
   for (let i = 0; i < 4; i++) {
@@ -209,7 +102,6 @@ test("wave AB: resource-meter stays silent on routine turns without speculative 
         remainingMs: 600_000 - (i + 1) * 55_000,
         lastTurnMs: 55_000,
         deadlineBudgetMs: 600_000,
-        workspaceMutationCount: 0,
       }),
       null,
     );

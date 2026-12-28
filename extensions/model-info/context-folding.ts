@@ -4,6 +4,7 @@ import type {
   CustomEntryDraft,
   ProjectedSessionEntry,
 } from "@earendil-works/pi-coding-agent";
+import { bashFailureEvidence } from "./bash-diagnostics.ts";
 import {
   diagnoseFailedEdit,
   diagnoseTurnEndPostEdit,
@@ -766,6 +767,8 @@ export interface ContextFoldingPlan {
 
 export function planTurnEndContextFolding(options: {
   readonly contextEntries: readonly ProjectedSessionEntry[];
+  /** Only explicit planner callers may replace previously sent messages. */
+  readonly foldHistory?: boolean;
   readonly currentTurnToolResultIds: ReadonlySet<string>;
   readonly alreadyEditedTargetIds?: ReadonlySet<string>;
   readonly canReadWorkspaceFiles?: boolean;
@@ -854,6 +857,7 @@ export function planTurnEndContextFolding(options: {
     options.costTierThreshold,
   );
   const guaranteedHistoricalFreeze =
+    options.foldHistory !== true ||
     (options.contextWindow != null && options.contextTokens == null) ||
     (options.contextTokens != null &&
       preCompactionCeiling > 4_096 &&
@@ -1566,11 +1570,20 @@ export function planTurnEndContextFolding(options: {
             !rawText.includes(RESCUED_HEAD_MARKER)
               ? observation.rescuedHeadBlock
               : undefined;
-          const verificationNotice =
-            observation.verificationNotice &&
-            !rawText.includes(observation.verificationNotice)
-              ? observation.verificationNotice
+          const diagnostic =
+            toolName === "bash" &&
+            msg.isError &&
+            observation.diagnosticNotice &&
+            bashFailureEvidence(msg, observation.exitCode) ===
+              (observation.exitCode ?? "launch")
+              ? observation.diagnosticNotice
               : undefined;
+          const verificationNotice = [
+            observation.verificationNotice,
+            diagnostic,
+          ]
+            .filter((line) => line && !rawText.includes(line))
+            .join("\n");
           if (projectedTurn0 || rescued || verificationNotice) {
             currentEntryRewritten = true;
             const tailBody = projectedTurn0
@@ -1825,6 +1838,7 @@ export function planTurnEndContextFolding(options: {
   // when live runtime provides a contextWindow but current token occupancy is temporarily unknown —
   // so warm KV-cache prefixes and WebSocket `previous_response_id` delta continuations remain intact.
   const freezeHistoricalPrefix =
+    guaranteedHistoricalFreeze ||
     (liveOccupancy !== null &&
       liveOccupancy < effectiveMinHistoricalFoldOccupancy) ||
     (options.contextWindow != null && liveOccupancy === null);

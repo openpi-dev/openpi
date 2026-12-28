@@ -2287,6 +2287,11 @@ test("exit-zero probes compare complete output across candidates and flag trunca
 test("non-exits block credit even when replay claims a pass and a sibling command passed", () => {
   for (const [cmdOutputText, expected] of [
     ["Command timed out after 120 seconds", "timeout"],
+    [
+      "Command timed out after 2.5 seconds. The shell exited with code 0 after 0.1 seconds, but background processes it started kept writing output until the timeout.",
+      "timeout",
+    ],
+    ["Command timed out after 2 seconds\nmore output", "execution_error"],
     ["Command aborted", "cancelled"],
     ["spawn sh ENOENT", "execution_error"],
     ["Command terminated without an exit code", "unknown"],

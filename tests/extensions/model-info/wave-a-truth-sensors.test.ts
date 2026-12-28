@@ -22,7 +22,6 @@ import {
 } from "../../../extensions/model-info/verification-evidence.ts";
 import {
   classifyVerificationCommand,
-  createStaleVerificationTracker,
   isVerificationCommand,
 } from "../../../extensions/model-info/verification-guard.ts";
 
@@ -95,7 +94,7 @@ function toolRes(
   };
 }
 
-test("zero-test, all-skipped, and collection-only exit-0 runs never pollute verification-guard, thrash-sensor, context-folding, or compaction-ledger", () => {
+test("zero-test, all-skipped, and collection-only exit-0 runs never pollute thrash-sensor, context-folding, or compaction-ledger", () => {
   // Command classifier hardening: `#` comment & background `&` rejected; `python -m pytest` & `bunx vitest` accepted.
   assert.equal(isVerificationCommand("echo ok # && bun test"), false);
   assert.equal(isVerificationCommand("bun test & echo done"), false);
@@ -167,58 +166,6 @@ test("zero-test, all-skipped, and collection-only exit-0 runs never pollute veri
   });
   assert.equal(tscOk.outcome, "passed");
 
-  // 1. Stale verification guard: `vitest run --passWithNoTests` ("No test files found") does NOT clear dirty files!
-  const guard = createStaleVerificationTracker();
-  guard.observeToolCall({
-    toolCallId: "t0",
-    toolName: "bash",
-    input: { command: "vitest run" },
-  });
-  guard.observeToolResult({
-    toolCallId: "t0",
-    toolName: "bash",
-    isError: false,
-    details: { exitCode: 0 },
-    content: [{ type: "text", text: "Tests  12 passed (12)" }],
-  });
-  guard.observeToolCall({
-    toolCallId: "e1",
-    toolName: "edit",
-    input: { path: "src/auth.ts" },
-  });
-  guard.observeToolResult({
-    toolCallId: "e1",
-    toolName: "edit",
-    isError: false,
-  });
-  guard.observeToolCall({
-    toolCallId: "t-empty",
-    toolName: "bash",
-    input: { command: "vitest run --passWithNoTests -t nonExistent" },
-  });
-  guard.observeToolResult({
-    toolCallId: "t-empty",
-    toolName: "bash",
-    isError: false,
-    details: { exitCode: 0 },
-    content: [
-      { type: "text", text: "No test files found, exiting with code 0" },
-    ],
-  });
-  // Another edit happens without real verification -> src/auth.ts MUST still be listed as unverified!
-  guard.observeToolCall({
-    toolCallId: "e2",
-    toolName: "edit",
-    input: { path: "src/token.ts" },
-  });
-  guard.observeToolResult({
-    toolCallId: "e2",
-    toolName: "edit",
-    isError: false,
-  });
-  const notice = guard.checkBeforeSettle();
-  assert.match(notice ?? "", /src\/auth\.ts, src\/token\.ts/);
-
   // 2. Thrash sensor: zero-test exit 0 does NOT reset consecutive failure counter!
   const thrash = createThrashSensorTracker();
   thrash.observeToolCall({
@@ -257,15 +204,12 @@ test("zero-test, all-skipped, and collection-only exit-0 runs never pollute veri
     details: { exitCode: 1 },
     content: [{ type: "text", text: "FAILED tests/auth.py::test_login" }],
   });
-  const thrashMsg = thrash.evaluateAtTurnEnd({
-    turnIndex: 4,
-    canUseAgentTool: true,
-  });
-  assert.match(thrashMsg ?? "", /2 consecutive verification failures/);
+  assert.equal(thrash.getSnapshot().consecutiveFailedVerifications, 2);
 
   // 3. Context folding: zero-test exit 0 MUST NOT fold away Turn N-1's real 10KiB failure output!
   const realFailureText = `${"FAIL stack line\n".repeat(620)}AssertionError: real bug`;
   const foldPlan = planTurnEndContextFolding({
+    foldHistory: true,
     contextEntries: [
       assistantCall("a1", "c1", "bash", {
         command: "vitest run --passWithNoTests",
@@ -383,9 +327,8 @@ test("deterministic Test Delta surfaces regressions, fixes, unchanged failures, 
   assert.equal(delta.observe(rPass), undefined);
 });
 
-test("thrash-sensor suppresses false alarm during error reduction (12 -> 2) and fires on consecutive failed edits with lazy getRoleModels", () => {
+test("thrash-sensor tracks falling error counts and consecutive failed edits", () => {
   const thrash = createThrashSensorTracker();
-  let roleModelsLoaded = 0;
 
   // Fail 1: 12 errors
   thrash.observeToolCall({
@@ -415,25 +358,7 @@ test("thrash-sensor suppresses false alarm during error reduction (12 -> 2) and 
     content: [{ type: "text", text: "Tests  2 failed | 40 passed (42)" }],
   });
 
-  assert.equal(
-    thrash.evaluateAtTurnEnd({
-      turnIndex: 2,
-      canUseAgentTool: true,
-      getRoleModels: () => {
-        roleModelsLoaded += 1;
-        return undefined;
-      },
-    }),
-    null,
-    "must not emit thrash warning when failure count dropped 12 -> 2",
-  );
-  assert.equal(
-    roleModelsLoaded,
-    0,
-    "must not read setup config on non-thrash turn",
-  );
-
-  // 3 consecutive failed edits on the same file triggers edit-spin guidance!
+  assert.equal(thrash.getSnapshot().madeProgressOnLatestFail, true);
   thrash.reset();
   for (let k = 1; k <= 3; k++) {
     thrash.observeToolCall(
@@ -450,14 +375,7 @@ test("thrash-sensor suppresses false alarm during error reduction (12 -> 2) and 
       isError: true,
     });
   }
-  const editSpin = thrash.evaluateAtTurnEnd({
-    turnIndex: 5,
-    canUseAgentTool: true,
-  });
-  assert.match(
-    editSpin ?? "",
-    /3 consecutive failed edits on `src\/parser\.ts`/,
-  );
+  assert.equal(thrash.getSnapshot().failedEditsByPath.get("src/parser.ts"), 3);
 });
 
 test("R6-F structured JSON status:503, drop-to-zero rows:0, TAP not ok, and ran 0 tests survive Turn-0 projection", () => {
@@ -539,6 +457,7 @@ test("KV-cache economics: <50% occupancy freezes historical prefix while Turn-0 
     // 2) Current-turn `e-dup-read` MUST be Turn-0 deduplicated pointing to `e-first-read`!
     // 3) Rejected `e-hist-bash` MUST NOT write any `.log` file to `offloadRoot`!
     const lowPressurePlan = planTurnEndContextFolding({
+      foldHistory: true,
       contextEntries: entries,
       currentTurnToolResultIds: new Set(["e-curr-bash", "e-dup-read"]),
       offloadRootDir: offloadRoot,
@@ -579,6 +498,7 @@ test("KV-cache economics: <50% occupancy freezes historical prefix while Turn-0 
       toolRes("p-new", "ptc3", "bash", "ok"),
     ];
     const unprofitableAt005 = planTurnEndContextFolding({
+      foldHistory: true,
       contextEntries: pricedEntries,
       currentTurnToolResultIds: new Set(["p-new"]),
       contextTokens: 70_000,
@@ -598,6 +518,7 @@ test("KV-cache economics: <50% occupancy freezes historical prefix while Turn-0 
       toolRes("n-curr", "ntc3", "bash", "No test files found"),
     ];
     const nearCeilingPlan = planTurnEndContextFolding({
+      foldHistory: true,
       contextEntries: nearCeilingEntries,
       currentTurnToolResultIds: new Set(["n-curr"]),
       turn0ShellObservations: new Map([
@@ -824,7 +745,7 @@ test("Wave Q: truthful verification evidence, piped checks, unittest summaries, 
     "unknown",
   );
 
-  // 3. `--collect-only` with exit 127 is `failed`, and exit-0 `--collect-only` never suppresses stale-verification.
+  // 3. `--collect-only` with exit 127 is `failed`.
   assert.equal(
     analyzeVerificationExecution({
       command: "pytest --collect-only",
@@ -835,46 +756,6 @@ test("Wave Q: truthful verification evidence, piped checks, unittest summaries, 
     }).outcome,
     "failed",
   );
-  const guard = createStaleVerificationTracker();
-  guard.observeToolCall({
-    toolCallId: "v1",
-    toolName: "bash",
-    input: { command: "pytest tests/" },
-  });
-  guard.observeToolResult({
-    toolCallId: "v1",
-    toolName: "bash",
-    isError: false,
-    details: { exitCode: 0 },
-    content: [{ type: "text", text: "=== 4 passed in 0.1s ===" }],
-  });
-  guard.observeToolCall({
-    toolCallId: "e1",
-    toolName: "edit",
-    input: { path: "src/app.py" },
-  });
-  guard.observeToolResult({
-    toolCallId: "e1",
-    toolName: "edit",
-    isError: false,
-  });
-  guard.observeToolCall({
-    toolCallId: "v2",
-    toolName: "bash",
-    input: { command: "pytest --collect-only" },
-  });
-  guard.observeToolResult({
-    toolCallId: "v2",
-    toolName: "bash",
-    isError: false,
-    details: { exitCode: 0 },
-    content: [{ type: "text", text: "collected 4 items" }],
-  });
-  assert.match(
-    guard.checkBeforeSettle() ?? "",
-    /src\/app\.py modified after the last passing check/,
-  );
-
   // 4. Thrash sensor deduplicates identical verification failures within one parent codemode script.
   const thrash = createThrashSensorTracker();
   for (const id of ["cm-1/1", "cm-1/2"]) {
@@ -898,14 +779,7 @@ test("Wave Q: truthful verification evidence, piped checks, unittest summaries, 
       ],
     });
   }
-  assert.equal(
-    thrash.evaluateAtTurnEnd({
-      turnIndex: 1,
-      canUseAgentTool: true,
-      codemodeOnly: true,
-    }),
-    null,
-  );
+  assert.equal(thrash.getSnapshot().consecutiveFailedVerifications, 1);
 });
 
 test("Go empty packages, discovery and compile-only commands do not imply executed tests", () => {
