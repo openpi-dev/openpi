@@ -5,7 +5,6 @@ import * as path from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import { probeDeliverableInvariants } from "../../../extensions/model-info/deliverable-probe.ts";
-import { createStaleVerificationTracker } from "../../../extensions/model-info/verification-guard.ts";
 import { buildWorkspaceMap } from "../../../extensions/model-info/workspace-map.ts";
 import {
   boundChildSessionManagers,
@@ -323,7 +322,7 @@ test("Wave AH-2: model-info omits bundled subagents skill when agent tool is exc
   );
 });
 
-test("Wave AH-1: deliverable-probe catches Python 3.12 private/removed stdlib imports without starving structured data deliverables", () => {
+test("Wave AH-1: deliverable-probe catches Python 3.12 private/removed stdlib imports", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openpi-ah-probe-"));
   try {
     fs.writeFileSync(
@@ -398,35 +397,6 @@ test("Wave AH-1: deliverable-probe catches Python 3.12 private/removed stdlib im
       { pythonVersion: { major: 3, minor: 11 } },
     );
     assert.deepEqual(py311Findings, []);
-
-    // Tracking-limit starvation guard: 35 distinct .py edits must NEVER reject or evict broken.json!
-    const tracker = createStaleVerificationTracker();
-    tracker.observeSessionDeliverable("broken.json", {
-      created: false,
-      cwd: dir,
-    });
-    for (let i = 0; i < 35; i++) {
-      const pyRel = `mod_${i}.py`;
-      fs.writeFileSync(path.join(dir, pyRel), `x = ${i}\n`);
-      tracker.observeToolCall({
-        toolCallId: `py-${i}`,
-        toolName: "edit",
-        input: { path: pyRel },
-      });
-      tracker.observeToolResult({
-        toolCallId: `py-${i}`,
-        toolName: "edit",
-        isError: false,
-      });
-    }
-    const notice = tracker.checkBeforeSettle({
-      cwd: dir,
-      isProjectTrusted: true,
-    });
-    assert.ok(
-      notice?.includes("broken.json has invalid JSON syntax"),
-      `35 .py edits must never evict or starve structured broken.json, got: ${notice}`,
-    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

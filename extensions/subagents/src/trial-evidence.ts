@@ -10,6 +10,8 @@ import {
 } from "../../model-info/verification-evidence.ts";
 import { classifyVerificationCommand } from "../../model-info/verification-guard.ts";
 
+import { TERMINAL_BASH_TIMEOUT_SUFFIX_RE } from "../../shared/bash-terminal.ts";
+
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const moduleRequire =
   typeof require === "function" && typeof __filename === "string"
@@ -563,7 +565,7 @@ export function trialExecutionEvidence(run: {
         ? "unknown"
         : /(?:^|\n)Command aborted$/u.test(output)
           ? "cancelled"
-          : /(?:^|\n)Command timed out after [\d.]+ seconds$/u.test(output)
+          : TERMINAL_BASH_TIMEOUT_SUFFIX_RE.test(output)
             ? "timeout"
             : "execution_error");
   return {

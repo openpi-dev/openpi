@@ -12,7 +12,6 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ExtensionError } from "@earendil-works/pi-coding-agent";
 import modelInfoExtension from "../../../extensions/model-info/index.ts";
-import { INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE } from "../../../extensions/model-info/soft-split-codemode.ts";
 
 // Point OPENPI_TEST_PI_SDK at another installed pi-coding-agent/dist/index.js
 // to exercise the same checkout against a second host without changing dependencies.
@@ -24,7 +23,7 @@ const workspace = ["read", "grep", "find", "ls"];
 const tools = [...workspace, "bash", "edit", "write", "codemode"];
 
 for (const mode of ["on", "only"] as const) {
-  test(`Pi Code Mode ${mode} preserves native declarations and acceptance guidance`, async (t) => {
+  test(`Pi Code Mode ${mode} preserves native declarations without verification coaching`, async (t) => {
     const cwd = await mkdtemp(path.join(tmpdir(), "openpi-codemode-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     const agentDir = path.join(cwd, "agent");
@@ -99,7 +98,10 @@ for (const mode of ["on", "only"] as const) {
       `native=${native}, prompt=${prompt.length}, section=${prompt.includes("<codemode>")}`,
     );
     if (mode === "only" && native) assert.ok(prompt.includes("<codemode>"));
-    assert.ok(prompt.includes(INDEPENDENT_ACCEPTANCE_CHECK_GUIDELINE));
+    assert.doesNotMatch(
+      prompt,
+      /executable negative control|Before finishing non-trivial work/i,
+    );
     const split = mode === "on" && !native;
     assert.equal(prompt.includes("<codemode_tools>"), split);
     const direct = prompt.match(/<tools>([\s\S]*?)<\/tools>/)?.[1];

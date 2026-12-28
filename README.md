@@ -162,15 +162,17 @@ Pi is deliberately small: an agent loop, tools, sessions and an extension API. O
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/architecture-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme/architecture-light.svg">
-    <img src="docs/assets/readme/architecture-light.svg" alt="Diagram: the Pi terminal and the OpenPI Web workbench each drive a parent Pi session that keeps your provider, models, tools, Skills and Trust, with a fixed resident set of five subagent and three workflow tools. The parent delegates to Pi Bash for long-running processes, to subagents, or to workflows; results flow back to the parent automatically." width="100%">
+    <img src="docs/assets/readme/architecture-light.svg" alt="Diagram: the Pi terminal and the OpenPI Web workbench each drive a parent Pi session that keeps your provider, models, tools, Skills and Trust, with one resident agent tool and optional workflow tools. The parent delegates to Pi Bash for long-running processes, to subagents, or to workflows; results flow back to the parent automatically." width="100%">
   </picture>
 </p>
 
 ## Light by default
 
-Ordinary coding keeps using Pi's native `read`, `bash`, `edit`, `write` — full history, session compaction, tool output bounds, explicit Bash timeouts, and the provider loop. In `pi -p`/`--mode json` runs and in subagent/workflow child sessions — where nobody can interrupt a hung command — a bash call without `timeout` gets a 120-second default; interactive sessions (the terminal and the Web workbench) keep Pi's native behavior with no default. Like Pi, OpenPI adds no deletion guard: `rm` in Bash behaves exactly as Pi does. Long-running processes such as dev servers, watchers, and long test runs go through Pi's Bash directly, e.g. `nohup npm run dev &`.
+Ordinary coding uses Pi’s native `read`, `bash`, `edit`, and `write`. In `pi -p` and `--mode json`, blocking Bash calls without a `timeout` default to 600 seconds. Bound child sessions and runs with an external deadline retain a 120-second default. The deadline can shorten that limit further. Interactive sessions (terminal and Web) keep Pi’s native behavior with no default timeout. Bash retains Pi’s deletion behavior for `rm` and supports background services such as `nohup npm run dev &`.
 
-Every session gets one fixed resident tool set — five subagent tools (`subagent_spawn`, `subagent_wait`, `subagent_cancel`, `subagent_send`, `subagent_check`) — decided once when the session starts. The list never changes because of prompt keywords or runtime state, so the model-visible surface stays stable and cache-friendly. Only explicit user boundaries add or remove tools: `/plan` adds read-only Git tools, `plan_ready`, and `ask_user`; an `/openpi-setup` episode adds `configure_my_pi_setup` and `ask_user`/`human_handoff`; Workflows (`workflow`, `workflow_stop`, `workflow_status`) and browser control (`openpi_browser`) follow saved `/openpi-setup` opt-in settings.
+The model decides whether to continue verification. OpenPI does not force another turn based on edits, previous exit codes, or file types. By default, OpenPI bounds fresh tool output and keeps recovery references without proactively folding older messages. Pi manages session compaction.
+
+The default resident OpenPI tool is `agent`, with `spawn`, `send`, `check`, `cancel`, `wait`, `trial`, and `apply` operations. Prompt keywords and runtime state do not change the tool list. `/plan` and `/openpi-setup` temporarily add their own tools. Workflows and browser control follow saved opt-in settings.
 
 Installation is quiet: no theme change, no provider or model binding, next-action suggestions off, and no post-edit command. Workflows (`workflow_enabled`) are off by default (opt in via `/openpi-setup`), while Pi's native Code Mode (`codemode`) is enabled by default alongside ordinary tools (opt out via `/openpi-setup`).
 
@@ -190,14 +192,15 @@ The bundled `semantic-navigation` Skill can query an existing local language ser
 ### Subagents
 
 ```text
-subagent_spawn({
+agent({
+  op: "spawn",
   agent_type: "explorer",
   name: "audit auth flow",
   prompt: "Trace src/auth end to end and report file:line evidence."
 })
 ```
 
-Each subagent is a new in-process Pi SDK session: it inherits the parent's provider, model, tools, and Skills; runs concurrently with isolated context; and reports back automatically when done. You can `check`, `wait`, `cancel`, or keep talking to it with `subagent_send`.
+Each subagent is a new in-process Pi SDK session: it inherits the parent's provider, model, tools, and Skills; runs concurrently with isolated context; and reports back automatically when done. You can `check`, `wait`, `cancel`, or keep talking to it with `send`.
 
 | `agent_type` | Best for | Relative effort hint |
 | --- | --- | --- |
@@ -396,7 +399,7 @@ No. Suggestions are off by default. The resident tool set is only an interface t
 <details>
 <summary><strong>Does a subagent block the parent agent?</strong></summary>
 
-No. `subagent_spawn` returns immediately, and the result is delivered back to the parent automatically when the subagent finishes, so you can keep working in the meantime. In a non-interactive run (`pi -p`, `--mode json`) the process exits when the turn ends, so the model is told to `subagent_wait` for every result it needs before the final answer. For machine-verifiable output, pass `output_schema` to get a validated JSON result back.
+By default, `agent({ op: "spawn", ... })` returns immediately and delivers the result automatically on completion. Non-interactive runs (`pi -p`, `--mode json`) exit when the turn ends. Pass `wait: true` on spawn or use the `wait` operation before the final answer for any required results. Pass `output_schema` for validated JSON output.
 
 </details>
 

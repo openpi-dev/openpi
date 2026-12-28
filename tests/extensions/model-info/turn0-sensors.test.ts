@@ -257,12 +257,9 @@ test("rescueTruncatedShellHead rescues first root-cause diagnostic from >50KiB o
   }
 });
 
-test("R5-C & R5-A: projectTurn0ShellOutput preserves silent interior rare-value and numerical-spike anomalies inside grouped runs, and agent apply invalidates stale green test state", async () => {
+test("R5-C & R5-A: projectTurn0ShellOutput preserves silent interior rare-value and numerical-spike anomalies inside grouped runs", async () => {
   const { projectTurn0ShellOutput } = await import(
     "../../../extensions/model-info/output-projection.ts"
-  );
-  const { createStaleVerificationTracker } = await import(
-    "../../../extensions/model-info/verification-guard.ts"
   );
 
   const lines: string[] = ["Starting 400-shard migration check..."];
@@ -290,54 +287,9 @@ test("R5-C & R5-A: projectTurn0ShellOutput preserves silent interior rare-value 
     /shard=312 status=200 rows=1 p99_ms=9100/,
     "must preserve numerical spike anomaly p99_ms=9100",
   );
-
-  // R5-A: agent({ op: "apply" }) after a passing test must trigger stale verification guard!
-  const tracker = createStaleVerificationTracker();
-  tracker.observeToolCall({
-    toolCallId: "tc-1",
-    toolName: "bash",
-    input: { command: "bun test" },
-  });
-  tracker.observeToolResult({
-    toolCallId: "tc-1",
-    toolName: "bash",
-    isError: false,
-    details: { exitCode: 0 },
-  });
-  assert.equal(tracker.checkBeforeSettle(), null);
-
-  // dry_run: true does NOT dirty workspace
-  tracker.observeToolCall({
-    toolCallId: "tc-2",
-    toolName: "agent",
-    input: { op: "apply", id: "sa-1", dry_run: true },
-  });
-  tracker.observeToolResult({
-    toolCallId: "tc-2",
-    toolName: "agent",
-    isError: false,
-    details: { op: "apply", applied: false, dryRun: true },
-  });
-  assert.equal(tracker.checkBeforeSettle(), null);
-
-  // Real apply onto parent invalidates green test!
-  tracker.observeToolCall({
-    toolCallId: "tc-3",
-    toolName: "agent",
-    input: { op: "apply", id: "sa-1" },
-  });
-  tracker.observeToolResult({
-    toolCallId: "tc-3",
-    toolName: "agent",
-    isError: false,
-    details: { op: "apply", applied: true, dryRun: false, target: "parent" },
-  });
-  const notice = tracker.checkBeforeSettle();
-  assert.ok(notice);
-  assert.match(notice, /agent\.apply modified after the last passing check/);
 });
 
-test("Turn-0 file-backed lossless offloading & ThrashSensor: persists >12KiB bash/codemode logs for native read/grep recall and emits bounded append-only spin nudges", async () => {
+test("Turn-0 file-backed lossless offloading & ThrashSensor: persists >12KiB bash/codemode logs for native read/grep recall and tracks internal failure telemetry", async () => {
   const { readFileSync } = await import("node:fs");
   const { planTurnEndContextFolding } = await import(
     "../../../extensions/model-info/context-folding.ts"
@@ -415,56 +367,21 @@ test("Turn-0 file-backed lossless offloading & ThrashSensor: persists >12KiB bas
     assert.equal(savedDiskLog, rawText);
     assert.match(savedDiskLog, /0xCAFEBABE/);
 
-    // ThrashSensor: 0 output on 1 failure, fires on 2nd consecutive verification failure with configured cross-model critic, respects 3-turn cooldown, and resets on pass!
     const thrash = createThrashSensorTracker();
-    const failOnce = (callId: string) => {
+    for (const toolCallId of ["f1", "f2"]) {
       thrash.observeToolCall({
-        toolCallId: callId,
+        toolCallId,
         toolName: "bash",
         input: { command: "node --test" },
       });
       thrash.observeToolResult({
-        toolCallId: callId,
+        toolCallId,
         toolName: "bash",
         isError: true,
         details: { exitCode: 1 },
       });
-    };
-
-    failOnce("f1");
-    assert.equal(
-      thrash.evaluateAtTurnEnd({
-        turnIndex: 1,
-        canUseAgentTool: true,
-        currentModelKey: "openai-codex/gpt-6.1-terra",
-      }),
-      null,
-    );
-
-    failOnce("f2");
-    const nudge = thrash.evaluateAtTurnEnd({
-      turnIndex: 2,
-      canUseAgentTool: true,
-      currentModelKey: "openai-codex/gpt-6.1-terra",
-      roleModels: {
-        reviewer: { provider: "openai-codex", model: "gpt-6.2-astra" },
-      },
-    });
-    assert.ok(nudge);
-    assert.match(nudge, /2 consecutive verification failures/);
-    assert.doesNotMatch(nudge, /Configured cross-model reviewer/);
-    assert.doesNotMatch(nudge, /isolation: "snapshot"/);
-
-    // Cooldown prevents spamming on turn 3
-    failOnce("f3");
-    assert.equal(
-      thrash.evaluateAtTurnEnd({
-        turnIndex: 3,
-        canUseAgentTool: true,
-        currentModelKey: "openai-codex/gpt-6.1-terra",
-      }),
-      null,
-    );
+    }
+    assert.equal(thrash.getSnapshot().consecutiveFailedVerifications, 2);
 
     // Passing test resets counter completely
     thrash.observeToolCall({
@@ -478,14 +395,7 @@ test("Turn-0 file-backed lossless offloading & ThrashSensor: persists >12KiB bas
       isError: false,
       details: { exitCode: 0 },
     });
-    assert.equal(
-      thrash.evaluateAtTurnEnd({
-        turnIndex: 6,
-        canUseAgentTool: true,
-        currentModelKey: "openai-codex/gpt-6.1-terra",
-      }),
-      null,
-    );
+    assert.equal(thrash.getSnapshot().consecutiveFailedVerifications, 0);
   } finally {
     await fs.rm(offloadRoot, { recursive: true, force: true });
   }

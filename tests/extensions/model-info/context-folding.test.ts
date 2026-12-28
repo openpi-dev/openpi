@@ -132,7 +132,20 @@ test("folds superseded historical bash output and Turn-0 projects current-turn r
     toolResultEntry("e6", "tc-3", "bash", secondRunLog),
   ];
 
+  const defaults = planTurnEndContextFolding({
+    contextEntries: entries,
+    currentTurnToolResultIds: new Set(["e6"]),
+    contextTokens: 126000,
+    contextWindow: 128000,
+    reserveTokens: 8192,
+  });
+  assert.deepEqual(
+    defaults.edits.map((edit) => edit.targetId),
+    ["e6"],
+  );
+
   const plan = planTurnEndContextFolding({
+    foldHistory: true,
     contextEntries: entries,
     currentTurnToolResultIds: new Set(["e6"]),
   });
@@ -178,6 +191,7 @@ test("refuses to fold historical output when cached suffix makes cache invalidat
 
   assert.equal(
     planTurnEndContextFolding({
+      foldHistory: true,
       contextEntries: unprofitable,
       currentTurnToolResultIds: new Set(["e6"]),
     }).edits.length,
@@ -192,6 +206,7 @@ test("refuses to fold historical output when cached suffix makes cache invalidat
   ];
   assert.equal(
     planTurnEndContextFolding({
+      foldHistory: true,
       contextEntries: withImage,
       currentTurnToolResultIds: new Set(["i4"]),
     }).edits.length,
@@ -228,6 +243,7 @@ test("preserves distinct compound commands and shells while folding medium resol
   ];
   assert.equal(
     planTurnEndContextFolding({
+      foldHistory: true,
       contextEntries: reusedCallIdEntries,
       currentTurnToolResultIds: new Set(["g4"]),
     }).edits.length,
@@ -247,6 +263,7 @@ test("preserves distinct compound commands and shells while folding medium resol
   ];
   assert.equal(
     planTurnEndContextFolding({
+      foldHistory: true,
       contextEntries: compoundEntries,
       currentTurnToolResultIds: new Set(["c4"]),
     }).edits.length,
@@ -270,6 +287,7 @@ test("preserves distinct compound commands and shells while folding medium resol
   ];
   assert.equal(
     planTurnEndContextFolding({
+      foldHistory: true,
       contextEntries: errorThenError,
       currentTurnToolResultIds: new Set(["f4"]),
     }).edits.length,
@@ -287,6 +305,7 @@ test("preserves distinct compound commands and shells while folding medium resol
     toolResultEntry("p4", "tc-2", "bash", "0 errors", false, false),
   ];
   const resolvedPlan = planTurnEndContextFolding({
+    foldHistory: true,
     contextEntries: errorThenSuccess,
     currentTurnToolResultIds: new Set(["p4"]),
   });
@@ -319,6 +338,7 @@ test("evaluates stale candidates incrementally so an unprofitable stale prefix c
   ];
 
   const plan = planTurnEndContextFolding({
+    foldHistory: true,
     contextEntries: entries,
     currentTurnToolResultIds: new Set(["m10"]),
   });
@@ -389,6 +409,7 @@ test("folds earlier duplicate verified subagent report only when an identical sa
   );
 
   const duplicatePlan = planTurnEndContextFolding({
+    foldHistory: true,
     contextEntries: [
       autoDeliveredEntry,
       duplicateWaitCall,
@@ -413,6 +434,7 @@ test("folds earlier duplicate verified subagent report only when an identical sa
   );
   assert.equal(
     planTurnEndContextFolding({
+      foldHistory: true,
       contextEntries: [
         autoDeliveredEntry,
         duplicateWaitCall,
@@ -439,6 +461,7 @@ test("folds earlier duplicate verified subagent report only when an identical sa
   };
   assert.equal(
     planTurnEndContextFolding({
+      foldHistory: true,
       contextEntries: [
         autoDeliveredEntry,
         duplicateWaitCall,
@@ -563,6 +586,7 @@ test("pre-compaction surgical deflation folds older heavy read and bash payloads
   // Low occupancy (30k / 128k): non-superseded read payloads stay cached intact.
   assert.equal(
     planTurnEndContextFolding({
+      foldHistory: true,
       contextEntries: entries,
       currentTurnToolResultIds: new Set(["d2"]),
       contextTokens: 30_000,
@@ -574,6 +598,7 @@ test("pre-compaction surgical deflation folds older heavy read and bash payloads
   // High occupancy approaching compaction (96k / 128k, ceiling = 111,616, 82% trigger = 91,525):
   // older heavy read payloads deflate surgically before Pi triggers lossy full compaction.
   const deflated = planTurnEndContextFolding({
+    foldHistory: true,
     contextEntries: entries,
     currentTurnToolResultIds: new Set(["d2"]),
     contextTokens: 96_000,
@@ -703,6 +728,7 @@ test("duplicate plain-text subagentCompletion reports fold cleanly even when per
   );
 
   const plan = planTurnEndContextFolding({
+    foldHistory: true,
     contextEntries: [autoDelivered, laterWaitCall, laterWaitResult],
     currentTurnToolResultIds: new Set(["w2"]),
   });
@@ -877,6 +903,7 @@ test("later pressure, supersession and staleness preserve visible dedup anchors"
       toolResultEntry("duplicate", "b", "codemode", [scriptHeader, body]),
     ];
     const second = planTurnEndContextFolding({
+      foldHistory: true,
       contextEntries: history,
       currentTurnToolResultIds: new Set(["duplicate"]),
       turn0NestedNoticesByRoot: new Map([
@@ -915,6 +942,7 @@ test("later pressure, supersession and staleness preserve visible dedup anchors"
     };
     assert.ok(
       planTurnEndContextFolding({
+        foldHistory: true,
         ...options,
         contextEntries: [...history.slice(0, 3), ...next],
       }).edits.some((e) => e.targetId === "anchor"),
@@ -922,6 +950,7 @@ test("later pressure, supersession and staleness preserve visible dedup anchors"
     );
     assert.deepEqual(
       planTurnEndContextFolding({
+        foldHistory: true,
         ...options,
         contextEntries: projection.entries,
       }).edits,

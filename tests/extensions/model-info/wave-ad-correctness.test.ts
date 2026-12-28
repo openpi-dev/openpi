@@ -17,71 +17,11 @@ import {
   persistOffloadedToolOutputDetailed,
   projectTurn0ShellOutput,
 } from "../../../extensions/model-info/output-projection.ts";
-import {
-  classifyVerificationCommand,
-  createStaleVerificationTracker,
-} from "../../../extensions/model-info/verification-guard.ts";
+import { classifyVerificationCommand } from "../../../extensions/model-info/verification-guard.ts";
 import { inheritedChildToolAllowlist } from "../../../extensions/shared/child-session.ts";
 import { READ_ONLY_AGENT_TOOLS } from "../../../extensions/subagents/src/agent-types.ts";
 
-test("Wave AD-1: read-only shell inspection never clears unexecuted-edit verification guard, while ctest and verify scripts count as verification", () => {
-  const guard = createStaleVerificationTracker();
-  guard.observeToolCall({
-    toolCallId: "b0",
-    toolName: "bash",
-    input: { command: "python3 solver.py" },
-  });
-  guard.observeToolResult({
-    toolCallId: "b0",
-    toolName: "bash",
-    isError: false,
-    content: [{ type: "text", text: "ok" }],
-    details: { exitCode: 0 },
-  });
-
-  // Edit executable source file
-  guard.observeToolCall({
-    toolCallId: "e1",
-    toolName: "edit",
-    input: { path: "src/planner.py" },
-  });
-  guard.observeToolResult({
-    toolCallId: "e1",
-    toolName: "edit",
-    isError: false,
-    content: [{ type: "text", text: "ok" }],
-  });
-
-  // Running strictly read-only git diff / ls must NOT mark the edit as executed
-  for (const [id, cmd] of [
-    ["r1", "git diff --stat"],
-    ["r2", "git status --short"],
-    ["r3", "ls -la src"],
-  ] as const) {
-    guard.observeToolCall({
-      toolCallId: id,
-      toolName: "bash",
-      input: { command: cmd },
-    });
-    guard.observeToolResult({
-      toolCallId: id,
-      toolName: "bash",
-      isError: false,
-      content: [{ type: "text", text: "ok" }],
-      details: { exitCode: 0 },
-    });
-  }
-
-  const reminder = guard.checkBeforeSettle();
-  assert.ok(
-    reminder,
-    "expected unexecuted-edit reminder after read-only git diff/ls",
-  );
-  assert.match(
-    reminder,
-    /No command execution was observed after the latest edit/,
-  );
-
+test("Wave AD-1: ctest and verify scripts count as verification", () => {
   // Expanded verification commands recognized cleanly (non-executing & arbitrary test scripts excluded)
   assert.equal(
     classifyVerificationCommand("ctest --output-on-failure").isVerification,
@@ -391,6 +331,7 @@ test("Wave AD-1: historical freeze raised to 0.75 and READ_ONLY_AGENT_TOOLS deri
     }),
   ];
   const plan = planTurnEndContextFolding({
+    foldHistory: true,
     contextEntries: entries,
     currentTurnToolResultIds: new Set(["e4"]),
     alreadyEditedTargetIds: new Set(),

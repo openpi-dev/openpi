@@ -47,7 +47,10 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text } from "@earendil-works/pi-tui";
 import type { VerificationOutcome } from "../model-info/verification-evidence.ts";
-import { extractToolOutputText } from "../model-info/verification-guard.ts";
+import {
+  extractShellExitCode,
+  extractToolOutputText,
+} from "../model-info/verification-guard.ts";
 import { restorePlanModeState } from "../plan-mode/persisted-state.ts";
 import {
   createStatusWriter,
@@ -2442,31 +2445,20 @@ export default function (
                 cmdIsError = outcome.isError;
                 const structured = outcome.result.structuredContent as
                   | {
-                      exit_code?: unknown;
                       truncated?: boolean;
                       output?: unknown;
                     }
                   | undefined;
                 const details = outcome.result.details as
                   | {
-                      exitCode?: unknown;
                       truncation?: { truncated?: boolean };
                     }
                   | undefined;
-                const structuredExit = structured?.exit_code;
-                const detailsExit = details?.exitCode;
                 upstreamTruncated =
                   structured?.truncated === true ||
                   (typeof structured?.output !== "string" &&
                     details?.truncation?.truncated === true);
-                exitCode =
-                  typeof structuredExit === "number" &&
-                  Number.isFinite(structuredExit)
-                    ? structuredExit
-                    : typeof detailsExit === "number" &&
-                        Number.isFinite(detailsExit)
-                      ? detailsExit
-                      : undefined;
+                exitCode = extractShellExitCode(outcome.result);
                 cmdOutputText = extractToolOutputText(outcome.result) ?? "";
                 if (evidence && evidence.code !== exitCode) cmdIsError = true;
                 sideEffectsUnverified = !quiescent;

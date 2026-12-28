@@ -160,7 +160,7 @@ Pi 的价值在于小：Agent loop、工具、Session 与扩展 API 已经足够
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/architecture-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme/architecture-light.svg">
-    <img src="docs/assets/readme/architecture-light.svg" alt="结构图：Pi 终端和 OpenPI Web 工作台各自驱动一个父 Pi Session，Provider、模型、工具、Skills 与 Trust 保持不变，常驻 5 个 Subagent 工具和 3 个 Workflow 工具。父会话把长期进程交给 Pi Bash，把任务委派给 Subagent 或 Workflow，结果自动回传父会话。" width="100%">
+    <img src="docs/assets/readme/architecture-light.svg" alt="结构图：Pi 终端和 OpenPI Web 工作台各自驱动一个父 Pi Session，Provider、模型、工具、Skills 与 Trust 保持不变，默认常驻一个 agent 工具，Workflow 工具按需启用。父会话把长期进程交给 Pi Bash，把任务委派给 Subagent 或 Workflow，结果自动回传父会话。" width="100%">
   </picture>
 </p>
 
@@ -168,11 +168,13 @@ Pi 的价值在于小：Agent loop、工具、Session 与扩展 API 已经足够
 
 ## 默认轻，按需强
 
-普通编码任务继续走 Pi 原生路径：`read`、`bash`、`edit`、`write`，完整历史、Session compaction、工具输出边界、显式 Bash timeout 与 Provider loop。在 `pi -p`/`--mode json` 运行和 Subagent/Workflow 子会话中——没有人可以中断挂起的命令——未带 `timeout` 的 Bash 调用使用 120 秒默认上限；交互会话（终端与 Web 工作台）沿用 Pi 行为，无默认超时。与 Pi 一样，OpenPI 不添加删除保护：Bash 中的 `rm` 完全沿用 Pi 自身行为。长期进程（dev server、watcher、长测试）直接使用 Pi 的 Bash 后台运行，例如 `nohup npm run dev &`。
+普通编码继续使用 Pi 原生的 `read`、`bash`、`edit` 和 `write`。在 `pi -p` 和 `--mode json` 下，未指定 `timeout` 的阻塞式 Bash 调用默认限时 600 秒。绑定的子会话或设有外部截止时间的运行仍默认限时 120 秒，剩余时间不足时会进一步缩短。交互式终端和 Web 工作台沿用 Pi 的行为，不设默认超时。Bash 中的 `rm` 沿用 Pi 的删除行为，长期服务可通过 `nohup npm run dev &` 在后台运行。
 
-每个 Session 获得一套固定的常驻工具集——Subagent 5 个（`subagent_spawn`、`subagent_wait`、`subagent_cancel`、`subagent_send`、`subagent_check`）与 Workflow 3 个（`workflow`、`workflow_stop`、`workflow_status`）——在 Session 开始时确定一次，之后不因 Prompt 关键词或运行时状态变化而改变，模型可见的工具面因此稳定且对缓存友好。只有明确的用户边界会临时增减工具：进入 `/plan` 加入只读 Git、`plan_ready` 与 `ask_user`/`human_handoff`；`/openpi-setup` 进行期间加入 `configure_my_pi_setup` 与 `ask_user`/`human_handoff`；浏览器控制经授权后启用 `openpi_browser`。
+模型自行判断是否需要继续验证。OpenPI 不会因编辑记录、历史退出码或文件类型强制追加轮次。默认只对本轮新增的工具结果做限长展示，保留完整输出的位置，不主动折叠历史消息。会话压缩由 Pi 管理。
 
-默认安装是安静的：不改主题、不绑定 Provider 或模型、不开启下一步预测，也不执行 post-edit 命令。Code Mode（`codemode`）默认关闭，可通过 `/openpi-setup` 开启。
+默认常驻的 Subagent 工具只有一个 `agent`，提供 `spawn`、`send`、`check`、`cancel`、`wait`、`trial` 和 `apply` 操作。工具列表不随提示词或运行状态变化。`/plan` 和 `/openpi-setup` 仅在各自的操作期间加入专用工具。Workflow 和浏览器控制按保存的设置启用。
+
+默认安装是安静的：不改主题、不绑定 Provider 或模型、不开启下一步预测，也不执行 post-edit 命令。Workflow 默认关闭，Code Mode（`codemode`）默认开启，可通过 `/openpi-setup` 调整。
 
 | 使用场景 | 模型看到什么 | OpenPI 的行为 |
 | --- | --- | --- |
@@ -190,14 +192,15 @@ Pi 的价值在于小：Agent loop、工具、Session 与扩展 API 已经足够
 ### Subagent
 
 ```text
-subagent_spawn({
+agent({
+  op: "spawn",
   agent_type: "explorer",
   name: "audit auth flow",
   prompt: "Trace src/auth end to end and report file:line evidence."
 })
 ```
 
-每个 Subagent 都是新的进程内 Pi SDK Session：继承父会话的 Provider、模型、工具与 Skills；使用独立 Context 并行运行；结束后自动回传。可以 `check`、`wait`、`cancel`，也可以用 `subagent_send` 继续同一子会话。
+每个 Subagent 都是新的进程内 Pi SDK Session：继承父会话的 Provider、模型、工具与 Skills；使用独立 Context 并行运行；结束后自动回传。可以 `check`、`wait`、`cancel`，也可以用 `send` 继续同一子会话。
 
 | `agent_type`  | 适合             | 相对 effort 建议 |
 | ------------- | ---------------- | ---------------- |
@@ -393,7 +396,7 @@ Web「设置 → 常规」保存跟进默认方式 `ui.webFollowUpBehavior`。�
 <details>
 <summary><strong>Subagent 会阻塞主 Agent 吗？</strong></summary>
 
-不会。`subagent_spawn` 立即返回，子代理结束后结果自动回传给主 Agent，期间可以继续做别的事。非交互运行（`pi -p`、`--mode json`）在轮次结束时退出进程，因此模型会被要求在最终回答前对每个需要的结果调用 `subagent_wait`。需要机器可验证的输出时，可提供 `output_schema` 获得校验后的 JSON 结果。
+默认情况下，`agent({ op: "spawn", ... })` 立即返回，子代理完成后自动回传结果。非交互运行（`pi -p`、`--mode json`）在轮次结束时退出，可以在派发时指定 `wait: true`，或在最终回答前使用 `agent` 的 `wait` 操作等待所需结果。提供 `output_schema` 可获得经过校验的 JSON 结果。
 
 </details>
 

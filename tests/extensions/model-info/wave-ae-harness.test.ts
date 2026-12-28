@@ -353,14 +353,10 @@ test("Wave AE: evaluation metric tracker normalizes units, isolates failures/sco
     comparable: true,
   });
 
-  // Thrash sensor fires even when canUseAgentTool is false!
-  const thrashMsg = thrash.evaluateAtTurnEnd({
-    turnIndex: 14,
-    canUseAgentTool: false,
-  });
-  assert.ok(thrashMsg);
-  assert.ok(thrashMsg.includes("3 consecutive post-edit runs"));
-  assert.ok(thrashMsg.includes("./ks_solver"));
+  assert.deepEqual(
+    [...thrash.getSnapshot().evalStagnationByScope.values()],
+    [{ command: "./ks_solver", runs: 3 }],
+  );
 });
 
 test("Wave AE: compaction ledger validates whole codemode-store record and escapes forged keys", () => {
@@ -564,7 +560,10 @@ test("Wave AE: standalone boolean probe exit 1 is suppressed, compound/wrapper f
     toolName: "bash",
     isError: true,
     content: [
-      { type: "text", text: "partial\nCommand timed out after 0.5 seconds" },
+      {
+        type: "text",
+        text: "partial\nCommand timed out after 0.5 seconds. The shell exited with code 0 after 0.1 seconds, but background processes it started kept writing output until the timeout.",
+      },
     ],
     details: {},
   });
@@ -712,6 +711,7 @@ test("Wave AE: estimatedRemainingTurns calibrates historical fold profitability 
   ];
 
   const longHorizon = planTurnEndContextFolding({
+    foldHistory: true,
     contextEntries: entries as never,
     currentTurnToolResultIds: new Set(["r3"]),
     contextTokens: 66_000,
@@ -720,6 +720,7 @@ test("Wave AE: estimatedRemainingTurns calibrates historical fold profitability 
     estimatedRemainingTurns: 8,
   });
   const nearDeadline = planTurnEndContextFolding({
+    foldHistory: true,
     contextEntries: entries as never,
     currentTurnToolResultIds: new Set(["r3"]),
     contextTokens: 66_000,
@@ -728,6 +729,7 @@ test("Wave AE: estimatedRemainingTurns calibrates historical fold profitability 
     estimatedRemainingTurns: 1,
   });
   const expiredDeadline = planTurnEndContextFolding({
+    foldHistory: true,
     contextEntries: entries as never,
     currentTurnToolResultIds: new Set(["r3"]),
     contextTokens: 66_000,
